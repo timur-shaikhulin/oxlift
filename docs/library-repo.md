@@ -98,3 +98,27 @@ own CI calls:
 and the hand-written zone's checks. A pull request that touches only that
 zone skips 1 to 5. The last job, `CI passed`, is the one a ruleset
 requires.
+
+A library's own workflows name the shared ones by commit, never by branch.
+
+## The factory
+
+`.github/workflows/factory.yml`, called every night: when the images of
+oxlift's `VERSION` are newer than the ones `oxlift.toml` names, or the
+library's source has a newer release (`libs/NAME/latest.py`), it changes
+the input, translates, runs the gates and the benchmark, writes
+`reports/`, adds a line to the changelog and opens a pull request that
+merges by itself when `CI passed` is green. A run that fails opens an
+issue labelled `factory` (or adds to the open one) with a link to its
+logs.
+
+## A release
+
+Merging into `main` is not a release. After a merge,
+`.github/workflows/release.yml` keeps one pull request, "Release X.Y.Z",
+up to date: the crates' next version and the changelog's unreleased part
+closed under it. It never merges by itself, and its CI fails while an
+issue labelled `likelihood:high` is open. Merging it starts the
+publication, which waits for the owner's approval in the environment
+`release`: the tag, the GitHub release and, where the repository's
+variable `CRATES_IO` is `true`, the crates on crates.io.

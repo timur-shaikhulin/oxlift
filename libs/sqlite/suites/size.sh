@@ -13,11 +13,11 @@ cd "$(dirname "$0")/../../.."
 crate=$(realpath -m "${SIZE_CRATE:-build/gates/latest/crate}")
 out=$(realpath -m "${SIZE_OUT:-build/size}")
 rm -rf "$out"; mkdir -p "$out"
-# (each crate as the generated repository holds it, core/repo.py assemble:
-# not the translator's reports and ClangIR beside it)
+# (each crate as its repository holds it, core/library.sh: not the
+# translator's reports and ClangIR beside it)
 for p in $LIB_CRATE ${LIB_CRATE2:-}; do
   mkdir -p "$out/$p"
-  for item in Cargo.toml README.md LICENSE-MIT LICENSE-APACHE ${LIB_NOTICE:-} src tests examples; do
+  for item in Cargo.toml README.md LICENSE-MIT LICENSE-APACHE NOTICE ${LIB_NOTICE:-} src tests examples; do
     [ -e "$crate/$p/$item" ] && cp -r "$crate/$p/$item" "$out/$p/"
   done
 done

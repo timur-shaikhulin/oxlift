@@ -23,9 +23,7 @@ llvm_base() {
   s=$(git -C "$LLVM_SRC" log -n1 --format=%H --grep="^LLVM main at $LLVM_COMMIT\$" "$at" 2>/dev/null)
   [ -n "$s" ] && echo "$s"
 }
-# OXLIFT_CLANG_C, OXLIFT_LIBCLANG: another clang's (the gates replaying the
-# translation store build their C with the machine's own: docs/ci-gates.md)
-CLANG_C=${OXLIFT_CLANG_C:-$LLVM_BUILD/bin/clang}
+CLANG_C=$LLVM_BUILD/bin/clang
 # the translator (clang/tools/cir-rust); OXLIFT_TRANSLATOR: another build of
 # it (the gates test a snapshot while the build changes)
 export CIR_RUST=${OXLIFT_TRANSLATOR:-$LLVM_BUILD/bin/cir-rust}
@@ -45,10 +43,10 @@ IRFLAGS="-O2 -fno-vectorize -fno-slp-vectorize -fno-pic -D__NO_CTYPE -g -fno-dis
 # bindgen (lang/c/setup.sh) with the pinned LLVM's libclang: a packaged
 # library's declarations from its public header (oxlift c --lib)
 BINDGEN=$WORK/tools/bindgen-$BINDGEN_VERSION/bin/bindgen
-export LIBCLANG_PATH=${OXLIFT_LIBCLANG:-$LLVM_BUILD/lib}
+export LIBCLANG_PATH=$LLVM_BUILD/lib
 # (and its clang, which bindgen asks for the headers' folders: the pinned
 # one, not whichever the machine has, or none, as in an image)
-[ -n "${OXLIFT_LIBCLANG:-}" ] || export CLANG_PATH=$LLVM_BUILD/bin/clang
+export CLANG_PATH=$LLVM_BUILD/bin/clang
 # The GCC installation the lock names (its start files and libgcc), not
 # whichever is newest on the machine.
 GCC_INSTALL_DIR=/usr/lib/gcc/x86_64-linux-gnu/${GCC_VERSION%%.*}
@@ -68,8 +66,8 @@ LANG_TRANSLATOR=$CIR_RUST
 LANG_TRANSLATOR_2=$IR_RUST     # (a language's second translator, snapshot with the first)
 LANG_RUNTIME=${OXLIFT_RUNTIME:-$OXLIFT/lang/c/crt}
 LANG_TOOLS="$CLANG_C $LLVM_BUILD/bin/clang"
-# the translator's repository and build (the commits a generated repository
-# names, the paths it must not name)
+# the translator's repository and build (whose paths a translation
+# must not name)
 LANG_SRC=$LLVM_SRC
 LANG_BUILD=$LLVM_BUILD
 # the runtime as a crate holds it: its folder in src/ and its files

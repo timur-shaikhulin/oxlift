@@ -18,7 +18,6 @@ TOOLS = {
     "gates": "core/gates.py",
     "crate": "core/crate.sh",
     "library": "core/library.sh",
-    "publish": "core/repo.sh",
     "det": "core/determinism.sh",
     "setup": ("core/bootstrap.sh", "core/fetch.sh"),
     "fetch": "core/fetch.sh",
@@ -65,14 +64,12 @@ def suites(lib):
 HELP = """usage: oxlift SUBCOMMAND [ARGS]
 
   c [OPTIONS] SOURCES -- FLAGS   translate C to safe Rust (a program, or --lib: crates)
-  test [OPTIONS] [GATE ...]      the gates (--tier smoke|full, --list, --record, --replay,
-                                 --group, --resume; `test stop`, `test timings`)
+  test [OPTIONS] [GATE ...]      the gates (--tier smoke|full, --list, --group,
+                                 --resume; `test stop`, `test timings`)
   bench [--runs N] [--cpu C]     the library's benchmark against C, alone
   crate                          the library's crates, made and checked
   library -o DIR | --check DIR   a library's repository's generated zones (crates/, platform/)
                                  from its oxlift.toml; --check: they are byte-identical to it
-  publish                        the library's generated repository (and its pull request:
-                                 REPO_COMMIT=1 REPO_PUSH=1 ...; docs/development.md)
   det                            the translation twice, byte-identical
   report NAME [--check|--write]  a measured report: {reports}
   run SUITE [ARGS]               one of the library's suites: {suites}
@@ -136,7 +133,7 @@ def main(argv):
         return run(TOOLS["gates"], args)
     if sub == "bench":
         return run(TOOLS["gates"], ["bench"] + args)
-    if sub in ("crate", "library", "publish", "det", "doctor", "fetch"):
+    if sub in ("crate", "library", "det", "doctor", "fetch"):
         return run(TOOLS[sub], args)
     if sub == "setup":
         for s in TOOLS["setup"]:

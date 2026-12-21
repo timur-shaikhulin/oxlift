@@ -69,9 +69,9 @@ def write(d, gates, bench, size, date):
         for n in sorted(os.listdir(gates)):
             if n.endswith(".result"):
                 line = open(os.path.join(gates, n)).read().strip()
-                m = re.match(r"(PASS|FAIL)\s+(\S+)\s+==\s*(.*)", line)
+                m = re.match(r"(PASS|FAIL)\s+(\S+)\s+(?:==\s*)?(.*)", line)
                 if m:
-                    results[m.group(2)] = {"verdict": m.group(1).lower(), "result": re.sub(r"\s*\(?/\S*build/\S*", "", m.group(3)).strip()[:160]}
+                    results[m.group(2)] = {"verdict": m.group(1).lower(), "result": re.sub(r"\s*(\(/\S*build/[^)]*\)|/\S*build/\S*)", "", m.group(3)).strip().rstrip(":")[:160]}
     status["gates"] = results
     # the speed against C: times (a benchmark alone on the machine) and instructions
     speed = []

@@ -15,10 +15,10 @@ point over the scripts, not a rewrite); `oxlift --help` lists them, and
 | Subcommand | What | Runs |
 | --- | --- | --- |
 | `oxlift c [OPTIONS] SOURCES -- FLAGS` | translate C | `lang/c/translate.py` |
-| `oxlift test [--tier smoke\|full] [GATE ...]` | the gates (every option of the driver: `--list`, `--record`, `--replay`, `--group`, `stop`, `timings`, ...) | `core/gates.py` |
+| `oxlift test [--tier smoke\|full] [GATE ...]` | the gates (every option of the driver: `--list`, `--group`, `stop`, `timings`, ...) | `core/gates.py` |
 | `oxlift bench [--runs N] [--cpu C] [--size N]` | the library's benchmark against C, alone | `core/gates.py bench` |
 | `oxlift crate [--lib L]` | the library's crates made and checked | `core/crate.sh` |
-| `oxlift publish [--lib L]` | the library's generated repository, its pull request | `core/repo.sh` |
+| `oxlift library -o DIR \| --check DIR` | the generated zones of the library's repository, from its `oxlift.toml` | `core/library.sh` |
 | `oxlift det [--lib L]` | the translation twice, byte-identical | `core/determinism.sh` |
 | `oxlift report NAME [--check\|--write]` | a measured report and its lock (`api-coverage`, `api-facts`, `api-ux`, `rusqlite-api`) | the report's script |
 | `oxlift run SUITE [ARGS]` | one of the library's suites by name (`shell`, `fuzzcheck`, `speed`, `slt`, `slt-api`, `ext`, `tcl-eval`, `progs`, `survey`) | the library's script |
@@ -39,11 +39,12 @@ core/                 the shared part: names neither the C module nor a library
   env.sh              settings; loads the library's lib.sh and the C module's env.sh
   langs.py            reads the C module (lang/c/module.py)
   gates.py            the gate driver: core's jobs, the C module's, each library's
-  gates_test.py, tstore.py, rustc_mem.py
+  gates_test.py, rustc_mem.py
   crate.sh            a library's crates from its lib.sh
-  repo.sh, repo.py    a library's generated repository and its pull request
+  library.sh, libtoml.py   a library's repository's zones, from its oxlift.toml
+  reports.py, written.py, factory.py, repo.py   its reports, hand-written zone's checks, updates, settings
+  platform_gates.py   the checks on the other platforms
   determinism.sh      a library's crates translated twice (and its det.sh)
-  gates_tree.sh, ci_setup.sh
   fetch.sh, bootstrap.sh, check_toolchain.sh
   reports/            the reports any library's crate has (records, locals, api-facts)
 lang/c/               the C module
@@ -61,10 +62,11 @@ libs/sqlite/          SQLite: data and its own suites
   options             the compile-time options (was sqlite.options)
   sqlite.rules.cpp, test/   its rules and their lit tests
   gates.py            its gates, CI groups, sharded suites, benchmark
-  fetch.sh, det.sh, data.sh, prepare.sh, header_docs.py, changelog.py
+  oxlift.toml         the input oxlift's own gates translate
+  fetch.sh, latest.py, det.sh, header_docs.py
   suites/             its suites' scripts (shell, fuzzcheck, sqllogictest, ...)
   tests/              their tests (shell, crate, ext, slt_api, tcl_eval, progs, bench)
-  templates/          the crates' READMEs, the repository's pages
+  templates/          the crates' READMEs in oxlift's own gates
 libs/tinyhash/        a second, tiny library: lib.sh, its C (src/), its test
 examples/             small C programs beside their Rust, run.sh, a guide to reading the Rust
 docs/                 the documents
@@ -86,8 +88,7 @@ module's (`lang/c/rules`); clang compiles both in (CMake's
 | `SUITES` | its own suites (`oxlift run c-tests`) |
 | `LIT` | its lit tests' folders |
 | `jobs(J, SMOKE, S, END)` | its own gates (C: `lit`, `crt`, `safe`) |
-| `INPUTS` | what its translation reads, for the translation store |
-| `PACKAGES`, `CI_PACKAGES` | its system packages, on a developer's machine and on a CI runner |
+| `PACKAGES` | its system packages |
 
 and `lang/c/env.sh` (sourced by core/env.sh after the library's
 lib.sh) the names the shared tools use: `LANG_TRANSLATOR`, `LANG_RUNTIME`,
@@ -115,13 +116,13 @@ what the shared tools need:
 | `LIB_LOCKS` | `tests/crate/sqlite3` | the reports' committed lists |
 | `LIB_NOTICE`, `lib_notice`, `LIB_NOTICE_CHECK` | `NOTICE-SQLITE`, a function, a phrase of it | the upstream's notice each crate carries (beside the crate's own `NOTICE`, which core/crate.sh writes from `LIB_TITLE`, the upstream's version and the root's `NOTICE`: D68) |
 | `LIB_FEATURES2` | `bundled-full,session,...` | Level 2's features checked to build |
-| `LIB_REPO_URL` | `https://github.com/timur-shaikhulin/ox-sqlite` | the generated repository |
+| `LIB_REPO_URL` | `https://github.com/timur-shaikhulin/ox-sqlite` | the library's repository |
 | `LIB_PACKAGES` | `tcl8.6-dev fossil` | the system packages its suites need |
 
 Its own pins (SQLite's version and sums, rusqlite's, sqllogictest's) are
 there too, not in toolchain.lock.
 
-Beside `lib.sh`, each optional: `lib.py` (the generated repository's
+Beside `lib.sh`, each optional: `lib.py` (its repository's
 facts for its templates, the crates' allowed dependencies, its
 changelog), `gates.py` (its jobs for the driver's queue, its CI groups,
 its sharded suites, its benchmark), `fetch.sh` (its upstream inputs,

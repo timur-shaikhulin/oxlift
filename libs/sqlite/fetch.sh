@@ -8,8 +8,7 @@
 #   $WORK/crates/rusqlite-VERSION
 #       rusqlite's source, for its test suite (gates rusqlite_api, api_ux;
 #       its .crate's SHA-256 as the crates.io index lists it)
-# What is already there is checked, not fetched again (the generated
-# repository's gates/run unpacks its own copies first: prepare.sh).
+# What is already there is checked, not fetched again.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 . core/env.sh

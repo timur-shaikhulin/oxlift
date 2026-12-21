@@ -1,10 +1,8 @@
 """The language modules (docs/oxlift-design.md, "A language module"):
 lang/<language>/module.py, each giving NAME (the word of the command),
 TRANSLATE (its driver), SUITES (its own suites by name), LIT (its lit
-tests' folders), jobs(J, SMOKE, S, END) (its gates), INPUTS (what its
-translation reads, for the translation store), PACKAGES and CI_PACKAGES
-(its system packages: core/bootstrap.sh, core/ci_setup.sh). Each also has
-its env.sh (sourced by core/env.sh: LANG_TRANSLATOR, LANG_RUNTIME,
+tests' folders), jobs(J, SMOKE, S, END) (its gates) and PACKAGES (its
+system packages: core/bootstrap.sh). Each also has its env.sh (sourced by core/env.sh: LANG_TRANSLATOR, LANG_RUNTIME,
 LANG_TOOLS, LANG_SRC, LANG_BUILD, LANG_RUNTIME_IN_CRATE,
 LANG_RUNTIME_FILES) and may have setup.sh and doctor.sh. The shared part
 reads them here and names no language."""

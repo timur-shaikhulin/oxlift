@@ -1,23 +1,18 @@
-"""SQLite's part of the generated repository (core/repo.py loads it): its
-URL, the crates' allowed dependencies, the facts its templates name, its
-changelog. The data the shell scripts read is lib.sh."""
+"""What SQLite says of its repository (core/repo.py loads it): its URL, the
+crates' allowed dependencies, the facts the crates' templates name. The
+data the shell scripts read is lib.sh."""
 import os
 import re
-import subprocess
-import sys
 import tomllib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 REPO_URL = "https://github.com/timur-shaikhulin/ox-sqlite"
-TEMPLATES = os.path.join(HERE, "templates", "repo")
-# the upstream's notice each crate carries (lib.sh: lib_notice)
-NOTICE = "NOTICE-SQLITE"
 # The safe crates' only dependencies (D39), the first ones
 # required, the engine first: ox-sqlite, the operating system (nix, jiff);
 # ox-rusqlite, the engine, rusqlite's iterators and flag sets
 # (bitflags) and the optional conversions of D34. Gate `crate`
-# (core/crate.sh) and the assembly (core/repo.py) check them.
+# (core/crate.sh) checks them.
 SAFE_DEPS = {
     "ox-sqlite": (("jiff", "nix", "file-guard"), ()),
     "ox-rusqlite": (("ox-sqlite",), ("fallible-iterator", "fallible-streaming-iterator", "bitflags", "chrono", "time",
@@ -61,10 +56,6 @@ def facts():
         "REPO_URL": REPO_URL,
         "SQLITE_VERSION_NUMBER": t["SQLITE_VERSION"],
         "SLT_CHECKIN": t["SLT_CHECKIN"],
-        # (the CI's gate groups, one runner each: docs/ci-gates.md)
-        "GATES_GROUPS": ", ".join(subprocess.run([sys.executable, os.path.join(ROOT, "core", "gates.py"), "--groups"],
-                                                 stdout=subprocess.PIPE, text=True, check=True,
-                                                 env=dict(os.environ, OXLIFT_LIB="sqlite")).stdout.split()),
     }
     locks = os.path.join(HERE, "tests", "crate", "sqlite3")
     fns = [l.split() for l in open(os.path.join(locks, "api-coverage.txt")) if l.startswith("function ")]
@@ -82,9 +73,3 @@ def facts():
     f["RUSQLITE_FAILS"] = words(failed)
     return f
 
-
-def changelog(previous, tree, root, llvm):
-    """CHANGELOG.md of the tree against the previous one (changelog.py)."""
-    sys.path.insert(0, HERE)
-    import changelog as c
-    return c.changelog(previous, tree, root, llvm)

@@ -50,7 +50,6 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(ROOT, "core"))
-import tstore  # noqa: E402  (the translator's work recorded and replayed: docs/ci-gates.md)
 
 C_EXT = {".c"}
 # where oxlift is: named in the first line of every Rust file it writes
@@ -195,7 +194,7 @@ def constants(e, header, flags, target):
     cmd = [e["bindgen"], h, "--allowlist-file", re.escape(h), "--blocklist-function", ".*",
            "--use-core", "--generate-cstr", "--default-macro-constant-type", "signed", "--no-doc-comments",
            "--rust-target", "1.85", "--rust-edition", "2024", "-o", tmp, "--", *header_flags(flags)]
-    tstore.memo("bindgen", cmd[1:], [os.path.dirname(target)], lambda: run(cmd, 14))
+    run(cmd, 14)
     text = open(tmp).read()
     os.remove(tmp)
     items = re.findall(r"^pub const \w+: [^;]*;$", text, re.M | re.S)
@@ -206,18 +205,6 @@ def constants(e, header, flags, target):
 
 
 def header_api(clang, header, flags, variables=None):
-    """header_api_clang through the translation store (core/tstore.py)."""
-    def call():
-        v = set()
-        fns, handles = header_api_clang(clang, header, flags, v if variables is not None else None)
-        return [fns, handles, sorted(v)]
-    fns, handles, v = tstore.memo("header-api", [header, flags, variables is not None], [], call)
-    if variables is not None:
-        variables |= set(v)
-    return fns, handles
-
-
-def header_api_clang(clang, header, flags, variables=None):
     """The functions a public header declares and the records it leaves
     opaque (declared, never defined in it): a library's API, and the
     handles of its API in safe Rust (cir-rust --api-export). From clang's
@@ -262,11 +249,16 @@ def header_api_clang(clang, header, flags, variables=None):
 
 
 def target_triple(e, flags):
-    """The target the pinned clang compiles for with these flags (through
-    the translation store: another clang names it otherwise)."""
-    return tstore.memo("triple", [e["cxxflags"].split(), list(flags)], [], lambda: subprocess.run(
-        [e["clang_c"], *e["cxxflags"].split(), *flags, "-print-target-triple"],
-        stdout=subprocess.PIPE, check=True).stdout.decode().strip())
+    """The target the pinned clang compiles for with these flags."""
+    return subprocess.run([e["clang_c"], *e["cxxflags"].split(), *flags, "-print-target-triple"],
+                          stdout=subprocess.PIPE, check=True).stdout.decode().strip()
+
+
+def translator(cmd):
+    """cir-rust or ir-rust: what it says is its own; its exit code is ours."""
+    r = subprocess.run(cmd)
+    if r.returncode != 0:
+        sys.exit(r.returncode)
 
 
 def run(cmd, code, cwd=None):
@@ -385,13 +377,11 @@ def main():
     config = None
     rules_path = None
     if a.rules:
-        def check_rules():
-            r = subprocess.run([cir_rust(), "--check-rules", a.rules],
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            if r.returncode != 0:
-                sys.exit(f"oxlift: rules {a.rules}:\n{r.stderr.rstrip()}")
-            return r.stdout
-        config = json.loads(tstore.memo("check-rules", [a.rules], [], check_rules))
+        r = subprocess.run([cir_rust(), "--check-rules", a.rules],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if r.returncode != 0:
+            sys.exit(f"oxlift: rules {a.rules}:\n{r.stderr.rstrip()}")
+        config = json.loads(r.stdout)
         # the rule file: where its entries are (rules/.../NAME.rules.cpp:LINE)
         root = ROOT
         locs = [x["loc"].rsplit(":", 1)[0] for x in config.get("entries", []) if x.get("loc")]
@@ -436,10 +426,9 @@ def main():
             c_objs.append(([cc, *flags, *e["cxxflags"].split(), "-O0", "-c", u["src"], "-o", nobj], u["dir"], nobj))
 
     print(f"== 1. {len(units)} units -> {'LLVM IR (-O2) and ClangIR' if a.lib else 'LLVM IR (-O2)'}", flush=True)
-    if tstore.mode() != "replay":       # (replayed: what reads the IR is replayed too)
-        parallel(lambda k, t: run(t[0], 10, cwd=t[1]), tasks, a.jobs)
-        for cir, opts in cir_options:
-            mark_options(cir, opts)
+    parallel(lambda k, t: run(t[0], 10, cwd=t[1]), tasks, a.jobs)
+    for cir, opts in cir_options:
+        mark_options(cir, opts)
     a.extra_flags = extra
     return safe_build(e, out, name, cirs, c_objs, a)
 
@@ -617,11 +606,7 @@ def safe_build(e, out, name, cirs, c_objs, a):
         print("== 2. LLVM IR -> Rust", flush=True)
         shutil.rmtree(os.path.join(src, "fns"), ignore_errors=True)
         iargs = [e["ir_rust"], *a.irs, "-o", src]
-        def ir_rust():
-            r = subprocess.run(iargs)
-            if r.returncode != 0:
-                sys.exit(r.returncode)
-        tstore.memo("ir-rust", iargs[1:], [src], ir_rust)
+        translator(iargs)
         return cargo(e, out, name, src, rs, c_objs, a, None)
     # a library: cir-rust's side (the API layers over the engine, and the
     # signatures it calls through pointers), then the engine itself
@@ -688,11 +673,7 @@ def safe_build(e, out, name, cirs, c_objs, a):
             shutil.rmtree(l2)
         os.makedirs(os.path.join(l2, "src"))
         args += [f"--level2-out={os.path.join(l2, 'src', 'lib.rs')}", f"--level2-engine={a.name.replace('-', '_')}"]
-    def cir_rust_safe():
-        r = subprocess.run(args)
-        if r.returncode != 0:
-            sys.exit(r.returncode)
-    tstore.memo("cir-rust-safe", args[1:], [out] + ([l2] if l2 else []), cir_rust_safe)
+    translator(args)
     if a.lib and a.api_header:
         # a constant's doc links only functions Level 1 has
         have = set(re.findall(r"^\s*pub fn (\w+)", open(rs).read(), re.M))
@@ -708,11 +689,7 @@ def safe_build(e, out, name, cirs, c_objs, a):
     shutil.rmtree(ir_dir, ignore_errors=True)
     os.makedirs(ir_dir)
     iargs = [e["ir_rust"], "--lib", "--crt=crate::crt", f"--sigs={sigs}", *a.irs, "-o", ir_dir]
-    def ir_rust_lib():
-        r = subprocess.run(iargs)
-        if r.returncode != 0:
-            sys.exit(r.returncode)
-    tstore.memo("ir-rust-lib", iargs[1:], [ir_dir], ir_rust_lib)
+    translator(iargs)
     return cargo(e, out, name, src, rs, c_objs, a, l2)
 
 

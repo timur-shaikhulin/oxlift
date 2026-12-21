@@ -9,9 +9,6 @@ TRANSLATE = "lang/c/translate.py"
 SUITES = {"c-tests": "lang/c/test.sh", "examples": "examples/run.sh"}
 # its lit tests' folders: the core rules' and, as C rules, the libraries'
 LIT = ("lang/c/rules", "libs")
-# what its translation reads besides the translator's own commit (the
-# translation store, core/tstore.py: INPUTS)
-INPUTS = ("lang/c/translate.py", "lang/c/env.sh", "lang/c/rules")
 
 
 def jobs(J, SMOKE, S, END):
@@ -30,7 +27,3 @@ def jobs(J, SMOKE, S, END):
 
 # the system packages its toolchain needs (core/bootstrap.sh): building LLVM
 PACKAGES = ("cmake", "ninja-build", "clang", "lld", "libstdc++-14-dev")
-# the packages a machine without the translator needs (core/ci_setup.sh):
-# a clang for the C builds the translations are compared with
-CI_PACKAGES = ("clang-18", "llvm-18", "lld-18", "libclang-18-dev", "libclang-rt-18-dev", "libgcc-14-dev",
-               "libstdc++-14-dev")

@@ -28,14 +28,15 @@ export LANG_DIR
 export SOURCE_DATE_EPOCH=0
 # Cargo offline (the dependencies this machine has fetched before): the
 # gates' builds take nothing new from crates.io. OXLIFT_CARGO_OFFLINE=
-# (empty): online, for a machine that has fetched nothing yet (the generated
-# repository's gates/run)
+# (empty): online, for a machine that has fetched nothing yet (a CI's runner)
 export CARGO_OFFLINE=${OXLIFT_CARGO_OFFLINE---offline}
 # every rustc under one memory budget the user's processes share: tests use
 # the whole machine at once, a large build waits until its memory fits
 # (core/rustc_mem.py; docs/gates-design.md)
 export RUSTC_WRAPPER=$OXLIFT/core/rustc_mem.py
 export PYTHONHASHSEED=0
+# (the gates read what cargo and rustc say: no colours in it, whatever a CI sets)
+export CARGO_TERM_COLOR=never
 # rustc's allocator (jemalloc) returns freed pages to the OS after a delay;
 # on large crates (SQLite: 50 MB of Rust) it then faults them back in all
 # the time and spends 90% of its time in the kernel (18 min instead of 1).

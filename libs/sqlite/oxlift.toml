@@ -10,7 +10,7 @@ url     = "https://sqlite.org/2026/sqlite-amalgamation-3550000.zip"
 sha3    = "d1ae05ff834bde94ce8d795034d3727ea12fae09711b96703539ba580b824214"   # as sqlite.org lists it
 
 [images]
-# (by digest, once the images are published: .github/workflows/images.yml prints them)
+# (a library's repository names them here by digest; oxlift's own gates use none)
 oxlift = ""
 gates  = ""
 

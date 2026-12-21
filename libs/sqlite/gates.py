@@ -1,20 +1,19 @@
 """SQLite's gates (core/gates.py reads them: docs/gates-design.md): its
-jobs, the groups of its generated repository's CI, its sharded suites and
+jobs, the groups of its repository's CI, its sharded suites and
 its benchmark. Every command runs at the repository's root with $G the
 run's folder; JOBS is the job's cores."""
 import os
 
 # The gates' groups for the ox-sqlite repository's CI (docs/ci-gates.md):
 # each a runner of its own (GitHub's public ubuntu-24.04: 4 cores, 16 GB),
-# its gates and what they need run there by core/gates.py --replay --group;
+# its gates and what they need run there by core/gates.py --group;
 # packed by the times of a full run (about 15 minutes each at most, the
-# crate's checks the longest). Every gate a replay runs is in one group
+# crate's checks the longest). Every gate of the library is in one group
 # (core/gates_test.py checks it).
 CI_GROUPS = {
     "crate": ("crate", "api_ux", "api"),
     "rusqlite_api": ("rusqlite_api", "crt", "gates_test", "safe"),
-    # (safe_ext reuses safe_fuzz's programs when it passed: a full run's
-    # record has them only that way)
+    # (safe_ext reuses safe_fuzz's programs when it passed)
     "safe_ext": ("safe_fuzz", "safe_ext"),
     "safe_progs_a": ("safe_shell", "safe_speed") + tuple(f"safe_slt:{k}/10" for k in range(5)),
     "safe_progs_b": tuple(f"safe_slt:{k}/10" for k in range(5, 10)),
@@ -83,7 +82,7 @@ def jobs(J, SMOKE, S, END):
           deps=("crate_translate",), inputs=CRATE_IN),
         J("safe_speed", "SPEED_PHASE=verify SPEED_REUSE=1 SPEED_OUT=$G/safe_progs/speed "
           "./oxlift run speed", 1, 1, 30, jobs=2, deps=("safe_progs_build",)),
-        J("det", "env -u OXLIFT_TSTORE DET_OUT=$G/det ./oxlift det", 4, 8, 250, tiers=("full",), inputs=CRATE_IN + ("libs/sqlite/tests/progs",)),
+        J("det", "DET_OUT=$G/det ./oxlift det", 4, 8, 250, tiers=("full",), inputs=CRATE_IN + ("libs/sqlite/tests/progs",)),
     ]
     # the long suites in shards with fixed names, `suite:k/N`: every
     # N-th file of the list largest first, so shards of about equal time, the

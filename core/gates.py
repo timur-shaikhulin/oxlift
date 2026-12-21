@@ -9,17 +9,11 @@ owns the machine and runs every gate's job from one queue.
   core/gates.py timings [STAMP]                           the units' seconds of a run into libs/sqlite/tests/timings.json
   core/gates.py stop                                      stop the running gates (all their processes)
   core/gates.py bench [--runs N] [--cpu C]                speedtest1's times alone (not a gate: D53)
-  core/gates.py --record DIR [...]                        every job run, the translator's work stored in DIR
-  core/gates.py --replay DIR [...]                        the translator's work taken from DIR, not run
+  core/gates.py --group NAME                              the gates of one CI group (--groups: their names)
 
---record and --replay (docs/ci-gates.md): the translation store
-(core/tstore.py). A run with --record runs every job (no cache) and keeps
-what each call of the translator wrote; a run with --replay, on a machine
-without the translator (the ox-sqlite repository's CI), takes it from there
-and runs everything else as it is: the builds of the translated code, the
-C builds they are compared with (the language's compiler on the machine),
-every test. The gates that test the translator itself
-are not replayed (REPLAY_SKIP: lit, det, examples).
+The groups (docs/ci-gates.md) are the library's gates as its repository's
+CI runs them, one group a runner. The gates that test the translator
+itself are in none (TRANSLATOR_GATES: lit, det, examples).
 
 Each job reserves cores and memory, and starts when both fit; it is told
 how many cores to use (JOBS and the scripts' own knobs), which may be more
@@ -80,8 +74,8 @@ BENCH = os.path.join(ROOT, "build", "benches")
 # the benchmark against C -O2, the median of the runs: reported (no bar
 # is set: the aim is D65's)
 BENCH_MAX = None
-# the gates of the translator itself: a replayed run has none to run
-REPLAY_SKIP = ("lit", "det", "examples")
+# the gates of the translator itself: in no CI group of a library
+TRANSLATOR_GATES = ("lit", "det", "examples")
 
 
 def libraries():
@@ -139,10 +133,10 @@ class Job:
         self.proc = self.start = self.status = None
 
 
-def registry(tier, replay=False):
+def registry(tier, own=False):
     """The gates as jobs: the translator's own, then each library's
     (libs/LIB/gates.py; a library without one: its crates made and checked).
-    A replay runs the run's library only. cmd runs in bash at the
+    own: the run's library only. cmd runs in bash at the
     repository's root with $G the run's folder; JOBS is set to the job's
     cores. secs: the expected time (from the run of 2026-12-15, under load;
     the order uses it); mem: the peak in GB."""
@@ -154,7 +148,7 @@ def registry(tier, replay=False):
     # the language module's own gates (lang/LANG/module.py: its translator's tests)
     for m in langs.modules():
         jobs += m.jobs(J, SMOKE, S, END)
-    for name in ([LIB] if replay else libraries()):
+    for name in ([LIB] if own else libraries()):
         m = lib_gates(name)
         if m:
             jobs += m.jobs(J, SMOKE, S, END)
@@ -193,22 +187,16 @@ def remaining(jobs):
     return {n: path(n) for n in by}
 
 
-def snapshot(G, store=None):
+def snapshot(G):
     """The language's translator and runtime as of now (the jobs use
-    these); returns the jobs' environment. store: (DIR, record|replay), the
-    translation store (a replay has no translator: the store's record of
-    its making stands for it)."""
-    cir = (f'cp "{store[0]}/STORE.json" "{G}/snap/translator"' if store and store[1] == "replay"
-           else f'cp "$LANG_TRANSLATOR" "{G}/snap/translator"')
-    # (a language's second translator, where it has one: LANG_TRANSLATOR_2)
-    second = ("" if store and store[1] == "replay"
-              else f'[ -z "${{LANG_TRANSLATOR_2:-}}" ] || cp "$LANG_TRANSLATOR_2" "{G}/snap/translator2"')
+    these; a language's second translator, where it has one, is
+    LANG_TRANSLATOR_2); returns the jobs' environment."""
     script = f'''set -e
 cd "{ROOT}"
 . core/env.sh
 mkdir -p "{G}/snap"
-{cir}
-{second}
+cp "$LANG_TRANSLATOR" "{G}/snap/translator"
+[ -z "${{LANG_TRANSLATOR_2:-}}" ] || cp "$LANG_TRANSLATOR_2" "{G}/snap/translator2"
 rsync -a --exclude target "$LANG_RUNTIME/" "{G}/snap/runtime/"
 export OXLIFT_TRANSLATOR="{G}/snap/translator" OXLIFT_RUNTIME="{G}/snap/runtime"
 [ ! -e "{G}/snap/translator2" ] || export OXLIFT_TRANSLATOR_2="{G}/snap/translator2"
@@ -601,29 +589,18 @@ def run(args):
     lock = take_lock()    # noqa: F841 (held while this process lives)
 
     tier = args.tier
-    jobs = registry(tier, replay=bool(args.replay))
-    store = None
-    if args.record or args.replay:
-        store = (os.path.realpath(args.record or args.replay), "record" if args.record else "replay")
-        if store[1] == "record":
-            args.no_cache = True          # (a cached job would record nothing)
-            if not args.resume:
-                store_begin(store[0])
-        elif not os.path.isfile(os.path.join(store[0], "STORE.json")):
-            sys.exit(f"gates.py: {store[0]}: no translation store (STORE.json)")
+    jobs = registry(tier)
     if args.group:
         if args.group not in CI_GROUPS:
             sys.exit(f"gates.py: no group {args.group} (CI_GROUPS: {', '.join(CI_GROUPS)})")
         args.gates = list(CI_GROUPS[args.group]) + list(args.gates)
     if args.gates:
         want = set(args.gates)
-        every = {j.name: j for t in ("full", "smoke") for j in registry(t, replay=bool(args.replay))}
+        every = {j.name: j for t in ("full", "smoke") for j in registry(t)}
         unknown = want - set(every)
         if unknown:
             sys.exit(f"gates.py: unknown gates {sorted(unknown)} (shards are named suite:k/N: core/gates.py --list)")
         jobs = [every[n] for n in sorted(want)]   # asked by name: whatever the tier
-        if store and store[1] == "replay" and want & set(REPLAY_SKIP):
-            sys.exit(f"gates.py: {sorted(want & set(REPLAY_SKIP))} test the translator: not in a replay")
         # what they need comes too
         by = every
         k = 0
@@ -633,10 +610,8 @@ def run(args):
                     jobs.append(by[d])
             k += 1
         if tier != "full":
-            jobs = [j if j.name not in {x.name for x in registry(tier, bool(args.replay))} else
-                    next(x for x in registry(tier, bool(args.replay)) if x.name == j.name) for j in jobs]
-    if store and store[1] == "replay":
-        jobs = [j for j in jobs if j.name not in REPLAY_SKIP]
+            jobs = [j if j.name not in {x.name for x in registry(tier)} else
+                    next(x for x in registry(tier) if x.name == j.name) for j in jobs]
     if args.resume:
         stamp = args.resume
         G = os.path.join(GATES, stamp)
@@ -653,9 +628,7 @@ def run(args):
         G = os.path.join(GATES, stamp)
         os.makedirs(G)
         passed = set()
-        env = snapshot(G, store)
-    if store:
-        env.update(OXLIFT_TSTORE=store[0], OXLIFT_TSTORE_MODE=store[1], OXLIFT_GATES_RUN=G)
+        env = snapshot(G)
     latest = os.path.join(GATES, "latest")
     if os.path.islink(latest) or os.path.exists(latest):
         os.remove(latest)
@@ -870,43 +843,21 @@ def bench(args):
 
 
 def groups_check():
-    """None when CI_GROUPS names every gate of a full replay once (its
+    """None when CI_GROUPS names every gate of the library once (their
     builds may come again, as what a group needs); else what is wrong."""
-    want = {j.name for j in registry("full", replay=True) if j.name not in REPLAY_SKIP}
-    builds = {d for j in registry("full", replay=True) for d in j.deps}
+    want = {j.name for j in registry("full", own=True) if j.name not in TRANSLATOR_GATES}
+    builds = {d for j in registry("full", own=True) for d in j.deps}
     seen = [n for g in CI_GROUPS.values() for n in g]
     dup = sorted({n for n in seen if seen.count(n) > 1})
     unknown = sorted(set(seen) - want)
     missing = sorted(want - set(seen) - builds)
-    # (a gate that reuses another's work when it passed, `after`, records
-    # nothing of its own for it: the two run in one group)
-    apart = sorted(f"{j.name} after {a}" for j in registry("full", replay=True) for a in j.after
+    # (a gate that reuses another's work when it passed, `after`, would do
+    # it again on a runner of its own: the two run in one group)
+    apart = sorted(f"{j.name} after {a}" for j in registry("full", own=True) for a in j.after
                    if not any(j.name in g and a in g for g in CI_GROUPS.values()))
     if dup or unknown or missing or apart:
         return f"twice {dup}, unknown {unknown}, in none {missing}, apart {apart}"
     return None
-
-
-def store_begin(d):
-    """A translation store, emptied, with its STORE.json: what it is made
-    from (the commits of this repository and of the translator, and whether
-    they had uncommitted changes)."""
-    import shutil
-    if os.path.isdir(d):
-        shutil.rmtree(d)
-    os.makedirs(d)
-    info = subprocess.run(["bash", "-c", '. core/env.sh && printf "%s\\0%s\\0%s\\0%s\\0%s" '
-                           '"$(git rev-parse HEAD)" "$(git status --porcelain | wc -l)" '
-                           '"$(git -C "$LANG_SRC" rev-parse HEAD)" "$(git -C "$LANG_SRC" status --porcelain | wc -l)" '
-                           '"$(sha256sum "$LANG_TRANSLATOR" ${LANG_TRANSLATOR_2:-} | cut -c1-16 | tr "\\n" " " | sed "s/ $//")"'],
-                          cwd=ROOT, stdout=subprocess.PIPE, text=True, check=True).stdout.split("\0")
-    sys.path.insert(0, os.path.join(ROOT, "core"))
-    import tstore
-    with open(os.path.join(d, "STORE.json"), "w") as f:
-        json.dump({"oxlift": info[0], "oxlift_changes": int(info[1]), "translator": info[2],
-                   "translator_changes": int(info[3]), "cir_rust": info[4], "inputs": tstore.inputs(ROOT),
-                   "made": time.strftime("%Y-%m-%d %H:%M:%S")}, f, indent=1)
-        f.write("\n")
 
 
 def snapshot_env_again(G):
@@ -950,10 +901,8 @@ def main():
     ap.add_argument("--max-busy", type=float, default=1.0,
                     help="bench: the most cores other work may use (it waits for that, then refuses)")
     ap.add_argument("--wait", type=int, default=180, help="bench: seconds to wait for a quiet machine")
-    ap.add_argument("--record", metavar="DIR", help="every job run, the translator's work kept in DIR (a store)")
-    ap.add_argument("--replay", metavar="DIR", help="the translator's work taken from the store DIR, not run")
     ap.add_argument("--group", metavar="NAME", help="the gates of a CI group (CI_GROUPS), with what they need")
-    ap.add_argument("--groups", action="store_true", help="the CI groups' names, checked to cover every replayed gate")
+    ap.add_argument("--groups", action="store_true", help="the CI groups' names, checked to cover the library's gates")
     ap.add_argument("--no-cache", action="store_true",
                     help="run every job, even one whose inputs passed before (its result is stored again)")
     a = ap.parse_args()

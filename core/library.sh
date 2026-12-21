@@ -64,6 +64,7 @@ for f in ${LIB_PLATFORM_FILES:-}; do
 done
 declare -F lib_platform_data > /dev/null && lib_platform_data > "$work/tree/platform/data.lock"
 find "$work/tree" -name target -prune -o -name __pycache__ -prune -exec rm -rf {} + 2> /dev/null || true
+python3 core/repo.py check-public "$work/tree"
 if [ -n "$check" ]; then
   bad=0
   for z in crates platform; do

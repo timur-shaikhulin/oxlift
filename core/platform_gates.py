@@ -28,21 +28,16 @@ import tomllib
 import zipfile
 
 REPO_ROOT = pathlib.Path.cwd().resolve()
-# Two layouts of a library's repository:
-#   platform/ (core/library.sh): this script, toolchain.lock and the
-#     library's files beside it; the crates in crates/; the data fetched
-#     by data.lock's lines (NAME URL SUM) and checked;
-#   gates/ (core/gates_tree.sh, the earlier one): the gates' tree, the
-#     crates at the root, the data in gates/data.
+# platform/ (core/library.sh) holds this script, toolchain.lock and the
+# library's files; the crates are in crates/; the data is fetched by
+# data.lock's lines (NAME URL SUM) and checked
 PLATFORM_DIR = REPO_ROOT / "platform"
-NEW = (PLATFORM_DIR / "data.lock").is_file()
-GATES_DIR = PLATFORM_DIR if NEW else REPO_ROOT / "gates"
-CRATES_ROOT = REPO_ROOT / "crates" if NEW else REPO_ROOT
+CRATES_ROOT = REPO_ROOT / "crates"
 
 
 def lib_path(*parts):
     """A file of the library's data (its options, suites, tests)."""
-    return PLATFORM_DIR.joinpath(*parts) if NEW else GATES_DIR.joinpath("libs", "sqlite", *parts)
+    return PLATFORM_DIR.joinpath(*parts)
 
 
 def fetched(name):
@@ -86,7 +81,7 @@ def fetched(name):
 
 
 def _read_lock(key, default):
-    lock_path = GATES_DIR / "toolchain.lock"
+    lock_path = PLATFORM_DIR / "toolchain.lock"
     if not lock_path.is_file():
         return default
     for line in lock_path.read_text(encoding="utf-8").splitlines():
@@ -309,9 +304,7 @@ def cmd_crate(_args):
             # (the README: the package's own, or the repository's file the
             # manifest names, which Cargo packs under its own name)
             readme = pathlib.PurePosixPath(manifest["package"].get("readme", "README.md")).name
-            need = {"LICENSE-MIT", "LICENSE-APACHE", "NOTICE-SQLITE", readme, "src/lib.rs"}
-            if NEW:
-                need.add("NOTICE")
+            need = {"LICENSE-MIT", "LICENSE-APACHE", "NOTICE", "NOTICE-SQLITE", readme, "src/lib.rs"}
             if pkg == "ox-sqlite":
                 need.add("src/api_consts.rs")
                 need.update(f"src/crt/{f}" for f in CRT_FILES)
@@ -361,14 +354,7 @@ def cmd_msrv(_args):
 
 
 def cmd_rusqlite_api(_args):
-    if NEW:
-        archive = fetched("rusqlite")
-    else:
-        crates_dir = GATES_DIR / "data" / "crates"
-        crate_archives = sorted(crates_dir.glob("rusqlite-*.crate"))
-        if not crate_archives:
-            raise FileNotFoundError(f"no rusqlite-*.crate in {crates_dir}")
-        archive = crate_archives[0]
+    archive = fetched("rusqlite")
     script = lib_path("suites", "rusqlite_api.py")
     lock_file = lib_path("tests", "crate", "sqlite3", "rusqlite-api.txt")
 
@@ -502,12 +488,7 @@ def compile_c_sqlite_shell(amalg_dir, out_bin, opts):
 
 
 def cmd_safe_ext(_args):
-    if NEW:
-        amalg_zip, src_zip = fetched("sqlite-amalgamation"), fetched("sqlite-src")
-    else:
-        sqlite_data = GATES_DIR / "data" / "sqlite"
-        amalg_zip = sorted(sqlite_data.glob("sqlite-amalgamation-*.zip"))[0]
-        src_zip = sorted(sqlite_data.glob("sqlite-src-*.zip"))[0]
+    amalg_zip, src_zip = fetched("sqlite-amalgamation"), fetched("sqlite-src")
 
     with tempfile.TemporaryDirectory(prefix="ox-ext-") as td:
         td_path = pathlib.Path(td)
@@ -594,42 +575,10 @@ def cmd_safe_ext(_args):
 
 
 def extract_sqllogictest(dst_dir):
-    if NEW:
-        # (one .tar.xz, a release's asset: Python reads it without a tool)
-        dst_dir.mkdir(parents=True, exist_ok=True)
-        with tarfile.open(fetched("sqllogictest"), mode="r:xz") as tf:
-            tf.extractall(dst_dir)
-        return
-    parts = sorted((GATES_DIR / "data" / "sqllogictest").glob("sqllogictest-*.tar.zst.*"))
-    if not parts:
-        raise FileNotFoundError("no sqllogictest-*.tar.zst.* archives found")
+    # (one .tar.xz, a release's asset: Python reads it without a tool)
     dst_dir.mkdir(parents=True, exist_ok=True)
-    proc = subprocess.Popen(["zstd", "-dc", "-q"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-
-    def feed():
-        try:
-            for p in parts:
-                with p.open("rb") as f:
-                    shutil.copyfileobj(f, proc.stdin, length=1024 * 1024)
-        except (BrokenPipeError, OSError):
-            pass
-        finally:
-            try:
-                proc.stdin.close()
-            except OSError:
-                pass
-
-    t = threading.Thread(target=feed, daemon=True)
-    t.start()
-    try:
-        with tarfile.open(fileobj=proc.stdout, mode="r|") as tf:
-            tf.extractall(dst_dir)
-    finally:
-        proc.stdout.close()
-        t.join()
-    rc = proc.wait()
-    if rc != 0:
-        raise RuntimeError(f"zstd exited with {rc}")
+    with tarfile.open(fetched("sqllogictest"), mode="r:xz") as tf:
+        tf.extractall(dst_dir)
 
 
 def cmd_slt(args):

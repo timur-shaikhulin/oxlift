@@ -116,13 +116,10 @@ speedtest1's results equal C's. Output in `build/benches/STAMP`;
 
 ## In CI
 
-The ox-sqlite repository runs the same driver without the translator:
-`--record DIR` stores every translator call of a run (`core/tstore.py`),
-`--replay DIR` takes the translations from there (the gates that test the
-translator itself, `lit`, `det` and `examples`, are not replayed, and a replay runs
-the one library its tree holds). `./oxlift test --groups`
-lists fixed groups of jobs of about equal time, `--group G` runs one; CI
-runs a group per runner ([ci-gates.md](ci-gates.md)).
+A library's repository runs the same driver in the image `oxlift-gates`.
+`./oxlift test --groups` lists fixed groups of jobs of about equal time,
+`--group G` runs one; CI runs a group per runner
+([ci-gates.md](ci-gates.md)).
 
 ## Self-test
 

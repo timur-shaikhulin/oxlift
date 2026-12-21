@@ -42,7 +42,7 @@ LIB_RULES=sqlite
 # The crates
 LIB_CRATE=ox-sqlite
 LIB_CRATE2=ox-rusqlite                          # Level 2: rusqlite's API
-# (empty before fetch.sh or prepare.sh has unpacked the sources)
+# (empty before fetch.sh has unpacked the sources)
 LIB_UPSTREAM_VERSION=$(sed -n 's/^#define SQLITE_VERSION *"\(.*\)"/\1/p' "$LIB_HEADER" 2>/dev/null || true)
 LIB_CRATE_VERSION=$OXLIFT_CRATES_VERSION+sqlite.$LIB_UPSTREAM_VERSION
 LIB_REPO_URL=https://github.com/timur-shaikhulin/ox-sqlite
@@ -72,9 +72,11 @@ lib_platform_data() {
   echo "sqlite-amalgamation $SQLITE_URL/sqlite-amalgamation-$SQLITE_VERSION.zip sha3-256:$SQLITE_AMALGAMATION_SHA3"
   echo "sqlite-src $SQLITE_URL/sqlite-src-$SQLITE_VERSION.zip sha3-256:$SQLITE_SRC_SHA3"
   echo "rusqlite https://static.crates.io/crates/rusqlite/rusqlite-$RUSQLITE_VERSION.crate sha256:$RUSQLITE_SHA256"
-  # (the check-in's tree as one archive: a release's asset of oxlift's
-  # repository, made as data.sh makes the gates' copy; sqlite.org's own
-  # tarball service refuses automated fetches under load)
+  # (the check-in's tree as one archive, a release's asset of oxlift's
+  # repository: the check-out in $WORK/sqlite/slt without Fossil's own
+  # files, tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0,
+  # xz; sqlite.org's own tarball service refuses automated fetches under
+  # load)
   echo "sqllogictest https://github.com/timur-shaikhulin/oxlift/releases/download/data-sqllogictest-${SLT_CHECKIN:0:10}/sqllogictest-${SLT_CHECKIN:0:10}.tar.xz sha256:$SLT_ARCHIVE_SHA256"
 }
 # The upstream's notice, kept with the translation: sqlite3.h's first

@@ -1,7 +1,7 @@
 #!/bin/bash
 # A library's crates (docs/safe.md; libs/LIB/lib.sh): its sources translated
-# with --lib into its packages side by side, as its generated repository
-# has them:
+# with --lib into its packages side by side, as its repository has
+# them:
 #   LIB_CRATE    the library in safe Rust, its API from LIB_HEADER as
 #                methods of Library (Level 1; it owns the library's memory)
 #   LIB_CRATE2   (if the library has one) Level 2 over LIB_CRATE, a crate of

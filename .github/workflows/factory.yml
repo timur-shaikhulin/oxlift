@@ -50,14 +50,19 @@ jobs:
         run: |
           set -euo pipefail
           v=$(curl -sSfL https://raw.githubusercontent.com/timur-shaikhulin/oxlift/master/VERSION)
-          for i in oxlift oxlift-gates; do
-            d=$(docker buildx imagetools inspect "ghcr.io/timur-shaikhulin/$i:$v" --format '{{json .Manifest.Digest}}' | tr -d '"')
-            case $d in sha256:*) ;; *) echo "ghcr.io/timur-shaikhulin/$i:$v: no such image"; exit 1 ;; esac
-            echo "${i#oxlift-}=ghcr.io/timur-shaikhulin/$i@$d" | sed 's/^oxlift=/oxlift=/' >> "$GITHUB_OUTPUT"
-          done
-          echo "version=$v" >> "$GITHUB_OUTPUT"
           have=$(sed -n 's/^oxlift *= *"\(.*\)".*/\1/p' oxlift.toml)
-          new=$(grep '^oxlift=' "$GITHUB_OUTPUT" | cut -d= -f2-)
+          digest() { docker buildx imagetools inspect "ghcr.io/timur-shaikhulin/$1:$v" --format '{{json .Manifest.Digest}}' 2> /dev/null | tr -d '"'; }
+          a=$(digest oxlift || true); b=$(digest oxlift-gates || true)
+          case "$a $b" in
+            "sha256:"*" sha256:"*)
+              new=ghcr.io/timur-shaikhulin/oxlift@$a; gates=ghcr.io/timur-shaikhulin/oxlift-gates@$b ;;
+            *)
+              # (oxlift's version is raised before its images are built: until
+              # then the repository's own images are the newest)
+              echo "::notice::oxlift $v has no images yet"
+              new=$have; gates=$(sed -n 's/^gates *= *"\(.*\)".*/\1/p' oxlift.toml) ;;
+          esac
+          { echo "oxlift=$new"; echo "gates=$gates"; echo "version=$v"; } >> "$GITHUB_OUTPUT"
           if [ "$have" = "$new" ]; then echo "images=same" >> "$GITHUB_OUTPUT"; else echo "images=newer" >> "$GITHUB_OUTPUT"; fi
           echo "oxlift $v: $new (the repository has: ${have:-none})"
 

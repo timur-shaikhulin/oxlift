@@ -1,37 +1,28 @@
 #!/usr/bin/env python3
-"""A library's generated repository: its translation, every file generated
-(docs/development.md, "The generated repository"). Called by core/repo.sh,
-core/crate.sh and core/gates_tree.sh. The library's own part is its
-module libs/LIB/lib.py (OXLIFT_LIB, default libs/DEFAULT's): REPO_URL,
-SAFE_DEPS, facts(), changelog(), NOTICE and the templates' folder.
+"""What a library says of its own repository (docs/library-repo.md), for
+the shared tools: its module libs/LIB/lib.py (OXLIFT_LIB, default
+libs/DEFAULT's) gives REPO_URL, SAFE_DEPS and facts().
 
   repo.py fill TEMPLATE OUT [KEY=VALUE ...]
       TEMPLATE with its @KEY@ fields filled (the library's facts, then the
       KEY=VALUE given) and its leading <!-- ... --> comment dropped. A
       field left unfilled is an error.
-  repo.py assemble SAFE OUT [PREVIOUS]
-      the repository's tree in OUT (emptied first): the library's crates
-      from SAFE (the first self-contained with its runtime folded in, the
-      others depending on it by path), the gates (REPO_GATES_TREE) and the
-      files of the repository's root; its CHANGELOG.md computed from
-      PREVIOUS, the repository's previous tree.
-  repo.py required-checks
-      the CI's jobs that must pass for a pull request to merge: its job
-      "CI passed" (which waits for every job of the CI but those that may
-      fail, continue-on-error, and fails if one did); without one, each of
-      those jobs by the name GitHub gives it (a matrix expanded).
+  repo.py check-public DIR
+      nothing under DIR links to a repository of the owner's that is not
+      public or names a path of the machine that made it.
   repo.py settings
-      the repository's settings on GitHub, made what they must be (gh api;
-      run again whenever the CI's jobs change): squash merges only, merged
-      automatically when allowed, branches deleted when merged, and the
-      ruleset "main: pull requests with green CI" on the default branch: no
-      push but by a pull request, no force push or deletion, the required
-      checks above (from GitHub Actions), no one bypassing it.
+      the repository's settings on GitHub, made what they must be (gh api):
+      squash merges only, merged automatically when allowed, branches
+      deleted when merged; the ruleset "main: pull requests with green CI"
+      on the default branch (no push but by a pull request, no force push
+      or deletion, the check "CI passed" required, no one bypassing it);
+      workflows read by default and may open pull requests (the factory's,
+      the release's); the environment `release`, for the default branch
+      only, which waits for the owner's approval.
   repo.py value NAME
       one of the library module's values (REPO_URL, a fact)."""
 import os
 import re
-import shutil
 import subprocess
 import sys
 import time
@@ -40,11 +31,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 class NoRepository:
-    """A library without lib.py: crates only, no generated repository."""
+    """A library without lib.py: crates only, no repository."""
     REPO_URL = None
     SAFE_DEPS = {}
-    TEMPLATES = None
-    NOTICE = None
 
     @staticmethod
     def facts():
@@ -68,9 +57,8 @@ def library():
 LIB = library()
 REPO_URL = LIB.REPO_URL
 # The safe crates' only dependencies (D39), the first ones
-# required: the library's list (gate `crate` and the assembly check them)
+# required: the library's list (gate `crate` checks them)
 SAFE_DEPS = LIB.SAFE_DEPS
-TEMPLATES = LIB.TEMPLATES
 
 
 def check_deps(pkg, text):
@@ -116,91 +104,6 @@ def fill(template, out, extra):
         o.write(text)
 
 
-def head(path):
-    return subprocess.run(["git", "-C", path, "rev-parse", "HEAD"], stdout=subprocess.PIPE, check=True,
-                          text=True).stdout.strip()
-
-
-def copy(src, dst, names):
-    """The files and folders `names` of src, into dst."""
-    os.makedirs(dst, exist_ok=True)
-    for n in names:
-        s = os.path.join(src, n)
-        if os.path.isdir(s):
-            shutil.copytree(s, os.path.join(dst, n))
-        elif os.path.isfile(s):
-            shutil.copy(s, os.path.join(dst, n))
-        else:
-            sys.exit(f"repo.py: no {s}")
-
-
-def assemble(safe_out, out, previous=None):
-    if os.path.isdir(out):
-        shutil.rmtree(out)
-    os.makedirs(out)
-    # the safe crates as core/crate.sh made them, side by side: the first
-    # self-contained with its runtime folded in, the others (a
-    # Level 2) depending on it by path (and exact version: Cargo keeps the
-    # version when it publishes)
-    pkgs = list(SAFE_DEPS)
-    first = pkgs[0]
-    for safe_pkg in pkgs:
-        copy(os.path.join(safe_out, safe_pkg), os.path.join(out, safe_pkg),
-             ["Cargo.toml", "README.md", "LICENSE-MIT", "LICENSE-APACHE", "NOTICE"] + ([LIB.NOTICE] if LIB.NOTICE else []) +
-             ["src", "tests", "examples"])
-        text = open(os.path.join(out, safe_pkg, "Cargo.toml")).read()
-        paths = re.findall(r'^(.*)\bpath\s*=.*$', text, re.M)
-        allowed = [] if safe_pkg == first else [f'{first} = {{ version = "=']
-        if len(paths) != len(allowed) or not all(p.startswith(a) for p, a in zip(paths, allowed)) or \
-                (allowed and f'path = "../{first}" }}' not in text):
-            sys.exit(f"repo.py: {safe_pkg}'s manifest: path dependencies {paths}")
-        # the operating system through nix and jiff, not libc; nothing
-        # but the allowed dependencies
-        err = check_deps(safe_pkg, text)
-        if err:
-            sys.exit(f"repo.py: {err}")
-    # the root: README, licences, the upstream's notice, git's settings
-    tsrc = os.environ.get("LANG_SRC") or sys.exit("repo.py: LANG_SRC (core/env.sh)")
-    fill(os.path.join(TEMPLATES, "README.md"), os.path.join(out, "README.md"),
-         {"OXLIFT_COMMIT": head(ROOT), "LLVM_BRANCH_COMMIT": head(tsrc)})
-    assets_src = os.path.join(TEMPLATES, "assets")
-    if os.path.isdir(assets_src):
-        shutil.copytree(assets_src, os.path.join(out, "assets"))
-    for n in ("LICENSE-MIT", "LICENSE-APACHE"):
-        shutil.copy(os.path.join(ROOT, n), os.path.join(out, n))
-    if LIB.NOTICE:
-        shutil.copy(os.path.join(safe_out, first, LIB.NOTICE), os.path.join(out, LIB.NOTICE))
-    # the repository's own notice (the first crate's, under the repository's
-    # name) and how to cite it (D68)
-    lines = open(os.path.join(safe_out, first, "NOTICE")).read().split("\n")
-    with open(os.path.join(out, "NOTICE"), "w") as f:
-        f.write("\n".join([REPO_URL.rsplit("/", 1)[1]] + lines[1:]))
-    if os.path.isfile(os.path.join(TEMPLATES, "CITATION.cff")):
-        fill(os.path.join(TEMPLATES, "CITATION.cff"), os.path.join(out, "CITATION.cff"), {})
-    with open(os.path.join(out, ".gitattributes"), "w") as f:
-        f.write("# generated by oxlift (core/repo.sh): the translations are collapsed in diffs\n" +
-                "".join(f"{p}/src/** linguist-generated\n" for p in pkgs) +
-                "gates/translations/** linguist-generated -diff\ngates/data/** binary\n")
-    with open(os.path.join(out, ".gitignore"), "w") as f:
-        f.write("# generated by oxlift (core/repo.sh)\ntarget/\nCargo.lock\ngates/build/\n")
-    # the CI: each crate's tests and examples, and the gates,
-    # from the repository's own gates/
-    os.makedirs(os.path.join(out, ".github", "workflows"))
-    # the gates: everything the full gates need without the
-    # translator (core/gates_tree.sh, REPO_GATES_TREE)
-    if os.environ.get("REPO_GATES_TREE"):
-        shutil.copytree(os.environ["REPO_GATES_TREE"], os.path.join(out, "gates"), symlinks=True)
-    fill(os.path.join(TEMPLATES, "ci.yml"), os.path.join(out, ".github", "workflows", "ci.yml"), {})
-    # the changelog: this tree against the previous one (the last of all)
-    text = LIB.changelog(previous if previous and os.path.isdir(previous) else None, out, ROOT, tsrc)
-    with open(os.path.join(out, "CHANGELOG.md"), "w") as f:
-        f.write(text)
-    err = check_public(out, [ROOT, tsrc, os.environ.get("WORK", ""), os.environ.get("LANG_BUILD", ""),
-                             os.path.expanduser("~")])
-    if err:
-        sys.exit(f"repo.py: {err}")
-
-
 def check_public(tree, paths):
     """An error message if the public tree names a private repository (a
     link to the owner's GitHub other than REPO_URL and oxlift's own, which
@@ -224,37 +127,8 @@ def check_public(tree, paths):
     return "; ".join(sorted(set(bad))[:10]) if bad else None
 
 
-def required_checks():
-    """The names of the CI's jobs that must pass (see the docstring)."""
-    import tempfile
-    import yaml
-    with tempfile.NamedTemporaryFile("r", suffix=".yml") as t:
-        fill(os.path.join(TEMPLATES, "ci.yml"), t.name, {})
-        ci = yaml.safe_load(open(t.name))
-    if "ci" in ci["jobs"]:
-        # (the job that passes when every other may-not-fail job passed: the
-        # one required check; the others are checked to be in its needs)
-        need = set(ci["jobs"]["ci"]["needs"])
-        left = sorted(k for k, j in ci["jobs"].items() if k != "ci" and not j.get("continue-on-error") and k not in need)
-        if left:
-            sys.exit(f"repo.py: ci.yml: job ci does not wait for {left}")
-        return [ci["jobs"]["ci"]["name"]]
-    out = []
-    for key, job in ci["jobs"].items():
-        if job.get("continue-on-error"):
-            continue
-        name = job.get("name", key)
-        matrix = job.get("strategy", {}).get("matrix", {})
-        names = [name]
-        for k, values in matrix.items():
-            names = [n.replace("${{ matrix.%s }}" % k, str(v)) for n in names for v in values]
-        if any("${{" in n for n in names):
-            sys.exit(f"repo.py: the job {key}'s name is not known before it runs: {names}")
-        out += names
-    return out
-
-
 RULESET = "main: pull requests with green CI"
+REQUIRED = "CI passed"     # (the last job of the library's ci.yml: it waits for all the others)
 
 
 def settings():
@@ -293,26 +167,37 @@ def settings():
                 "require_extra_approval_for_unattributed_changes": False}},
             {"type": "required_status_checks", "parameters": {
                 "strict_required_status_checks_policy": False, "do_not_enforce_on_create": False,
-                "required_status_checks": [{"context": c, "integration_id": actions} for c in required_checks()]}},
+                "required_status_checks": [{"context": REQUIRED, "integration_id": actions}]}},
         ]}
     old = [r["id"] for r in gh(f"repos/{repo}/rulesets") or [] if r["name"] == RULESET]
     if old:
         gh("-X", "PUT", f"repos/{repo}/rulesets/{old[0]}", body=ruleset)
     else:
         gh("-X", "POST", f"repos/{repo}/rulesets", body=ruleset)
-    print(f"{repo}: squash merges, auto-merge; ruleset {RULESET!r} requires {', '.join(required_checks())}")
+    gh("-X", "PUT", f"repos/{repo}/actions/permissions/workflow",
+       body={"default_workflow_permissions": "read", "can_approve_pull_request_reviews": True})
+    owner = gh(f"repos/{repo}")["owner"]["id"]
+    env = f"repos/{repo}/environments/release"
+    gh("-X", "PUT", env, body={
+        "wait_timer": 0, "prevent_self_review": False, "reviewers": [{"type": "User", "id": owner}],
+        "deployment_branch_policy": {"protected_branches": False, "custom_branch_policies": True}})
+    if "main" not in [p["name"] for p in gh(f"{env}/deployment-branch-policies")["branch_policies"]]:
+        gh("-X", "POST", f"{env}/deployment-branch-policies", body={"name": "main"})
+    print(f"{repo}: squash merges, auto-merge; ruleset {RULESET!r} requires {REQUIRED!r}; "
+          "workflows may open pull requests; the environment release waits for the owner")
 
 
 def main():
-    if len(sys.argv) == 2 and sys.argv[1] == "required-checks":
-        print("\n".join(required_checks()))
-    elif len(sys.argv) == 2 and sys.argv[1] == "settings":
+    if len(sys.argv) == 2 and sys.argv[1] == "settings":
         settings()
     elif len(sys.argv) >= 4 and sys.argv[1] == "fill":
         extra = dict(a.split("=", 1) for a in sys.argv[4:])
         fill(sys.argv[2], sys.argv[3], extra)
-    elif len(sys.argv) in (4, 5) and sys.argv[1] == "assemble":
-        assemble(*sys.argv[2:])
+    elif len(sys.argv) == 3 and sys.argv[1] == "check-public":
+        err = check_public(sys.argv[2], [ROOT, os.environ.get("WORK", ""), os.environ.get("LANG_SRC", ""),
+                                         os.environ.get("LANG_BUILD", "")])
+        if err:
+            sys.exit(f"repo.py: {err}")
     elif len(sys.argv) == 3 and sys.argv[1] == "value":
         print(REPO_URL if sys.argv[2] == "REPO_URL" else LIB.facts()[sys.argv[2]])
     else:
