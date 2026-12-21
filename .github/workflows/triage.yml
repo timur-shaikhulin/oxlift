@@ -1,5 +1,6 @@
 # A library's repository's issues and the owner's project: a new issue is
-# added to the project (status Inbox) by itself. Called by the repository's
+# added to the project by itself, with the status Bugs (Inbox, where the
+# project has no such status). Called by the repository's
 # own workflow on `issues: opened`, with the secret PROJECT_TOKEN (a token
 # of the owner that may write the project; a workflow's own cannot).
 #
@@ -23,7 +24,7 @@ on:
         required: false
 jobs:
   add:
-    name: Into the project's Inbox
+    name: Into the project's Bugs
     runs-on: ubuntu-24.04
     steps:
       - env:
@@ -36,6 +37,7 @@ jobs:
           item=$(gh project item-add ${{ inputs.project }} --owner ${{ inputs.owner }} --url "$URL" --format json --jq .id)
           pid=$(gh project view ${{ inputs.project }} --owner ${{ inputs.owner }} --format json --jq .id)
           field=$(gh project field-list ${{ inputs.project }} --owner ${{ inputs.owner }} --format json --jq '.fields[] | select(.name=="Status") | .id')
-          inbox=$(gh project field-list ${{ inputs.project }} --owner ${{ inputs.owner }} --format json --jq '.fields[] | select(.name=="Status") | .options[] | select(.name=="Inbox") | .id')
+          opts=$(gh project field-list ${{ inputs.project }} --owner ${{ inputs.owner }} --format json --jq '.fields[] | select(.name=="Status") | .options[] | "\(.name)=\(.id)"')
+          inbox=$(printf '%s\n' "$opts" | sed -n 's/^Bugs=//p'); [ -n "$inbox" ] || inbox=$(printf '%s\n' "$opts" | sed -n 's/^Inbox=//p')
           gh project item-edit --project-id "$pid" --id "$item" --field-id "$field" --single-select-option-id "$inbox"
-          echo "added to the project's Inbox: $URL"
+          echo "added to the project: $URL"
