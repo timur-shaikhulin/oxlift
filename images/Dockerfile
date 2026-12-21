@@ -12,22 +12,26 @@
 # Built by .github/workflows/images.yml. The datasets are not in the images:
 # the gates fetch them and check their sums when they run.
 
-# ---- the build: everything by core/bootstrap.sh, as on a new machine
+# ---- the build: the translator's toolchain by core/bootstrap.sh, as on a
+# new machine, from .llvm-ctx (images/context.sh: only what that build
+# reads, so this stage, hours of LLVM, is made again only when the patch,
+# the rules or the pinned toolchain change). What the images keep is
+# copied out and the build's own files removed in the same step, so the
+# stage's layer is small enough to be kept as a cache.
 FROM ubuntu:24.04 AS build
 ENV DEBIAN_FRONTEND=noninteractive OXLIFT_WORK=/opt/oxlift-work
 RUN apt-get update -q && apt-get install -y -q ca-certificates curl git python3 sudo
-COPY . /opt/oxlift/src
+COPY .llvm-ctx /opt/oxlift/src
 WORKDIR /opt/oxlift/src
-RUN core/bootstrap.sh
-# what the images keep of the build: the translators, clang's resource
-# directory, libclang (bindgen's), LLVM's licence
-RUN mkdir -p /opt/keep/llvm/build-latest/bin /opt/keep/llvm/build-latest/lib /opt/keep/tools && \
+RUN core/bootstrap.sh && \
+    mkdir -p /opt/keep/llvm/build-latest/bin /opt/keep/llvm/build-latest/lib /opt/keep/tools && \
     cd /opt/oxlift-work/llvm/build-latest && \
     cp -a bin/clang bin/clang-[0-9]* bin/cir-rust bin/ir-rust bin/FileCheck bin/not /opt/keep/llvm/build-latest/bin/ && \
     cp -a lib/clang /opt/keep/llvm/build-latest/lib/ && cp -a lib/libclang.so* /opt/keep/llvm/build-latest/lib/ && \
     cp -a /opt/oxlift-work/tools/bindgen-* /opt/keep/tools/ && \
     cp /opt/oxlift-work/llvm/llvm-latest/llvm/LICENSE.TXT /opt/keep/LICENSE-LLVM.TXT && \
-    strip /opt/keep/llvm/build-latest/bin/clang-[0-9]* /opt/keep/llvm/build-latest/bin/cir-rust /opt/keep/llvm/build-latest/bin/ir-rust
+    strip /opt/keep/llvm/build-latest/bin/clang-[0-9]* /opt/keep/llvm/build-latest/bin/cir-rust /opt/keep/llvm/build-latest/bin/ir-rust && \
+    rm -rf /opt/oxlift-work/llvm /root/.cargo/registry
 
 # ---- the translator
 FROM ubuntu:24.04 AS oxlift
@@ -54,7 +58,7 @@ COPY . /opt/oxlift/src
 # the licences and the notice, where an image's reader looks for them
 COPY --from=build /opt/keep/LICENSE-LLVM.TXT /opt/oxlift/LICENSE-LLVM.TXT
 COPY NOTICE LICENSE-MIT LICENSE-APACHE /opt/oxlift/
-RUN printf '%s %s\n' "${VERSION}" "${REVISION}" > /opt/oxlift/IMAGE && \
+RUN rm -rf /opt/oxlift/src/.llvm-ctx && printf '%s %s\n' "${VERSION}" "${REVISION}" > /opt/oxlift/IMAGE && \
     rustup toolchain list && /opt/oxlift-work/llvm/build-latest/bin/ir-rust --help > /dev/null && /opt/oxlift-work/llvm/build-latest/bin/clang --version
 WORKDIR /work
 ENTRYPOINT ["/opt/oxlift/src/oxlift"]
