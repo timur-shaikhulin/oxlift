@@ -1,0 +1,54 @@
+# No issue of a library's repository stays without movement: an open bug
+# nothing has happened to for longer than its period (3 days with the
+# label likelihood:high, 14 with another) is labelled needs-decision, with
+# a comment that says why. The label goes when a person answers. Called by
+# the repository's own workflow on a schedule and on `issue_comment`:
+#
+#   jobs:
+#     issues:
+#       uses: timur-shaikhulin/oxlift/.github/workflows/issues.yml@<commit>
+#       permissions: { issues: write }
+name: issues
+on:
+  workflow_call:
+    inputs:
+      days:
+        type: number
+        default: 14
+      days_high:
+        type: number
+        default: 3
+permissions:
+  issues: write
+jobs:
+  answered:
+    name: Answered
+    if: github.event_name == 'issue_comment' && github.event.comment.user.type != 'Bot' && contains(github.event.issue.labels.*.name, 'needs-decision')
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          N: ${{ github.event.issue.number }}
+        run: gh issue edit "$N" -R "$GITHUB_REPOSITORY" --remove-label needs-decision
+  still:
+    name: Without movement
+    if: github.event_name != 'issue_comment'
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          DAYS: ${{ inputs.days }}
+          DAYS_HIGH: ${{ inputs.days_high }}
+        shell: bash
+        run: |
+          gh label create needs-decision -R "$GITHUB_REPOSITORY" --color d93f0b --description "Without movement for longer than its period: fixed, or closed as a known limitation?" 2> /dev/null || true
+          now=$(date +%s)
+          gh issue list -R "$GITHUB_REPOSITORY" --state open --label bug --limit 200 --json number,updatedAt,labels \
+            --jq '.[] | select([.labels[].name] | index("needs-decision") | not) | "\(.number) \(.updatedAt | fromdateiso8601) \([.labels[].name] | any(. == "likelihood:high"))"' |
+          while read -r n at high; do
+            d=$DAYS; [ "$high" = true ] && d=$DAYS_HIGH
+            idle=$(( (now - at) / 86400 ))
+            if [ "$idle" -lt "$d" ]; then echo "#$n: moved $idle days ago (period $d)"; continue; fi
+            gh issue comment "$n" -R "$GITHUB_REPOSITORY" --body "Nothing has happened here for $idle days (the period for this issue is $d). It is either to be fixed in oxlift, or closed with the label \`known-limitation\` and listed in the README's limits."
+            gh issue edit "$n" -R "$GITHUB_REPOSITORY" --add-label needs-decision
+          done

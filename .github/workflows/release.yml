@@ -41,6 +41,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       gates: ${{ steps.p.outputs.gates }}
+      raise: ${{ steps.p.outputs.raise }}
       version: ${{ steps.p.outputs.version }}
       tagged: ${{ steps.p.outputs.tagged }}
       unreleased: ${{ steps.p.outputs.unreleased }}
@@ -58,15 +59,19 @@ jobs:
           print("version=" + v)
           tagged = subprocess.run(["git", "rev-parse", "-q", "--verify", "refs/tags/v" + v], capture_output=True).returncode == 0
           print("tagged=" + str(tagged).lower())
-          m = re.search(r"^## Unreleased\s*\n(.*?)(?=^## |\Z)", open("CHANGELOG.md").read(), re.M | re.S)
+          log = open("CHANGELOG.md").read()
+          # (a version that is neither tagged nor closed in the changelog is
+          # the one to release: the first release raises nothing)
+          closed = re.search(r"^## " + re.escape(v) + r" \(", log, re.M) is not None
+          print("raise=" + str(tagged or closed).lower())
+          m = re.search(r"^## Unreleased\s*\n(.*?)(?=^## |\Z)", log, re.M | re.S)
           print("unreleased=" + str(bool(m and m.group(1).strip())).lower())
           PY
 
   prepare:
     name: The release's pull request, up to date
     needs: plan
-    # (the crates' version on main is released, and something is unreleased)
-    if: needs.plan.outputs.tagged == 'true' && needs.plan.outputs.unreleased == 'true' || github.event_name == 'workflow_dispatch'
+    if: needs.plan.outputs.unreleased == 'true'
     runs-on: ubuntu-24.04
     # (a container's steps run in sh unless told otherwise)
     defaults: { run: { shell: bash } }
@@ -81,7 +86,8 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           cd "$GITHUB_WORKSPACE"
           F=/opt/oxlift/src/core/factory.py
-          v=$(python3 $F next . "${{ inputs.bump }}")
+          v="${{ needs.plan.outputs.version }}"
+          if [ "${{ needs.plan.outputs.raise }}" = true ]; then v=$(python3 $F next . "${{ inputs.bump }}"); fi
           python3 $F crates . "$v"
           oxlift library -o .
           python3 /opt/oxlift/src/core/reports.py restamp .

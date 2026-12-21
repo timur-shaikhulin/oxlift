@@ -116,9 +116,21 @@ logs.
 
 Merging into `main` is not a release. After a merge,
 `.github/workflows/release.yml` keeps one pull request, "Release X.Y.Z",
-up to date: the crates' next version and the changelog's unreleased part
-closed under it. It never merges by itself, and its CI fails while an
-issue labelled `likelihood:high` is open. Merging it starts the
+up to date: the crates' next version (the present one, if it was never
+released) and the changelog's unreleased part closed under it. It never
+merges by itself. Its CI fails while an issue labelled `likelihood:high`
+is open, and until QA (the input `qa` of `library.yml`: a repository
+whose `qa.yml` has a job "Checked COMMIT") has passed on the commit of
+`main` it releases. Merging it starts the
 publication, which waits for the owner's approval in the environment
 `release`: the tag, the GitHub release and, where the repository's
 variable `CRATES_IO` is `true`, the crates on crates.io.
+
+## Its issues
+
+A new issue goes into the owner's project (`triage.yml`). A bug nothing
+has happened to for longer than its period (14 days; 3 with the label
+`likelihood:high`) gets the label `needs-decision` and a comment
+(`issues.yml`); the label goes when a person answers. What is not going
+to be fixed is closed with the label `known-limitation` and listed in the
+README's limits.

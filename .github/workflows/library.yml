@@ -24,6 +24,10 @@ on:
         description: "the platform checks' runners, as JSON"
         type: string
         default: '[{"name":"Linux ARM64","os":"ubuntu-24.04-arm"},{"name":"macOS ARM64","os":"macos-15"},{"name":"Windows x86-64","os":"windows-2025"}]'
+      qa:
+        description: "the repository whose workflow qa.yml checks this one's main (none: empty)"
+        type: string
+        default: ""
 permissions:
   contents: read
   issues: read
@@ -167,11 +171,17 @@ jobs:
   release:
     name: A release is allowed
     # (the release's pull request: not while a bug that users are likely to
-    # hit is open, or a crash, a panic or a differing file of middle likelihood)
+    # hit is open, or a crash, a panic or a differing file of middle
+    # likelihood; and not before QA has passed on the commit of main it
+    # releases: qa.yml's job "Checked COMMIT")
     if: github.head_ref == 'release/next' || github.ref_name == 'release/next'
     runs-on: ubuntu-24.04
     steps:
-      - env:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: No open issue blocks it
+        env:
           GH_TOKEN: ${{ github.token }}
         run: |
           high=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --label likelihood:high --json number --jq '[.[].number] | join(", ")')
@@ -180,6 +190,20 @@ jobs:
           [ -z "$mid" ] || echo "open crash, panic or file-differs issues of likelihood:medium: $mid"
           [ -z "$high$mid" ] || { echo "a release is blocked while they are open (fixed in oxlift, or closed by the owner as a known limitation)"; exit 1; }
           echo "no open issue blocks a release"
+      - name: QA has passed on what it releases
+        if: inputs.qa != '' && !cancelled()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          QA: ${{ inputs.qa }}
+        run: |
+          base=$(git merge-base origin/main ${{ github.event.pull_request.head.sha || github.sha }})
+          for run in $(gh run list -R "$QA" --workflow qa.yml --status success --limit 40 --json databaseId --jq '.[].databaseId'); do
+            if gh run view "$run" -R "$QA" --json jobs --jq '.jobs[] | select(.conclusion=="success") | .name' | grep -qx "Checked $base"; then
+              echo "QA passed on $base: https://github.com/$QA/actions/runs/$run"; exit 0
+            fi
+          done
+          echo "QA has not passed on $base (main's commit in this release). It runs every night; at once: gh workflow run qa.yml -R $QA -f ox_ref=$base. Then run this job again."
+          exit 1
 
   ci:
     name: CI passed
