@@ -77,6 +77,7 @@ HELP = """usage: oxlift SUBCOMMAND [ARGS]
   setup                          the machine set up and the inputs fetched (fetch: the inputs alone)
   doctor                         the machine checked against toolchain.lock
 
+  --version                      oxlift's version
   --lib LIB (before the subcommand, or OXLIFT_LIB): the library, of: {libs}
   Settings go by environment variables, as each script documents (SUBCOMMAND --help)."""
 
@@ -117,6 +118,13 @@ def main(argv):
     REPORTS, SUITES = reports(lib), suites(lib)
     if not argv or argv[0] in ("-h", "--help", "help"):
         print(HELP.format(reports=", ".join(REPORTS) or "none", suites=", ".join(SUITES), libs=", ".join(libs)))
+        return 0
+    if argv[0] in ("-V", "--version", "version"):
+        # (the file VERSION: semantic, by what a release does to the
+        # libraries' translated code; an image adds its commit)
+        v = open(os.path.join(ROOT, "VERSION")).read().strip()
+        image = "/opt/oxlift/IMAGE"
+        print("oxlift " + v + (" (image " + open(image).read().split()[1][:12] + ")" if os.path.isfile(image) else ""))
         return 0
     sub, args = argv[0], argv[1:]
     if sub in LANGS:

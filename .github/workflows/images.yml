@@ -1,0 +1,93 @@
+# The images of oxlift, built from one commit and published on GHCR:
+#   ghcr.io/OWNER/oxlift        the translator
+#   ghcr.io/OWNER/oxlift-gates  the gates, FROM the first by digest
+# Tags: the version (the file VERSION) and the commit (sha-...). A tag is
+# never moved: the run stops if the version's tag exists. Whatever runs an
+# image names it by digest (this run prints both).
+#
+# Started by hand (Actions, "images"), or by a tag vX.Y.Z that is VERSION's.
+name: images
+on:
+  workflow_dispatch:
+    inputs:
+      push:
+        description: "push to GHCR (false: build only)"
+        type: boolean
+        default: true
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+  packages: write
+jobs:
+  images:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - name: Version
+        id: v
+        run: |
+          v=$(cat VERSION)
+          case "$GITHUB_REF" in refs/tags/v*) [ "$GITHUB_REF_NAME" = "v$v" ] || { echo "the tag $GITHUB_REF_NAME is not VERSION's (v$v)"; exit 1; } ;; esac
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "short=sha-${GITHUB_SHA:0:12}" >> "$GITHUB_OUTPUT"
+          echo "owner=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"
+      - name: Room for LLVM's build
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo docker image prune -af > /dev/null
+          df -h /
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: The version's tag is not moved
+        if: ${{ github.event_name == 'push' || inputs.push }}
+        run: |
+          for i in oxlift oxlift-gates; do
+            if docker manifest inspect "ghcr.io/${{ steps.v.outputs.owner }}/$i:${{ steps.v.outputs.version }}" > /dev/null 2>&1; then
+              echo "ghcr.io/${{ steps.v.outputs.owner }}/$i:${{ steps.v.outputs.version }} exists: a version's tag is not moved (change VERSION)"; exit 1
+            fi
+          done
+      - name: The translator's image
+        id: oxlift
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: images/Dockerfile
+          target: oxlift
+          push: ${{ github.event_name == 'push' || inputs.push }}
+          build-args: |
+            VERSION=${{ steps.v.outputs.version }}
+            REVISION=${{ github.sha }}
+          tags: |
+            ghcr.io/${{ steps.v.outputs.owner }}/oxlift:${{ steps.v.outputs.version }}
+            ghcr.io/${{ steps.v.outputs.owner }}/oxlift:${{ steps.v.outputs.short }}
+      - name: The gates' image
+        id: gates
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: images/Dockerfile
+          target: gates
+          push: ${{ github.event_name == 'push' || inputs.push }}
+          build-args: |
+            VERSION=${{ steps.v.outputs.version }}
+            REVISION=${{ github.sha }}
+          tags: |
+            ghcr.io/${{ steps.v.outputs.owner }}/oxlift-gates:${{ steps.v.outputs.version }}
+            ghcr.io/${{ steps.v.outputs.owner }}/oxlift-gates:${{ steps.v.outputs.short }}
+      - name: The digests
+        run: |
+          {
+            echo "### oxlift ${{ steps.v.outputs.version }} (${{ github.sha }})"
+            echo
+            echo '```toml'
+            echo '[images]'
+            echo "oxlift = \"ghcr.io/${{ steps.v.outputs.owner }}/oxlift@${{ steps.oxlift.outputs.digest }}\""
+            echo "gates  = \"ghcr.io/${{ steps.v.outputs.owner }}/oxlift-gates@${{ steps.gates.outputs.digest }}\""
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
