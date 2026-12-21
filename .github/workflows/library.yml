@@ -23,7 +23,7 @@ on:
       platforms:
         description: "the platform checks' runners, as JSON"
         type: string
-        default: '[{"name":"Linux ARM64","os":"ubuntu-24.04-arm"},{"name":"macOS ARM64","os":"macos-14"},{"name":"Windows x86-64","os":"windows-2022"}]'
+        default: '[{"name":"Linux ARM64","os":"ubuntu-24.04-arm"},{"name":"macOS ARM64","os":"macos-15"},{"name":"Windows x86-64","os":"windows-2025"}]'
 permissions:
   contents: read
   issues: read
