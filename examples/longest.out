@@ -1,0 +1,2 @@
+$ printf 'one\nthree\nfive\n' | longest
+three

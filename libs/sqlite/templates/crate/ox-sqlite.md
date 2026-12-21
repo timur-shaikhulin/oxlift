@@ -1,0 +1,152 @@
+<!-- The README of ox-sqlite, SQLite translated to safe Rust:
+core/crate.sh fills the @NAME@ fields (core/repo.py facts:
+versions, and counts from the committed measurement lists) and copies it
+into the crate as README.md, also the crate's documentation, so its
+examples run as doctests. Numbers marked (measured DATE) come from the
+gates. Keep it plain: it is the first thing a new user reads.
+-->
+
+# ox-sqlite
+
+SQLite @SQLITE_VERSION@, translated to safe Rust, with SQLite's own API. The
+database engine and its C API are Rust code, and the crate's root says
+`#![forbid(unsafe_code)]`: no `unsafe` anywhere in it. The operating system
+is reached through `std` and `jiff`, plus `nix` on Unix and `file-guard`
+on Windows.
+
+For rusqlite's API over the same engine, use
+[ox-rusqlite](@REPO_URL@/tree/main/ox-rusqlite), which is built on this
+crate.
+
+```toml
+[dependencies]
+ox-sqlite = { git = "@REPO_URL@" }
+```
+
+This is an unofficial translation of [SQLite](https://sqlite.org). It is not
+affiliated with or endorsed by the SQLite developers. It is not on
+crates.io yet.
+
+SQLite is the source of truth. The translation adds no features and fixes
+no bugs of its own; SQL behaves as SQLite's documentation says, and where
+this crate behaves differently from SQLite, the translation is wrong.
+
+## A first example
+
+```rust
+use ox_sqlite::*;
+
+fn main() -> Result<()> {
+    let mut lib = Library::new();
+    let db = lib.sqlite3_open(":memory:")?;
+    let (stmt, _rest) = lib.sqlite3_prepare_v2(db, Some(b"SELECT 6 * 7"))?;
+    let stmt = stmt.expect("a statement");
+    assert_eq!(lib.sqlite3_step(stmt)?, Step::Row);
+    assert_eq!(lib.sqlite3_column_int(stmt, 0), 42);
+    lib.sqlite3_finalize(stmt)?;
+    lib.sqlite3_close(db)?;
+    Ok(())
+}
+```
+
+## Examples
+
+The common tasks through SQLite's own API, each as short as the same
+task in C:
+
+- [open a file in WAL mode with a busy timeout](@REPO_URL@/blob/main/ox-sqlite/examples/wal_busy_timeout.rs)
+- [parameters by position and by name](@REPO_URL@/blob/main/ox-sqlite/examples/parameters.rs)
+- [rows into structs](@REPO_URL@/blob/main/ox-sqlite/examples/rows_into_structs.rs)
+- [a transaction](@REPO_URL@/blob/main/ox-sqlite/examples/transaction.rs)
+- [connections across threads](@REPO_URL@/blob/main/ox-sqlite/examples/threads.rs)
+- [a function written in Rust, called from SQL](@REPO_URL@/blob/main/ox-sqlite/examples/user_function.rs)
+- [a blob read and written in place](@REPO_URL@/blob/main/ox-sqlite/examples/blob.rs)
+- [a backup](@REPO_URL@/blob/main/ox-sqlite/examples/backup.rs)
+- [a database as bytes, and back](@REPO_URL@/blob/main/ox-sqlite/examples/serialize.rs)
+
+Each runs with `cargo run --example NAME` in the crate's folder.
+
+## What makes it different
+
+SQLite is written in C. Every other way to use it from Rust links that C
+code, which is fast and well tested but shares your program's memory: a
+bug or a misuse somewhere in the engine can corrupt it.
+
+This crate is the same SQLite, translated line by line into safe Rust by
+oxlift. The engine works in a memory of its own, one array of bytes for
+each instance, and every read and write is kept inside it: whatever the
+engine does, it cannot touch your program's memory. A null pointer, an
+access outside that memory and a handle used after its object was freed
+stop with a panic; a bug that stays inside the engine's memory can spoil
+the engine's own data, as it would in C, and nothing else.
+There is no `unsafe` code in the crate, the runtime included: files and
+locks go through `std`, `nix` on Unix (`F_OFD_*` on Linux, OFD `flock` on
+macOS), `file-guard` byte-range locking on Windows, and local time through
+`jiff`. Those are its only dependencies.
+Nothing in the crate is written by hand. A new SQLite release is a new run
+of the translator.
+
+The price is speed: the engine takes about 1.5 times as long as C SQLite
+on SQLite's speedtest1, and about 1.35 times as long on an application's
+mix of work on a file. If you need C's speed and can accept its sharing
+your program's memory, use SQLite's C (rusqlite with its bundled build,
+for one).
+
+## SQLite's own API
+
+**The crate's root** is SQLite's C API, function by function, with the
+same names and arguments but safe types: handles instead of pointers,
+slices instead of buffers, closures instead of function pointers. A
+`Library` is one instance of SQLite, with its own memory; its functions are
+its methods. It covers @API_TYPED@ functions, every function of `sqlite3.h`
+that this configuration builds, and each one is called by a test. Use it
+when you are porting C code, or need what rusqlite's API does not offer.
+
+One process uses a database file at a time: while a `Library` has a file
+open, another process (the `sqlite3` tool included) is refused it. WAL
+works inside the process.
+
+## Tested
+
+The safe engine gives the same results as the C build of the same
+sources on (verified across Linux x86-64, Linux ARM64, macOS ARM64, and
+Windows x86-64 for `sqllogictest`, `safe-ext`, `rusqlite-api`, `crate`,
+and `msrv`):
+
+| Suite | Size |
+| --- | --- |
+| sqllogictest | 11,879,758 queries |
+| SQLite's fuzzcheck corpus | 46,391 cases |
+| the SQLite shell's test scripts | 17 scripts |
+
+The crate's own tests cover its API, including a virtual table, a VFS,
+an FTS5 tokenizer and a page cache written in safe Rust.
+
+## Building
+
+- `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
+  `aarch64-apple-darwin`, `x86_64-pc-windows-msvc` (all CI-verified), and
+  `aarch64-pc-windows-msvc` (same Windows backend, enabled in the target
+  guard). Other targets are refused at compile time with `compile_error!`.
+- Requires Rust @RUST_MIN@ or newer (`rust-version = "@RUST_MIN@"`).
+- The engine is one large Rust file (about 18 MB). A first release build
+  of a project that uses it takes under a minute on 8 cores and about
+  2.3 GB of memory (measured 2026-12-20); later builds reuse it. The
+  package is about 3 MB.
+- Self-contained: the safe runtime (`crt`) is folded inside `src/crt/` (with
+  its Linux x86-64 guest ABI mapping in `src/crt/linux_abi.rs`). Only
+  `jiff` (local time, with bundled platform tzdb), `nix` on Unix, and
+  `file-guard` on Windows are required.
+
+## Configuration
+
+SQLite is translated once with a fixed set of options: rusqlite's bundled
+options plus FTS5, R-Tree, sessions,
+the pre-update hook, snapshots, `carray`, normalized SQL and the math
+functions. Cargo features cannot change them, because they would need a new
+translation.
+
+## Licence
+
+The translation and its runtime: MIT OR Apache-2.0, at your option. SQLite
+is in the public domain; its notice is kept in `NOTICE-SQLITE`.

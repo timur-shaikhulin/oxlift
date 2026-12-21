@@ -1,0 +1,367 @@
+backup::test::backup_to_path pass
+backup::test::test_backup pass
+backup::test::test_backup_attached pass
+backup::test::test_backup_temp pass
+bind::test::invalid_name pass
+blob::pos_io::test::test_pos_io pass
+blob::test::test_blob pass
+blob::test::test_blob_in_bufreader pass
+blob::test::test_blob_in_bufwriter pass
+blob::test::zero_blob pass
+busy::test::test_busy_handler n/a: uses unsafe
+busy::test::test_default_busy pass
+cache::test::test_cache n/a: rusqlite does not build it from outside: E0616 field `cache` of struct `rusqlite::Connection` is private
+cache::test::test_cache_key n/a: rusqlite does not build it from outside: E0616 field `cache` of struct `rusqlite::Connection` is private
+cache::test::test_connection_close pass
+cache::test::test_ddl pass
+cache::test::test_discard n/a: rusqlite does not build it from outside: E0616 field `cache` of struct `rusqlite::Connection` is private
+cache::test::test_empty_stmt pass
+cache::test::test_set_capacity n/a: rusqlite does not build it from outside: E0616 field `cache` of struct `rusqlite::Connection` is private
+collation::test::invalid_name pass
+collation::test::remove_collation pass
+collation::test::test_collation_needed pass
+collation::test::test_collation_needed_error n/a: rusqlite does not build it from outside: needs `error`: E0603 module `error` is private
+collation::test::test_unicase pass
+column::test::column_exists pass
+column::test::column_metadata pass
+column::test::stmt_column_metadata pass
+column::test::table_exists pass
+column::test::test_column_name_in_error pass
+column::test::test_column_name_reference pass
+column::test::test_columns pass
+column::test::test_columns_with_metadata pass
+config::test::test_db_config pass
+doc::backup_rs_20::doctest pass
+doc::blob_mod_rs_102::doctest pass
+doc::blob_mod_rs_152::doctest pass
+doc::cache_rs_16::doctest pass
+doc::collation_rs_37::doctest pass
+doc::column_rs_102::doctest pass
+doc::functions_rs_11::doctest pass
+doc::functions_rs_451::doctest pass
+doc::functions_rs_556::doctest pass
+doc::hooks_mod_rs_485::doctest pass
+doc::hooks_mod_rs_534::doctest pass
+doc::hooks_mod_rs_582::doctest pass
+doc::hooks_mod_rs_634::doctest pass
+doc::hooks_mod_rs_683::doctest pass
+doc::hooks_preupdate_hook_rs_142::doctest pass
+doc::lib_rs_1203::doctest pass
+doc::lib_rs_180::doctest pass
+doc::lib_rs_212::doctest pass
+doc::lib_rs_254::doctest n/a: rusqlite does not build it from outside: E0432 unresolved import `rusqlite::prepare_and_bind`
+doc::lib_rs_387::doctest pass
+doc::lib_rs_404::doctest n/a: ignored by rusqlite (```ignore)
+doc::lib_rs_543::doctest pass
+doc::lib_rs_591::doctest pass
+doc::lib_rs_603::doctest pass
+doc::lib_rs_618::doctest pass
+doc::lib_rs_672::doctest pass
+doc::lib_rs_743::doctest pass
+doc::lib_rs_778::doctest pass
+doc::lib_rs_851::doctest n/a: uses unsafe
+doc::lib_rs_8::doctest pass
+doc::lib_rs_924::doctest n/a: uses unsafe
+doc::load_extension_guard_rs_7::doctest n/a: uses unsafe
+doc::params_rs_122::doctest pass
+doc::params_rs_145::doctest pass
+doc::params_rs_156::doctest pass
+doc::params_rs_348::doctest pass
+doc::params_rs_368::doctest pass
+doc::params_rs_68::doctest pass
+doc::readme_md_35::doctest pass
+doc::row_rs_200::doctest pass
+doc::row_rs_46::doctest pass
+doc::serialize_rs_89::doctest pass
+doc::session_rs_590::doctest pass
+doc::statement_rs_147::doctest pass
+doc::statement_rs_164::doctest pass
+doc::statement_rs_178::doctest pass
+doc::statement_rs_192::doctest pass
+doc::statement_rs_207::doctest pass
+doc::statement_rs_240::doctest pass
+doc::statement_rs_257::doctest pass
+doc::statement_rs_292::doctest pass
+doc::statement_rs_29::doctest pass
+doc::statement_rs_318::doctest pass
+doc::statement_rs_425::doctest pass
+doc::statement_rs_447::doctest pass
+doc::statement_rs_52::doctest pass
+doc::statement_rs_553::doctest pass
+doc::statement_rs_75::doctest pass
+doc::statement_rs_93::doctest pass
+doc::transaction_rs_142::doctest pass
+doc::transaction_rs_410::doctest pass
+doc::transaction_rs_459::doctest pass
+doc::transaction_rs_490::doctest pass
+doc::transaction_rs_49::doctest pass
+doc::transaction_rs_541::doctest pass
+doc::transaction_rs_78::doctest pass
+doc::types_mod_rs_103::doctest pass
+doc::vtab_array_rs_11::doctest pass
+doc::vtab_csvtab_rs_8::doctest pass
+doc::vtab_mod_rs_265::doctest n/a: ignored by rusqlite (```ignore)
+doc::vtab_mod_rs_765::doctest n/a: ignored by rusqlite (```ignore)
+functions::test::invalid_name pass
+functions::test::test_blob pass
+functions::test::test_box_pointer n/a: uses unsafe
+functions::test::test_count pass
+functions::test::test_function_half n/a: uses unsafe (needs `half`)
+functions::test::test_function_regexp_with_auxiliary pass
+functions::test::test_get_aux_type_checking pass
+functions::test::test_no_arg pass
+functions::test::test_rc_pointer n/a: uses unsafe
+functions::test::test_remove_function n/a: uses unsafe (needs `half`)
+functions::test::test_sub_type pass
+functions::test::test_sum pass
+functions::test::test_varargs_function pass
+functions::test::test_window pass
+hooks::preupdate_hook::test::test_preupdate_hook_delete pass
+hooks::preupdate_hook::test::test_preupdate_hook_insert pass
+hooks::preupdate_hook::test::test_preupdate_hook_update pass
+hooks::test::test_authorizer pass
+hooks::test::test_commit_hook pass
+hooks::test::test_fn_commit_hook pass
+hooks::test::test_non_owning_hooks_cleanup n/a: uses unsafe
+hooks::test::test_progress_handler pass
+hooks::test::test_progress_handler_interrupt pass
+hooks::test::test_rollback_hook pass
+hooks::test::test_update_hook pass
+hooks::test::wal_hook n/a: rusqlite does not build it from outside: E0603 enum `CheckpointMode` is private
+integration::auto_ext::auto_ext n/a: uses unsafe
+integration::config_log::main_without_harness n/a: uses unsafe (needs `main`)
+integration::deny_single_threaded_sqlite_config::test_error_when_singlethread_mode n/a: uses unsafe
+integration::hook_no_mem::test_update_hook_no_mem n/a: uses unsafe
+integration::vtab::test_dummy_module n/a: uses unsafe
+limits::test::test_limit n/a: rusqlite does not build it from outside: E0599 no variant, associated function, or constant named `INVALID` found for enum `rusqlite::limits::Limit` in the current scope
+limits::test::test_limit_values pass
+pragma::test::double_quote n/a: rusqlite does not build it from outside: needs `Sql`: E0432 unresolved import `rusqlite::Sql`
+pragma::test::invalid_pragma n/a: rusqlite does not build it from outside: E0603 module `error` is private
+pragma::test::is_identifier n/a: rusqlite does not build it from outside: needs `pragma`: E0603 module `pragma` is private
+pragma::test::locking_mode pass
+pragma::test::pragma pass
+pragma::test::pragma_func pass
+pragma::test::pragma_func_query_value pass
+pragma::test::pragma_query_no_schema pass
+pragma::test::pragma_query_value pass
+pragma::test::pragma_query_with_schema pass
+pragma::test::pragma_update pass
+pragma::test::pragma_update_and_check pass
+pragma::test::wrap_and_escape n/a: rusqlite does not build it from outside: needs `Sql`: E0432 unresolved import `rusqlite::Sql`
+row::tests::as_ref pass
+row::tests::debug pass
+row::tests::pathological_case n/a: not built with the features
+row::tests::test_pointer n/a: needs `unsafe` by design: the library writes through a raw pointer the test passes
+row::tests::test_try_from_row_for_tuple_1 pass
+row::tests::test_try_from_row_for_tuple_16 pass
+row::tests::test_try_from_row_for_tuple_2 pass
+serialize::test::deserialize pass
+serialize::test::deserialize_bytes pass
+serialize::test::deserialize_read_exact pass
+serialize::test::deserialize_short_read pass
+serialize::test::serialize n/a: rusqlite does not build it from outside: E0616 field `sz` of struct `OwnedData` is private
+session::test::changeset pass
+session::test::changeset_apply pass
+session::test::changeset_apply_strm pass
+session::test::changeset_strm n/a: needs `unsafe` by design: the changeset is read through `& &mut dyn Read`
+session::test::changeset_values pass
+session::test::diff_no_such_table pass
+session::test::session_empty pass
+session::test::session_set_enabled pass
+session::test::session_set_indirect pass
+statement::test::is_explain pass
+statement::test::query_one pass
+statement::test::readonly pass
+statement::test::test_bind_parameters pass
+statement::test::test_comment_and_sql_stmt pass
+statement::test::test_comment_stmt pass
+statement::test::test_empty_stmt pass
+statement::test::test_error_offset pass
+statement::test::test_execute_named pass
+statement::test::test_exists pass
+statement::test::test_expanded_sql n/a: rusqlite does not build it from outside: E0624 method `bind_parameter` is private
+statement::test::test_insert pass
+statement::test::test_insert_different_tables pass
+statement::test::test_nul_byte pass
+statement::test::test_parameter_name pass
+statement::test::test_query_and_then_by_name pass
+statement::test::test_query_by_column_name pass
+statement::test::test_query_by_column_name_ignore_case pass
+statement::test::test_query_map_named pass
+statement::test::test_query_named pass
+statement::test::test_query_row pass
+statement::test::test_raw_binding pass
+statement::test::test_semi_colon_stmt pass
+statement::test::test_stmt_execute_named pass
+statement::test::test_tuple_params pass
+statement::test::test_unbound_parameters_are_null pass
+statement::test::test_unbound_parameters_are_reused pass
+statement::test::test_utf16_conversion pass
+test::bundled_sqlcipher n/a: uses unsafe
+test::client_data n/a: uses unsafe
+test::db_readonly pass
+test::file_control pass
+test::prepare_and_bind n/a: not built with the features
+test::query_and_then_tests::test_query_and_then pass
+test::query_and_then_tests::test_query_and_then_custom_error pass
+test::query_and_then_tests::test_query_and_then_custom_error_fails pass
+test::query_and_then_tests::test_query_and_then_fails pass
+test::query_and_then_tests::test_query_row_and_then_custom_error pass
+test::query_and_then_tests::test_query_row_and_then_custom_error_fails pass
+test::release_memory pass
+test::set_errmsg n/a: uses unsafe
+test::test_alter_table pass
+test::test_batch pass
+test::test_cache_flush pass
+test::test_close_retry n/a: uses unsafe
+test::test_concurrent_transactions_busy_commit pass
+test::test_db_name pass
+test::test_dyn_box pass
+test::test_dynamic pass
+test::test_execute pass
+test::test_execute_batch pass
+test::test_execute_multiple pass
+test::test_execute_select_with_no_row pass
+test::test_execute_select_with_row pass
+test::test_from_handle n/a: uses unsafe
+test::test_from_handle_owned n/a: uses unsafe
+test::test_get_raw pass
+test::test_interrupt pass
+test::test_interrupt_close n/a: rusqlite does not build it from outside: E0616 field `db_lock` of struct `rusqlite::InterruptHandle` is private
+test::test_invalid_batch pass
+test::test_invalid_unicode_file_names pass
+test::test_is_autocommit pass
+test::test_is_busy pass
+test::test_is_interrupted pass
+test::test_last_insert_rowid pass
+test::test_notnull_constraint_error pass
+test::test_open pass
+test::test_open_failure pass
+test::test_open_with_flags pass
+test::test_optional pass
+test::test_params pass
+test::test_path pass
+test::test_persistence pass
+test::test_pragma_query_row pass
+test::test_prepare_column_names pass
+test::test_prepare_execute pass
+test::test_prepare_failures pass
+test::test_prepare_query pass
+test::test_query_map pass
+test::test_query_row pass
+test::test_returning pass
+test::test_statement_debugging pass
+test::test_total_changes pass
+test::test_version_string pass
+trace::test::already_borrowed pass
+trace::test::null_sql pass
+trace::test::trace_v2 n/a: rusqlite does not build it from outside: E0004 non-exhaustive patterns: `_` not covered
+transaction::test::auto_commit pass
+transaction::test::test_drop pass
+transaction::test::test_explicit_rollback_commit pass
+transaction::test::test_ignore_drop_behavior pass
+transaction::test::test_rc pass
+transaction::test::test_savepoint pass
+transaction::test::test_savepoint_drop_behavior_releases pass
+transaction::test::test_savepoint_names pass
+transaction::test::test_savepoint_release_error pass
+transaction::test::test_unchecked_nesting pass
+transaction::test::txn_state pass
+types::chrono::test::test_date_time_fixed pass
+types::chrono::test::test_date_time_local pass
+types::chrono::test::test_date_time_param pass
+types::chrono::test::test_date_time_utc pass
+types::chrono::test::test_lenient_parse_timezone pass
+types::chrono::test::test_naive_date pass
+types::chrono::test::test_naive_date_time pass
+types::chrono::test::test_naive_date_time_param pass
+types::chrono::test::test_naive_time pass
+types::chrono::test::test_sqlite_functions pass
+types::from_sql::test::from_sql_error pass
+types::from_sql::test::test_cow pass
+types::from_sql::test::test_heap_slice pass
+types::from_sql::test::test_integral_ranges pass
+types::from_sql::test::test_nonzero_ranges pass
+types::jiff::test::test_date pass
+types::jiff::test::test_date_time pass
+types::jiff::test::test_time pass
+types::jiff::test::test_timestamp pass
+types::jiff::test::test_timestamp_various_formats pass
+types::raw_value::test::values pass
+types::serde_json::test::test_from_sql pass
+types::serde_json::test::test_json_value pass
+types::serde_json::test::test_to_sql pass
+types::test::test_blob pass
+types::test::test_dynamic_type pass
+types::test::test_empty_blob pass
+types::test::test_mismatched_types pass
+types::test::test_numeric_conversions pass
+types::test::test_option pass
+types::test::test_str pass
+types::test::test_string pass
+types::test::test_value pass
+types::time::test::test_date pass
+types::time::test::test_date_param pass
+types::time::test::test_date_parsing pass
+types::time::test::test_offset_date_time pass
+types::time::test::test_offset_date_time_param pass
+types::time::test::test_offset_date_time_parsing pass
+types::time::test::test_primitive_date_time pass
+types::time::test::test_primitive_date_time_param pass
+types::time::test::test_primitive_date_time_parsing pass
+types::time::test::test_sqlite_functions pass
+types::time::test::test_time pass
+types::time::test::test_time_param pass
+types::time::test::test_time_parsing pass
+types::time::test::test_utc_date_time pass
+types::time::test::test_utc_date_time_param pass
+types::time::test::test_utc_date_time_parsing pass
+types::to_sql::test::from_rc n/a: uses unsafe
+types::to_sql::test::new_boxed n/a: uses unsafe
+types::to_sql::test::test_box_deref pass
+types::to_sql::test::test_box_direct pass
+types::to_sql::test::test_box_dyn pass
+types::to_sql::test::test_cells pass
+types::to_sql::test::test_cow_str pass
+types::to_sql::test::test_i128 pass
+types::to_sql::test::test_integral_types pass
+types::to_sql::test::test_non_zero_i128 pass
+types::to_sql::test::test_nonzero_types pass
+types::to_sql::test::test_u8_array pass
+types::to_sql::test::test_uuid pass
+types::to_sql::test::to_sql pass
+types::url::test::test_sql_url pass
+types::value::test::data_type pass
+types::value::test::from pass
+types::value::test::from_option pass
+types::value_ref::test::as_blob pass
+types::value_ref::test::as_blob_or_null pass
+types::value_ref::test::as_bytes pass
+types::value_ref::test::as_bytes_or_null pass
+types::value_ref::test::as_f64 pass
+types::value_ref::test::as_f64_or_null pass
+types::value_ref::test::as_i64 pass
+types::value_ref::test::as_i64_or_null pass
+types::value_ref::test::as_str pass
+types::value_ref::test::as_str_or_null pass
+types::value_ref::test::from_option pass
+types::value_ref::test::from_value pass
+unlock_notify::test::test_unlock_notify pass
+util::param_cache::test::test_cache n/a: rusqlite does not build it from outside: E0433 cannot find type `ParamIndexCache` in this scope
+util::small_cstr::test::test_small_cstring n/a: rusqlite does not build it from outside: E0433 cannot find type `SmallCString` in this scope
+util::sqlite_string::test::test_alloc n/a: uses unsafe
+util::sqlite_string::test::test_from_str n/a: rusqlite does not build it from outside: E0433 cannot find type `SqliteMallocString` in this scope
+util::sqlite_string::test::test_into_raw n/a: uses unsafe
+util::sqlite_string::test::test_lossy n/a: uses unsafe
+util::test::from_raw_parts n/a: uses unsafe
+util::test::str_as_cstr pass
+vtab::array::test::test_array_module pass
+vtab::csvtab::test::test_csv_cursor pass
+vtab::csvtab::test::test_csv_module pass
+vtab::series::test::test_series_module n/a: uses unsafe
+vtab::test::test_dequote pass
+vtab::test::test_parse_boolean pass
+vtab::test::test_parse_parameters pass
+vtab::test::test_values_get_subtype n/a: uses unsafe
+vtab::vtablog::test::test_module n/a: rusqlite does not build it from outside: E0425 cannot find function `load_module` in module `rusqlite::vtab`
+wal::test::wal_checkpoint_v2 pass

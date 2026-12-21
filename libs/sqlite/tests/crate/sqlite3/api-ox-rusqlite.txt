@@ -1,0 +1,1472 @@
+# The public API of ox-rusqlite (libs/sqlite/suites/api_ux.sh --write): a change here is a change of the API.
+constant ox_rusqlite::DEFAULT_NAME: Option<&str>
+constant ox_rusqlite::MAIN_DB: &CStr
+constant ox_rusqlite::TEMP_DB: &CStr
+constant ox_rusqlite::backup::NO_PROGRESS: Option<fn(..)>
+enum ox_rusqlite::DropBehavior
+enum ox_rusqlite::Error
+enum ox_rusqlite::ErrorCode
+enum ox_rusqlite::FileControl
+enum ox_rusqlite::StatementStatus
+enum ox_rusqlite::TransactionBehavior
+enum ox_rusqlite::TransactionState
+enum ox_rusqlite::backup::StepResult
+enum ox_rusqlite::config::DbConfig
+enum ox_rusqlite::ffi::ErrorCode
+enum ox_rusqlite::hooks::Action
+enum ox_rusqlite::hooks::AuthAction
+enum ox_rusqlite::hooks::Authorization
+enum ox_rusqlite::hooks::PreUpdateCase
+enum ox_rusqlite::hooks::TransactionOperation
+enum ox_rusqlite::limits::Limit
+enum ox_rusqlite::serialize::Data
+enum ox_rusqlite::session::ConflictAction
+enum ox_rusqlite::session::ConflictType
+enum ox_rusqlite::trace::TraceEvent
+enum ox_rusqlite::types::FromSqlError
+enum ox_rusqlite::types::ToSqlOutput
+enum ox_rusqlite::types::Type
+enum ox_rusqlite::types::Value
+enum ox_rusqlite::types::ValueRef
+enum ox_rusqlite::vtab::ConflictMode
+enum ox_rusqlite::vtab::DistinctMode
+enum ox_rusqlite::vtab::IndexConstraintOp
+enum ox_rusqlite::vtab::VTabConfig
+enum ox_rusqlite::vtab::VTabKind
+enum ox_rusqlite::wal::CheckpointMode
+field ox_rusqlite::Error::SqlInputError::error: Error
+field ox_rusqlite::Error::SqlInputError::msg: String
+field ox_rusqlite::Error::SqlInputError::offset: i32
+field ox_rusqlite::Error::SqlInputError::sql: String
+field ox_rusqlite::backup::Progress::pagecount: i32
+field ox_rusqlite::backup::Progress::remaining: i32
+field ox_rusqlite::ffi::Error::code: ErrorCode
+field ox_rusqlite::ffi::Error::extended_code: i32
+field ox_rusqlite::hooks::AuthAction::AlterTable::database_name: &str
+field ox_rusqlite::hooks::AuthAction::AlterTable::table_name: &str
+field ox_rusqlite::hooks::AuthAction::Analyze::table_name: &str
+field ox_rusqlite::hooks::AuthAction::Attach::filename: &str
+field ox_rusqlite::hooks::AuthAction::CreateIndex::index_name: &str
+field ox_rusqlite::hooks::AuthAction::CreateIndex::table_name: &str
+field ox_rusqlite::hooks::AuthAction::CreateTable::table_name: &str
+field ox_rusqlite::hooks::AuthAction::CreateTempIndex::index_name: &str
+field ox_rusqlite::hooks::AuthAction::CreateTempIndex::table_name: &str
+field ox_rusqlite::hooks::AuthAction::CreateTempTable::table_name: &str
+field ox_rusqlite::hooks::AuthAction::CreateTempTrigger::table_name: &str
+field ox_rusqlite::hooks::AuthAction::CreateTempTrigger::trigger_name: &str
+field ox_rusqlite::hooks::AuthAction::CreateTempView::view_name: &str
+field ox_rusqlite::hooks::AuthAction::CreateTrigger::table_name: &str
+field ox_rusqlite::hooks::AuthAction::CreateTrigger::trigger_name: &str
+field ox_rusqlite::hooks::AuthAction::CreateView::view_name: &str
+field ox_rusqlite::hooks::AuthAction::CreateVtable::module_name: &str
+field ox_rusqlite::hooks::AuthAction::CreateVtable::table_name: &str
+field ox_rusqlite::hooks::AuthAction::Delete::table_name: &str
+field ox_rusqlite::hooks::AuthAction::Detach::database_name: &str
+field ox_rusqlite::hooks::AuthAction::DropIndex::index_name: &str
+field ox_rusqlite::hooks::AuthAction::DropIndex::table_name: &str
+field ox_rusqlite::hooks::AuthAction::DropTable::table_name: &str
+field ox_rusqlite::hooks::AuthAction::DropTempIndex::index_name: &str
+field ox_rusqlite::hooks::AuthAction::DropTempIndex::table_name: &str
+field ox_rusqlite::hooks::AuthAction::DropTempTable::table_name: &str
+field ox_rusqlite::hooks::AuthAction::DropTempTrigger::table_name: &str
+field ox_rusqlite::hooks::AuthAction::DropTempTrigger::trigger_name: &str
+field ox_rusqlite::hooks::AuthAction::DropTempView::view_name: &str
+field ox_rusqlite::hooks::AuthAction::DropTrigger::table_name: &str
+field ox_rusqlite::hooks::AuthAction::DropTrigger::trigger_name: &str
+field ox_rusqlite::hooks::AuthAction::DropView::view_name: &str
+field ox_rusqlite::hooks::AuthAction::DropVtable::module_name: &str
+field ox_rusqlite::hooks::AuthAction::DropVtable::table_name: &str
+field ox_rusqlite::hooks::AuthAction::Function::function_name: &str
+field ox_rusqlite::hooks::AuthAction::Insert::table_name: &str
+field ox_rusqlite::hooks::AuthAction::Pragma::pragma_name: &str
+field ox_rusqlite::hooks::AuthAction::Pragma::pragma_value: Option<&str>
+field ox_rusqlite::hooks::AuthAction::Read::column_name: &str
+field ox_rusqlite::hooks::AuthAction::Read::table_name: &str
+field ox_rusqlite::hooks::AuthAction::Reindex::index_name: &str
+field ox_rusqlite::hooks::AuthAction::Savepoint::operation: TransactionOperation
+field ox_rusqlite::hooks::AuthAction::Savepoint::savepoint_name: &str
+field ox_rusqlite::hooks::AuthAction::Transaction::operation: TransactionOperation
+field ox_rusqlite::hooks::AuthAction::Unknown::arg1: Option<&str>
+field ox_rusqlite::hooks::AuthAction::Unknown::arg2: Option<&str>
+field ox_rusqlite::hooks::AuthAction::Unknown::code: i32
+field ox_rusqlite::hooks::AuthAction::Update::column_name: &str
+field ox_rusqlite::hooks::AuthAction::Update::table_name: &str
+field ox_rusqlite::hooks::AuthContext::accessor: Option<&str>
+field ox_rusqlite::hooks::AuthContext::action: AuthAction
+field ox_rusqlite::hooks::AuthContext::database_name: Option<&str>
+field ox_rusqlite::hooks::PreUpdateCase::Update::new_value_accessor: PreUpdateNewValueAccessor
+field ox_rusqlite::hooks::PreUpdateCase::Update::old_value_accessor: PreUpdateOldValueAccessor
+field ox_rusqlite::types::FromSqlError::InvalidBlobSize::blob_size: usize
+field ox_rusqlite::types::FromSqlError::InvalidBlobSize::expected_size: usize
+function ox_rusqlite::auto_extension::cancel_auto_extension(ax: AutoExtension) -> bool
+function ox_rusqlite::auto_extension::register_auto_extension(ax: AutoExtension) -> Result<()>
+function ox_rusqlite::auto_extension::reset_auto_extension()
+function ox_rusqlite::params_from_iter<I>(iter: I) -> ParamsFromIter<I>
+function ox_rusqlite::session::concat_strm(input_a: &mut dyn Read, input_b: &mut dyn Read, output: &mut dyn Write) -> Result<()>
+function ox_rusqlite::session::invert_strm(input: &mut dyn Read, output: &mut dyn Write) -> Result<()>
+function ox_rusqlite::version() -> &str
+function ox_rusqlite::version_number() -> i32
+function ox_rusqlite::vtab::array::load_module(conn: &Connection) -> Result<()>
+function ox_rusqlite::vtab::csvtab::load_module(conn: &Connection) -> Result<()>
+function ox_rusqlite::vtab::dequote(s: &str) -> Cow<str>
+function ox_rusqlite::vtab::escape_double_quote(identifier: &str) -> Cow<str>
+function ox_rusqlite::vtab::parameter(c_slice: &[u8]) -> Result<(&str, Cow<str>)>
+function ox_rusqlite::vtab::parse_boolean(s: &str) -> Option<bool>
+function ox_rusqlite::vtab::series::load_module(conn: &Connection) -> Result<()>
+impl impl AsRef<Statement> for Row
+impl impl Binary for FunctionFlags
+impl impl Binary for IndexFlags
+impl impl Binary for OpenFlags
+impl impl Binary for PrepFlags
+impl impl Binary for TraceEventCodes
+impl impl BitAnd for FunctionFlags
+impl impl BitAnd for IndexFlags
+impl impl BitAnd for OpenFlags
+impl impl BitAnd for PrepFlags
+impl impl BitAnd for TraceEventCodes
+impl impl BitAndAssign for FunctionFlags
+impl impl BitAndAssign for IndexFlags
+impl impl BitAndAssign for OpenFlags
+impl impl BitAndAssign for PrepFlags
+impl impl BitAndAssign for TraceEventCodes
+impl impl BitOr for FunctionFlags
+impl impl BitOr for IndexFlags
+impl impl BitOr for OpenFlags
+impl impl BitOr for PrepFlags
+impl impl BitOr for TraceEventCodes
+impl impl BitOrAssign for FunctionFlags
+impl impl BitOrAssign for IndexFlags
+impl impl BitOrAssign for OpenFlags
+impl impl BitOrAssign for PrepFlags
+impl impl BitOrAssign for TraceEventCodes
+impl impl BitXor for FunctionFlags
+impl impl BitXor for IndexFlags
+impl impl BitXor for OpenFlags
+impl impl BitXor for PrepFlags
+impl impl BitXor for TraceEventCodes
+impl impl BitXorAssign for FunctionFlags
+impl impl BitXorAssign for IndexFlags
+impl impl BitXorAssign for OpenFlags
+impl impl BitXorAssign for PrepFlags
+impl impl BitXorAssign for TraceEventCodes
+impl impl Clone for Action
+impl impl Clone for AuthAction
+impl impl Clone for AuthContext
+impl impl Clone for Authorization
+impl impl Clone for Changeset
+impl impl Clone for CheckpointMode
+impl impl Clone for DbConfig
+impl impl Clone for DropBehavior
+impl impl Clone for Error
+impl impl Clone for ErrorCode
+impl impl Clone for FunctionFlags
+impl impl Clone for IndexConstraintOp
+impl impl Clone for IndexFlags
+impl impl Clone for InterruptHandle
+impl impl Clone for Limit
+impl impl Clone for Null
+impl impl Clone for OpenFlags
+impl impl Clone for ParamsFromIter<_>
+impl impl Clone for PrepFlags
+impl impl Clone for Progress
+impl impl Clone for StatementStatus
+impl impl Clone for StepResult
+impl impl Clone for ToSqlOutput
+impl impl Clone for TraceEventCodes
+impl impl Clone for TransactionBehavior
+impl impl Clone for TransactionOperation
+impl impl Clone for TransactionState
+impl impl Clone for Type
+impl impl Clone for VTabConfig
+impl impl Clone for VTabKind
+impl impl Clone for Value
+impl impl Clone for ValueRef
+impl impl Clone for ZeroBlob
+impl impl Copy for Action
+impl impl Copy for AuthAction
+impl impl Copy for AuthContext
+impl impl Copy for Authorization
+impl impl Copy for CheckpointMode
+impl impl Copy for DbConfig
+impl impl Copy for DropBehavior
+impl impl Copy for Error
+impl impl Copy for ErrorCode
+impl impl Copy for FunctionFlags
+impl impl Copy for IndexConstraintOp
+impl impl Copy for IndexFlags
+impl impl Copy for Limit
+impl impl Copy for Null
+impl impl Copy for OpenFlags
+impl impl Copy for PrepFlags
+impl impl Copy for Progress
+impl impl Copy for StatementStatus
+impl impl Copy for StepResult
+impl impl Copy for TraceEventCodes
+impl impl Copy for TransactionBehavior
+impl impl Copy for TransactionOperation
+impl impl Copy for TransactionState
+impl impl Copy for Type
+impl impl Copy for VTabConfig
+impl impl Copy for VTabKind
+impl impl Copy for ValueRef
+impl impl Copy for ZeroBlob
+impl impl Debug for Action
+impl impl Debug for AuthAction
+impl impl Debug for AuthContext
+impl impl Debug for Authorization
+impl impl Debug for Batch
+impl impl Debug for Changeset
+impl impl Debug for ChangesetItem
+impl impl Debug for CheckpointMode
+impl impl Debug for Column
+impl impl Debug for ColumnMetadata
+impl impl Debug for ConflictAction
+impl impl Debug for ConflictMode
+impl impl Debug for ConflictType
+impl impl Debug for Connection
+impl impl Debug for Data
+impl impl Debug for DbConfig
+impl impl Debug for DistinctMode
+impl impl Debug for DropBehavior
+impl impl Debug for Error
+impl impl Debug for ErrorCode
+impl impl Debug for FileControl
+impl impl Debug for FromSqlError
+impl impl Debug for FunctionFlags
+impl impl Debug for IndexConstraintOp
+impl impl Debug for IndexFlags
+impl impl Debug for IndexInfo
+impl impl Debug for InterruptHandle
+impl impl Debug for Limit
+impl impl Debug for Null
+impl impl Debug for OpenFlags
+impl impl Debug for Operation
+impl impl Debug for OwnedData
+impl impl Debug for ParamsFromIter<_>
+impl impl Debug for PreUpdateCase
+impl impl Debug for PreUpdateNewValueAccessor
+impl impl Debug for PreUpdateOldValueAccessor
+impl impl Debug for PrepFlags
+impl impl Debug for Progress
+impl impl Debug for Row
+impl impl Debug for Savepoint
+impl impl Debug for SharedData
+impl impl Debug for Statement
+impl impl Debug for StatementStatus
+impl impl Debug for StepResult
+impl impl Debug for ToSqlOutput
+impl impl Debug for TraceEventCodes
+impl impl Debug for Transaction
+impl impl Debug for TransactionBehavior
+impl impl Debug for TransactionOperation
+impl impl Debug for TransactionState
+impl impl Debug for Type
+impl impl Debug for VTabConfig
+impl impl Debug for VTabKind
+impl impl Debug for Value
+impl impl Debug for ValueRef
+impl impl Debug for ZeroBlob
+impl impl Default for CheckpointMode
+impl impl Default for FunctionFlags
+impl impl Default for OpenFlags
+impl impl Default for PrepFlags
+impl impl Deref for CachedStatement
+impl impl Deref for Context
+impl impl Deref for Data
+impl impl Deref for Filters
+impl impl Deref for Inserts
+impl impl Deref for LibraryGuard
+impl impl Deref for OwnedData
+impl impl Deref for Savepoint
+impl impl Deref for SharedData
+impl impl Deref for Transaction
+impl impl Deref for Updates
+impl impl DerefMut for CachedStatement
+impl impl DerefMut for Context
+impl impl DerefMut for LibraryGuard
+impl impl DerefMut for OwnedData
+impl impl Display for Error
+impl impl Display for FromSqlError
+impl impl Display for Type
+impl impl Eq for Action
+impl impl Eq for AuthAction
+impl impl Eq for AuthContext
+impl impl Eq for Authorization
+impl impl Eq for CheckpointMode
+impl impl Eq for ConflictAction
+impl impl Eq for ConflictMode
+impl impl Eq for ConflictType
+impl impl Eq for DistinctMode
+impl impl Eq for DropBehavior
+impl impl Eq for Error
+impl impl Eq for ErrorCode
+impl impl Eq for FunctionFlags
+impl impl Eq for IndexConstraintOp
+impl impl Eq for IndexFlags
+impl impl Eq for OpenFlags
+impl impl Eq for PrepFlags
+impl impl Eq for StatementStatus
+impl impl Eq for StepResult
+impl impl Eq for TraceEventCodes
+impl impl Eq for TransactionBehavior
+impl impl Eq for TransactionOperation
+impl impl Eq for TransactionState
+impl impl Eq for Type
+impl impl Eq for VTabConfig
+impl impl Eq for VTabKind
+impl impl Error for Error
+impl impl Error for FromSqlError
+impl impl Extend<FunctionFlags> for FunctionFlags
+impl impl Extend<IndexFlags> for IndexFlags
+impl impl Extend<OpenFlags> for OpenFlags
+impl impl Extend<PrepFlags> for PrepFlags
+impl impl Extend<TraceEventCodes> for TraceEventCodes
+impl impl FallibleIterator for Batch
+impl impl FallibleIterator for Map<_>
+impl impl FallibleStreamingIterator for ChangesetIter
+impl impl FallibleStreamingIterator for InValues
+impl impl FallibleStreamingIterator for Rows
+impl impl Flags for FunctionFlags
+impl impl Flags for IndexFlags
+impl impl Flags for OpenFlags
+impl impl Flags for PrepFlags
+impl impl Flags for TraceEventCodes
+impl impl From<&RawValue> for ValueRef
+impl impl From<&Value> for ValueRef
+impl impl From<&[u8]> for ValueRef
+impl impl From<&_> for ToSqlOutput
+impl impl From<&str> for ValueRef
+impl impl From<Error> for Error
+impl impl From<FromSqlError> for Error
+impl impl From<NonZero<i128>> for ToSqlOutput
+impl impl From<NonZero<i16>> for ToSqlOutput
+impl impl From<NonZero<i32>> for ToSqlOutput
+impl impl From<NonZero<i64>> for ToSqlOutput
+impl impl From<NonZero<i8>> for ToSqlOutput
+impl impl From<NonZero<isize>> for ToSqlOutput
+impl impl From<NonZero<u16>> for ToSqlOutput
+impl impl From<NonZero<u32>> for ToSqlOutput
+impl impl From<NonZero<u8>> for ToSqlOutput
+impl impl From<NulError> for Error
+impl impl From<Null> for ToSqlOutput
+impl impl From<Null> for Value
+impl impl From<Option<_>> for Value
+impl impl From<Option<_>> for ValueRef
+impl impl From<PreUpdateCase> for Action
+impl impl From<String> for ToSqlOutput
+impl impl From<String> for Value
+impl impl From<Utf8Error> for Error
+impl impl From<Utf8Error> for FromSqlError
+impl impl From<Uuid> for ToSqlOutput
+impl impl From<Uuid> for Value
+impl impl From<Vec<u8>> for ToSqlOutput
+impl impl From<Vec<u8>> for Value
+impl impl From<bool> for ToSqlOutput
+impl impl From<bool> for Value
+impl impl From<f32> for ToSqlOutput
+impl impl From<f32> for Value
+impl impl From<f64> for ToSqlOutput
+impl impl From<f64> for Value
+impl impl From<i128> for ToSqlOutput
+impl impl From<i128> for Value
+impl impl From<i16> for ToSqlOutput
+impl impl From<i16> for Value
+impl impl From<i32> for Action
+impl impl From<i32> for ConflictMode
+impl impl From<i32> for ConflictType
+impl impl From<i32> for ToSqlOutput
+impl impl From<i32> for Value
+impl impl From<i64> for ToSqlOutput
+impl impl From<i64> for Value
+impl impl From<i8> for ToSqlOutput
+impl impl From<i8> for Value
+impl impl From<isize> for ToSqlOutput
+impl impl From<isize> for Value
+impl impl From<u16> for ToSqlOutput
+impl impl From<u16> for Value
+impl impl From<u32> for ToSqlOutput
+impl impl From<u32> for Value
+impl impl From<u8> for IndexConstraintOp
+impl impl From<u8> for ToSqlOutput
+impl impl From<u8> for Value
+impl impl FromIterator<FunctionFlags> for FunctionFlags
+impl impl FromIterator<IndexFlags> for IndexFlags
+impl impl FromIterator<OpenFlags> for OpenFlags
+impl impl FromIterator<PrepFlags> for PrepFlags
+impl impl FromIterator<TraceEventCodes> for TraceEventCodes
+impl impl FromSql for Value
+impl impl Hash for FunctionFlags
+impl impl Hash for IndexFlags
+impl impl Hash for OpenFlags
+impl impl Hash for PrepFlags
+impl impl Hash for TraceEventCodes
+impl impl Index<usize> for Values
+impl impl IndexMut<usize> for Values
+impl impl IntoIterator for &Values
+impl impl IntoIterator for FunctionFlags
+impl impl IntoIterator for IndexFlags
+impl impl IntoIterator for OpenFlags
+impl impl IntoIterator for PrepFlags
+impl impl IntoIterator for TraceEventCodes
+impl impl Iterator for AndThenRows<_>
+impl impl Iterator for IndexConstraintAndUsageIter
+impl impl Iterator for IndexConstraintIter
+impl impl Iterator for MappedRows<_>
+impl impl Iterator for OrderByIter
+impl impl Iterator for ValueIter
+impl impl LowerHex for FunctionFlags
+impl impl LowerHex for IndexFlags
+impl impl LowerHex for OpenFlags
+impl impl LowerHex for PrepFlags
+impl impl LowerHex for TraceEventCodes
+impl impl Not for FunctionFlags
+impl impl Not for IndexFlags
+impl impl Not for OpenFlags
+impl impl Not for PrepFlags
+impl impl Not for TraceEventCodes
+impl impl Octal for FunctionFlags
+impl impl Octal for IndexFlags
+impl impl Octal for OpenFlags
+impl impl Octal for PrepFlags
+impl impl Octal for TraceEventCodes
+impl impl Params for ParamsFromIter<_>
+impl impl PartialEq for Action
+impl impl PartialEq for AuthAction
+impl impl PartialEq for AuthContext
+impl impl PartialEq for Authorization
+impl impl PartialEq for CheckpointMode
+impl impl PartialEq for ConflictAction
+impl impl PartialEq for ConflictMode
+impl impl PartialEq for ConflictType
+impl impl PartialEq for DistinctMode
+impl impl PartialEq for DropBehavior
+impl impl PartialEq for Error
+impl impl PartialEq for ErrorCode
+impl impl PartialEq for FromSqlError
+impl impl PartialEq for FunctionFlags
+impl impl PartialEq for IndexConstraintOp
+impl impl PartialEq for IndexFlags
+impl impl PartialEq for OpenFlags
+impl impl PartialEq for PrepFlags
+impl impl PartialEq for StatementStatus
+impl impl PartialEq for StepResult
+impl impl PartialEq for ToSqlOutput
+impl impl PartialEq for TraceEventCodes
+impl impl PartialEq for TransactionBehavior
+impl impl PartialEq for TransactionOperation
+impl impl PartialEq for TransactionState
+impl impl PartialEq for Type
+impl impl PartialEq for VTabConfig
+impl impl PartialEq for VTabKind
+impl impl PartialEq for Value
+impl impl PartialEq for ValueRef
+impl impl PublicFlags for FunctionFlags
+impl impl PublicFlags for IndexFlags
+impl impl PublicFlags for OpenFlags
+impl impl PublicFlags for PrepFlags
+impl impl PublicFlags for TraceEventCodes
+impl impl Read for Blob
+impl impl Seek for Blob
+impl impl Send for Action
+impl impl Send for AuthAction
+impl impl Send for AuthContext
+impl impl Send for Authorization
+impl impl Send for Changegroup
+impl impl Send for Changeset
+impl impl Send for ChangesetItem
+impl impl Send for ChangesetIter
+impl impl Send for CheckpointMode
+impl impl Send for Column
+impl impl Send for ColumnMetadata
+impl impl Send for ConflictAction
+impl impl Send for ConflictMode
+impl impl Send for ConflictType
+impl impl Send for ConnRef
+impl impl Send for Connection
+impl impl Send for Context
+impl impl Send for Data
+impl impl Send for DbConfig
+impl impl Send for DistinctMode
+impl impl Send for DropBehavior
+impl impl Send for Error
+impl impl Send for ErrorCode
+impl impl Send for FileControl
+impl impl Send for FromSqlError
+impl impl Send for FunctionFlags
+impl impl Send for IndexConstraint
+impl impl Send for IndexConstraintAndUsageIter
+impl impl Send for IndexConstraintIter
+impl impl Send for IndexConstraintOp
+impl impl Send for IndexConstraintUsage
+impl impl Send for IndexFlags
+impl impl Send for IndexInfo
+impl impl Send for InterruptHandle
+impl impl Send for Limit
+impl impl Send for Module<_>
+impl impl Send for Null
+impl impl Send for OpenFlags
+impl impl Send for Operation
+impl impl Send for OrderBy
+impl impl Send for OrderByIter
+impl impl Send for OwnedData
+impl impl Send for ParamsFromIter<_>
+impl impl Send for PreUpdateCase
+impl impl Send for PreUpdateNewValueAccessor
+impl impl Send for PreUpdateOldValueAccessor
+impl impl Send for PrepFlags
+impl impl Send for Progress
+impl impl Send for SharedData
+impl impl Send for SqlFnArg
+impl impl Send for StatementStatus
+impl impl Send for StepResult
+impl impl Send for TraceEventCodes
+impl impl Send for TransactionBehavior
+impl impl Send for TransactionOperation
+impl impl Send for TransactionState
+impl impl Send for Type
+impl impl Send for VTabConfig
+impl impl Send for VTabConnection
+impl impl Send for VTabKind
+impl impl Send for Value
+impl impl Send for ValueIter
+impl impl Send for ValueRef
+impl impl Send for Wal
+impl impl Send for ZeroBlob
+impl impl Sub for FunctionFlags
+impl impl Sub for IndexFlags
+impl impl Sub for OpenFlags
+impl impl Sub for PrepFlags
+impl impl Sub for TraceEventCodes
+impl impl SubAssign for FunctionFlags
+impl impl SubAssign for IndexFlags
+impl impl SubAssign for OpenFlags
+impl impl SubAssign for PrepFlags
+impl impl SubAssign for TraceEventCodes
+impl impl Sync for Action
+impl impl Sync for AuthAction
+impl impl Sync for AuthContext
+impl impl Sync for Authorization
+impl impl Sync for Changeset
+impl impl Sync for ChangesetItem
+impl impl Sync for CheckpointMode
+impl impl Sync for Column
+impl impl Sync for ColumnMetadata
+impl impl Sync for ConflictAction
+impl impl Sync for ConflictMode
+impl impl Sync for ConflictType
+impl impl Sync for ConnRef
+impl impl Sync for DbConfig
+impl impl Sync for DistinctMode
+impl impl Sync for DropBehavior
+impl impl Sync for Error
+impl impl Sync for ErrorCode
+impl impl Sync for FileControl
+impl impl Sync for FromSqlError
+impl impl Sync for FunctionFlags
+impl impl Sync for IndexConstraint
+impl impl Sync for IndexConstraintAndUsageIter
+impl impl Sync for IndexConstraintIter
+impl impl Sync for IndexConstraintOp
+impl impl Sync for IndexConstraintUsage
+impl impl Sync for IndexFlags
+impl impl Sync for IndexInfo
+impl impl Sync for InterruptHandle
+impl impl Sync for Limit
+impl impl Sync for Module<_>
+impl impl Sync for Null
+impl impl Sync for OpenFlags
+impl impl Sync for Operation
+impl impl Sync for OrderBy
+impl impl Sync for OrderByIter
+impl impl Sync for OwnedData
+impl impl Sync for ParamsFromIter<_>
+impl impl Sync for PreUpdateCase
+impl impl Sync for PreUpdateNewValueAccessor
+impl impl Sync for PreUpdateOldValueAccessor
+impl impl Sync for PrepFlags
+impl impl Sync for Progress
+impl impl Sync for SqlFnArg
+impl impl Sync for StatementStatus
+impl impl Sync for StepResult
+impl impl Sync for TraceEventCodes
+impl impl Sync for TransactionBehavior
+impl impl Sync for TransactionOperation
+impl impl Sync for TransactionState
+impl impl Sync for Type
+impl impl Sync for VTabConfig
+impl impl Sync for VTabKind
+impl impl Sync for Value
+impl impl Sync for ValueIter
+impl impl Sync for ValueRef
+impl impl Sync for ZeroBlob
+impl impl ToSql for Null
+impl impl ToSql for SqlFnArg
+impl impl ToSql for ToSqlOutput
+impl impl ToSql for Value
+impl impl ToSql for ValueRef
+impl impl ToSql for ZeroBlob
+impl impl TryFrom<&Row> for ()
+impl impl TryFrom<&Row> for (_)
+impl impl TryFrom<&Row> for (_, _)
+impl impl TryFrom<&Row> for (_, _, _)
+impl impl TryFrom<&Row> for (_, _, _, _)
+impl impl TryFrom<&Row> for (_, _, _, _, _)
+impl impl TryFrom<&Row> for (_, _, _, _, _, _)
+impl impl TryFrom<&Row> for (_, _, _, _, _, _, _)
+impl impl TryFrom<&Row> for (_, _, _, _, _, _, _, _)
+impl impl TryFrom<&Row> for (_, _, _, _, _, _, _, _, _)
+impl impl TryFrom<&Row> for (_, _, _, _, _, _, _, _, _, _)
+impl impl TryFrom<&Row> for (_, _, _, _, _, _, _, _, _, _, _)
+impl impl TryFrom<&Row> for (_, _, _, _, _, _, _, _, _, _, _, _)
+impl impl TryFrom<&Row> for (_, _, _, _, _, _, _, _, _, _, _, _, _)
+impl impl TryFrom<&Row> for (_, _, _, _, _, _, _, _, _, _, _, _, _, _)
+impl impl TryFrom<&Row> for (_, _, _, _, _, _, _, _, _, _, _, _, _, _, _)
+impl impl TryFrom<&Row> for (_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _)
+impl impl TryFrom<ValueRef> for Value
+impl impl UpperHex for FunctionFlags
+impl impl UpperHex for IndexFlags
+impl impl UpperHex for OpenFlags
+impl impl UpperHex for PrepFlags
+impl impl UpperHex for TraceEventCodes
+impl impl Write for Blob
+macro ox_rusqlite::named_params
+macro ox_rusqlite::params
+method ox_rusqlite::Batch::new(conn: &Connection, sql: &str) -> Self
+method ox_rusqlite::CachedStatement::discard(self: Self)
+method ox_rusqlite::Column::decl_type(self: &Self) -> Option<&str>
+method ox_rusqlite::Column::name(self: &Self) -> &str
+method ox_rusqlite::ColumnMetadata::database_name(self: &Self) -> Option<&str>
+method ox_rusqlite::ColumnMetadata::name(self: &Self) -> &str
+method ox_rusqlite::ColumnMetadata::origin_name(self: &Self) -> Option<&str>
+method ox_rusqlite::ColumnMetadata::table_name(self: &Self) -> Option<&str>
+method ox_rusqlite::Connection::apply<F, C>(self: &Self, cs: &Changeset, filter: Option<F>, conflict: C) -> Result<()>
+method ox_rusqlite::Connection::apply_strm<F, C>(self: &Self, input: &mut dyn Read, filter: Option<F>, conflict: C) -> Result<()>
+method ox_rusqlite::Connection::authorizer<F>(self: &mut Self, hook: Option<F>) -> Result<()>
+method ox_rusqlite::Connection::backup<N, P, F>(self: &Self, name: N, dst_path: P, progress: Option<F>) -> Result<()>
+method ox_rusqlite::Connection::blob_open<D, N>(self: &Self, db: D, table: N, column: N, row_id: i64, read_only: bool) -> Result<Blob>
+method ox_rusqlite::Connection::busy_handler<F>(self: &mut Self, callback: Option<F>) -> Result<()>
+method ox_rusqlite::Connection::busy_timeout(self: &Self, timeout: Duration) -> Result<()>
+method ox_rusqlite::Connection::cache_flush(self: &Self) -> Result<()>
+method ox_rusqlite::Connection::capi(self: &Self) -> (LibraryGuard, Db)
+method ox_rusqlite::Connection::changes(self: &Self) -> u64
+method ox_rusqlite::Connection::close(self: Self) -> Result<(), (Connection, Error)>
+method ox_rusqlite::Connection::collation_needed(self: &Self, x_coll_needed: fn(..)) -> Result<()>
+method ox_rusqlite::Connection::column_exists<N>(self: &Self, db_name: Option<N>, table_name: N, column_name: N) -> Result<bool>
+method ox_rusqlite::Connection::column_metadata<N>(self: &Self, db_name: Option<N>, table_name: N, column_name: N) -> Result<(Option<CString>, Option<CString>, bool, bool, bool)>
+method ox_rusqlite::Connection::commit_hook<F>(self: &mut Self, hook: Option<F>) -> Result<()>
+method ox_rusqlite::Connection::create_aggregate_function<A, D, N, T>(self: &Self, fn_name: N, n_arg: c_int, flags: FunctionFlags, aggr: D) -> Result<()>
+method ox_rusqlite::Connection::create_collation<C, N>(self: &Self, collation_name: N, x_compare: C) -> Result<()>
+method ox_rusqlite::Connection::create_module<T, M>(self: &Self, module_name: M, module: &Module<T>, aux: Option<<T>::Aux>) -> Result<()>
+method ox_rusqlite::Connection::create_scalar_function<F, N, T>(self: &Self, fn_name: N, n_arg: c_int, flags: FunctionFlags, x_func: F) -> Result<()>
+method ox_rusqlite::Connection::create_window_function<A, N, W, T>(self: &Self, fn_name: N, n_arg: c_int, flags: FunctionFlags, aggr: W) -> Result<()>
+method ox_rusqlite::Connection::db_config(self: &Self, config: DbConfig) -> Result<bool>
+method ox_rusqlite::Connection::db_name(self: &Self, index: usize) -> Result<String>
+method ox_rusqlite::Connection::deserialize<N>(self: &mut Self, schema: N, data: OwnedData, read_only: bool) -> Result<()>
+method ox_rusqlite::Connection::deserialize_bytes<N>(self: &mut Self, schema: N, data: &[u8]) -> Result<()>
+method ox_rusqlite::Connection::deserialize_read_exact<N, R>(self: &mut Self, schema: N, reader: R, sz: usize, read_only: bool) -> Result<()>
+method ox_rusqlite::Connection::execute<P>(self: &Self, sql: &str, params: P) -> Result<usize>
+method ox_rusqlite::Connection::execute_batch(self: &Self, sql: &str) -> Result<()>
+method ox_rusqlite::Connection::file_control<N>(self: &Self, db_name: Option<N>, op_and_arg: FileControl) -> Result<()>
+method ox_rusqlite::Connection::flush_prepared_statement_cache(self: &Self)
+method ox_rusqlite::Connection::get_interrupt_handle(self: &Self) -> InterruptHandle
+method ox_rusqlite::Connection::is_autocommit(self: &Self) -> bool
+method ox_rusqlite::Connection::is_busy(self: &Self) -> bool
+method ox_rusqlite::Connection::is_interrupted(self: &Self) -> bool
+method ox_rusqlite::Connection::is_readonly<N>(self: &Self, db_name: N) -> Result<bool>
+method ox_rusqlite::Connection::last_insert_rowid(self: &Self) -> i64
+method ox_rusqlite::Connection::limit(self: &Self, limit: Limit) -> Result<i32>
+method ox_rusqlite::Connection::open<P>(path: P) -> Result<Connection>
+method ox_rusqlite::Connection::open_in_memory() -> Result<Connection>
+method ox_rusqlite::Connection::open_in_memory_with_flags(flags: OpenFlags) -> Result<Connection>
+method ox_rusqlite::Connection::open_in_memory_with_flags_and_vfs<V>(flags: OpenFlags, vfs: V) -> Result<Connection>
+method ox_rusqlite::Connection::open_with_flags<P>(path: P, flags: OpenFlags) -> Result<Connection>
+method ox_rusqlite::Connection::open_with_flags_and_vfs<P, V>(path: P, flags: OpenFlags, vfs: V) -> Result<Connection>
+method ox_rusqlite::Connection::path(self: &Self) -> Option<&str>
+method ox_rusqlite::Connection::pragma<F, V>(self: &Self, schema_name: Option<&str>, pragma_name: &str, pragma_value: V, f: F) -> Result<()>
+method ox_rusqlite::Connection::pragma_query<F>(self: &Self, schema_name: Option<&str>, pragma_name: &str, f: F) -> Result<()>
+method ox_rusqlite::Connection::pragma_query_one<T>(self: &Self, schema_name: Option<&str>, pragma_name: &str) -> Result<T>
+method ox_rusqlite::Connection::pragma_query_value<T, F>(self: &Self, schema_name: Option<&str>, pragma_name: &str, f: F) -> Result<T>
+method ox_rusqlite::Connection::pragma_update<V>(self: &Self, schema_name: Option<&str>, pragma_name: &str, pragma_value: V) -> Result<()>
+method ox_rusqlite::Connection::pragma_update_and_check<F, T, V>(self: &Self, schema_name: Option<&str>, pragma_name: &str, pragma_value: V, f: F) -> Result<T>
+method ox_rusqlite::Connection::prepare(self: &Self, sql: &str) -> Result<Statement>
+method ox_rusqlite::Connection::prepare_cached(self: &Self, sql: &str) -> Result<CachedStatement>
+method ox_rusqlite::Connection::prepare_with_flags(self: &Self, sql: &str, flags: PrepFlags) -> Result<Statement>
+method ox_rusqlite::Connection::preupdate_hook<F>(self: &mut Self, hook: Option<F>) -> Result<()>
+method ox_rusqlite::Connection::progress_handler<F>(self: &mut Self, num_ops: c_int, handler: Option<F>) -> Result<()>
+method ox_rusqlite::Connection::query_one<T, P, F>(self: &Self, sql: &str, params: P, f: F) -> Result<T>
+method ox_rusqlite::Connection::query_row<T, P, F>(self: &Self, sql: &str, params: P, f: F) -> Result<T>
+method ox_rusqlite::Connection::query_row_and_then<T, E, P, F>(self: &Self, sql: &str, params: P, f: F) -> Result<T, E>
+method ox_rusqlite::Connection::release_memory(self: &Self) -> Result<()>
+method ox_rusqlite::Connection::remove_collation<N>(self: &Self, collation_name: N) -> Result<()>
+method ox_rusqlite::Connection::remove_function<N>(self: &Self, fn_name: N, n_arg: c_int) -> Result<()>
+method ox_rusqlite::Connection::restore<N, P, F>(self: &mut Self, name: N, src_path: P, progress: Option<F>) -> Result<()>
+method ox_rusqlite::Connection::rollback_hook<F>(self: &mut Self, hook: Option<F>) -> Result<()>
+method ox_rusqlite::Connection::savepoint(self: &mut Self) -> Result<Savepoint>
+method ox_rusqlite::Connection::savepoint_with_name<T>(self: &mut Self, name: T) -> Result<Savepoint>
+method ox_rusqlite::Connection::serialize<N>(self: &mut Self, schema: N) -> Result<Data>
+method ox_rusqlite::Connection::set_db_config(self: &Self, config: DbConfig, new_val: bool) -> Result<bool>
+method ox_rusqlite::Connection::set_errmsg(self: &Self, code: c_int, msg: Option<&CStr>) -> Result<()>
+method ox_rusqlite::Connection::set_limit(self: &Self, limit: Limit, new_val: i32) -> Result<i32>
+method ox_rusqlite::Connection::set_prepared_statement_cache_capacity(self: &Self, capacity: usize)
+method ox_rusqlite::Connection::set_transaction_behavior(self: &mut Self, behavior: TransactionBehavior)
+method ox_rusqlite::Connection::table_exists<N>(self: &Self, db_name: Option<N>, table_name: N) -> Result<bool>
+method ox_rusqlite::Connection::total_changes(self: &Self) -> u64
+method ox_rusqlite::Connection::trace_v2<F>(self: &mut Self, mask: TraceEventCodes, trace_fn: Option<F>) -> Result<()>
+method ox_rusqlite::Connection::transaction(self: &mut Self) -> Result<Transaction>
+method ox_rusqlite::Connection::transaction_state<N>(self: &Self, db_name: Option<N>) -> Result<TransactionState>
+method ox_rusqlite::Connection::transaction_with_behavior(self: &mut Self, behavior: TransactionBehavior) -> Result<Transaction>
+method ox_rusqlite::Connection::unchecked_transaction(self: &Self) -> Result<Transaction>
+method ox_rusqlite::Connection::update_hook<F>(self: &mut Self, hook: Option<F>) -> Result<()>
+method ox_rusqlite::Connection::wal_checkpoint_v2<N>(self: &Self, db_name: Option<N>, mode: CheckpointMode) -> Result<(i32, i32)>
+method ox_rusqlite::Connection::wal_hook<F>(self: &mut Self, hook: Option<F>) -> Result<()>
+method ox_rusqlite::Error::sqlite_error(self: &Self) -> Option<&Error>
+method ox_rusqlite::Error::sqlite_error_code(self: &Self) -> Option<ErrorCode>
+method ox_rusqlite::Error::sqlite_extended_error_code(self: &Self) -> Option<c_int>
+method ox_rusqlite::InterruptHandle::interrupt(self: &Self)
+method ox_rusqlite::OpenFlags::SQLITE_OPEN_CREATE: Self
+method ox_rusqlite::OpenFlags::SQLITE_OPEN_EXRESCODE: Self
+method ox_rusqlite::OpenFlags::SQLITE_OPEN_FULL_MUTEX: Self
+method ox_rusqlite::OpenFlags::SQLITE_OPEN_MEMORY: Self
+method ox_rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW: Self
+method ox_rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX: Self
+method ox_rusqlite::OpenFlags::SQLITE_OPEN_PRIVATE_CACHE: Self
+method ox_rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY: Self
+method ox_rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE: Self
+method ox_rusqlite::OpenFlags::SQLITE_OPEN_SHARED_CACHE: Self
+method ox_rusqlite::OpenFlags::SQLITE_OPEN_URI: Self
+method ox_rusqlite::OpenFlags::all() -> Self
+method ox_rusqlite::OpenFlags::bits(self: &Self) -> i32
+method ox_rusqlite::OpenFlags::complement(self: Self) -> Self
+method ox_rusqlite::OpenFlags::contains(self: &Self, other: Self) -> bool
+method ox_rusqlite::OpenFlags::difference(self: Self, other: Self) -> Self
+method ox_rusqlite::OpenFlags::empty() -> Self
+method ox_rusqlite::OpenFlags::from_bits(bits: i32) -> Option<Self>
+method ox_rusqlite::OpenFlags::from_bits_retain(bits: i32) -> Self
+method ox_rusqlite::OpenFlags::from_bits_truncate(bits: i32) -> Self
+method ox_rusqlite::OpenFlags::from_name(name: &str) -> Option<Self>
+method ox_rusqlite::OpenFlags::insert(self: &mut Self, other: Self)
+method ox_rusqlite::OpenFlags::intersection(self: Self, other: Self) -> Self
+method ox_rusqlite::OpenFlags::intersects(self: &Self, other: Self) -> bool
+method ox_rusqlite::OpenFlags::is_all(self: &Self) -> bool
+method ox_rusqlite::OpenFlags::is_empty(self: &Self) -> bool
+method ox_rusqlite::OpenFlags::iter(self: &Self) -> Iter<OpenFlags>
+method ox_rusqlite::OpenFlags::iter_names(self: &Self) -> IterNames<OpenFlags>
+method ox_rusqlite::OpenFlags::remove(self: &mut Self, other: Self)
+method ox_rusqlite::OpenFlags::set(self: &mut Self, other: Self, value: bool)
+method ox_rusqlite::OpenFlags::symmetric_difference(self: Self, other: Self) -> Self
+method ox_rusqlite::OpenFlags::toggle(self: &mut Self, other: Self)
+method ox_rusqlite::OpenFlags::union(self: Self, other: Self) -> Self
+method ox_rusqlite::PrepFlags::SQLITE_PREPARE_DONT_LOG: Self
+method ox_rusqlite::PrepFlags::SQLITE_PREPARE_FROM_DDL: Self
+method ox_rusqlite::PrepFlags::SQLITE_PREPARE_NO_VTAB: Self
+method ox_rusqlite::PrepFlags::SQLITE_PREPARE_PERSISTENT: Self
+method ox_rusqlite::PrepFlags::all() -> Self
+method ox_rusqlite::PrepFlags::bits(self: &Self) -> u32
+method ox_rusqlite::PrepFlags::complement(self: Self) -> Self
+method ox_rusqlite::PrepFlags::contains(self: &Self, other: Self) -> bool
+method ox_rusqlite::PrepFlags::difference(self: Self, other: Self) -> Self
+method ox_rusqlite::PrepFlags::empty() -> Self
+method ox_rusqlite::PrepFlags::from_bits(bits: u32) -> Option<Self>
+method ox_rusqlite::PrepFlags::from_bits_retain(bits: u32) -> Self
+method ox_rusqlite::PrepFlags::from_bits_truncate(bits: u32) -> Self
+method ox_rusqlite::PrepFlags::from_name(name: &str) -> Option<Self>
+method ox_rusqlite::PrepFlags::insert(self: &mut Self, other: Self)
+method ox_rusqlite::PrepFlags::intersection(self: Self, other: Self) -> Self
+method ox_rusqlite::PrepFlags::intersects(self: &Self, other: Self) -> bool
+method ox_rusqlite::PrepFlags::is_all(self: &Self) -> bool
+method ox_rusqlite::PrepFlags::is_empty(self: &Self) -> bool
+method ox_rusqlite::PrepFlags::iter(self: &Self) -> Iter<PrepFlags>
+method ox_rusqlite::PrepFlags::iter_names(self: &Self) -> IterNames<PrepFlags>
+method ox_rusqlite::PrepFlags::remove(self: &mut Self, other: Self)
+method ox_rusqlite::PrepFlags::set(self: &mut Self, other: Self, value: bool)
+method ox_rusqlite::PrepFlags::symmetric_difference(self: Self, other: Self) -> Self
+method ox_rusqlite::PrepFlags::toggle(self: &mut Self, other: Self)
+method ox_rusqlite::PrepFlags::union(self: Self, other: Self) -> Self
+method ox_rusqlite::Row::get<I, T>(self: &Self, idx: I) -> Result<T>
+method ox_rusqlite::Row::get_ref<I>(self: &Self, idx: I) -> Result<ValueRef>
+method ox_rusqlite::Row::get_ref_unwrap<I>(self: &Self, idx: I) -> ValueRef
+method ox_rusqlite::Row::get_unwrap<I, T>(self: &Self, idx: I) -> T
+method ox_rusqlite::Rows::and_then<F, T, E>(self: Self, f: F) -> AndThenRows<F>
+method ox_rusqlite::Rows::as_ref(self: &Self) -> Option<&Statement>
+method ox_rusqlite::Rows::map<F, B>(self: Self, f: F) -> Map<F>
+method ox_rusqlite::Rows::mapped<F, B>(self: Self, f: F) -> MappedRows<F>
+method ox_rusqlite::Rows::next(self: &mut Self) -> Result<Option<&Row>>
+method ox_rusqlite::Savepoint::commit(self: Self) -> Result<()>
+method ox_rusqlite::Savepoint::drop_behavior(self: &Self) -> DropBehavior
+method ox_rusqlite::Savepoint::finish(self: Self) -> Result<()>
+method ox_rusqlite::Savepoint::new(conn: &mut Connection) -> Result<Savepoint>
+method ox_rusqlite::Savepoint::rollback(self: &mut Self) -> Result<()>
+method ox_rusqlite::Savepoint::savepoint(self: &mut Self) -> Result<Savepoint>
+method ox_rusqlite::Savepoint::savepoint_with_name<T>(self: &mut Self, name: T) -> Result<Savepoint>
+method ox_rusqlite::Savepoint::set_drop_behavior(self: &mut Self, drop_behavior: DropBehavior)
+method ox_rusqlite::Savepoint::with_name<T>(conn: &mut Connection, name: T) -> Result<Savepoint>
+method ox_rusqlite::Statement::clear_bindings(self: &mut Self)
+method ox_rusqlite::Statement::column_count(self: &Self) -> usize
+method ox_rusqlite::Statement::column_index(self: &Self, name: &str) -> Result<usize>
+method ox_rusqlite::Statement::column_metadata(self: &Self, col: usize) -> Result<Option<(&CStr, &CStr, &CStr, Option<CString>, Option<CString>, bool, bool, bool)>>
+method ox_rusqlite::Statement::column_name(self: &Self, col: usize) -> Result<&str>
+method ox_rusqlite::Statement::column_names(self: &Self) -> impl DoubleEndedIterator + ExactSizeIterator
+method ox_rusqlite::Statement::columns(self: &Self) -> impl DoubleEndedIterator + ExactSizeIterator
+method ox_rusqlite::Statement::columns_with_metadata(self: &Self) -> impl DoubleEndedIterator + ExactSizeIterator
+method ox_rusqlite::Statement::execute<P>(self: &mut Self, params: P) -> Result<usize>
+method ox_rusqlite::Statement::exists<P>(self: &mut Self, params: P) -> Result<bool>
+method ox_rusqlite::Statement::expanded_sql(self: &Self) -> Option<String>
+method ox_rusqlite::Statement::finalize(self: Self) -> Result<()>
+method ox_rusqlite::Statement::get_status(self: &Self, status: StatementStatus) -> i32
+method ox_rusqlite::Statement::insert<P>(self: &mut Self, params: P) -> Result<i64>
+method ox_rusqlite::Statement::is_explain(self: &Self) -> i32
+method ox_rusqlite::Statement::parameter_count(self: &Self) -> usize
+method ox_rusqlite::Statement::parameter_index(self: &Self, name: &str) -> Result<Option<usize>>
+method ox_rusqlite::Statement::parameter_name(self: &Self, index: usize) -> Option<&str>
+method ox_rusqlite::Statement::query<P>(self: &mut Self, params: P) -> Result<Rows>
+method ox_rusqlite::Statement::query_and_then<T, E, P, F>(self: &mut Self, params: P, f: F) -> Result<AndThenRows<F>>
+method ox_rusqlite::Statement::query_map<T, P, F>(self: &mut Self, params: P, f: F) -> Result<MappedRows<F>>
+method ox_rusqlite::Statement::query_one<T, P, F>(self: &mut Self, params: P, f: F) -> Result<T>
+method ox_rusqlite::Statement::query_row<T, P, F>(self: &mut Self, params: P, f: F) -> Result<T>
+method ox_rusqlite::Statement::raw_bind_parameter<I, T>(self: &mut Self, one_based_index: I, param: T) -> Result<()>
+method ox_rusqlite::Statement::raw_execute(self: &mut Self) -> Result<usize>
+method ox_rusqlite::Statement::raw_query(self: &mut Self) -> Rows
+method ox_rusqlite::Statement::readonly(self: &Self) -> bool
+method ox_rusqlite::Statement::reset_status(self: &Self, status: StatementStatus) -> i32
+method ox_rusqlite::Transaction::commit(self: Self) -> Result<()>
+method ox_rusqlite::Transaction::drop_behavior(self: &Self) -> DropBehavior
+method ox_rusqlite::Transaction::finish(self: Self) -> Result<()>
+method ox_rusqlite::Transaction::new(conn: &mut Connection, behavior: TransactionBehavior) -> Result<Transaction>
+method ox_rusqlite::Transaction::new_unchecked(conn: &Connection, behavior: TransactionBehavior) -> Result<Transaction>
+method ox_rusqlite::Transaction::rollback(self: Self) -> Result<()>
+method ox_rusqlite::Transaction::savepoint(self: &mut Self) -> Result<Savepoint>
+method ox_rusqlite::Transaction::savepoint_with_name<T>(self: &mut Self, name: T) -> Result<Savepoint>
+method ox_rusqlite::Transaction::set_drop_behavior(self: &mut Self, drop_behavior: DropBehavior)
+method ox_rusqlite::backup::Backup::new(from: &Connection, to: &mut Connection) -> Result<Backup>
+method ox_rusqlite::backup::Backup::new_with_names<F, T>(from: &Connection, from_name: F, to: &mut Connection, to_name: T) -> Result<Backup>
+method ox_rusqlite::backup::Backup::progress(self: &Self) -> Progress
+method ox_rusqlite::backup::Backup::run_to_completion(self: &Self, pages_per_step: i32, pause_between_pages: Duration, progress: Option<fn(..)>) -> Result<()>
+method ox_rusqlite::backup::Backup::step(self: &Self, num_pages: i32) -> Result<StepResult>
+method ox_rusqlite::blob::Blob::close(self: Self) -> Result<()>
+method ox_rusqlite::blob::Blob::is_empty(self: &Self) -> bool
+method ox_rusqlite::blob::Blob::len(self: &Self) -> usize
+method ox_rusqlite::blob::Blob::raw_read_at(self: &Self, buf: &mut [MaybeUninit<u8>], read_start: usize) -> Result<&mut [u8]>
+method ox_rusqlite::blob::Blob::raw_read_at_exact(self: &Self, buf: &mut [MaybeUninit<u8>], read_start: usize) -> Result<&mut [u8]>
+method ox_rusqlite::blob::Blob::read_at(self: &Self, buf: &mut [u8], read_start: usize) -> Result<usize>
+method ox_rusqlite::blob::Blob::read_at_exact(self: &Self, buf: &mut [u8], read_start: usize) -> Result<()>
+method ox_rusqlite::blob::Blob::reopen(self: &mut Self, row: i64) -> Result<()>
+method ox_rusqlite::blob::Blob::size(self: &Self) -> i32
+method ox_rusqlite::blob::Blob::write_all_at(self: &mut Self, buf: &[u8], write_start: usize) -> Result<()>
+method ox_rusqlite::blob::Blob::write_at(self: &mut Self, buf: &[u8], write_start: usize) -> Result<()>
+method ox_rusqlite::ffi::Error::new(result_code: i32) -> Error
+method ox_rusqlite::functions::Context::get<T>(self: &Self, idx: usize) -> Result<T>
+method ox_rusqlite::functions::Context::get_arg(self: &Self, idx: usize) -> SqlFnArg
+method ox_rusqlite::functions::Context::get_aux<T>(self: &Self, arg: c_int) -> Result<Option<Arc<T>>>
+method ox_rusqlite::functions::Context::get_or_create_aux<T, E, F>(self: &Self, arg: c_int, func: F) -> Result<Arc<T>>
+method ox_rusqlite::functions::Context::get_raw(self: &Self, idx: usize) -> ValueRef
+method ox_rusqlite::functions::Context::get_subtype(self: &Self, idx: usize) -> c_uint
+method ox_rusqlite::functions::Context::is_empty(self: &Self) -> bool
+method ox_rusqlite::functions::Context::len(self: &Self) -> usize
+method ox_rusqlite::functions::Context::set_aux<T>(self: &Self, arg: c_int, value: T) -> Result<Arc<T>>
+method ox_rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC: Self
+method ox_rusqlite::functions::FunctionFlags::SQLITE_DIRECTONLY: Self
+method ox_rusqlite::functions::FunctionFlags::SQLITE_INNOCUOUS: Self
+method ox_rusqlite::functions::FunctionFlags::SQLITE_RESULT_SUBTYPE: Self
+method ox_rusqlite::functions::FunctionFlags::SQLITE_SELFORDER1: Self
+method ox_rusqlite::functions::FunctionFlags::SQLITE_SUBTYPE: Self
+method ox_rusqlite::functions::FunctionFlags::SQLITE_UTF16: Self
+method ox_rusqlite::functions::FunctionFlags::SQLITE_UTF16BE: Self
+method ox_rusqlite::functions::FunctionFlags::SQLITE_UTF16LE: Self
+method ox_rusqlite::functions::FunctionFlags::SQLITE_UTF8: Self
+method ox_rusqlite::functions::FunctionFlags::all() -> Self
+method ox_rusqlite::functions::FunctionFlags::bits(self: &Self) -> i32
+method ox_rusqlite::functions::FunctionFlags::complement(self: Self) -> Self
+method ox_rusqlite::functions::FunctionFlags::contains(self: &Self, other: Self) -> bool
+method ox_rusqlite::functions::FunctionFlags::difference(self: Self, other: Self) -> Self
+method ox_rusqlite::functions::FunctionFlags::empty() -> Self
+method ox_rusqlite::functions::FunctionFlags::from_bits(bits: i32) -> Option<Self>
+method ox_rusqlite::functions::FunctionFlags::from_bits_retain(bits: i32) -> Self
+method ox_rusqlite::functions::FunctionFlags::from_bits_truncate(bits: i32) -> Self
+method ox_rusqlite::functions::FunctionFlags::from_name(name: &str) -> Option<Self>
+method ox_rusqlite::functions::FunctionFlags::insert(self: &mut Self, other: Self)
+method ox_rusqlite::functions::FunctionFlags::intersection(self: Self, other: Self) -> Self
+method ox_rusqlite::functions::FunctionFlags::intersects(self: &Self, other: Self) -> bool
+method ox_rusqlite::functions::FunctionFlags::is_all(self: &Self) -> bool
+method ox_rusqlite::functions::FunctionFlags::is_empty(self: &Self) -> bool
+method ox_rusqlite::functions::FunctionFlags::iter(self: &Self) -> Iter<FunctionFlags>
+method ox_rusqlite::functions::FunctionFlags::iter_names(self: &Self) -> IterNames<FunctionFlags>
+method ox_rusqlite::functions::FunctionFlags::remove(self: &mut Self, other: Self)
+method ox_rusqlite::functions::FunctionFlags::set(self: &mut Self, other: Self, value: bool)
+method ox_rusqlite::functions::FunctionFlags::symmetric_difference(self: Self, other: Self) -> Self
+method ox_rusqlite::functions::FunctionFlags::toggle(self: &mut Self, other: Self)
+method ox_rusqlite::functions::FunctionFlags::union(self: Self, other: Self) -> Self
+method ox_rusqlite::hooks::PreUpdateNewValueAccessor::get_column_count(self: &Self) -> i32
+method ox_rusqlite::hooks::PreUpdateNewValueAccessor::get_new_column_value(self: &Self, i: i32) -> Result<ValueRef>
+method ox_rusqlite::hooks::PreUpdateNewValueAccessor::get_new_row_id(self: &Self) -> i64
+method ox_rusqlite::hooks::PreUpdateNewValueAccessor::get_query_depth(self: &Self) -> i32
+method ox_rusqlite::hooks::PreUpdateOldValueAccessor::get_column_count(self: &Self) -> i32
+method ox_rusqlite::hooks::PreUpdateOldValueAccessor::get_old_column_value(self: &Self, i: i32) -> Result<ValueRef>
+method ox_rusqlite::hooks::PreUpdateOldValueAccessor::get_old_row_id(self: &Self) -> i64
+method ox_rusqlite::hooks::PreUpdateOldValueAccessor::get_query_depth(self: &Self) -> i32
+method ox_rusqlite::hooks::Wal::checkpoint(self: &mut Self) -> Result<()>
+method ox_rusqlite::hooks::Wal::checkpoint_v2(self: &mut Self, mode: CheckpointMode) -> Result<(c_int, c_int)>
+method ox_rusqlite::hooks::Wal::name(self: &Self) -> &CStr
+method ox_rusqlite::serialize::OwnedData::from_vec(v: Vec<u8>) -> Self
+method ox_rusqlite::session::Changegroup::add(self: &mut Self, cs: &Changeset) -> Result<()>
+method ox_rusqlite::session::Changegroup::add_stream(self: &mut Self, input: &mut dyn Read) -> Result<()>
+method ox_rusqlite::session::Changegroup::new() -> Result<Self>
+method ox_rusqlite::session::Changegroup::output(self: &mut Self) -> Result<Changeset>
+method ox_rusqlite::session::Changegroup::output_strm(self: &mut Self, output: &mut dyn Write) -> Result<()>
+method ox_rusqlite::session::Changeset::concat(a: &Changeset, b: &Changeset) -> Result<Changeset>
+method ox_rusqlite::session::Changeset::invert(self: &Self) -> Result<Changeset>
+method ox_rusqlite::session::Changeset::iter(self: &Self) -> Result<ChangesetIter>
+method ox_rusqlite::session::ChangesetItem::conflict(self: &Self, col: usize) -> Result<ValueRef>
+method ox_rusqlite::session::ChangesetItem::fk_conflicts(self: &Self) -> Result<i32>
+method ox_rusqlite::session::ChangesetItem::new_value(self: &Self, col: usize) -> Result<ValueRef>
+method ox_rusqlite::session::ChangesetItem::old_value(self: &Self, col: usize) -> Result<ValueRef>
+method ox_rusqlite::session::ChangesetItem::op(self: &Self) -> Result<Operation>
+method ox_rusqlite::session::ChangesetItem::pk(self: &Self) -> Result<&[u8]>
+method ox_rusqlite::session::ChangesetIter::start_strm(input: &&mut dyn Read) -> Result<ChangesetIter>
+method ox_rusqlite::session::Operation::code(self: &Self) -> Action
+method ox_rusqlite::session::Operation::indirect(self: &Self) -> bool
+method ox_rusqlite::session::Operation::number_of_columns(self: &Self) -> i32
+method ox_rusqlite::session::Operation::table_name(self: &Self) -> &str
+method ox_rusqlite::session::Session::attach<N>(self: &mut Self, table: Option<N>) -> Result<()>
+method ox_rusqlite::session::Session::changeset(self: &mut Self) -> Result<Changeset>
+method ox_rusqlite::session::Session::changeset_strm(self: &mut Self, output: &mut dyn Write) -> Result<()>
+method ox_rusqlite::session::Session::diff<F, T>(self: &mut Self, from: F, table: T) -> Result<()>
+method ox_rusqlite::session::Session::is_empty(self: &Self) -> bool
+method ox_rusqlite::session::Session::is_enabled(self: &Self) -> bool
+method ox_rusqlite::session::Session::is_indirect(self: &Self) -> bool
+method ox_rusqlite::session::Session::new(db: &Connection) -> Result<Session>
+method ox_rusqlite::session::Session::new_with_name<N>(db: &Connection, name: N) -> Result<Session>
+method ox_rusqlite::session::Session::patchset(self: &mut Self) -> Result<Changeset>
+method ox_rusqlite::session::Session::patchset_strm(self: &mut Self, output: &mut dyn Write) -> Result<()>
+method ox_rusqlite::session::Session::set_enabled(self: &mut Self, enabled: bool)
+method ox_rusqlite::session::Session::set_indirect(self: &mut Self, indirect: bool)
+method ox_rusqlite::session::Session::table_filter<F>(self: &mut Self, filter: Option<F>)
+method ox_rusqlite::trace::ConnRef::db_filename(self: &Self) -> Option<&str>
+method ox_rusqlite::trace::ConnRef::is_autocommit(self: &Self) -> bool
+method ox_rusqlite::trace::StmtRef::expanded_sql(self: &Self) -> Option<String>
+method ox_rusqlite::trace::StmtRef::get_status(self: &Self, status: StatementStatus) -> i32
+method ox_rusqlite::trace::StmtRef::sql(self: &Self) -> Cow<str>
+method ox_rusqlite::trace::TraceEventCodes::SQLITE_TRACE_CLOSE: Self
+method ox_rusqlite::trace::TraceEventCodes::SQLITE_TRACE_PROFILE: Self
+method ox_rusqlite::trace::TraceEventCodes::SQLITE_TRACE_ROW: Self
+method ox_rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT: Self
+method ox_rusqlite::trace::TraceEventCodes::all() -> Self
+method ox_rusqlite::trace::TraceEventCodes::bits(self: &Self) -> u32
+method ox_rusqlite::trace::TraceEventCodes::complement(self: Self) -> Self
+method ox_rusqlite::trace::TraceEventCodes::contains(self: &Self, other: Self) -> bool
+method ox_rusqlite::trace::TraceEventCodes::difference(self: Self, other: Self) -> Self
+method ox_rusqlite::trace::TraceEventCodes::empty() -> Self
+method ox_rusqlite::trace::TraceEventCodes::from_bits(bits: u32) -> Option<Self>
+method ox_rusqlite::trace::TraceEventCodes::from_bits_retain(bits: u32) -> Self
+method ox_rusqlite::trace::TraceEventCodes::from_bits_truncate(bits: u32) -> Self
+method ox_rusqlite::trace::TraceEventCodes::from_name(name: &str) -> Option<Self>
+method ox_rusqlite::trace::TraceEventCodes::insert(self: &mut Self, other: Self)
+method ox_rusqlite::trace::TraceEventCodes::intersection(self: Self, other: Self) -> Self
+method ox_rusqlite::trace::TraceEventCodes::intersects(self: &Self, other: Self) -> bool
+method ox_rusqlite::trace::TraceEventCodes::is_all(self: &Self) -> bool
+method ox_rusqlite::trace::TraceEventCodes::is_empty(self: &Self) -> bool
+method ox_rusqlite::trace::TraceEventCodes::iter(self: &Self) -> Iter<TraceEventCodes>
+method ox_rusqlite::trace::TraceEventCodes::iter_names(self: &Self) -> IterNames<TraceEventCodes>
+method ox_rusqlite::trace::TraceEventCodes::remove(self: &mut Self, other: Self)
+method ox_rusqlite::trace::TraceEventCodes::set(self: &mut Self, other: Self, value: bool)
+method ox_rusqlite::trace::TraceEventCodes::symmetric_difference(self: Self, other: Self) -> Self
+method ox_rusqlite::trace::TraceEventCodes::toggle(self: &mut Self, other: Self)
+method ox_rusqlite::trace::TraceEventCodes::union(self: Self, other: Self) -> Self
+method ox_rusqlite::types::FromSqlError::other<E>(error: E) -> Self
+method ox_rusqlite::types::RawValue::data_type(self: &Self) -> Type
+method ox_rusqlite::types::RawValue::get<T>(self: &Self, idx: usize) -> Result<T>
+method ox_rusqlite::types::RawValue::get_raw(self: &Self) -> ValueRef
+method ox_rusqlite::types::RawValue::numeric_type(self: &mut Self) -> Type
+method ox_rusqlite::types::RawValue::subtype(self: &Self) -> c_uint
+method ox_rusqlite::types::Value::data_type(self: &Self) -> Type
+method ox_rusqlite::types::ValueRef::as_blob(self: &Self) -> FromSqlResult<&[u8]>
+method ox_rusqlite::types::ValueRef::as_blob_or_null(self: &Self) -> FromSqlResult<Option<&[u8]>>
+method ox_rusqlite::types::ValueRef::as_bytes(self: &Self) -> FromSqlResult<&[u8]>
+method ox_rusqlite::types::ValueRef::as_bytes_or_null(self: &Self) -> FromSqlResult<Option<&[u8]>>
+method ox_rusqlite::types::ValueRef::as_f64(self: &Self) -> FromSqlResult<f64>
+method ox_rusqlite::types::ValueRef::as_f64_or_null(self: &Self) -> FromSqlResult<Option<f64>>
+method ox_rusqlite::types::ValueRef::as_i64(self: &Self) -> FromSqlResult<i64>
+method ox_rusqlite::types::ValueRef::as_i64_or_null(self: &Self) -> FromSqlResult<Option<i64>>
+method ox_rusqlite::types::ValueRef::as_str(self: &Self) -> FromSqlResult<&str>
+method ox_rusqlite::types::ValueRef::as_str_or_null(self: &Self) -> FromSqlResult<Option<&str>>
+method ox_rusqlite::types::ValueRef::data_type(self: &Self) -> Type
+method ox_rusqlite::types::Values::get<T>(self: &Self, idx: usize) -> Result<T>
+method ox_rusqlite::types::Values::get_subtype(self: &Self, idx: usize) -> c_uint
+method ox_rusqlite::types::Values::is_empty(self: &Self) -> bool
+method ox_rusqlite::types::Values::iter(self: &Self) -> ValueIter
+method ox_rusqlite::types::Values::len(self: &Self) -> usize
+method ox_rusqlite::vtab::Context::no_change(self: &mut Self) -> bool
+method ox_rusqlite::vtab::Context::set_result<T>(self: &mut Self, value: T) -> Result<()>
+method ox_rusqlite::vtab::Filters::in_values(self: &Self, idx: usize) -> Result<InValues>
+method ox_rusqlite::vtab::IndexConstraint::column(self: &Self) -> c_int
+method ox_rusqlite::vtab::IndexConstraint::is_usable(self: &Self) -> bool
+method ox_rusqlite::vtab::IndexConstraint::operator(self: &Self) -> IndexConstraintOp
+method ox_rusqlite::vtab::IndexConstraintUsage::set_argv_index(self: &mut Self, argv_index: c_int)
+method ox_rusqlite::vtab::IndexConstraintUsage::set_omit(self: &mut Self, omit: bool)
+method ox_rusqlite::vtab::IndexFlags::NONE: Self
+method ox_rusqlite::vtab::IndexFlags::SQLITE_INDEX_SCAN_HEX: Self
+method ox_rusqlite::vtab::IndexFlags::SQLITE_INDEX_SCAN_UNIQUE: Self
+method ox_rusqlite::vtab::IndexFlags::all() -> Self
+method ox_rusqlite::vtab::IndexFlags::bits(self: &Self) -> c_int
+method ox_rusqlite::vtab::IndexFlags::complement(self: Self) -> Self
+method ox_rusqlite::vtab::IndexFlags::contains(self: &Self, other: Self) -> bool
+method ox_rusqlite::vtab::IndexFlags::difference(self: Self, other: Self) -> Self
+method ox_rusqlite::vtab::IndexFlags::empty() -> Self
+method ox_rusqlite::vtab::IndexFlags::from_bits(bits: c_int) -> Option<Self>
+method ox_rusqlite::vtab::IndexFlags::from_bits_retain(bits: c_int) -> Self
+method ox_rusqlite::vtab::IndexFlags::from_bits_truncate(bits: c_int) -> Self
+method ox_rusqlite::vtab::IndexFlags::from_name(name: &str) -> Option<Self>
+method ox_rusqlite::vtab::IndexFlags::insert(self: &mut Self, other: Self)
+method ox_rusqlite::vtab::IndexFlags::intersection(self: Self, other: Self) -> Self
+method ox_rusqlite::vtab::IndexFlags::intersects(self: &Self, other: Self) -> bool
+method ox_rusqlite::vtab::IndexFlags::is_all(self: &Self) -> bool
+method ox_rusqlite::vtab::IndexFlags::is_empty(self: &Self) -> bool
+method ox_rusqlite::vtab::IndexFlags::iter(self: &Self) -> Iter<IndexFlags>
+method ox_rusqlite::vtab::IndexFlags::iter_names(self: &Self) -> IterNames<IndexFlags>
+method ox_rusqlite::vtab::IndexFlags::remove(self: &mut Self, other: Self)
+method ox_rusqlite::vtab::IndexFlags::set(self: &mut Self, other: Self, value: bool)
+method ox_rusqlite::vtab::IndexFlags::symmetric_difference(self: Self, other: Self) -> Self
+method ox_rusqlite::vtab::IndexFlags::toggle(self: &mut Self, other: Self)
+method ox_rusqlite::vtab::IndexFlags::union(self: Self, other: Self) -> Self
+method ox_rusqlite::vtab::IndexInfo::col_used(self: &Self) -> u64
+method ox_rusqlite::vtab::IndexInfo::collation(self: &Self, constraint_idx: usize) -> Result<&str>
+method ox_rusqlite::vtab::IndexInfo::constraint_usage(self: &mut Self, constraint_idx: usize) -> IndexConstraintUsage
+method ox_rusqlite::vtab::IndexInfo::constraints(self: &Self) -> IndexConstraintIter
+method ox_rusqlite::vtab::IndexInfo::constraints_and_usages(self: &mut Self) -> IndexConstraintAndUsageIter
+method ox_rusqlite::vtab::IndexInfo::distinct(self: &Self) -> DistinctMode
+method ox_rusqlite::vtab::IndexInfo::is_in_constraint(self: &Self, constraint_idx: usize) -> Result<bool>
+method ox_rusqlite::vtab::IndexInfo::num_of_order_by(self: &Self) -> usize
+method ox_rusqlite::vtab::IndexInfo::order_bys(self: &Self) -> OrderByIter
+method ox_rusqlite::vtab::IndexInfo::rhs_value(self: &Self, constraint_idx: usize) -> Result<Option<ValueRef>>
+method ox_rusqlite::vtab::IndexInfo::set_estimated_cost(self: &mut Self, estimated_cost: f64)
+method ox_rusqlite::vtab::IndexInfo::set_estimated_rows(self: &mut Self, estimated_rows: i64)
+method ox_rusqlite::vtab::IndexInfo::set_idx_cstr(self: &mut Self, idx_str: &CStr)
+method ox_rusqlite::vtab::IndexInfo::set_idx_flags(self: &mut Self, flags: IndexFlags)
+method ox_rusqlite::vtab::IndexInfo::set_idx_num(self: &mut Self, idx_num: c_int)
+method ox_rusqlite::vtab::IndexInfo::set_idx_str(self: &mut Self, idx_str: &str)
+method ox_rusqlite::vtab::IndexInfo::set_in_constraint(self: &mut Self, constraint_idx: usize, filter_all: bool) -> Result<bool>
+method ox_rusqlite::vtab::IndexInfo::set_order_by_consumed(self: &mut Self, order_by_consumed: bool)
+method ox_rusqlite::vtab::Inserts::on_conflict(self: &Self) -> ConflictMode
+method ox_rusqlite::vtab::Module::eponymous_only_module() -> Self
+method ox_rusqlite::vtab::Module::read_only_module() -> Self
+method ox_rusqlite::vtab::Module::update_module() -> Self
+method ox_rusqlite::vtab::Module::update_module_with_tx() -> Self
+method ox_rusqlite::vtab::Module::without_rowid(self: Self) -> Self
+method ox_rusqlite::vtab::Module::without_sync(self: Self) -> Self
+method ox_rusqlite::vtab::OrderBy::column(self: &Self) -> c_int
+method ox_rusqlite::vtab::OrderBy::is_order_by_desc(self: &Self) -> bool
+method ox_rusqlite::vtab::Updates::no_change(self: &Self, idx: usize) -> bool
+method ox_rusqlite::vtab::Updates::on_conflict(self: &Self) -> ConflictMode
+method ox_rusqlite::vtab::VTabConnection::config(self: &mut Self, config: VTabConfig) -> Result<()>
+method ox_rusqlite::vtab::Values::get<T>(self: &Self, idx: usize) -> Result<T>
+method ox_rusqlite::vtab::Values::get_subtype(self: &Self, idx: usize) -> c_uint
+method ox_rusqlite::vtab::Values::is_empty(self: &Self) -> bool
+method ox_rusqlite::vtab::Values::iter(self: &Self) -> ValueIter
+method ox_rusqlite::vtab::Values::len(self: &Self) -> usize
+module ox_rusqlite::auto_extension
+module ox_rusqlite::backup
+module ox_rusqlite::blob
+module ox_rusqlite::config
+module ox_rusqlite::ffi
+module ox_rusqlite::functions
+module ox_rusqlite::hooks
+module ox_rusqlite::limits
+module ox_rusqlite::serialize
+module ox_rusqlite::session
+module ox_rusqlite::trace
+module ox_rusqlite::types
+module ox_rusqlite::vtab
+module ox_rusqlite::vtab::array
+module ox_rusqlite::vtab::csvtab
+module ox_rusqlite::vtab::series
+module ox_rusqlite::wal
+reexport capi ox_rusqlite::ffi::*
+reexport ox_rusqlite::fallible_iterator
+reexport ox_rusqlite::fallible_streaming_iterator
+struct ox_rusqlite::AndThenRows
+struct ox_rusqlite::Batch
+struct ox_rusqlite::CachedStatement
+struct ox_rusqlite::Column
+struct ox_rusqlite::ColumnMetadata
+struct ox_rusqlite::Connection
+struct ox_rusqlite::InterruptHandle
+struct ox_rusqlite::LibraryGuard
+struct ox_rusqlite::Map
+struct ox_rusqlite::MappedRows
+struct ox_rusqlite::OpenFlags
+struct ox_rusqlite::ParamsFromIter
+struct ox_rusqlite::PrepFlags
+struct ox_rusqlite::Row
+struct ox_rusqlite::Rows
+struct ox_rusqlite::Savepoint
+struct ox_rusqlite::Statement
+struct ox_rusqlite::Transaction
+struct ox_rusqlite::backup::Backup
+struct ox_rusqlite::backup::Progress
+struct ox_rusqlite::blob::Blob
+struct ox_rusqlite::blob::ZeroBlob
+struct ox_rusqlite::ffi::Error
+struct ox_rusqlite::functions::Context
+struct ox_rusqlite::functions::FunctionFlags
+struct ox_rusqlite::functions::SqlFnArg
+struct ox_rusqlite::hooks::AuthContext
+struct ox_rusqlite::hooks::PreUpdateNewValueAccessor
+struct ox_rusqlite::hooks::PreUpdateOldValueAccessor
+struct ox_rusqlite::hooks::Wal
+struct ox_rusqlite::serialize::OwnedData
+struct ox_rusqlite::serialize::SharedData
+struct ox_rusqlite::session::Changegroup
+struct ox_rusqlite::session::Changeset
+struct ox_rusqlite::session::ChangesetItem
+struct ox_rusqlite::session::ChangesetIter
+struct ox_rusqlite::session::Operation
+struct ox_rusqlite::session::Session
+struct ox_rusqlite::trace::ConnRef
+struct ox_rusqlite::trace::StmtRef
+struct ox_rusqlite::trace::TraceEventCodes
+struct ox_rusqlite::types::Null
+struct ox_rusqlite::types::RawValue
+struct ox_rusqlite::types::ValueIter
+struct ox_rusqlite::types::Values
+struct ox_rusqlite::vtab::Context
+struct ox_rusqlite::vtab::Filters
+struct ox_rusqlite::vtab::InValues
+struct ox_rusqlite::vtab::IndexConstraint
+struct ox_rusqlite::vtab::IndexConstraintAndUsageIter
+struct ox_rusqlite::vtab::IndexConstraintIter
+struct ox_rusqlite::vtab::IndexConstraintUsage
+struct ox_rusqlite::vtab::IndexFlags
+struct ox_rusqlite::vtab::IndexInfo
+struct ox_rusqlite::vtab::Inserts
+struct ox_rusqlite::vtab::Module
+struct ox_rusqlite::vtab::OrderBy
+struct ox_rusqlite::vtab::OrderByIter
+struct ox_rusqlite::vtab::Updates
+struct ox_rusqlite::vtab::VTabConnection
+struct ox_rusqlite::vtab::ValueIter
+struct ox_rusqlite::vtab::Values
+trait item ox_rusqlite::BindIndex::idx(self: &Self, stmt: &Statement) -> Result<usize>
+trait item ox_rusqlite::Name::as_cstr(self: &Self) -> Result<Cow<CStr>>
+trait item ox_rusqlite::OptionalExtension::optional(self: Self) -> Result<Option<T>>
+trait item ox_rusqlite::RowIndex::idx(self: &Self, stmt: &Statement) -> Result<usize>
+trait item ox_rusqlite::ToSql::to_sql(self: &Self) -> Result<ToSqlOutput>
+trait item ox_rusqlite::functions::Aggregate::finalize(self: &Self, ctx: &mut Context, acc: Option<A>) -> Result<T>
+trait item ox_rusqlite::functions::Aggregate::init(self: &Self, ctx: &mut Context) -> Result<A>
+trait item ox_rusqlite::functions::Aggregate::step(self: &Self, ctx: &mut Context, acc: &mut A) -> Result<()>
+trait item ox_rusqlite::functions::SqlFnOutput::to_sql(self: &Self) -> Result<(ToSqlOutput, SubType)>
+trait item ox_rusqlite::functions::WindowAggregate::inverse(self: &Self, ctx: &mut Context, acc: &mut A) -> Result<()>
+trait item ox_rusqlite::functions::WindowAggregate::value(self: &Self, acc: Option<&mut A>) -> Result<T>
+trait item ox_rusqlite::types::FromSql::column_result(value: ValueRef) -> FromSqlResult<Self>
+trait item ox_rusqlite::types::ToSql::to_sql(self: &Self) -> Result<ToSqlOutput>
+trait item ox_rusqlite::vtab::CreateVTab::KIND: VTabKind
+trait item ox_rusqlite::vtab::CreateVTab::create(db: &mut VTabConnection, aux: Option<&<Self>::Aux>, module_name: &[u8], database_name: &[u8], table_name: &[u8], args: &[&[u8]]) -> Result<(Cow<CStr>, Self)>
+trait item ox_rusqlite::vtab::CreateVTab::destroy(self: &Self) -> Result<()>
+trait item ox_rusqlite::vtab::TransactionVTab::begin(self: &mut Self) -> Result<()>
+trait item ox_rusqlite::vtab::TransactionVTab::commit(self: &mut Self) -> Result<()>
+trait item ox_rusqlite::vtab::TransactionVTab::rollback(self: &mut Self) -> Result<()>
+trait item ox_rusqlite::vtab::TransactionVTab::sync(self: &mut Self) -> Result<()>
+trait item ox_rusqlite::vtab::UpdateVTab::delete(self: &mut Self, arg: ValueRef) -> Result<()>
+trait item ox_rusqlite::vtab::UpdateVTab::insert(self: &mut Self, args: &Inserts) -> Result<i64>
+trait item ox_rusqlite::vtab::UpdateVTab::update(self: &mut Self, args: &Updates) -> Result<()>
+trait item ox_rusqlite::vtab::VTab::Aux
+trait item ox_rusqlite::vtab::VTab::Cursor
+trait item ox_rusqlite::vtab::VTab::best_index(self: &Self, info: &mut IndexInfo) -> Result<bool>
+trait item ox_rusqlite::vtab::VTab::connect(db: &mut VTabConnection, aux: Option<&<Self>::Aux>, module_name: &[u8], database_name: &[u8], table_name: &[u8], args: &[&[u8]]) -> Result<(Cow<CStr>, Self)>
+trait item ox_rusqlite::vtab::VTab::open(self: &mut Self) -> Result<<Self>::Cursor>
+trait item ox_rusqlite::vtab::VTabCursor::column(self: &Self, ctx: &mut Context, i: c_int) -> Result<()>
+trait item ox_rusqlite::vtab::VTabCursor::eof(self: &Self) -> bool
+trait item ox_rusqlite::vtab::VTabCursor::filter(self: &mut Self, idx_num: c_int, idx_str: Option<&str>, args: &Filters) -> Result<()>
+trait item ox_rusqlite::vtab::VTabCursor::next(self: &mut Self) -> Result<()>
+trait item ox_rusqlite::vtab::VTabCursor::rowid(self: &Self) -> Result<i64>
+trait ox_rusqlite::BindIndex
+trait ox_rusqlite::Name
+trait ox_rusqlite::OptionalExtension
+trait ox_rusqlite::Params
+trait ox_rusqlite::RowIndex
+trait ox_rusqlite::ToSql
+trait ox_rusqlite::functions::Aggregate
+trait ox_rusqlite::functions::SqlFnOutput
+trait ox_rusqlite::functions::WindowAggregate
+trait ox_rusqlite::types::FromSql
+trait ox_rusqlite::types::ToSql
+trait ox_rusqlite::vtab::CreateVTab
+trait ox_rusqlite::vtab::TransactionVTab
+trait ox_rusqlite::vtab::UpdateVTab
+trait ox_rusqlite::vtab::VTab
+trait ox_rusqlite::vtab::VTabCursor
+type_alias ox_rusqlite::Result = Result<T, E>
+type_alias ox_rusqlite::auto_extension::AutoExtension = fn(..)
+type_alias ox_rusqlite::functions::SubType = Option<c_uint>
+type_alias ox_rusqlite::types::FromSqlResult = Result<T, FromSqlError>
+type_alias ox_rusqlite::vtab::array::Array = Rc<Vec<Value>>
+variant ox_rusqlite::DropBehavior::Commit
+variant ox_rusqlite::DropBehavior::Ignore
+variant ox_rusqlite::DropBehavior::Panic
+variant ox_rusqlite::DropBehavior::Rollback
+variant ox_rusqlite::Error::BlobSizeError
+variant ox_rusqlite::Error::Empty
+variant ox_rusqlite::Error::ExecuteReturnedResults
+variant ox_rusqlite::Error::FromSqlConversionFailure
+variant ox_rusqlite::Error::GetAuxWrongType
+variant ox_rusqlite::Error::IntegralValueOutOfRange
+variant ox_rusqlite::Error::InvalidColumnIndex
+variant ox_rusqlite::Error::InvalidColumnName
+variant ox_rusqlite::Error::InvalidColumnType
+variant ox_rusqlite::Error::InvalidDatabaseIndex
+variant ox_rusqlite::Error::InvalidParameterCount
+variant ox_rusqlite::Error::InvalidParameterName
+variant ox_rusqlite::Error::InvalidParameterType
+variant ox_rusqlite::Error::InvalidPath
+variant ox_rusqlite::Error::InvalidQuery
+variant ox_rusqlite::Error::ModuleError
+variant ox_rusqlite::Error::MultipleStatement
+variant ox_rusqlite::Error::NulError
+variant ox_rusqlite::Error::QueryReturnedMoreThanOneRow
+variant ox_rusqlite::Error::QueryReturnedNoRows
+variant ox_rusqlite::Error::SqlInputError
+variant ox_rusqlite::Error::SqliteFailure
+variant ox_rusqlite::Error::SqliteSingleThreadedMode
+variant ox_rusqlite::Error::StatementChangedRows
+variant ox_rusqlite::Error::ToSqlConversionFailure
+variant ox_rusqlite::Error::UnwindingPanic
+variant ox_rusqlite::Error::UserFunctionError
+variant ox_rusqlite::Error::Utf8Error
+variant ox_rusqlite::ErrorCode::ApiMisuse
+variant ox_rusqlite::ErrorCode::AuthorizationForStatementDenied
+variant ox_rusqlite::ErrorCode::CannotOpen
+variant ox_rusqlite::ErrorCode::ConstraintViolation
+variant ox_rusqlite::ErrorCode::DatabaseBusy
+variant ox_rusqlite::ErrorCode::DatabaseCorrupt
+variant ox_rusqlite::ErrorCode::DatabaseLocked
+variant ox_rusqlite::ErrorCode::DiskFull
+variant ox_rusqlite::ErrorCode::FileLockingProtocolFailed
+variant ox_rusqlite::ErrorCode::InternalMalfunction
+variant ox_rusqlite::ErrorCode::NoLargeFileSupport
+variant ox_rusqlite::ErrorCode::NotADatabase
+variant ox_rusqlite::ErrorCode::NotFound
+variant ox_rusqlite::ErrorCode::OperationAborted
+variant ox_rusqlite::ErrorCode::OperationInterrupted
+variant ox_rusqlite::ErrorCode::OutOfMemory
+variant ox_rusqlite::ErrorCode::ParameterOutOfRange
+variant ox_rusqlite::ErrorCode::PermissionDenied
+variant ox_rusqlite::ErrorCode::ReadOnly
+variant ox_rusqlite::ErrorCode::SchemaChanged
+variant ox_rusqlite::ErrorCode::SystemIoFailure
+variant ox_rusqlite::ErrorCode::TooBig
+variant ox_rusqlite::ErrorCode::TypeMismatch
+variant ox_rusqlite::ErrorCode::Unknown
+variant ox_rusqlite::FileControl::BlockOnConnect
+variant ox_rusqlite::FileControl::ChunkSize
+variant ox_rusqlite::FileControl::DataVersion
+variant ox_rusqlite::FileControl::HasMoved
+variant ox_rusqlite::FileControl::LockTimeout
+variant ox_rusqlite::FileControl::MMapSize
+variant ox_rusqlite::FileControl::PersistWal
+variant ox_rusqlite::FileControl::PowerSafeOverwrite
+variant ox_rusqlite::FileControl::ReserveBytes
+variant ox_rusqlite::FileControl::SizeHint
+variant ox_rusqlite::FileControl::SizeLimit
+variant ox_rusqlite::StatementStatus::AutoIndex
+variant ox_rusqlite::StatementStatus::FilterHit
+variant ox_rusqlite::StatementStatus::FilterMiss
+variant ox_rusqlite::StatementStatus::FullscanStep
+variant ox_rusqlite::StatementStatus::MemUsed
+variant ox_rusqlite::StatementStatus::RePrepare
+variant ox_rusqlite::StatementStatus::Run
+variant ox_rusqlite::StatementStatus::Sort
+variant ox_rusqlite::StatementStatus::VmStep
+variant ox_rusqlite::TransactionBehavior::Deferred
+variant ox_rusqlite::TransactionBehavior::Exclusive
+variant ox_rusqlite::TransactionBehavior::Immediate
+variant ox_rusqlite::TransactionState::None
+variant ox_rusqlite::TransactionState::Read
+variant ox_rusqlite::TransactionState::Write
+variant ox_rusqlite::backup::StepResult::Busy
+variant ox_rusqlite::backup::StepResult::Done
+variant ox_rusqlite::backup::StepResult::Locked
+variant ox_rusqlite::backup::StepResult::More
+variant ox_rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE
+variant ox_rusqlite::config::DbConfig::SQLITE_DBCONFIG_DQS_DDL
+variant ox_rusqlite::config::DbConfig::SQLITE_DBCONFIG_DQS_DML
+variant ox_rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_ATTACH_CREATE
+variant ox_rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_ATTACH_WRITE
+variant ox_rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_COMMENTS
+variant ox_rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY
+variant ox_rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER
+variant ox_rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG
+variant ox_rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER
+variant ox_rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_VIEW
+variant ox_rusqlite::config::DbConfig::SQLITE_DBCONFIG_FP_DIGITS
+variant ox_rusqlite::config::DbConfig::SQLITE_DBCONFIG_LEGACY_ALTER_TABLE
+variant ox_rusqlite::config::DbConfig::SQLITE_DBCONFIG_LEGACY_FILE_FORMAT
+variant ox_rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE
+variant ox_rusqlite::config::DbConfig::SQLITE_DBCONFIG_RESET_DATABASE
+variant ox_rusqlite::config::DbConfig::SQLITE_DBCONFIG_REVERSE_SCANORDER
+variant ox_rusqlite::config::DbConfig::SQLITE_DBCONFIG_STMT_SCANSTATUS
+variant ox_rusqlite::config::DbConfig::SQLITE_DBCONFIG_TRIGGER_EQP
+variant ox_rusqlite::config::DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA
+variant ox_rusqlite::config::DbConfig::SQLITE_DBCONFIG_WRITABLE_SCHEMA
+variant ox_rusqlite::ffi::ErrorCode::ApiMisuse
+variant ox_rusqlite::ffi::ErrorCode::AuthorizationForStatementDenied
+variant ox_rusqlite::ffi::ErrorCode::CannotOpen
+variant ox_rusqlite::ffi::ErrorCode::ConstraintViolation
+variant ox_rusqlite::ffi::ErrorCode::DatabaseBusy
+variant ox_rusqlite::ffi::ErrorCode::DatabaseCorrupt
+variant ox_rusqlite::ffi::ErrorCode::DatabaseLocked
+variant ox_rusqlite::ffi::ErrorCode::DiskFull
+variant ox_rusqlite::ffi::ErrorCode::FileLockingProtocolFailed
+variant ox_rusqlite::ffi::ErrorCode::InternalMalfunction
+variant ox_rusqlite::ffi::ErrorCode::NoLargeFileSupport
+variant ox_rusqlite::ffi::ErrorCode::NotADatabase
+variant ox_rusqlite::ffi::ErrorCode::NotFound
+variant ox_rusqlite::ffi::ErrorCode::OperationAborted
+variant ox_rusqlite::ffi::ErrorCode::OperationInterrupted
+variant ox_rusqlite::ffi::ErrorCode::OutOfMemory
+variant ox_rusqlite::ffi::ErrorCode::ParameterOutOfRange
+variant ox_rusqlite::ffi::ErrorCode::PermissionDenied
+variant ox_rusqlite::ffi::ErrorCode::ReadOnly
+variant ox_rusqlite::ffi::ErrorCode::SchemaChanged
+variant ox_rusqlite::ffi::ErrorCode::SystemIoFailure
+variant ox_rusqlite::ffi::ErrorCode::TooBig
+variant ox_rusqlite::ffi::ErrorCode::TypeMismatch
+variant ox_rusqlite::ffi::ErrorCode::Unknown
+variant ox_rusqlite::hooks::Action::SQLITE_DELETE
+variant ox_rusqlite::hooks::Action::SQLITE_INSERT
+variant ox_rusqlite::hooks::Action::SQLITE_UPDATE
+variant ox_rusqlite::hooks::Action::UNKNOWN
+variant ox_rusqlite::hooks::AuthAction::AlterTable
+variant ox_rusqlite::hooks::AuthAction::Analyze
+variant ox_rusqlite::hooks::AuthAction::Attach
+variant ox_rusqlite::hooks::AuthAction::CreateIndex
+variant ox_rusqlite::hooks::AuthAction::CreateTable
+variant ox_rusqlite::hooks::AuthAction::CreateTempIndex
+variant ox_rusqlite::hooks::AuthAction::CreateTempTable
+variant ox_rusqlite::hooks::AuthAction::CreateTempTrigger
+variant ox_rusqlite::hooks::AuthAction::CreateTempView
+variant ox_rusqlite::hooks::AuthAction::CreateTrigger
+variant ox_rusqlite::hooks::AuthAction::CreateView
+variant ox_rusqlite::hooks::AuthAction::CreateVtable
+variant ox_rusqlite::hooks::AuthAction::Delete
+variant ox_rusqlite::hooks::AuthAction::Detach
+variant ox_rusqlite::hooks::AuthAction::DropIndex
+variant ox_rusqlite::hooks::AuthAction::DropTable
+variant ox_rusqlite::hooks::AuthAction::DropTempIndex
+variant ox_rusqlite::hooks::AuthAction::DropTempTable
+variant ox_rusqlite::hooks::AuthAction::DropTempTrigger
+variant ox_rusqlite::hooks::AuthAction::DropTempView
+variant ox_rusqlite::hooks::AuthAction::DropTrigger
+variant ox_rusqlite::hooks::AuthAction::DropView
+variant ox_rusqlite::hooks::AuthAction::DropVtable
+variant ox_rusqlite::hooks::AuthAction::Function
+variant ox_rusqlite::hooks::AuthAction::Insert
+variant ox_rusqlite::hooks::AuthAction::Pragma
+variant ox_rusqlite::hooks::AuthAction::Read
+variant ox_rusqlite::hooks::AuthAction::Recursive
+variant ox_rusqlite::hooks::AuthAction::Reindex
+variant ox_rusqlite::hooks::AuthAction::Savepoint
+variant ox_rusqlite::hooks::AuthAction::Select
+variant ox_rusqlite::hooks::AuthAction::Transaction
+variant ox_rusqlite::hooks::AuthAction::Unknown
+variant ox_rusqlite::hooks::AuthAction::Update
+variant ox_rusqlite::hooks::Authorization::Allow
+variant ox_rusqlite::hooks::Authorization::Deny
+variant ox_rusqlite::hooks::Authorization::Ignore
+variant ox_rusqlite::hooks::PreUpdateCase::Delete
+variant ox_rusqlite::hooks::PreUpdateCase::Insert
+variant ox_rusqlite::hooks::PreUpdateCase::Unknown
+variant ox_rusqlite::hooks::PreUpdateCase::Update
+variant ox_rusqlite::hooks::TransactionOperation::Begin
+variant ox_rusqlite::hooks::TransactionOperation::Release
+variant ox_rusqlite::hooks::TransactionOperation::Rollback
+variant ox_rusqlite::hooks::TransactionOperation::Unknown
+variant ox_rusqlite::limits::Limit::SQLITE_LIMIT_ATTACHED
+variant ox_rusqlite::limits::Limit::SQLITE_LIMIT_COLUMN
+variant ox_rusqlite::limits::Limit::SQLITE_LIMIT_COMPOUND_SELECT
+variant ox_rusqlite::limits::Limit::SQLITE_LIMIT_EXPR_DEPTH
+variant ox_rusqlite::limits::Limit::SQLITE_LIMIT_FUNCTION_ARG
+variant ox_rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH
+variant ox_rusqlite::limits::Limit::SQLITE_LIMIT_LIKE_PATTERN_LENGTH
+variant ox_rusqlite::limits::Limit::SQLITE_LIMIT_PARSER_DEPTH
+variant ox_rusqlite::limits::Limit::SQLITE_LIMIT_SCHEMA
+variant ox_rusqlite::limits::Limit::SQLITE_LIMIT_SQL_LENGTH
+variant ox_rusqlite::limits::Limit::SQLITE_LIMIT_TRIGGER_DEPTH
+variant ox_rusqlite::limits::Limit::SQLITE_LIMIT_TRIGGER_STEPS
+variant ox_rusqlite::limits::Limit::SQLITE_LIMIT_VARIABLE_NUMBER
+variant ox_rusqlite::limits::Limit::SQLITE_LIMIT_VDBE_OP
+variant ox_rusqlite::limits::Limit::SQLITE_LIMIT_WORKER_THREADS
+variant ox_rusqlite::serialize::Data::Owned
+variant ox_rusqlite::serialize::Data::Shared
+variant ox_rusqlite::session::ConflictAction::SQLITE_CHANGESET_ABORT
+variant ox_rusqlite::session::ConflictAction::SQLITE_CHANGESET_OMIT
+variant ox_rusqlite::session::ConflictAction::SQLITE_CHANGESET_REPLACE
+variant ox_rusqlite::session::ConflictType::SQLITE_CHANGESET_CONFLICT
+variant ox_rusqlite::session::ConflictType::SQLITE_CHANGESET_CONSTRAINT
+variant ox_rusqlite::session::ConflictType::SQLITE_CHANGESET_DATA
+variant ox_rusqlite::session::ConflictType::SQLITE_CHANGESET_FOREIGN_KEY
+variant ox_rusqlite::session::ConflictType::SQLITE_CHANGESET_NOTFOUND
+variant ox_rusqlite::session::ConflictType::UNKNOWN
+variant ox_rusqlite::trace::TraceEvent::Close
+variant ox_rusqlite::trace::TraceEvent::Profile
+variant ox_rusqlite::trace::TraceEvent::Row
+variant ox_rusqlite::trace::TraceEvent::Stmt
+variant ox_rusqlite::types::FromSqlError::InvalidBlobSize
+variant ox_rusqlite::types::FromSqlError::InvalidType
+variant ox_rusqlite::types::FromSqlError::Other
+variant ox_rusqlite::types::FromSqlError::OutOfRange
+variant ox_rusqlite::types::FromSqlError::Utf8Error
+variant ox_rusqlite::types::ToSqlOutput::Arg
+variant ox_rusqlite::types::ToSqlOutput::Borrowed
+variant ox_rusqlite::types::ToSqlOutput::Owned
+variant ox_rusqlite::types::ToSqlOutput::ZeroBlob
+variant ox_rusqlite::types::Type::Blob
+variant ox_rusqlite::types::Type::Integer
+variant ox_rusqlite::types::Type::Null
+variant ox_rusqlite::types::Type::Real
+variant ox_rusqlite::types::Type::Text
+variant ox_rusqlite::types::Value::Blob
+variant ox_rusqlite::types::Value::Integer
+variant ox_rusqlite::types::Value::Null
+variant ox_rusqlite::types::Value::Real
+variant ox_rusqlite::types::Value::Text
+variant ox_rusqlite::types::ValueRef::Blob
+variant ox_rusqlite::types::ValueRef::Integer
+variant ox_rusqlite::types::ValueRef::Null
+variant ox_rusqlite::types::ValueRef::Real
+variant ox_rusqlite::types::ValueRef::Text
+variant ox_rusqlite::vtab::ConflictMode::Abort
+variant ox_rusqlite::vtab::ConflictMode::Fail
+variant ox_rusqlite::vtab::ConflictMode::Ignore
+variant ox_rusqlite::vtab::ConflictMode::Replace
+variant ox_rusqlite::vtab::ConflictMode::Rollback
+variant ox_rusqlite::vtab::DistinctMode::Distinct
+variant ox_rusqlite::vtab::DistinctMode::DistinctOrdered
+variant ox_rusqlite::vtab::DistinctMode::Grouped
+variant ox_rusqlite::vtab::DistinctMode::Ordered
+variant ox_rusqlite::vtab::IndexConstraintOp::SQLITE_INDEX_CONSTRAINT_EQ
+variant ox_rusqlite::vtab::IndexConstraintOp::SQLITE_INDEX_CONSTRAINT_FUNCTION
+variant ox_rusqlite::vtab::IndexConstraintOp::SQLITE_INDEX_CONSTRAINT_GE
+variant ox_rusqlite::vtab::IndexConstraintOp::SQLITE_INDEX_CONSTRAINT_GLOB
+variant ox_rusqlite::vtab::IndexConstraintOp::SQLITE_INDEX_CONSTRAINT_GT
+variant ox_rusqlite::vtab::IndexConstraintOp::SQLITE_INDEX_CONSTRAINT_IS
+variant ox_rusqlite::vtab::IndexConstraintOp::SQLITE_INDEX_CONSTRAINT_ISNOT
+variant ox_rusqlite::vtab::IndexConstraintOp::SQLITE_INDEX_CONSTRAINT_ISNOTNULL
+variant ox_rusqlite::vtab::IndexConstraintOp::SQLITE_INDEX_CONSTRAINT_ISNULL
+variant ox_rusqlite::vtab::IndexConstraintOp::SQLITE_INDEX_CONSTRAINT_LE
+variant ox_rusqlite::vtab::IndexConstraintOp::SQLITE_INDEX_CONSTRAINT_LIKE
+variant ox_rusqlite::vtab::IndexConstraintOp::SQLITE_INDEX_CONSTRAINT_LIMIT
+variant ox_rusqlite::vtab::IndexConstraintOp::SQLITE_INDEX_CONSTRAINT_LT
+variant ox_rusqlite::vtab::IndexConstraintOp::SQLITE_INDEX_CONSTRAINT_MATCH
+variant ox_rusqlite::vtab::IndexConstraintOp::SQLITE_INDEX_CONSTRAINT_NE
+variant ox_rusqlite::vtab::IndexConstraintOp::SQLITE_INDEX_CONSTRAINT_OFFSET
+variant ox_rusqlite::vtab::IndexConstraintOp::SQLITE_INDEX_CONSTRAINT_REGEXP
+variant ox_rusqlite::vtab::VTabConfig::ConstraintSupport
+variant ox_rusqlite::vtab::VTabConfig::DirectOnly
+variant ox_rusqlite::vtab::VTabConfig::Innocuous
+variant ox_rusqlite::vtab::VTabConfig::UsesAllSchemas
+variant ox_rusqlite::vtab::VTabKind::Default
+variant ox_rusqlite::vtab::VTabKind::Eponymous
+variant ox_rusqlite::vtab::VTabKind::EponymousOnly
+variant ox_rusqlite::wal::CheckpointMode::FULL
+variant ox_rusqlite::wal::CheckpointMode::NOOP
+variant ox_rusqlite::wal::CheckpointMode::PASSIVE
+variant ox_rusqlite::wal::CheckpointMode::RESTART
+variant ox_rusqlite::wal::CheckpointMode::TRUNCATE

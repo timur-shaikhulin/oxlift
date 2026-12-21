@@ -1,0 +1,61 @@
+# The friendliness report's exceptions (libs/sqlite/suites/api_ux.sh, D56):
+# CRATE<tab>CATEGORY<tab>KEY<tab>REASON, one per line; an entry named here is
+# not applicable, with its reason, instead of to do.
+ox-rusqlite	extra	Connection::capi	Level 1 for what rusqlite's API does not offer (D30): the connection's instance and handle
+ox-rusqlite	extra	LibraryGuard	what `Connection::capi` gives: the instance, held for the guard's life (D46)
+ox-rusqlite	missing	vtab::sqlite3_vtab	C's struct, which rusqlite's tables embed (`#[repr(C)]`, its `unsafe` traits); here the module keeps its tables itself
+ox-rusqlite	missing	vtab::sqlite3_vtab_cursor	C's struct, which rusqlite's cursors embed (`#[repr(C)]`, its `unsafe` traits); here the module keeps its cursors itself
+ox-rusqlite	missing	vtab::ConnectionRef	made only by `vtab::Context::get_connection`, `unsafe` in rusqlite: a second connection over the handle a callback holds
+ox-rusqlite	missing	functions::ConnectionRef	made only by `functions::Context::get_connection`, `unsafe` in rusqlite: a second connection over the handle a callback holds
+ox-rusqlite	missing	impl Deref for ConnectionRef	what `ConnectionRef` is (above): made only by an `unsafe` function in rusqlite
+ox-rusqlite	extra	serialize::OwnedData::from_vec	the safe way to make an `OwnedData` of bytes: rusqlite's `from_raw_nonnull` takes a raw pointer (`unsafe`)
+ox-rusqlite	feature	pointer	passes a raw pointer through SQL values; reading it back (`get_pointer`) is `unsafe` in rusqlite
+ox-rusqlite	missing	types::ToSqlOutput::Pointer	the `pointer` feature's: a raw pointer, read back only by `unsafe` functions in rusqlite
+ox-rusqlite	missing	types::ToSqlOutput::from_rc	the `pointer` feature's: a raw pointer, read back only by `unsafe` functions in rusqlite
+ox-rusqlite	missing	types::ToSqlOutput::new_boxed	the `pointer` feature's: a raw pointer, read back only by `unsafe` functions in rusqlite
+ox-rusqlite	missing	Connection::load_extension_disable	loading C extensions: the safe engine runs no C, and enabling it is `unsafe` in rusqlite, so there is nothing to disable
+ox-rusqlite	missing	LoadExtensionGuard	made only by `LoadExtensionGuard::new`, `unsafe` in rusqlite: C extensions (above)
+ox-rusqlite	missing	auto_extension::RawAutoExtension	a C function over a raw handle; here `register_auto_extension` takes the `AutoExtension` itself
+ox-rusqlite	missing	trace::log	writes to the log `trace::config_log` sets, `unsafe` in rusqlite and not here: nothing would read it
+ox-sqlite	code	sqlite3_backup_pagecount	a number of pages, not a result code
+ox-sqlite	code	sqlite3_backup_remaining	a number of pages, not a result code
+ox-sqlite	code	sqlite3_complete	1 or 0, whether the text is complete SQL (a value; the header names SQLITE_NOMEM for a failed allocation)
+ox-sqlite	code	sqlite3_complete16	1 or 0, whether the text is complete SQL (a value; the header names SQLITE_NOMEM for a failed allocation)
+ox-sqlite	code	sqlite3_system_errno	the operating system's last error number, as its value
+ox-sqlite	code	sqlite3_error_offset	an offset into the SQL of the last error (-1: none), a value
+ox-sqlite	code	sqlite3_keyword_check	1 or 0, whether the word is a keyword
+ox-sqlite	code	sqlite3_keyword_count	the number of keywords
+ox-sqlite	code	sqlite3_str_errcode	the string's code (SQLITE_NOMEM, SQLITE_TOOBIG), as its value: not the outcome of this call
+ox-sqlite	code	sqlite3_str_length	a length in bytes
+ox-sqlite	out	sqlite3_module.xConnect.5	a table's function called by position: its message place (char **) is the library's to pass, as C passes it
+ox-sqlite	out	sqlite3_module.xCreate.5	a table's function called by position: its message place (char **) is the library's to pass, as C passes it
+ox-sqlite	out	sqlite3_module.xIntegrity.4	a table's function called by position: its message place (char **) is the library's to pass, as C passes it
+ox-sqlite	option	sqlite3_create_module.pModule	NULL means something the header documents (rule api.nullable): the module is dropped
+ox-sqlite	option	sqlite3_free_table.azResult	NULL means something the header documents (rule api.nullable): Level 1's sqlite3_get_table frees its own result: NULL, a no-op, is what is left
+ox-sqlite	option	sqlite3_mutex_enter.p	NULL means something the header documents (rule api.nullable): no mutex (the library runs without them), a no-op
+ox-sqlite	option	sqlite3_mutex_free.p	NULL means something the header documents (rule api.nullable): no mutex (the library runs without them), a no-op
+ox-sqlite	option	sqlite3_mutex_leave.p	NULL means something the header documents (rule api.nullable): no mutex (the library runs without them), a no-op
+ox-sqlite	option	sqlite3_mutex_try.p	NULL means something the header documents (rule api.nullable): no mutex (the library runs without them), a no-op
+ox-sqlite	option	sqlite3_next_stmt.pStmt	NULL means something the header documents (rule api.nullable): the first statement
+ox-sqlite	option	sqlite3_realloc.pOld	NULL means something the header documents (rule api.nullable): a new block
+ox-sqlite	option	sqlite3_realloc64.pOld	NULL means something the header documents (rule api.nullable): a new block
+ox-sqlite	option	sqlite3_str_new.db	NULL means something the header documents (rule api.nullable): no connection's limits
+ox-sqlite	option	sqlite3_io_methods_xFetch.p3	a table's function called by position: a pointer no fact types (void *, a pointer to pointers), where NULL is a value C passes
+ox-sqlite	option	sqlite3_io_methods_xFileControl.p2	a table's function called by position: a pointer no fact types (void *, a pointer to pointers), where NULL is a value C passes
+ox-sqlite	option	sqlite3_io_methods_xShmMap.p4	a table's function called by position: a pointer no fact types (void *, a pointer to pointers), where NULL is a value C passes
+ox-sqlite	option	sqlite3_io_methods_xUnfetch.p2	a table's function called by position: a pointer no fact types (void *, a pointer to pointers), where NULL is a value C passes
+ox-sqlite	option	sqlite3_module_xConnect.p1	a table's function called by position: a pointer no fact types (void *, a pointer to pointers), where NULL is a value C passes
+ox-sqlite	option	sqlite3_module_xConnect.p5	a table's function called by position: a pointer no fact types (void *, a pointer to pointers), where NULL is a value C passes
+ox-sqlite	option	sqlite3_module_xCreate.p1	a table's function called by position: a pointer no fact types (void *, a pointer to pointers), where NULL is a value C passes
+ox-sqlite	option	sqlite3_module_xCreate.p5	a table's function called by position: a pointer no fact types (void *, a pointer to pointers), where NULL is a value C passes
+ox-sqlite	option	sqlite3_module_xFilter.p4	a table's function called by position: a pointer no fact types (void *, a pointer to pointers), where NULL is a value C passes
+ox-sqlite	option	sqlite3_module_xFindFunction.p3	a table's function called by position: a pointer no fact types (void *, a pointer to pointers), where NULL is a value C passes
+ox-sqlite	option	sqlite3_module_xFindFunction.p4	a table's function called by position: a pointer no fact types (void *, a pointer to pointers), where NULL is a value C passes
+ox-sqlite	option	sqlite3_module_xIntegrity.p4	a table's function called by position: a pointer no fact types (void *, a pointer to pointers), where NULL is a value C passes
+ox-sqlite	option	sqlite3_module_xUpdate.p2	a table's function called by position: a pointer no fact types (void *, a pointer to pointers), where NULL is a value C passes
+ox-sqlite	option	sqlite3_pcache_methods2_xInit.p0	a table's function called by position: a pointer no fact types (void *, a pointer to pointers), where NULL is a value C passes
+ox-sqlite	option	sqlite3_pcache_methods2_xShutdown.p0	a table's function called by position: a pointer no fact types (void *, a pointer to pointers), where NULL is a value C passes
+ox-sqlite	option	sqlite3_vfs_xDlClose.p1	a table's function called by position: a pointer no fact types (void *, a pointer to pointers), where NULL is a value C passes
+ox-sqlite	option	sqlite3_vfs_xDlSym.p1	a table's function called by position: a pointer no fact types (void *, a pointer to pointers), where NULL is a value C passes
+ox-sqlite	option	sqlite3_vfs_xSetSystemCall.p2	a table's function called by position: a pointer no fact types (void *, a pointer to pointers), where NULL is a value C passes
+ox-sqlite	consts	sqlite3_stmt_explain.eMode	0, 1 or 2 (EXPLAIN, EXPLAIN QUERY PLAN): the header names no constants for the mode

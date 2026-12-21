@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "safe_tcl_eval"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "ox_sqlite_tcl"
+crate-type = ["cdylib"]
+
+[dependencies]
+ox-sqlite = { path = "@CRATE_PATH@/ox-sqlite" }
+ox-rusqlite = { path = "@CRATE_PATH@/ox-rusqlite" }
+
+[profile.release]
+opt-level = 3
+debug = false

@@ -1,0 +1,27 @@
+[package]
+name = "crt"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "The runtime of oxlift's translations: checked C memory, typed records, the C library"
+
+[lib]
+path = "src/lib.rs"
+
+# (the safe crate takes this section's lines as its own: lang/c/translate.py)
+[dependencies]
+# the operating system: nix on Unix for what std lacks (the file lock on Linux,
+# access, utimes, the effective user, the page size), jiff for local time.
+jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.32.0", default-features = false, features = ["fs", "user", "feature"] }
+
+[target.'cfg(windows)'.dependencies]
+file-guard = "0.2"
+
+[features]
+default = ["host"]
+# what only the safe programs call (the module `host`, with `unsafe`): the
+# safe crate is made without it
+host = ["nix/hostname"]

@@ -1,0 +1,1148 @@
+Fts5ExtensionApi 1 xUserData.0 kind=handle
+Fts5ExtensionApi 10 xRowid.0 kind=handle
+Fts5ExtensionApi 11 xColumnText.0 kind=handle
+Fts5ExtensionApi 11 xColumnText.2 kind=op
+Fts5ExtensionApi 11 xColumnText.3 kind=out access=write
+Fts5ExtensionApi 12 xColumnSize.0 kind=handle
+Fts5ExtensionApi 12 xColumnSize.2 kind=out access=write
+Fts5ExtensionApi 13 xQueryPhrase.0 kind=handle
+Fts5ExtensionApi 13 xQueryPhrase.2 kind=userdata
+Fts5ExtensionApi 13 xQueryPhrase.3 kind=callback
+Fts5ExtensionApi 14 xSetAuxdata.0 kind=handle
+Fts5ExtensionApi 14 xSetAuxdata.1 kind=userdata
+Fts5ExtensionApi 14 xSetAuxdata.2 kind=destructor
+Fts5ExtensionApi 15 xGetAuxdata.0 kind=handle
+Fts5ExtensionApi 16 xPhraseFirst.0 kind=handle
+Fts5ExtensionApi 16 xPhraseFirst.2 kind=handle
+Fts5ExtensionApi 16 xPhraseFirst.3 kind=out access=write
+Fts5ExtensionApi 16 xPhraseFirst.4 kind=out access=write
+Fts5ExtensionApi 17 xPhraseNext.0 kind=handle
+Fts5ExtensionApi 17 xPhraseNext.1 kind=handle
+Fts5ExtensionApi 17 xPhraseNext.2 kind=out access=write
+Fts5ExtensionApi 17 xPhraseNext.3 kind=out access=write
+Fts5ExtensionApi 18 xPhraseFirstColumn.0 kind=handle
+Fts5ExtensionApi 18 xPhraseFirstColumn.2 kind=handle
+Fts5ExtensionApi 18 xPhraseFirstColumn.3 kind=out access=write
+Fts5ExtensionApi 19 xPhraseNextColumn.0 kind=handle
+Fts5ExtensionApi 19 xPhraseNextColumn.1 kind=handle
+Fts5ExtensionApi 19 xPhraseNextColumn.2 kind=out access=write
+Fts5ExtensionApi 2 xColumnCount.0 kind=handle
+Fts5ExtensionApi 20 xQueryToken.0 kind=handle
+Fts5ExtensionApi 20 xQueryToken.3 kind=op
+Fts5ExtensionApi 20 xQueryToken.4 kind=out access=write
+Fts5ExtensionApi 21 xInstToken.0 kind=handle
+Fts5ExtensionApi 21 xInstToken.3 kind=op
+Fts5ExtensionApi 21 xInstToken.4 kind=out access=write
+Fts5ExtensionApi 22 xColumnLocale.0 kind=handle
+Fts5ExtensionApi 22 xColumnLocale.2 kind=op
+Fts5ExtensionApi 22 xColumnLocale.3 kind=out access=write
+Fts5ExtensionApi 23 xTokenize_v2.0 kind=handle
+Fts5ExtensionApi 23 xTokenize_v2.1 kind=bytes_in length=param:2
+Fts5ExtensionApi 23 xTokenize_v2.3 kind=bytes_in length=param:4
+Fts5ExtensionApi 23 xTokenize_v2.5 kind=userdata
+Fts5ExtensionApi 23 xTokenize_v2.6 kind=callback
+Fts5ExtensionApi 3 xRowCount.0 kind=handle
+Fts5ExtensionApi 3 xRowCount.1 kind=out access=write
+Fts5ExtensionApi 4 xColumnTotalSize.0 kind=handle
+Fts5ExtensionApi 4 xColumnTotalSize.2 kind=out access=write
+Fts5ExtensionApi 5 xTokenize.0 kind=handle
+Fts5ExtensionApi 5 xTokenize.1 kind=bytes_in length=param:2
+Fts5ExtensionApi 5 xTokenize.3 kind=userdata
+Fts5ExtensionApi 5 xTokenize.4 kind=callback
+Fts5ExtensionApi 6 xPhraseCount.0 kind=handle
+Fts5ExtensionApi 7 xPhraseSize.0 kind=handle
+Fts5ExtensionApi 8 xInstCount.0 kind=handle
+Fts5ExtensionApi 8 xInstCount.1 kind=out access=write
+Fts5ExtensionApi 9 xInst.0 kind=handle
+Fts5ExtensionApi 9 xInst.2 kind=out access=write
+Fts5ExtensionApi 9 xInst.3 kind=out access=write
+Fts5ExtensionApi 9 xInst.4 kind=out access=write
+Fts5ExtensionApi.xQueryPhrase 3 xQueryPhrase.3.0 kind=handle
+Fts5ExtensionApi.xQueryPhrase 3 xQueryPhrase.3.1 kind=handle
+Fts5ExtensionApi.xQueryPhrase 3 xQueryPhrase.3.2 kind=userdata
+Fts5ExtensionApi.xTokenize 4 xTokenize.4.0 kind=userdata
+Fts5ExtensionApi.xTokenize 4 xTokenize.4.2 kind=bytes_in length=param:3
+Fts5ExtensionApi.xTokenize_v2 6 xTokenize_v2.6.0 kind=userdata
+Fts5ExtensionApi.xTokenize_v2 6 xTokenize_v2.6.2 kind=bytes_in length=param:3
+fts5_api 1 xCreateTokenizer.0 kind=handle
+fts5_api 1 xCreateTokenizer.1 kind=bytes_in length=nul access=read
+fts5_api 1 xCreateTokenizer.2 kind=userdata
+fts5_api 1 xCreateTokenizer.3 kind=handle
+fts5_api 1 xCreateTokenizer.4 kind=destructor
+fts5_api 2 xFindTokenizer.0 kind=handle
+fts5_api 2 xFindTokenizer.1 kind=bytes_in length=nul access=read
+fts5_api 2 xFindTokenizer.2 kind=op
+fts5_api 2 xFindTokenizer.3 kind=handle
+fts5_api 3 xCreateFunction.0 kind=handle
+fts5_api 3 xCreateFunction.1 kind=bytes_in length=nul access=read
+fts5_api 3 xCreateFunction.2 kind=userdata
+fts5_api 3 xCreateFunction.3 kind=callback
+fts5_api 3 xCreateFunction.4 kind=destructor
+fts5_api 4 xCreateTokenizer_v2.0 kind=handle
+fts5_api 4 xCreateTokenizer_v2.1 kind=bytes_in length=nul access=read
+fts5_api 4 xCreateTokenizer_v2.2 kind=userdata
+fts5_api 4 xCreateTokenizer_v2.3 kind=handle
+fts5_api 4 xCreateTokenizer_v2.4 kind=destructor
+fts5_api 5 xFindTokenizer_v2.0 kind=handle
+fts5_api 5 xFindTokenizer_v2.1 kind=bytes_in length=nul access=read
+fts5_api 5 xFindTokenizer_v2.2 kind=op
+fts5_api 5 xFindTokenizer_v2.3 kind=handle_out
+fts5_api.xCreateFunction 3 xCreateFunction.3.0 kind=handle
+fts5_api.xCreateFunction 3 xCreateFunction.3.1 kind=handle
+fts5_api.xCreateFunction 3 xCreateFunction.3.2 kind=handle
+fts5_api.xCreateFunction 3 xCreateFunction.3.4 kind=handles length=param:3
+fts5_tokenizer 0 xCreate.0 kind=userdata
+fts5_tokenizer 0 xCreate.1 kind=strings length=param:2
+fts5_tokenizer 0 xCreate.3 kind=handle_out
+fts5_tokenizer 1 xDelete.0 kind=handle
+fts5_tokenizer 2 xTokenize.0 kind=handle
+fts5_tokenizer 2 xTokenize.1 kind=op
+fts5_tokenizer 2 xTokenize.3 kind=bytes_in length=param:4
+fts5_tokenizer 2 xTokenize.5 kind=callback
+fts5_tokenizer.xTokenize 5 xTokenize.5.0 kind=op
+fts5_tokenizer.xTokenize 5 xTokenize.5.2 kind=bytes_in length=param:3
+fts5_tokenizer_v2 1 xCreate.0 kind=userdata
+fts5_tokenizer_v2 1 xCreate.1 kind=strings length=param:2
+fts5_tokenizer_v2 1 xCreate.3 kind=handle_out
+fts5_tokenizer_v2 2 xDelete.0 kind=handle
+fts5_tokenizer_v2 3 xTokenize.0 kind=handle
+fts5_tokenizer_v2 3 xTokenize.1 kind=op
+fts5_tokenizer_v2 3 xTokenize.3 kind=bytes_in length=param:4
+fts5_tokenizer_v2 3 xTokenize.5 kind=bytes_in length=param:6
+fts5_tokenizer_v2 3 xTokenize.7 kind=callback
+fts5_tokenizer_v2.xTokenize 7 xTokenize.7.0 kind=op
+fts5_tokenizer_v2.xTokenize 7 xTokenize.7.2 kind=bytes_in length=param:3
+sqlite3_aggregate_context -1 (result) kind=borrowed length=param:nByte owner=library
+sqlite3_aggregate_context 0 p kind=handle null=no
+sqlite3_aggregate_count 0 p kind=handle null=no
+sqlite3_auto_extension 0 xInit kind=cast null=allowed kept=yes
+sqlite3_auto_extension 0 xInit.0 kind=handle
+sqlite3_auto_extension 0 xInit.1 kind=string_out
+sqlite3_auto_extension 0 xInit.2 kind=unused
+sqlite3_autovacuum_pages 0 db kind=handle null=allowed
+sqlite3_autovacuum_pages 1 xCallback kind=callback kept=yes
+sqlite3_autovacuum_pages 1 xCallback.0 kind=userdata
+sqlite3_autovacuum_pages 1 xCallback.1 kind=bytes_in length=nul access=read
+sqlite3_autovacuum_pages 2 pArg kind=userdata kept=yes
+sqlite3_autovacuum_pages 3 xDestructor kind=destructor null=allowed kept=yes
+sqlite3_autovacuum_pages 3 xDestructor.0 kind=userdata
+sqlite3_backup_finish 0 p kind=handle null=allowed
+sqlite3_backup_init -1 (result) kind=handle owner=library
+sqlite3_backup_init 0 pDestDb kind=handle null=allowed kept=yes
+sqlite3_backup_init 1 zDestDb kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_backup_init 2 pSrcDb kind=handle null=allowed kept=yes
+sqlite3_backup_init 3 zSrcDb kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_backup_pagecount 0 p kind=handle null=allowed
+sqlite3_backup_remaining 0 p kind=handle null=allowed
+sqlite3_backup_step 0 p kind=handle null=allowed kept=yes
+sqlite3_bind_blob 0 pStmt kind=handle null=allowed
+sqlite3_bind_blob 2 zData kind=bytes_in length=param:nData access=read null=allowed kept=yes
+sqlite3_bind_blob 4 xDel kind=destructor null=allowed kept=yes
+sqlite3_bind_blob 4 xDel.0 kind=userdata
+sqlite3_bind_blob64 0 pStmt kind=handle null=allowed
+sqlite3_bind_blob64 2 zData kind=bytes_in length=param:nData access=read null=allowed kept=yes
+sqlite3_bind_blob64 4 xDel kind=destructor null=allowed kept=yes
+sqlite3_bind_blob64 4 xDel.0 kind=userdata
+sqlite3_bind_double 0 pStmt kind=handle null=allowed
+sqlite3_bind_int 0 p kind=handle null=allowed
+sqlite3_bind_int64 0 pStmt kind=handle null=allowed
+sqlite3_bind_null 0 pStmt kind=handle null=allowed
+sqlite3_bind_parameter_count 0 pStmt kind=handle null=allowed
+sqlite3_bind_parameter_index 0 pStmt kind=handle
+sqlite3_bind_parameter_index 1 zName kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_bind_parameter_name -1 (result) kind=borrowed length=nul owner=library
+sqlite3_bind_parameter_name 0 pStmt kind=handle null=allowed
+sqlite3_bind_pointer 0 pStmt kind=handle null=allowed
+sqlite3_bind_pointer 2 pPtr kind=userdata kept=yes
+sqlite3_bind_pointer 3 zPTtype kind=bytes_in length=nul access=read null=allowed kept=yes
+sqlite3_bind_pointer 4 xDestructor kind=destructor null=allowed kept=yes
+sqlite3_bind_pointer 4 xDestructor.0 kind=userdata
+sqlite3_bind_text 0 pStmt kind=handle null=allowed
+sqlite3_bind_text 2 zData kind=bytes_in length=param:nData access=read null=allowed kept=no
+sqlite3_bind_text 4 xDel kind=destructor null=allowed kept=yes
+sqlite3_bind_text 4 xDel.0 kind=userdata
+sqlite3_bind_text16 0 pStmt kind=handle null=allowed
+sqlite3_bind_text16 2 zData kind=bytes_in length=param:n access=read null=allowed kept=yes
+sqlite3_bind_text16 4 xDel kind=destructor null=allowed kept=yes
+sqlite3_bind_text16 4 xDel.0 kind=userdata
+sqlite3_bind_text64 0 pStmt kind=handle null=allowed
+sqlite3_bind_text64 2 zData kind=bytes_in length=param:nData access=read null=allowed kept=no
+sqlite3_bind_text64 4 xDel kind=destructor null=allowed kept=yes
+sqlite3_bind_text64 4 xDel.0 kind=userdata
+sqlite3_bind_value 0 pStmt kind=handle null=allowed
+sqlite3_bind_value 2 pValue kind=handle null=no
+sqlite3_bind_zeroblob 0 pStmt kind=handle null=allowed
+sqlite3_bind_zeroblob64 0 pStmt kind=handle null=allowed
+sqlite3_blob_bytes 0 pBlob kind=handle null=allowed
+sqlite3_blob_close 0 pBlob kind=handle null=allowed kept=yes
+sqlite3_blob_open 0 db kind=handle null=allowed kept=yes
+sqlite3_blob_open 1 zDb kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_blob_open 2 zTable kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_blob_open 3 zColumn kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_blob_open 6 ppBlob kind=handle_out access=write null=allowed
+sqlite3_blob_read 0 pBlob kind=handle null=allowed
+sqlite3_blob_read 1 z kind=bytes_out length=param:n access=write kept=no
+sqlite3_blob_reopen 0 pBlob kind=handle null=allowed
+sqlite3_blob_write 0 pBlob kind=handle null=allowed
+sqlite3_blob_write 1 z kind=bytes_in length=param:n access=read kept=no
+sqlite3_busy_handler 0 db kind=handle null=allowed
+sqlite3_busy_handler 1 xBusy kind=callback kept=yes
+sqlite3_busy_handler 1 xBusy.0 kind=userdata
+sqlite3_busy_handler 2 pArg kind=userdata kept=yes
+sqlite3_busy_timeout 0 db kind=handle null=allowed kept=yes
+sqlite3_cancel_auto_extension 0 xInit kind=cast null=allowed
+sqlite3_cancel_auto_extension 0 xInit.0 kind=handle
+sqlite3_cancel_auto_extension 0 xInit.1 kind=string_out
+sqlite3_cancel_auto_extension 0 xInit.2 kind=unused
+sqlite3_carray_bind 0 pStmt kind=handle null=allowed
+sqlite3_carray_bind 2 aData kind=bytes_out length=slice access=write kept=no
+sqlite3_carray_bind 5 xDestroy kind=destructor kept=yes
+sqlite3_carray_bind 5 xDestroy.0 kind=userdata
+sqlite3_carray_bind_v2 0 pStmt kind=handle null=allowed
+sqlite3_carray_bind_v2 2 aData kind=bytes_out length=slice access=write kept=yes
+sqlite3_carray_bind_v2 5 xDestroy kind=destructor kept=yes
+sqlite3_carray_bind_v2 5 xDestroy.0 kind=userdata
+sqlite3_carray_bind_v2 6 pDestroy kind=userdata kept=yes
+sqlite3_changes 0 db kind=handle null=allowed
+sqlite3_changes64 0 db kind=handle null=allowed
+sqlite3_clear_bindings 0 pStmt kind=handle null=allowed
+sqlite3_close 0 db kind=handle null=allowed kept=yes
+sqlite3_close_v2 0 db kind=handle null=allowed kept=yes
+sqlite3_collation_needed 0 db kind=handle null=allowed
+sqlite3_collation_needed 1 pCollNeededArg kind=userdata kept=yes
+sqlite3_collation_needed 2 xCollNeeded kind=callback kept=yes
+sqlite3_collation_needed 2 xCollNeeded.0 kind=userdata
+sqlite3_collation_needed 2 xCollNeeded.1 kind=handle
+sqlite3_collation_needed 2 xCollNeeded.3 kind=bytes_in length=nul access=read
+sqlite3_collation_needed16 0 db kind=handle null=allowed
+sqlite3_collation_needed16 1 pCollNeededArg kind=userdata kept=yes
+sqlite3_collation_needed16 2 xCollNeeded16 kind=callback kept=yes
+sqlite3_collation_needed16 2 xCollNeeded16.0 kind=userdata
+sqlite3_collation_needed16 2 xCollNeeded16.1 kind=handle
+sqlite3_collation_needed16 2 xCollNeeded16.3 kind=bytes_in length=nul16
+sqlite3_column_blob -1 (result) kind=borrowed length=function:sqlite3_column_bytes owner=library
+sqlite3_column_blob 0 pStmt kind=handle null=allowed
+sqlite3_column_bytes 0 pStmt kind=handle null=allowed
+sqlite3_column_bytes16 0 pStmt kind=handle null=allowed
+sqlite3_column_count 0 pStmt kind=handle null=allowed
+sqlite3_column_database_name -1 (result) kind=borrowed length=nul owner=library
+sqlite3_column_database_name 0 pStmt kind=handle null=allowed
+sqlite3_column_database_name16 -1 (result) kind=borrowed length=nul16 owner=library
+sqlite3_column_database_name16 0 pStmt kind=handle null=allowed
+sqlite3_column_decltype -1 (result) kind=borrowed length=nul owner=library
+sqlite3_column_decltype 0 pStmt kind=handle null=allowed
+sqlite3_column_decltype16 -1 (result) kind=borrowed length=nul16 owner=library
+sqlite3_column_decltype16 0 pStmt kind=handle null=allowed
+sqlite3_column_double 0 pStmt kind=handle null=allowed
+sqlite3_column_int 0 pStmt kind=handle null=allowed
+sqlite3_column_int64 0 pStmt kind=handle null=allowed
+sqlite3_column_name -1 (result) kind=borrowed length=nul owner=library
+sqlite3_column_name 0 pStmt kind=handle null=allowed
+sqlite3_column_name16 -1 (result) kind=borrowed length=nul16 owner=library
+sqlite3_column_name16 0 pStmt kind=handle null=allowed
+sqlite3_column_origin_name -1 (result) kind=borrowed length=nul owner=library
+sqlite3_column_origin_name 0 pStmt kind=handle null=allowed
+sqlite3_column_origin_name16 -1 (result) kind=borrowed length=nul16 owner=library
+sqlite3_column_origin_name16 0 pStmt kind=handle null=allowed
+sqlite3_column_table_name -1 (result) kind=borrowed length=nul owner=library
+sqlite3_column_table_name 0 pStmt kind=handle null=allowed
+sqlite3_column_table_name16 -1 (result) kind=borrowed length=nul16 owner=library
+sqlite3_column_table_name16 0 pStmt kind=handle null=allowed
+sqlite3_column_text -1 (result) kind=borrowed length=nul owner=library
+sqlite3_column_text 0 pStmt kind=handle null=allowed
+sqlite3_column_text16 -1 (result) kind=borrowed length=nul16 owner=library
+sqlite3_column_text16 0 pStmt kind=handle null=allowed
+sqlite3_column_type 0 pStmt kind=handle null=allowed
+sqlite3_column_value -1 (result) kind=handle owner=library
+sqlite3_column_value 0 pStmt kind=handle null=allowed
+sqlite3_commit_hook -1 (result) kind=userdata owner=library
+sqlite3_commit_hook 0 db kind=handle null=allowed
+sqlite3_commit_hook 1 xCallback kind=callback kept=yes
+sqlite3_commit_hook 1 xCallback.0 kind=userdata
+sqlite3_commit_hook 2 pArg kind=userdata kept=yes
+sqlite3_compileoption_get -1 (result) kind=borrowed length=nul owner=library
+sqlite3_compileoption_used 0 zOptName kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_complete 0 zSql kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_complete16 0 zSql kind=bytes_in length=nul16 access=read null=allowed kept=no
+sqlite3_context_db_handle -1 (result) kind=handle owner=library
+sqlite3_context_db_handle 0 p kind=handle null=allowed
+sqlite3_create_collation 0 db kind=handle null=allowed kept=yes
+sqlite3_create_collation 1 zName kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_create_collation 3 pCtx kind=userdata kept=yes
+sqlite3_create_collation 4 xCompare kind=callback kept=yes
+sqlite3_create_collation 4 xCompare.0 kind=userdata
+sqlite3_create_collation 4 xCompare.2 kind=bytes_in length=param:1
+sqlite3_create_collation 4 xCompare.4 kind=bytes_in length=param:3
+sqlite3_create_collation16 0 db kind=handle null=allowed kept=yes
+sqlite3_create_collation16 1 zName kind=bytes_in length=nul16 access=read null=allowed kept=no
+sqlite3_create_collation16 3 pCtx kind=userdata kept=yes
+sqlite3_create_collation16 4 xCompare kind=callback kept=yes
+sqlite3_create_collation16 4 xCompare.0 kind=userdata
+sqlite3_create_collation16 4 xCompare.2 kind=bytes_in length=param:1
+sqlite3_create_collation16 4 xCompare.4 kind=bytes_in length=param:3
+sqlite3_create_collation_v2 0 db kind=handle null=allowed kept=yes
+sqlite3_create_collation_v2 1 zName kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_create_collation_v2 3 pCtx kind=userdata kept=yes
+sqlite3_create_collation_v2 4 xCompare kind=callback kept=yes
+sqlite3_create_collation_v2 4 xCompare.0 kind=userdata
+sqlite3_create_collation_v2 4 xCompare.2 kind=bytes_in length=param:1
+sqlite3_create_collation_v2 4 xCompare.4 kind=bytes_in length=param:3
+sqlite3_create_collation_v2 5 xDel kind=destructor kept=yes
+sqlite3_create_collation_v2 5 xDel.0 kind=userdata
+sqlite3_create_filename -1 (result) kind=filename length=nul owner=caller:sqlite3_free_filename
+sqlite3_create_filename 0 zDatabase kind=bytes_in length=nul access=read null=no kept=no
+sqlite3_create_filename 1 zJournal kind=bytes_in length=nul access=read null=no kept=no
+sqlite3_create_filename 2 zWal kind=bytes_in length=nul access=read null=no kept=no
+sqlite3_create_filename 4 azParam kind=strings length=param:nParam
+sqlite3_create_function 0 db kind=handle null=allowed kept=yes
+sqlite3_create_function 1 zFunc kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_create_function 4 p kind=userdata kept=yes
+sqlite3_create_function 5 xSFunc kind=callback null=allowed kept=yes
+sqlite3_create_function 5 xSFunc.0 kind=handle
+sqlite3_create_function 5 xSFunc.2 kind=handles length=param:1
+sqlite3_create_function 6 xStep kind=callback null=allowed kept=yes
+sqlite3_create_function 6 xStep.0 kind=handle
+sqlite3_create_function 6 xStep.2 kind=handles length=param:1
+sqlite3_create_function 7 xFinal kind=callback null=allowed kept=yes
+sqlite3_create_function 7 xFinal.0 kind=handle
+sqlite3_create_function16 0 db kind=handle null=allowed kept=yes
+sqlite3_create_function16 1 zFunctionName kind=bytes_in length=nul16 access=read null=allowed kept=no
+sqlite3_create_function16 4 p kind=userdata kept=yes
+sqlite3_create_function16 5 xSFunc kind=callback null=allowed kept=yes
+sqlite3_create_function16 5 xSFunc.0 kind=handle
+sqlite3_create_function16 5 xSFunc.2 kind=handles length=param:1
+sqlite3_create_function16 6 xStep kind=callback null=allowed kept=yes
+sqlite3_create_function16 6 xStep.0 kind=handle
+sqlite3_create_function16 6 xStep.2 kind=handles length=param:1
+sqlite3_create_function16 7 xFinal kind=callback null=allowed kept=yes
+sqlite3_create_function16 7 xFinal.0 kind=handle
+sqlite3_create_function_v2 0 db kind=handle null=allowed kept=yes
+sqlite3_create_function_v2 1 zFunc kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_create_function_v2 4 p kind=userdata kept=yes
+sqlite3_create_function_v2 5 xSFunc kind=callback null=allowed kept=yes
+sqlite3_create_function_v2 5 xSFunc.0 kind=handle
+sqlite3_create_function_v2 5 xSFunc.2 kind=handles length=param:1
+sqlite3_create_function_v2 6 xStep kind=callback null=allowed kept=yes
+sqlite3_create_function_v2 6 xStep.0 kind=handle
+sqlite3_create_function_v2 6 xStep.2 kind=handles length=param:1
+sqlite3_create_function_v2 7 xFinal kind=callback null=allowed kept=yes
+sqlite3_create_function_v2 7 xFinal.0 kind=handle
+sqlite3_create_function_v2 8 xDestroy kind=destructor null=allowed kept=yes
+sqlite3_create_function_v2 8 xDestroy.0 kind=userdata
+sqlite3_create_module 0 db kind=handle null=allowed
+sqlite3_create_module 1 zName kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_create_module 2 pModule kind=handle null=allowed kept=yes
+sqlite3_create_module 3 pAux kind=userdata kept=yes
+sqlite3_create_module_v2 0 db kind=handle null=allowed
+sqlite3_create_module_v2 1 zName kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_create_module_v2 2 pModule kind=handle null=allowed kept=yes
+sqlite3_create_module_v2 3 pAux kind=userdata kept=yes
+sqlite3_create_module_v2 4 xDestroy kind=destructor null=allowed kept=yes
+sqlite3_create_module_v2 4 xDestroy.0 kind=userdata
+sqlite3_create_window_function 0 db kind=handle null=allowed kept=yes
+sqlite3_create_window_function 1 zFunc kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_create_window_function 4 p kind=userdata kept=yes
+sqlite3_create_window_function 5 xStep kind=callback null=allowed kept=yes
+sqlite3_create_window_function 5 xStep.0 kind=handle
+sqlite3_create_window_function 5 xStep.2 kind=handles length=param:1
+sqlite3_create_window_function 6 xFinal kind=callback null=allowed kept=yes
+sqlite3_create_window_function 6 xFinal.0 kind=handle
+sqlite3_create_window_function 7 xValue kind=callback null=allowed kept=yes
+sqlite3_create_window_function 7 xValue.0 kind=handle
+sqlite3_create_window_function 8 xInverse kind=callback null=allowed kept=yes
+sqlite3_create_window_function 8 xInverse.0 kind=handle
+sqlite3_create_window_function 8 xInverse.2 kind=handles length=param:1
+sqlite3_create_window_function 9 xDestroy kind=destructor null=allowed kept=yes
+sqlite3_create_window_function 9 xDestroy.0 kind=userdata
+sqlite3_data_count 0 pStmt kind=handle null=allowed
+sqlite3_database_file_object -1 (result) kind=handle owner=library
+sqlite3_database_file_object 0 zName kind=filename length=nul kept=no
+sqlite3_db_cacheflush 0 db kind=handle null=allowed
+sqlite3_db_config 0 db kind=handle null=allowed
+sqlite3_db_filename -1 (result) kind=filename length=nul owner=library
+sqlite3_db_filename 0 db kind=handle null=allowed
+sqlite3_db_filename 1 zDbName kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_db_handle -1 (result) kind=handle owner=library
+sqlite3_db_handle 0 pStmt kind=handle null=allowed
+sqlite3_db_mutex -1 (result) kind=handle owner=library
+sqlite3_db_mutex 0 db kind=handle null=allowed
+sqlite3_db_name -1 (result) kind=borrowed length=nul owner=library
+sqlite3_db_name 0 db kind=handle null=allowed
+sqlite3_db_readonly 0 db kind=handle null=allowed
+sqlite3_db_readonly 1 zDbName kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_db_release_memory 0 db kind=handle null=allowed
+sqlite3_db_status 0 db kind=handle null=allowed
+sqlite3_db_status 2 pCurrent kind=out access=write null=allowed kept=no
+sqlite3_db_status 3 pHighwtr kind=out access=write null=allowed kept=no
+sqlite3_db_status64 0 db kind=handle null=allowed
+sqlite3_db_status64 2 pCurrent kind=out access=write null=allowed kept=no
+sqlite3_db_status64 3 pHighwtr kind=out access=write null=allowed kept=no
+sqlite3_declare_vtab 0 db kind=handle null=allowed kept=yes
+sqlite3_declare_vtab 1 zCreateTable kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_deserialize 0 db kind=handle null=allowed kept=yes
+sqlite3_deserialize 1 zSchema kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_deserialize 2 pData kind=bytes_out length=param:szBuf access=write null=allowed kept=yes
+sqlite3_drop_modules 0 db kind=handle null=allowed
+sqlite3_drop_modules 1 azNames kind=strings length=nul null=allowed
+sqlite3_enable_load_extension 0 db kind=handle null=allowed
+sqlite3_errcode 0 db kind=handle null=allowed
+sqlite3_errmsg -1 (result) kind=borrowed length=nul owner=library
+sqlite3_errmsg 0 db kind=handle null=allowed
+sqlite3_errmsg16 -1 (result) kind=borrowed length=nul16 owner=library
+sqlite3_errmsg16 0 db kind=handle null=allowed kept=yes
+sqlite3_error_offset 0 db kind=handle null=allowed
+sqlite3_errstr -1 (result) kind=borrowed length=nul owner=library
+sqlite3_exec 0 db kind=handle null=allowed kept=yes
+sqlite3_exec 1 zSql kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_exec 2 xCallback kind=callback null=allowed
+sqlite3_exec 2 xCallback.0 kind=userdata
+sqlite3_exec 2 xCallback.2 kind=strings length=param:1
+sqlite3_exec 2 xCallback.3 kind=strings length=param:1
+sqlite3_exec 3 pArg kind=userdata kept=yes
+sqlite3_exec 4 pzErrMsg kind=string_out owner=caller:sqlite3_free access=write null=allowed
+sqlite3_expanded_sql -1 (result) kind=owned length=nul owner=caller:sqlite3_free
+sqlite3_expanded_sql 0 pStmt kind=handle null=allowed
+sqlite3_expired 0 pStmt kind=handle null=allowed
+sqlite3_extended_errcode 0 db kind=handle null=allowed
+sqlite3_extended_result_codes 0 db kind=handle null=allowed
+sqlite3_file_control 0 db kind=handle null=allowed
+sqlite3_file_control 1 zDbName kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_file_control 3 pArg kind=bytes_out length=slice access=write
+sqlite3_filename_database -1 (result) kind=borrowed length=nul owner=library
+sqlite3_filename_database 0 zFilename kind=filename length=nul null=allowed kept=no
+sqlite3_filename_journal -1 (result) kind=borrowed length=nul owner=library
+sqlite3_filename_journal 0 zFilename kind=filename length=nul null=allowed kept=no
+sqlite3_filename_wal -1 (result) kind=borrowed length=nul owner=library
+sqlite3_filename_wal 0 zFilename kind=filename length=nul null=allowed kept=no
+sqlite3_finalize 0 pStmt kind=handle null=allowed kept=yes
+sqlite3_free 0 p kind=alloc null=allowed
+sqlite3_free_filename 0 p kind=filename length=nul null=allowed kept=no
+sqlite3_free_table 0 azResult kind=alloc null=allowed
+sqlite3_get_autocommit 0 db kind=handle null=allowed
+sqlite3_get_auxdata -1 (result) kind=userdata owner=library
+sqlite3_get_auxdata 0 pCtx kind=handle null=allowed
+sqlite3_get_clientdata -1 (result) kind=userdata owner=library
+sqlite3_get_clientdata 0 db kind=handle null=allowed
+sqlite3_get_clientdata 1 zName kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_get_table 0 db kind=handle null=allowed kept=yes
+sqlite3_get_table 1 zSql kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_get_table 2 pazResult kind=strings_out length=out:(pnRow+1)*pnColumn owner=caller:sqlite3_free_table access=write null=allowed
+sqlite3_get_table 3 pnRow kind=out access=write null=allowed kept=no
+sqlite3_get_table 4 pnColumn kind=out access=write null=allowed kept=no
+sqlite3_get_table 5 pzErrMsg kind=string_out owner=caller:sqlite3_free access=write null=allowed
+sqlite3_incomplete 0 zSql kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_interrupt 0 db kind=handle null=allowed
+sqlite3_io_methods 1 xClose.0 kind=handle
+sqlite3_io_methods 10 xFileControl.0 kind=handle
+sqlite3_io_methods 10 xFileControl.2 kind=op
+sqlite3_io_methods 11 xSectorSize.0 kind=handle
+sqlite3_io_methods 12 xDeviceCharacteristics.0 kind=handle
+sqlite3_io_methods 13 xShmMap.0 kind=handle
+sqlite3_io_methods 13 xShmMap.4 kind=op
+sqlite3_io_methods 14 xShmLock.0 kind=handle
+sqlite3_io_methods 15 xShmBarrier.0 kind=handle
+sqlite3_io_methods 16 xShmUnmap.0 kind=handle
+sqlite3_io_methods 17 xFetch.0 kind=handle
+sqlite3_io_methods 17 xFetch.3 kind=op
+sqlite3_io_methods 18 xUnfetch.0 kind=handle
+sqlite3_io_methods 18 xUnfetch.2 kind=op
+sqlite3_io_methods 2 xRead.0 kind=handle
+sqlite3_io_methods 2 xRead.1 kind=bytes_out length=param:2
+sqlite3_io_methods 3 xWrite.0 kind=handle
+sqlite3_io_methods 3 xWrite.1 kind=bytes_in length=param:2
+sqlite3_io_methods 4 xTruncate.0 kind=handle
+sqlite3_io_methods 5 xSync.0 kind=handle
+sqlite3_io_methods 6 xFileSize.0 kind=handle
+sqlite3_io_methods 6 xFileSize.1 kind=out access=write
+sqlite3_io_methods 7 xLock.0 kind=handle
+sqlite3_io_methods 8 xUnlock.0 kind=handle
+sqlite3_io_methods 9 xCheckReservedLock.0 kind=handle
+sqlite3_io_methods 9 xCheckReservedLock.1 kind=out access=write
+sqlite3_is_interrupted 0 db kind=handle null=allowed
+sqlite3_keyword_check 0 zName kind=bytes_in length=nul access=read kept=no
+sqlite3_keyword_name 1 pzName kind=tail_out length=out:pnName owner=library access=write
+sqlite3_keyword_name 2 pnName kind=out access=write kept=no
+sqlite3_last_insert_rowid 0 db kind=handle null=allowed
+sqlite3_libversion -1 (result) kind=borrowed length=nul owner=library
+sqlite3_limit 0 db kind=handle null=allowed
+sqlite3_load_extension 0 db kind=handle null=no kept=yes
+sqlite3_load_extension 1 zFile kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_load_extension 2 zProc kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_load_extension 3 pzErrMsg kind=string_out owner=caller:sqlite3_free access=write null=allowed
+sqlite3_log 1 zFormat kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_malloc -1 (result) kind=alloc owner=caller:sqlite3_free
+sqlite3_malloc64 -1 (result) kind=alloc owner=caller:sqlite3_free
+sqlite3_memory_alarm 0 xCallback kind=callback
+sqlite3_memory_alarm 0 xCallback.0 kind=userdata
+sqlite3_memory_alarm 1 pArg kind=userdata
+sqlite3_module 1 xCreate.0 kind=handle
+sqlite3_module 1 xCreate.1 kind=userdata
+sqlite3_module 1 xCreate.3 kind=strings length=param:2
+sqlite3_module 1 xCreate.4 kind=handle_out
+sqlite3_module 1 xCreate.5 kind=string_out
+sqlite3_module 10 xEof.0 kind=handle
+sqlite3_module 11 xColumn.0 kind=handle
+sqlite3_module 11 xColumn.1 kind=handle
+sqlite3_module 12 xRowid.0 kind=handle
+sqlite3_module 12 xRowid.1 kind=out access=write
+sqlite3_module 13 xUpdate.0 kind=handle
+sqlite3_module 13 xUpdate.2 kind=handles length=param:1
+sqlite3_module 13 xUpdate.3 kind=out access=write
+sqlite3_module 14 xBegin.0 kind=handle
+sqlite3_module 15 xSync.0 kind=handle
+sqlite3_module 16 xCommit.0 kind=handle
+sqlite3_module 17 xRollback.0 kind=handle
+sqlite3_module 18 xFindFunction.0 kind=handle
+sqlite3_module 18 xFindFunction.2 kind=bytes_in length=nul access=read
+sqlite3_module 18 xFindFunction.3 kind=op
+sqlite3_module 18 xFindFunction.4 kind=op
+sqlite3_module 19 xRename.0 kind=handle
+sqlite3_module 19 xRename.1 kind=bytes_in length=nul access=read
+sqlite3_module 2 xConnect.0 kind=handle
+sqlite3_module 2 xConnect.1 kind=userdata
+sqlite3_module 2 xConnect.3 kind=strings length=param:2
+sqlite3_module 2 xConnect.4 kind=handle_out
+sqlite3_module 2 xConnect.5 kind=string_out
+sqlite3_module 20 xSavepoint.0 kind=handle
+sqlite3_module 21 xRelease.0 kind=handle
+sqlite3_module 22 xRollbackTo.0 kind=handle
+sqlite3_module 23 xShadowName.0 kind=bytes_in length=nul access=read
+sqlite3_module 24 xIntegrity.0 kind=handle
+sqlite3_module 24 xIntegrity.1 kind=bytes_in length=nul access=read
+sqlite3_module 24 xIntegrity.2 kind=bytes_in length=nul access=read
+sqlite3_module 24 xIntegrity.4 kind=string_out
+sqlite3_module 3 xBestIndex.0 kind=handle
+sqlite3_module 3 xBestIndex.1 kind=handle
+sqlite3_module 4 xDisconnect.0 kind=handle
+sqlite3_module 5 xDestroy.0 kind=handle
+sqlite3_module 6 xOpen.0 kind=handle
+sqlite3_module 6 xOpen.1 kind=handle_out
+sqlite3_module 7 xClose.0 kind=handle
+sqlite3_module 8 xFilter.0 kind=handle
+sqlite3_module 8 xFilter.2 kind=bytes_in length=nul access=read
+sqlite3_module 8 xFilter.4 kind=handles length=param:3
+sqlite3_module 9 xNext.0 kind=handle
+sqlite3_mprintf -1 (result) kind=owned length=nul owner=caller:sqlite3_free
+sqlite3_mprintf 0 zFormat kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_msize 0 p kind=alloc null=allowed
+sqlite3_mutex_alloc -1 (result) kind=handle owner=library
+sqlite3_mutex_enter 0 p kind=handle null=allowed
+sqlite3_mutex_free 0 p kind=handle null=allowed
+sqlite3_mutex_leave 0 p kind=handle null=allowed
+sqlite3_mutex_try 0 p kind=handle null=allowed
+sqlite3_next_stmt -1 (result) kind=handle owner=library
+sqlite3_next_stmt 0 pDb kind=handle null=allowed
+sqlite3_next_stmt 1 pStmt kind=handle null=allowed
+sqlite3_normalized_sql -1 (result) kind=borrowed length=nul owner=library
+sqlite3_normalized_sql 0 pStmt kind=handle null=allowed
+sqlite3_open 0 zFilename kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_open 1 ppDb kind=handle_out access=write null=allowed
+sqlite3_open16 0 zFilename kind=bytes_in length=nul16 access=read null=allowed kept=no
+sqlite3_open16 1 ppDb kind=handle_out access=write null=allowed
+sqlite3_open_v2 0 filename kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_open_v2 1 ppDb kind=handle_out access=write null=allowed
+sqlite3_open_v2 3 zVfs kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_overload_function 0 db kind=handle null=allowed kept=yes
+sqlite3_overload_function 1 zName kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_pcache_methods2 10 xTruncate.0 kind=handle
+sqlite3_pcache_methods2 11 xDestroy.0 kind=handle
+sqlite3_pcache_methods2 12 xShrink.0 kind=handle
+sqlite3_pcache_methods2 2 xInit.0 kind=userdata
+sqlite3_pcache_methods2 3 xShutdown.0 kind=userdata
+sqlite3_pcache_methods2 5 xCachesize.0 kind=handle
+sqlite3_pcache_methods2 6 xPagecount.0 kind=handle
+sqlite3_pcache_methods2 7 xFetch.0 kind=handle
+sqlite3_pcache_methods2 8 xUnpin.0 kind=handle
+sqlite3_pcache_methods2 8 xUnpin.1 kind=handle
+sqlite3_pcache_methods2 9 xRekey.0 kind=handle
+sqlite3_pcache_methods2 9 xRekey.1 kind=handle
+sqlite3_prepare 0 db kind=handle null=allowed kept=yes
+sqlite3_prepare 1 zSql kind=bytes_in length=param:nBytes access=read null=allowed kept=no
+sqlite3_prepare 3 ppStmt kind=handle_out access=write null=allowed
+sqlite3_prepare 4 pzTail kind=tail_out owner=into:zSql access=write null=allowed
+sqlite3_prepare16 0 db kind=handle null=allowed kept=yes
+sqlite3_prepare16 1 zSql kind=bytes_in length=param:nBytes access=read null=allowed kept=no
+sqlite3_prepare16 3 ppStmt kind=handle_out access=write null=allowed
+sqlite3_prepare16 4 pzTail kind=tail_out owner=into:zSql access=write null=allowed
+sqlite3_prepare16_v2 0 db kind=handle null=allowed kept=yes
+sqlite3_prepare16_v2 1 zSql kind=bytes_in length=param:nBytes access=read null=allowed kept=no
+sqlite3_prepare16_v2 3 ppStmt kind=handle_out access=write null=allowed
+sqlite3_prepare16_v2 4 pzTail kind=tail_out owner=into:zSql access=write null=allowed
+sqlite3_prepare16_v3 0 db kind=handle null=allowed kept=yes
+sqlite3_prepare16_v3 1 zSql kind=bytes_in length=param:nBytes access=read null=allowed kept=no
+sqlite3_prepare16_v3 4 ppStmt kind=handle_out access=write null=allowed
+sqlite3_prepare16_v3 5 pzTail kind=tail_out owner=into:zSql access=write null=allowed
+sqlite3_prepare_v2 0 db kind=handle null=allowed kept=yes
+sqlite3_prepare_v2 1 zSql kind=bytes_in length=param:nBytes access=read null=allowed kept=no
+sqlite3_prepare_v2 3 ppStmt kind=handle_out access=write null=allowed
+sqlite3_prepare_v2 4 pzTail kind=tail_out owner=into:zSql access=write null=allowed
+sqlite3_prepare_v3 0 db kind=handle null=allowed kept=yes
+sqlite3_prepare_v3 1 zSql kind=bytes_in length=param:nBytes access=read null=allowed kept=no
+sqlite3_prepare_v3 4 ppStmt kind=handle_out access=write null=allowed
+sqlite3_prepare_v3 5 pzTail kind=tail_out owner=into:zSql access=write null=allowed
+sqlite3_preupdate_blobwrite 0 db kind=handle null=allowed
+sqlite3_preupdate_count 0 db kind=handle null=allowed
+sqlite3_preupdate_depth 0 db kind=handle null=allowed
+sqlite3_preupdate_hook -1 (result) kind=userdata owner=library
+sqlite3_preupdate_hook 0 db kind=handle null=allowed
+sqlite3_preupdate_hook 1 xCallback kind=callback kept=yes
+sqlite3_preupdate_hook 1 xCallback.0 kind=userdata
+sqlite3_preupdate_hook 1 xCallback.1 kind=handle
+sqlite3_preupdate_hook 1 xCallback.3 kind=bytes_in length=nul access=read
+sqlite3_preupdate_hook 1 xCallback.4 kind=bytes_in length=nul access=read
+sqlite3_preupdate_hook 2 pArg kind=userdata kept=yes
+sqlite3_preupdate_new 0 db kind=handle null=allowed kept=yes
+sqlite3_preupdate_new 2 ppValue kind=handle_out access=write null=allowed
+sqlite3_preupdate_old 0 db kind=handle null=allowed kept=yes
+sqlite3_preupdate_old 2 ppValue kind=handle_out access=write null=allowed
+sqlite3_profile -1 (result) kind=userdata owner=library
+sqlite3_profile 0 db kind=handle null=allowed
+sqlite3_profile 1 xProfile kind=callback kept=yes
+sqlite3_profile 1 xProfile.0 kind=userdata
+sqlite3_profile 1 xProfile.1 kind=bytes_in length=nul access=read
+sqlite3_profile 2 pArg kind=userdata kept=yes
+sqlite3_progress_handler 0 db kind=handle null=allowed
+sqlite3_progress_handler 2 xProgress kind=callback kept=yes
+sqlite3_progress_handler 2 xProgress.0 kind=userdata
+sqlite3_progress_handler 3 pArg kind=userdata kept=yes
+sqlite3_randomness 1 pBuf kind=bytes_out length=param:N access=write null=allowed
+sqlite3_realloc -1 (result) kind=alloc owner=caller:sqlite3_free
+sqlite3_realloc 0 pOld kind=alloc null=allowed
+sqlite3_realloc64 -1 (result) kind=alloc owner=caller:sqlite3_free
+sqlite3_realloc64 0 pOld kind=alloc null=allowed
+sqlite3_reset 0 pStmt kind=handle null=allowed kept=yes
+sqlite3_result_blob 0 pCtx kind=handle null=allowed
+sqlite3_result_blob 1 z kind=bytes_in length=param:n access=read null=allowed kept=yes
+sqlite3_result_blob 3 xDel kind=destructor null=allowed kept=yes
+sqlite3_result_blob 3 xDel.0 kind=userdata
+sqlite3_result_blob64 0 pCtx kind=handle null=allowed
+sqlite3_result_blob64 1 z kind=bytes_in length=param:n access=read null=allowed kept=yes
+sqlite3_result_blob64 3 xDel kind=destructor null=allowed kept=yes
+sqlite3_result_blob64 3 xDel.0 kind=userdata
+sqlite3_result_double 0 pCtx kind=handle null=allowed
+sqlite3_result_error 0 pCtx kind=handle null=allowed
+sqlite3_result_error 1 z kind=bytes_in length=param:n access=read null=allowed kept=no
+sqlite3_result_error16 0 pCtx kind=handle null=allowed
+sqlite3_result_error16 1 z kind=bytes_in length=param:n access=read null=allowed kept=no
+sqlite3_result_error_code 0 pCtx kind=handle null=allowed
+sqlite3_result_error_nomem 0 pCtx kind=handle null=allowed
+sqlite3_result_error_toobig 0 pCtx kind=handle null=allowed
+sqlite3_result_int 0 pCtx kind=handle null=allowed
+sqlite3_result_int64 0 pCtx kind=handle null=allowed
+sqlite3_result_null 0 pCtx kind=handle null=allowed
+sqlite3_result_pointer 0 pCtx kind=handle null=allowed
+sqlite3_result_pointer 1 pPtr kind=userdata kept=yes
+sqlite3_result_pointer 2 zPType kind=bytes_in length=nul access=read null=allowed kept=yes
+sqlite3_result_pointer 3 xDestructor kind=destructor null=allowed kept=yes
+sqlite3_result_pointer 3 xDestructor.0 kind=userdata
+sqlite3_result_str 0 pCtx kind=handle null=allowed
+sqlite3_result_str 1 pStr kind=handle null=allowed
+sqlite3_result_subtype 0 pCtx kind=handle null=allowed
+sqlite3_result_text 0 pCtx kind=handle null=allowed
+sqlite3_result_text 1 z kind=bytes_in length=param:n access=read null=allowed kept=no
+sqlite3_result_text 3 xDel kind=destructor null=allowed kept=yes
+sqlite3_result_text 3 xDel.0 kind=userdata
+sqlite3_result_text16 0 pCtx kind=handle null=no
+sqlite3_result_text16 1 z kind=bytes_in length=param:n access=read null=allowed kept=yes
+sqlite3_result_text16 3 xDel kind=destructor null=allowed kept=yes
+sqlite3_result_text16 3 xDel.0 kind=userdata
+sqlite3_result_text16be 0 pCtx kind=handle null=no
+sqlite3_result_text16be 1 z kind=bytes_in length=param:n access=read null=allowed kept=yes
+sqlite3_result_text16be 3 xDel kind=destructor null=allowed kept=yes
+sqlite3_result_text16be 3 xDel.0 kind=userdata
+sqlite3_result_text16le 0 pCtx kind=handle null=no
+sqlite3_result_text16le 1 z kind=bytes_in length=param:n access=read null=allowed kept=yes
+sqlite3_result_text16le 3 xDel kind=destructor null=allowed kept=yes
+sqlite3_result_text16le 3 xDel.0 kind=userdata
+sqlite3_result_text64 0 pCtx kind=handle null=allowed
+sqlite3_result_text64 1 z kind=bytes_in length=param:n access=read null=allowed kept=no
+sqlite3_result_text64 3 xDel kind=destructor null=allowed kept=yes
+sqlite3_result_text64 3 xDel.0 kind=userdata
+sqlite3_result_value 0 pCtx kind=handle null=allowed
+sqlite3_result_value 1 pValue kind=handle null=allowed
+sqlite3_result_zeroblob 0 pCtx kind=handle null=allowed
+sqlite3_result_zeroblob64 0 pCtx kind=handle null=allowed
+sqlite3_rollback_hook -1 (result) kind=userdata owner=library
+sqlite3_rollback_hook 0 db kind=handle null=allowed
+sqlite3_rollback_hook 1 xCallback kind=callback kept=yes
+sqlite3_rollback_hook 1 xCallback.0 kind=userdata
+sqlite3_rollback_hook 2 pArg kind=userdata kept=yes
+sqlite3_rtree_geometry_callback 0 db kind=handle null=allowed kept=yes
+sqlite3_rtree_geometry_callback 1 zGeom kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_rtree_geometry_callback 2 xGeom kind=callback kept=yes
+sqlite3_rtree_geometry_callback 2 xGeom.0 kind=handle
+sqlite3_rtree_geometry_callback 2 xGeom.2 kind=array_in length=param:1
+sqlite3_rtree_geometry_callback 2 xGeom.3 kind=out access=write
+sqlite3_rtree_geometry_callback 3 pContext kind=userdata kept=yes
+sqlite3_rtree_query_callback 0 db kind=handle null=allowed kept=yes
+sqlite3_rtree_query_callback 1 zQueryFunc kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_rtree_query_callback 2 xQueryFunc kind=callback kept=yes
+sqlite3_rtree_query_callback 2 xQueryFunc.0 kind=handle
+sqlite3_rtree_query_callback 3 pContext kind=userdata kept=yes
+sqlite3_rtree_query_callback 4 xDestructor kind=destructor null=allowed kept=yes
+sqlite3_rtree_query_callback 4 xDestructor.0 kind=userdata
+sqlite3_serialize -1 (result) kind=alloc length=out:piSize owner=library
+sqlite3_serialize 0 db kind=handle null=allowed kept=yes
+sqlite3_serialize 1 zSchema kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_serialize 2 piSize kind=out access=write null=allowed kept=no
+sqlite3_set_authorizer 0 db kind=handle null=allowed
+sqlite3_set_authorizer 1 xAuth kind=callback kept=yes
+sqlite3_set_authorizer 1 xAuth.0 kind=userdata
+sqlite3_set_authorizer 1 xAuth.2 kind=bytes_in length=nul access=read
+sqlite3_set_authorizer 1 xAuth.3 kind=bytes_in length=nul access=read
+sqlite3_set_authorizer 1 xAuth.4 kind=bytes_in length=nul access=read
+sqlite3_set_authorizer 1 xAuth.5 kind=bytes_in length=nul access=read
+sqlite3_set_authorizer 2 pArg kind=userdata kept=yes
+sqlite3_set_auxdata 0 pCtx kind=handle null=allowed
+sqlite3_set_auxdata 2 pAux kind=userdata kept=yes
+sqlite3_set_auxdata 3 xDelete kind=destructor null=allowed kept=yes
+sqlite3_set_auxdata 3 xDelete.0 kind=userdata
+sqlite3_set_clientdata 0 db kind=handle null=no
+sqlite3_set_clientdata 1 zName kind=bytes_in length=nul access=read kept=no
+sqlite3_set_clientdata 2 pData kind=userdata null=allowed kept=yes
+sqlite3_set_clientdata 3 xDestructor kind=destructor null=allowed kept=yes
+sqlite3_set_clientdata 3 xDestructor.0 kind=userdata
+sqlite3_set_errmsg 0 db kind=handle null=allowed kept=yes
+sqlite3_set_errmsg 2 zMsg kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_set_last_insert_rowid 0 db kind=handle null=allowed
+sqlite3_setlk_timeout 0 db kind=handle null=allowed
+sqlite3_snapshot_cmp 0 p1 kind=handle null=no
+sqlite3_snapshot_cmp 1 p2 kind=handle null=no
+sqlite3_snapshot_free 0 pSnapshot kind=handle null=allowed
+sqlite3_snapshot_get 0 db kind=handle null=allowed
+sqlite3_snapshot_get 1 zDb kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_snapshot_get 2 ppSnapshot kind=handle_out access=write
+sqlite3_snapshot_open 0 db kind=handle null=allowed
+sqlite3_snapshot_open 1 zDb kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_snapshot_open 2 pSnapshot kind=handle null=allowed
+sqlite3_snapshot_recover 0 db kind=handle null=allowed
+sqlite3_snapshot_recover 1 zDb kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_snprintf -1 (result) kind=borrowed length=nul owner=into:zBuf
+sqlite3_snprintf 1 zBuf kind=bytes_out length=param:n access=write null=allowed kept=no
+sqlite3_snprintf 2 zFormat kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_sourceid -1 (result) kind=borrowed length=nul owner=library
+sqlite3_sql -1 (result) kind=borrowed length=nul owner=library
+sqlite3_sql 0 pStmt kind=handle null=allowed
+sqlite3_status 1 pCurrent kind=out access=write null=allowed kept=no
+sqlite3_status 2 pHighwater kind=out access=write null=allowed kept=no
+sqlite3_status64 1 pCurrent kind=out access=write null=allowed kept=no
+sqlite3_status64 2 pHighwater kind=out access=write null=allowed kept=no
+sqlite3_step 0 pStmt kind=handle null=allowed kept=yes
+sqlite3_stmt_busy 0 pStmt kind=handle null=allowed
+sqlite3_stmt_explain 0 pStmt kind=handle null=allowed kept=yes
+sqlite3_stmt_isexplain 0 pStmt kind=handle null=allowed
+sqlite3_stmt_readonly 0 pStmt kind=handle null=allowed
+sqlite3_stmt_status 0 pStmt kind=handle null=allowed kept=yes
+sqlite3_str_append 0 p kind=handle null=no
+sqlite3_str_append 1 z kind=bytes_in length=param:N access=read kept=no
+sqlite3_str_appendall 0 p kind=handle null=no
+sqlite3_str_appendall 1 z kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_str_appendchar 0 p kind=handle null=no
+sqlite3_str_appendf 0 p kind=handle null=no
+sqlite3_str_appendf 1 zFormat kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_str_errcode 0 p kind=handle null=allowed
+sqlite3_str_finish -1 (result) kind=owned length=nul owner=caller:sqlite3_free
+sqlite3_str_finish 0 p kind=handle null=allowed
+sqlite3_str_free 0 p kind=handle null=allowed
+sqlite3_str_length 0 p kind=handle null=allowed
+sqlite3_str_new -1 (result) kind=handle owner=library
+sqlite3_str_new 0 db kind=handle null=allowed
+sqlite3_str_reset 0 p kind=handle null=no
+sqlite3_str_truncate 0 p kind=handle null=allowed
+sqlite3_str_value -1 (result) kind=borrowed length=nul owner=library
+sqlite3_str_value 0 p kind=handle null=allowed
+sqlite3_str_vappendf 0 pAccum kind=handle null=no
+sqlite3_str_vappendf 1 fmt kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_str_vappendf 2 ap kind=va_list
+sqlite3_strglob 0 zGlobPattern kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_strglob 1 zString kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_stricmp 0 zLeft kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_stricmp 1 zRight kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_strlike 0 zPattern kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_strlike 1 zStr kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_strnicmp 0 zLeft kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_strnicmp 1 zRight kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_system_errno 0 db kind=handle null=allowed
+sqlite3_table_column_metadata 0 db kind=handle null=allowed kept=yes
+sqlite3_table_column_metadata 1 zDbName kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_table_column_metadata 2 zTableName kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_table_column_metadata 3 zColumnName kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_table_column_metadata 4 pzDataType kind=tail_out owner=library access=write null=allowed
+sqlite3_table_column_metadata 5 pzCollSeq kind=tail_out owner=library access=write null=allowed
+sqlite3_table_column_metadata 6 pNotNull kind=out access=write null=allowed kept=no
+sqlite3_table_column_metadata 7 pPrimaryKey kind=out access=write null=allowed kept=no
+sqlite3_table_column_metadata 8 pAutoinc kind=out access=write null=allowed kept=no
+sqlite3_total_changes 0 db kind=handle null=allowed
+sqlite3_total_changes64 0 db kind=handle null=allowed
+sqlite3_trace -1 (result) kind=userdata owner=library
+sqlite3_trace 0 db kind=handle null=allowed
+sqlite3_trace 1 xTrace kind=callback null=allowed kept=yes
+sqlite3_trace 1 xTrace.0 kind=userdata
+sqlite3_trace 1 xTrace.1 kind=bytes_in length=nul access=read
+sqlite3_trace 2 pArg kind=userdata kept=yes
+sqlite3_trace_v2 0 db kind=handle null=allowed
+sqlite3_trace_v2 2 xTrace kind=callback null=allowed kept=yes
+sqlite3_trace_v2 2 xTrace.1 kind=userdata
+sqlite3_trace_v2 2 xTrace.2 kind=op
+sqlite3_trace_v2 2 xTrace.3 kind=op
+sqlite3_trace_v2 3 pArg kind=userdata kept=yes
+sqlite3_transfer_bindings 0 pFromStmt kind=handle null=no
+sqlite3_transfer_bindings 1 pToStmt kind=handle null=no
+sqlite3_txn_state 0 db kind=handle null=allowed
+sqlite3_txn_state 1 zSchema kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_unlock_notify 0 db kind=handle null=allowed kept=yes
+sqlite3_unlock_notify 1 xNotify kind=callback null=allowed kept=yes
+sqlite3_unlock_notify 1 xNotify.0 kind=userdata length=param:1
+sqlite3_unlock_notify 2 pArg kind=userdata kept=yes
+sqlite3_update_hook -1 (result) kind=userdata owner=library
+sqlite3_update_hook 0 db kind=handle null=allowed
+sqlite3_update_hook 1 xCallback kind=callback kept=yes
+sqlite3_update_hook 1 xCallback.0 kind=userdata
+sqlite3_update_hook 1 xCallback.2 kind=bytes_in length=nul access=read
+sqlite3_update_hook 1 xCallback.3 kind=bytes_in length=nul access=read
+sqlite3_update_hook 2 pArg kind=userdata kept=yes
+sqlite3_uri_boolean 0 zFilename kind=filename length=nul null=allowed kept=no
+sqlite3_uri_boolean 1 zParam kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_uri_int64 0 zFilename kind=filename length=nul null=allowed kept=no
+sqlite3_uri_int64 1 zParam kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_uri_key -1 (result) kind=borrowed length=nul owner=library
+sqlite3_uri_key 0 zFilename kind=filename length=nul null=allowed kept=no
+sqlite3_uri_parameter -1 (result) kind=borrowed length=nul owner=library
+sqlite3_uri_parameter 0 zFilename kind=filename length=nul null=allowed kept=no
+sqlite3_uri_parameter 1 zParam kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_user_data -1 (result) kind=userdata owner=library
+sqlite3_user_data 0 p kind=handle null=allowed
+sqlite3_value_blob -1 (result) kind=borrowed length=function:sqlite3_value_bytes owner=library
+sqlite3_value_blob 0 pVal kind=handle null=no kept=yes
+sqlite3_value_bytes 0 pVal kind=handle null=no kept=yes
+sqlite3_value_bytes16 0 pVal kind=handle null=no kept=yes
+sqlite3_value_double 0 pVal kind=handle null=no
+sqlite3_value_dup -1 (result) kind=handle owner=library
+sqlite3_value_dup 0 pOrig kind=handle null=allowed
+sqlite3_value_encoding 0 pVal kind=handle null=no
+sqlite3_value_free 0 pOld kind=handle null=allowed kept=yes
+sqlite3_value_frombind 0 pVal kind=handle null=no
+sqlite3_value_int 0 pVal kind=handle null=no
+sqlite3_value_int64 0 pVal kind=handle null=no
+sqlite3_value_nochange 0 pVal kind=handle null=no
+sqlite3_value_numeric_type 0 pVal kind=handle null=no
+sqlite3_value_pointer -1 (result) kind=userdata owner=library
+sqlite3_value_pointer 0 pVal kind=handle null=no
+sqlite3_value_pointer 1 zPType kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_value_subtype 0 pVal kind=handle null=no
+sqlite3_value_text -1 (result) kind=borrowed length=nul owner=library
+sqlite3_value_text 0 pVal kind=handle null=allowed kept=yes
+sqlite3_value_text16 -1 (result) kind=borrowed length=nul16 owner=library
+sqlite3_value_text16 0 pVal kind=handle null=allowed kept=yes
+sqlite3_value_text16be -1 (result) kind=borrowed length=nul16be owner=library
+sqlite3_value_text16be 0 pVal kind=handle null=allowed kept=yes
+sqlite3_value_text16le -1 (result) kind=borrowed length=nul16le owner=library
+sqlite3_value_text16le 0 pVal kind=handle null=allowed kept=yes
+sqlite3_value_type 0 pVal kind=handle null=no
+sqlite3_vfs 10 xDlOpen.0 kind=handle
+sqlite3_vfs 10 xDlOpen.1 kind=bytes_in length=nul access=read
+sqlite3_vfs 11 xDlError.0 kind=handle
+sqlite3_vfs 11 xDlError.2 kind=bytes_out length=param:1
+sqlite3_vfs 12 xDlSym.0 kind=handle
+sqlite3_vfs 12 xDlSym.1 kind=op
+sqlite3_vfs 12 xDlSym.2 kind=bytes_in length=nul access=read
+sqlite3_vfs 13 xDlClose.0 kind=handle
+sqlite3_vfs 13 xDlClose.1 kind=op
+sqlite3_vfs 14 xRandomness.0 kind=handle
+sqlite3_vfs 14 xRandomness.2 kind=bytes_out length=param:1
+sqlite3_vfs 15 xSleep.0 kind=handle
+sqlite3_vfs 16 xCurrentTime.0 kind=handle
+sqlite3_vfs 16 xCurrentTime.1 kind=out access=write
+sqlite3_vfs 17 xGetLastError.0 kind=handle
+sqlite3_vfs 17 xGetLastError.2 kind=bytes_out length=param:1
+sqlite3_vfs 18 xCurrentTimeInt64.0 kind=handle
+sqlite3_vfs 18 xCurrentTimeInt64.1 kind=out access=write
+sqlite3_vfs 19 xSetSystemCall.0 kind=handle
+sqlite3_vfs 19 xSetSystemCall.1 kind=bytes_in length=nul access=read
+sqlite3_vfs 19 xSetSystemCall.2 kind=op
+sqlite3_vfs 20 xGetSystemCall.0 kind=handle
+sqlite3_vfs 20 xGetSystemCall.1 kind=bytes_in length=nul access=read
+sqlite3_vfs 21 xNextSystemCall.0 kind=handle
+sqlite3_vfs 21 xNextSystemCall.1 kind=bytes_in length=nul access=read
+sqlite3_vfs 6 xOpen.0 kind=handle
+sqlite3_vfs 6 xOpen.1 kind=filename length=nul
+sqlite3_vfs 6 xOpen.2 kind=handle
+sqlite3_vfs 6 xOpen.4 kind=out access=write
+sqlite3_vfs 7 xDelete.0 kind=handle
+sqlite3_vfs 7 xDelete.1 kind=bytes_in length=nul access=read
+sqlite3_vfs 8 xAccess.0 kind=handle
+sqlite3_vfs 8 xAccess.1 kind=bytes_in length=nul access=read
+sqlite3_vfs 8 xAccess.3 kind=out access=write
+sqlite3_vfs 9 xFullPathname.0 kind=handle
+sqlite3_vfs 9 xFullPathname.1 kind=bytes_in length=nul access=read
+sqlite3_vfs 9 xFullPathname.3 kind=bytes_out length=param:2
+sqlite3_vfs_find -1 (result) kind=handle owner=library
+sqlite3_vfs_find 0 zVfs kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_vfs_register 0 pVfs kind=handle null=allowed kept=yes
+sqlite3_vfs_unregister 0 pVfs kind=handle null=allowed
+sqlite3_vmprintf -1 (result) kind=owned length=nul owner=caller:sqlite3_free
+sqlite3_vmprintf 0 zFormat kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_vmprintf 1 ap kind=va_list
+sqlite3_vsnprintf -1 (result) kind=borrowed length=nul owner=into:zBuf
+sqlite3_vsnprintf 1 zBuf kind=bytes_out length=param:n access=write null=allowed kept=no
+sqlite3_vsnprintf 2 zFormat kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_vsnprintf 3 ap kind=va_list
+sqlite3_vtab_collation -1 (result) kind=borrowed length=nul owner=library
+sqlite3_vtab_collation 0 pIdxInfo kind=handle
+sqlite3_vtab_config 0 db kind=handle null=allowed
+sqlite3_vtab_distinct 0 pIdxInfo kind=handle null=no
+sqlite3_vtab_in 0 pIdxInfo kind=handle null=no
+sqlite3_vtab_in_first 0 pVal kind=handle null=allowed
+sqlite3_vtab_in_first 1 ppOut kind=handle_out access=write null=no
+sqlite3_vtab_in_next 0 pVal kind=handle null=allowed
+sqlite3_vtab_in_next 1 ppOut kind=handle_out access=write null=no
+sqlite3_vtab_nochange 0 p kind=handle null=allowed
+sqlite3_vtab_on_conflict 0 db kind=handle null=allowed
+sqlite3_vtab_rhs_value 0 pIdxInfo kind=handle
+sqlite3_vtab_rhs_value 2 ppVal kind=handle_out access=write
+sqlite3_wal_autocheckpoint 0 db kind=handle null=allowed
+sqlite3_wal_checkpoint 0 db kind=handle null=allowed kept=yes
+sqlite3_wal_checkpoint 1 zDb kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_wal_checkpoint_v2 0 db kind=handle null=allowed kept=yes
+sqlite3_wal_checkpoint_v2 1 zDb kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3_wal_checkpoint_v2 3 pnLog kind=out access=write null=allowed
+sqlite3_wal_checkpoint_v2 4 pnCkpt kind=out access=write null=allowed
+sqlite3_wal_hook -1 (result) kind=userdata owner=library
+sqlite3_wal_hook 0 db kind=handle null=allowed
+sqlite3_wal_hook 1 xCallback kind=callback kept=yes
+sqlite3_wal_hook 1 xCallback.0 kind=userdata
+sqlite3_wal_hook 1 xCallback.1 kind=handle
+sqlite3_wal_hook 1 xCallback.2 kind=bytes_in length=nul access=read
+sqlite3_wal_hook 2 pArg kind=userdata kept=yes
+sqlite3changegroup_add 0 pGrp kind=handle
+sqlite3changegroup_add 2 pData kind=bytes_out length=param:nData access=write kept=no
+sqlite3changegroup_add_change 0 pGrp kind=handle
+sqlite3changegroup_add_change 1 pIter kind=handle null=no
+sqlite3changegroup_add_strm 0 pGrp kind=handle
+sqlite3changegroup_add_strm 1 xInput kind=callback null=allowed kept=no
+sqlite3changegroup_add_strm 1 xInput.0 kind=userdata
+sqlite3changegroup_add_strm 1 xInput.1 kind=bytes_out length=param:2
+sqlite3changegroup_add_strm 1 xInput.2 kind=inout access=both
+sqlite3changegroup_add_strm 2 pIn kind=userdata kept=no
+sqlite3changegroup_change_begin 0 pGrp kind=handle null=no
+sqlite3changegroup_change_begin 2 zTab kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3changegroup_change_begin 4 pzErr kind=string_out owner=caller:sqlite3_free access=write null=allowed
+sqlite3changegroup_change_blob 0 pGrp kind=handle
+sqlite3changegroup_change_blob 3 pVal kind=bytes_in length=param:nVal access=read
+sqlite3changegroup_change_double 0 pGrp kind=handle null=no
+sqlite3changegroup_change_finish 0 pGrp kind=handle null=no
+sqlite3changegroup_change_finish 2 pzErr kind=string_out owner=caller:sqlite3_free access=write null=allowed
+sqlite3changegroup_change_int64 0 pGrp kind=handle null=no
+sqlite3changegroup_change_null 0 pGrp kind=handle null=no
+sqlite3changegroup_change_text 0 pGrp kind=handle null=no
+sqlite3changegroup_change_text 3 pVal kind=bytes_in length=param:nVal access=read kept=no
+sqlite3changegroup_config 0 pGrp kind=handle
+sqlite3changegroup_config 2 pArg kind=bytes_out length=slice access=write
+sqlite3changegroup_delete 0 pGrp kind=handle null=allowed
+sqlite3changegroup_new 0 pp kind=handle_out access=write
+sqlite3changegroup_output 0 pGrp kind=handle
+sqlite3changegroup_output 1 pnData kind=out access=write null=allowed kept=no
+sqlite3changegroup_output 2 ppData kind=string_out length=out:pnData owner=caller:sqlite3_free access=write null=allowed
+sqlite3changegroup_output_strm 0 pGrp kind=handle
+sqlite3changegroup_output_strm 1 xOutput kind=callback null=allowed
+sqlite3changegroup_output_strm 1 xOutput.0 kind=userdata
+sqlite3changegroup_output_strm 1 xOutput.1 kind=bytes_in length=param:2
+sqlite3changegroup_output_strm 2 pOut kind=userdata kept=yes
+sqlite3changegroup_schema 0 pGrp kind=handle null=no
+sqlite3changegroup_schema 1 db kind=handle kept=yes
+sqlite3changegroup_schema 2 zDb kind=bytes_in length=nul access=read kept=no
+sqlite3changeset_apply 0 db kind=handle null=allowed kept=yes
+sqlite3changeset_apply 2 pChangeset kind=bytes_out length=param:nChangeset access=write kept=no
+sqlite3changeset_apply 3 xFilter kind=callback null=allowed
+sqlite3changeset_apply 3 xFilter.0 kind=userdata
+sqlite3changeset_apply 3 xFilter.1 kind=bytes_in length=nul access=read
+sqlite3changeset_apply 4 xConflict kind=callback
+sqlite3changeset_apply 4 xConflict.0 kind=userdata
+sqlite3changeset_apply 4 xConflict.2 kind=handle
+sqlite3changeset_apply 5 pCtx kind=userdata kept=yes
+sqlite3changeset_apply_strm 0 db kind=handle null=allowed kept=yes
+sqlite3changeset_apply_strm 1 xInput kind=callback null=allowed kept=no
+sqlite3changeset_apply_strm 1 xInput.0 kind=userdata
+sqlite3changeset_apply_strm 1 xInput.1 kind=bytes_out length=param:2
+sqlite3changeset_apply_strm 1 xInput.2 kind=inout access=both
+sqlite3changeset_apply_strm 2 pIn kind=userdata kept=no
+sqlite3changeset_apply_strm 3 xFilter kind=callback null=allowed
+sqlite3changeset_apply_strm 3 xFilter.0 kind=userdata
+sqlite3changeset_apply_strm 3 xFilter.1 kind=bytes_in length=nul access=read
+sqlite3changeset_apply_strm 4 xConflict kind=callback
+sqlite3changeset_apply_strm 4 xConflict.0 kind=userdata
+sqlite3changeset_apply_strm 4 xConflict.2 kind=handle
+sqlite3changeset_apply_strm 5 pCtx kind=userdata kept=yes
+sqlite3changeset_apply_v2 0 db kind=handle null=allowed kept=yes
+sqlite3changeset_apply_v2 2 pChangeset kind=bytes_out length=param:nChangeset access=write kept=no
+sqlite3changeset_apply_v2 3 xFilter kind=callback null=allowed
+sqlite3changeset_apply_v2 3 xFilter.0 kind=userdata
+sqlite3changeset_apply_v2 3 xFilter.1 kind=bytes_in length=nul access=read
+sqlite3changeset_apply_v2 4 xConflict kind=callback
+sqlite3changeset_apply_v2 4 xConflict.0 kind=userdata
+sqlite3changeset_apply_v2 4 xConflict.2 kind=handle
+sqlite3changeset_apply_v2 5 pCtx kind=userdata kept=yes
+sqlite3changeset_apply_v2 6 ppRebase kind=string_out length=out:pnRebase owner=caller:sqlite3_free access=write null=allowed
+sqlite3changeset_apply_v2 7 pnRebase kind=out access=write null=allowed kept=no
+sqlite3changeset_apply_v2_strm 0 db kind=handle null=allowed kept=yes
+sqlite3changeset_apply_v2_strm 1 xInput kind=callback null=allowed kept=no
+sqlite3changeset_apply_v2_strm 1 xInput.0 kind=userdata
+sqlite3changeset_apply_v2_strm 1 xInput.1 kind=bytes_out length=param:2
+sqlite3changeset_apply_v2_strm 1 xInput.2 kind=inout access=both
+sqlite3changeset_apply_v2_strm 2 pIn kind=userdata kept=no
+sqlite3changeset_apply_v2_strm 3 xFilter kind=callback null=allowed
+sqlite3changeset_apply_v2_strm 3 xFilter.0 kind=userdata
+sqlite3changeset_apply_v2_strm 3 xFilter.1 kind=bytes_in length=nul access=read
+sqlite3changeset_apply_v2_strm 4 xConflict kind=callback
+sqlite3changeset_apply_v2_strm 4 xConflict.0 kind=userdata
+sqlite3changeset_apply_v2_strm 4 xConflict.2 kind=handle
+sqlite3changeset_apply_v2_strm 5 pCtx kind=userdata kept=yes
+sqlite3changeset_apply_v2_strm 6 ppRebase kind=string_out length=out:pnRebase owner=caller:sqlite3_free access=write null=allowed
+sqlite3changeset_apply_v2_strm 7 pnRebase kind=out access=write null=allowed kept=no
+sqlite3changeset_apply_v3 0 db kind=handle null=allowed kept=yes
+sqlite3changeset_apply_v3 2 pChangeset kind=bytes_out length=param:nChangeset access=write kept=no
+sqlite3changeset_apply_v3 3 xFilter kind=callback null=allowed
+sqlite3changeset_apply_v3 3 xFilter.0 kind=userdata
+sqlite3changeset_apply_v3 3 xFilter.1 kind=handle
+sqlite3changeset_apply_v3 4 xConflict kind=callback
+sqlite3changeset_apply_v3 4 xConflict.0 kind=userdata
+sqlite3changeset_apply_v3 4 xConflict.2 kind=handle
+sqlite3changeset_apply_v3 5 pCtx kind=userdata kept=yes
+sqlite3changeset_apply_v3 6 ppRebase kind=string_out length=out:pnRebase owner=caller:sqlite3_free access=write null=allowed
+sqlite3changeset_apply_v3 7 pnRebase kind=out access=write null=allowed kept=no
+sqlite3changeset_apply_v3_strm 0 db kind=handle null=allowed kept=yes
+sqlite3changeset_apply_v3_strm 1 xInput kind=callback null=allowed kept=no
+sqlite3changeset_apply_v3_strm 1 xInput.0 kind=userdata
+sqlite3changeset_apply_v3_strm 1 xInput.1 kind=bytes_out length=param:2
+sqlite3changeset_apply_v3_strm 1 xInput.2 kind=inout access=both
+sqlite3changeset_apply_v3_strm 2 pIn kind=userdata kept=no
+sqlite3changeset_apply_v3_strm 3 xFilter kind=callback null=allowed
+sqlite3changeset_apply_v3_strm 3 xFilter.0 kind=userdata
+sqlite3changeset_apply_v3_strm 3 xFilter.1 kind=handle
+sqlite3changeset_apply_v3_strm 4 xConflict kind=callback
+sqlite3changeset_apply_v3_strm 4 xConflict.0 kind=userdata
+sqlite3changeset_apply_v3_strm 4 xConflict.2 kind=handle
+sqlite3changeset_apply_v3_strm 5 pCtx kind=userdata kept=yes
+sqlite3changeset_apply_v3_strm 6 ppRebase kind=string_out length=out:pnRebase owner=caller:sqlite3_free access=write null=allowed
+sqlite3changeset_apply_v3_strm 7 pnRebase kind=out access=write null=allowed kept=no
+sqlite3changeset_concat 1 pLeft kind=bytes_out length=param:nLeft access=write kept=no
+sqlite3changeset_concat 3 pRight kind=bytes_out length=param:nRight access=write kept=no
+sqlite3changeset_concat 4 pnOut kind=out access=write null=no kept=no
+sqlite3changeset_concat 5 ppOut kind=string_out length=out:pnOut owner=caller:sqlite3_free access=write null=no
+sqlite3changeset_concat_strm 0 xInputA kind=callback null=allowed kept=no
+sqlite3changeset_concat_strm 0 xInputA.0 kind=userdata
+sqlite3changeset_concat_strm 0 xInputA.1 kind=bytes_out length=param:2
+sqlite3changeset_concat_strm 0 xInputA.2 kind=inout access=both
+sqlite3changeset_concat_strm 1 pInA kind=userdata kept=no
+sqlite3changeset_concat_strm 2 xInputB kind=callback null=allowed kept=no
+sqlite3changeset_concat_strm 2 xInputB.0 kind=userdata
+sqlite3changeset_concat_strm 2 xInputB.1 kind=bytes_out length=param:2
+sqlite3changeset_concat_strm 2 xInputB.2 kind=inout access=both
+sqlite3changeset_concat_strm 3 pInB kind=userdata kept=no
+sqlite3changeset_concat_strm 4 xOutput kind=callback null=allowed
+sqlite3changeset_concat_strm 4 xOutput.0 kind=userdata
+sqlite3changeset_concat_strm 4 xOutput.1 kind=bytes_in length=param:2
+sqlite3changeset_concat_strm 5 pOut kind=userdata kept=yes
+sqlite3changeset_conflict 0 pIter kind=handle null=no
+sqlite3changeset_conflict 2 ppValue kind=handle_out access=write
+sqlite3changeset_finalize 0 p kind=handle null=allowed
+sqlite3changeset_fk_conflicts 0 pIter kind=handle null=no
+sqlite3changeset_fk_conflicts 1 pnOut kind=out access=write kept=no
+sqlite3changeset_invert 1 pChangeset kind=bytes_in length=param:nChangeset access=read kept=no
+sqlite3changeset_invert 2 pnInverted kind=out access=write null=allowed kept=no
+sqlite3changeset_invert 3 ppInverted kind=string_out length=out:pnInverted owner=caller:sqlite3_free access=write null=allowed
+sqlite3changeset_invert_strm 0 xInput kind=callback kept=no
+sqlite3changeset_invert_strm 0 xInput.0 kind=userdata
+sqlite3changeset_invert_strm 0 xInput.1 kind=bytes_out length=param:2
+sqlite3changeset_invert_strm 0 xInput.2 kind=inout access=both
+sqlite3changeset_invert_strm 1 pIn kind=userdata kept=no
+sqlite3changeset_invert_strm 2 xOutput kind=callback null=allowed
+sqlite3changeset_invert_strm 2 xOutput.0 kind=userdata
+sqlite3changeset_invert_strm 2 xOutput.1 kind=bytes_in length=param:2
+sqlite3changeset_invert_strm 3 pOut kind=userdata kept=yes
+sqlite3changeset_new 0 pIter kind=handle null=no
+sqlite3changeset_new 2 ppValue kind=handle_out access=write
+sqlite3changeset_next 0 p kind=handle null=no
+sqlite3changeset_old 0 pIter kind=handle null=no
+sqlite3changeset_old 2 ppValue kind=handle_out access=write
+sqlite3changeset_op 0 pIter kind=handle null=no
+sqlite3changeset_op 1 pzTab kind=tail_out owner=library access=write null=no
+sqlite3changeset_op 2 pnCol kind=out access=write null=no kept=no
+sqlite3changeset_op 3 pOp kind=out access=write null=no kept=no
+sqlite3changeset_op 4 pbIndirect kind=out access=write null=allowed kept=no
+sqlite3changeset_pk 0 pIter kind=handle null=no
+sqlite3changeset_pk 1 pabPK kind=string_out length=out:pnCol owner=library access=write null=no
+sqlite3changeset_pk 2 pnCol kind=out access=write null=allowed kept=no
+sqlite3changeset_start 0 pp kind=handle_out access=write null=no
+sqlite3changeset_start 2 pChangeset kind=bytes_out length=param:nChangeset access=write kept=yes
+sqlite3changeset_start_strm 0 pp kind=handle_out access=write null=no
+sqlite3changeset_start_strm 1 xInput kind=callback null=allowed kept=yes
+sqlite3changeset_start_strm 1 xInput.0 kind=userdata
+sqlite3changeset_start_strm 1 xInput.1 kind=bytes_out length=param:2
+sqlite3changeset_start_strm 1 xInput.2 kind=inout access=both
+sqlite3changeset_start_strm 2 pIn kind=userdata kept=yes
+sqlite3changeset_start_v2 0 pp kind=handle_out access=write null=no
+sqlite3changeset_start_v2 2 pChangeset kind=bytes_out length=param:nChangeset access=write kept=yes
+sqlite3changeset_start_v2_strm 0 pp kind=handle_out access=write null=no
+sqlite3changeset_start_v2_strm 1 xInput kind=callback null=allowed kept=yes
+sqlite3changeset_start_v2_strm 1 xInput.0 kind=userdata
+sqlite3changeset_start_v2_strm 1 xInput.1 kind=bytes_out length=param:2
+sqlite3changeset_start_v2_strm 1 xInput.2 kind=inout access=both
+sqlite3changeset_start_v2_strm 2 pIn kind=userdata kept=yes
+sqlite3rebaser_configure 0 p kind=handle
+sqlite3rebaser_configure 2 pRebase kind=bytes_in length=param:nRebase access=read kept=no
+sqlite3rebaser_create 0 ppNew kind=handle_out access=write
+sqlite3rebaser_delete 0 p kind=handle null=allowed
+sqlite3rebaser_rebase 0 p kind=handle
+sqlite3rebaser_rebase 2 pIn kind=bytes_in length=param:nIn access=read kept=no
+sqlite3rebaser_rebase 3 pnOut kind=out access=write kept=no
+sqlite3rebaser_rebase 4 ppOut kind=string_out length=out:pnOut owner=caller:sqlite3_free access=write null=allowed
+sqlite3rebaser_rebase_strm 0 p kind=handle
+sqlite3rebaser_rebase_strm 1 xInput kind=callback null=allowed kept=no
+sqlite3rebaser_rebase_strm 1 xInput.0 kind=userdata
+sqlite3rebaser_rebase_strm 1 xInput.1 kind=bytes_out length=param:2
+sqlite3rebaser_rebase_strm 1 xInput.2 kind=inout access=both
+sqlite3rebaser_rebase_strm 2 pIn kind=userdata kept=no
+sqlite3rebaser_rebase_strm 3 xOutput kind=callback null=allowed
+sqlite3rebaser_rebase_strm 3 xOutput.0 kind=userdata
+sqlite3rebaser_rebase_strm 3 xOutput.1 kind=bytes_in length=param:2
+sqlite3rebaser_rebase_strm 4 pOut kind=userdata kept=yes
+sqlite3session_attach 0 pSession kind=handle null=no
+sqlite3session_attach 1 zName kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3session_changeset 0 pSession kind=handle null=allowed
+sqlite3session_changeset 1 pnChangeset kind=out access=write null=allowed kept=no
+sqlite3session_changeset 2 ppChangeset kind=string_out length=out:pnChangeset owner=caller:sqlite3_free access=write null=allowed
+sqlite3session_changeset_size 0 pSession kind=handle null=no
+sqlite3session_changeset_strm 0 pSession kind=handle null=allowed
+sqlite3session_changeset_strm 1 xOutput kind=callback null=allowed
+sqlite3session_changeset_strm 1 xOutput.0 kind=userdata
+sqlite3session_changeset_strm 1 xOutput.1 kind=bytes_in length=param:2
+sqlite3session_changeset_strm 2 pOut kind=userdata kept=yes
+sqlite3session_config 1 pArg kind=bytes_out length=slice access=write
+sqlite3session_create 0 db kind=handle null=allowed kept=yes
+sqlite3session_create 1 zDb kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3session_create 2 ppSession kind=handle_out access=write null=no
+sqlite3session_delete 0 pSession kind=handle null=no
+sqlite3session_diff 0 pSession kind=handle null=no kept=yes
+sqlite3session_diff 1 zFrom kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3session_diff 2 zTbl kind=bytes_in length=nul access=read null=allowed kept=no
+sqlite3session_diff 3 pzErrMsg kind=string_out owner=caller:sqlite3_free access=write null=allowed
+sqlite3session_enable 0 pSession kind=handle null=no
+sqlite3session_indirect 0 pSession kind=handle null=no
+sqlite3session_isempty 0 pSession kind=handle null=no
+sqlite3session_memory_used 0 pSession kind=handle null=no
+sqlite3session_object_config 0 pSession kind=handle
+sqlite3session_object_config 2 pArg kind=bytes_out length=slice access=write
+sqlite3session_patchset 0 pSession kind=handle null=allowed
+sqlite3session_patchset 1 pnPatchset kind=out access=write null=allowed kept=no
+sqlite3session_patchset 2 ppPatchset kind=string_out length=out:pnPatchset owner=caller:sqlite3_free access=write null=allowed
+sqlite3session_patchset_strm 0 pSession kind=handle null=allowed
+sqlite3session_patchset_strm 1 xOutput kind=callback null=allowed
+sqlite3session_patchset_strm 1 xOutput.0 kind=userdata
+sqlite3session_patchset_strm 1 xOutput.1 kind=bytes_in length=param:2
+sqlite3session_patchset_strm 2 pOut kind=userdata kept=yes
+sqlite3session_table_filter 0 pSession kind=handle null=no
+sqlite3session_table_filter 1 xFilter kind=callback kept=yes
+sqlite3session_table_filter 1 xFilter.0 kind=userdata
+sqlite3session_table_filter 1 xFilter.1 kind=bytes_in length=nul access=read
+sqlite3session_table_filter 2 pCtx kind=userdata kept=yes

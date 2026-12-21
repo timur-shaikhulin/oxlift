@@ -1,0 +1,14 @@
+The library rules' mistakes the C++ compiler cannot catch, all in one run,
+each at its FILE:LINE (Policy.cpp check()).
+RUN: not %cir-rust --check-rules bad_demo 2>&1 | FileCheck %s
+CHECK-DAG: rules of bad_demo: version: empty (the library version these rules were made for)
+CHECK-DAG: rules of bad_demo: coreVersion 9: 1..1 (the core rules' behaviour this library is pinned to)
+CHECK-DAG: bad.rules.cpp:17: allocators[1]: a second allocator family that is not internal (one Alloc type: mark the others internal)
+CHECK-DAG: bad.rules.cpp:9: decisions[0] (api.function): reason: empty
+CHECK-DAG: bad.rules.cpp:9: decisions[0] (api.function): the rule does not allow force (only disable)
+CHECK-DAG: bad.rules.cpp:9: decisions[0] (api.function): force needs evidence (where the source shows what it asserts)
+CHECK-DAG: bad.rules.cpp:10: decisions[1] (api.fresh): force needs evidence (where the source shows what it asserts)
+CHECK-DAG: bad.rules.cpp:11: decisions[2] (api.function): 'a-b' is not a C name
+CHECK-DAG: bad.rules.cpp:12: decisions[3] (api.variadic): the rule does not allow disable (it is reported, not decided)
+CHECK-DAG: bad.rules.cpp:14: decisions[5] (api.function): a second decision for api.function demo_close (the first: {{.*}}bad.rules.cpp:13)
+CHECK-DAG: bad.rules.cpp:15: patterns[utf16] (api.function): 'demo_*16[': invalid glob pattern, unmatched '['

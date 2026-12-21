@@ -1,0 +1,15 @@
+# Pinned toolchain for oxlift. Sourced by the scripts; core/check_toolchain.sh
+# verifies the machine against it. Output is only reproducible under these.
+LLVM_COMMIT=a3139c6e269bfa03c89f6ab1091c5dc83313984a   # llvm/llvm-project main, 2026-11-30 (24-dev)
+LLVM_PATCHES="oxlift-clang.patch"   # ClangIR fixes, CIRGen source info, the cir-rust translator
+RUSTC_VERSION=1.100.0
+OTHER_TARGET=i686-unknown-linux-gnu   # gate crate: the crates must refuse to build for it (its std installed)
+RUST_MIN_VERSION=1.93.0         # the crates' rust-version (D17: ox-rusqlite's MaybeUninit::write_copy_of_slice), tested by gate crate
+PYTHON_MIN=3.12                 # the driver and the gates (oxlift, core/gates.py); standard library only
+CMAKE_VERSION=4.5.1             # LLVM main needs >= 3.31; Ubuntu 24.04 has 3.28 (core/bootstrap.sh fetches it)
+OS="Ubuntu 24.04"
+GLIBC_VERSION=2.39
+GCC_VERSION=14.2.0              # libgcc-14-dev: the GCC installation clang uses (--gcc-install-dir: start files, libgcc)
+TARGET_TRIPLE=x86_64-unknown-linux-gnu
+TARGET_CPU=x86-64               # baseline: no FMA, so fmuladd rounds twice in C and in Rust
+BINDGEN_VERSION=0.73.2                                         # bindgen-cli (core/bootstrap.sh): a library's constants from its header, with the pinned LLVM's libclang

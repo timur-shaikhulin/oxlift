@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""oxlift: C libraries in, safe Rust crates out (docs/oxlift-design.md).
+
+One command over the scripts that do the work (D27). `oxlift --help` lists
+the subcommands; `oxlift SUBCOMMAND --help` shows the script's own help.
+Python's standard library only."""
+
+import os
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(ROOT, "core"))
+import langs  # noqa: E402  (the language modules: lang/*/module.py)
+
+# The paths of the scripts each subcommand runs (relative to ROOT).
+TOOLS = {
+    "gates": "core/gates.py",
+    "crate": "core/crate.sh",
+    "publish": "core/repo.sh",
+    "det": "core/determinism.sh",
+    "setup": ("core/bootstrap.sh", "core/fetch.sh"),
+    "fetch": "core/fetch.sh",
+    "doctor": "core/check_toolchain.sh",
+}
+LANGS = {m.NAME: m for m in langs.modules()}
+
+
+def libraries():
+    """The libraries (libs/*/lib.sh) and the default (libs/DEFAULT)."""
+    d = os.path.join(ROOT, "libs")
+    found = sorted(x for x in os.listdir(d) if os.path.isfile(os.path.join(d, x, "lib.sh")))
+    with open(os.path.join(d, "DEFAULT")) as f:
+        return found, f.read().strip()
+
+
+def scripts(folder):
+    """NAME -> path of the .sh scripts in folder (NAME: the file's name, `_` as `-`)."""
+    d = os.path.join(ROOT, folder)
+    if not os.path.isdir(d):
+        return {}
+    return {f[:-3].replace("_", "-"): os.path.join(folder, f) for f in sorted(os.listdir(d)) if f.endswith(".sh")}
+
+
+def reports(lib):
+    """The measured reports: core's (any library's crate), then the library's own."""
+    out = scripts("core/reports")
+    own = scripts(f"libs/{lib}/suites")
+    for n in ("api-coverage", "api-ux", "rusqlite-api"):
+        if n in own:
+            out[n] = own[n]
+    return out
+
+
+def suites(lib):
+    """The library's suites (libs/LIB/suites), the translator's, lit."""
+    out = {n: p for n, p in scripts(f"libs/{lib}/suites").items() if n not in reports(lib)}
+    for m in LANGS.values():
+        out.update(m.SUITES)
+    out["lit"] = None
+    return out
+
+
+HELP = """usage: oxlift SUBCOMMAND [ARGS]
+
+  c [OPTIONS] SOURCES -- FLAGS   translate C to safe Rust (a program, or --lib: crates)
+  test [OPTIONS] [GATE ...]      the gates (--tier smoke|full, --list, --record, --replay,
+                                 --group, --resume; `test stop`, `test timings`)
+  bench [--runs N] [--cpu C]     the library's benchmark against C, alone
+  crate                          the library's crates, made and checked
+  publish                        the library's generated repository (and its pull request:
+                                 REPO_COMMIT=1 REPO_PUSH=1 ...; docs/development.md)
+  det                            the translation twice, byte-identical
+  report NAME [--check|--write]  a measured report: {reports}
+  run SUITE [ARGS]               one of the library's suites: {suites}
+  update                         a new upstream release of the library (not yet)
+  setup                          the machine set up and the inputs fetched (fetch: the inputs alone)
+  doctor                         the machine checked against toolchain.lock
+
+  --lib LIB (before the subcommand, or OXLIFT_LIB): the library, of: {libs}
+  Settings go by environment variables, as each script documents (SUBCOMMAND --help)."""
+
+
+def die(msg, code=2):
+    print(f"oxlift: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def run(script, args):
+    path = os.path.join(ROOT, script)
+    cmd = [sys.executable, path] if script.endswith(".py") else [path]
+    if args[:1] in (["--help"], ["-h"]) and not script.endswith(".py"):
+        # a shell script's help is its header comment
+        with open(path) as f:
+            lines = f.read().split("\n")[1:]
+        for l in lines:
+            if not l.startswith("#"):
+                break
+            print(l[2:])
+        return 0
+    return subprocess.call(cmd + args, cwd=ROOT)
+
+
+def main(argv):
+    libs, default = libraries()
+    lib = os.environ.get("OXLIFT_LIB") or default
+    while argv[:1] and argv[0].startswith("--lib"):
+        if argv[0] == "--lib" and len(argv) > 1:
+            lib, argv = argv[1], argv[2:]
+        elif argv[0].startswith("--lib="):
+            lib, argv = argv[0][6:], argv[1:]
+        else:
+            die("--lib needs a library")
+    if lib not in libs:
+        die(f"no library {lib!r}; known: {', '.join(libs)}")
+    os.environ["OXLIFT_LIB"] = lib
+    REPORTS, SUITES = reports(lib), suites(lib)
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(HELP.format(reports=", ".join(REPORTS) or "none", suites=", ".join(SUITES), libs=", ".join(libs)))
+        return 0
+    sub, args = argv[0], argv[1:]
+    if sub in LANGS:
+        return run(LANGS[sub].TRANSLATE, args)
+    if sub == "test":
+        return run(TOOLS["gates"], args)
+    if sub == "bench":
+        return run(TOOLS["gates"], ["bench"] + args)
+    if sub in ("crate", "publish", "det", "doctor", "fetch"):
+        return run(TOOLS[sub], args)
+    if sub == "setup":
+        for s in TOOLS["setup"]:
+            rc = run(s, args)
+            if rc:
+                return rc
+        return 0
+    if sub == "report":
+        if not args or args[0] not in REPORTS:
+            die(f"report: one of {', '.join(REPORTS)}")
+        return run(REPORTS[args[0]], args[1:])
+    if sub == "run" and args[:1] == ["lit"]:
+        # the C module's lit tests (default: its LIT)
+        paths = args[1:] or [p for m in LANGS.values() for p in m.LIT]
+        return subprocess.call(["bash", "-c", '. core/env.sh && exec "$LLVM_BUILD/bin/llvm-lit" -sv "$@"', "lit"] + paths,
+                               cwd=ROOT)
+    if sub == "run":
+        if not args or args[0] not in SUITES:
+            die(f"run: one of {', '.join(SUITES)}")
+        return run(SUITES[args[0]], args[1:])
+    if sub == "update":
+        die("update: no script yet; docs/development.md, Updating SQLite", 1)
+    die(f"no subcommand {sub!r} (oxlift --help)")
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,10 @@
+SQLite's rules (sqlite.rules.cpp) as the driver reads them.
+RUN: %cir-rust --check-rules sqlite | FileCheck %s
+CHECK: "header": "sqlite3.h"
+CHECK: "core_version": 1,
+CHECK: "kind": "allocators",
+CHECK: "source": "allocators[0]",
+CHECK: "rule": "alloc.allocator",
+CHECK-NEXT: "source": "decisions[0]",
+CHECK-NEXT: "symbols": [
+CHECK-NEXT: "sqlite3DbMallocRawNN"

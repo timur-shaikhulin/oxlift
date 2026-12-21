@@ -1,0 +1,930 @@
+callback fts5_extension_function absent
+callback sqlite3_callback absent
+callback sqlite3_destructor_type absent
+callback sqlite3_syscall_ptr absent
+constant CARRAY_BLOB present
+constant CARRAY_DOUBLE present
+constant CARRAY_INT32 present
+constant CARRAY_INT64 present
+constant CARRAY_TEXT present
+constant FTS5_TOKENIZE_AUX present
+constant FTS5_TOKENIZE_DOCUMENT present
+constant FTS5_TOKENIZE_PREFIX present
+constant FTS5_TOKENIZE_QUERY present
+constant FTS5_TOKEN_COLOCATED present
+constant FULLY_WITHIN present
+constant NOT_WITHIN present
+constant PARTLY_WITHIN present
+constant SQLITE3_TEXT present
+constant SQLITE_ABORT present
+constant SQLITE_ABORT_ROLLBACK present
+constant SQLITE_ACCESS_EXISTS present
+constant SQLITE_ACCESS_READ present
+constant SQLITE_ACCESS_READWRITE present
+constant SQLITE_ALTER_TABLE present
+constant SQLITE_ANALYZE present
+constant SQLITE_ANY present
+constant SQLITE_ATTACH present
+constant SQLITE_AUTH present
+constant SQLITE_AUTH_USER present
+constant SQLITE_BLOB present
+constant SQLITE_BUSY present
+constant SQLITE_BUSY_RECOVERY present
+constant SQLITE_BUSY_SNAPSHOT present
+constant SQLITE_BUSY_TIMEOUT present
+constant SQLITE_CANTOPEN present
+constant SQLITE_CANTOPEN_CONVPATH present
+constant SQLITE_CANTOPEN_DIRTYWAL present
+constant SQLITE_CANTOPEN_FULLPATH present
+constant SQLITE_CANTOPEN_ISDIR present
+constant SQLITE_CANTOPEN_NOTEMPDIR present
+constant SQLITE_CANTOPEN_SYMLINK present
+constant SQLITE_CARRAY_BLOB present
+constant SQLITE_CARRAY_DOUBLE present
+constant SQLITE_CARRAY_INT32 present
+constant SQLITE_CARRAY_INT64 present
+constant SQLITE_CARRAY_TEXT present
+constant SQLITE_CHANGEGROUP_CONFIG_PATCHSET present
+constant SQLITE_CHANGESETAPPLY_FKNOACTION present
+constant SQLITE_CHANGESETAPPLY_IGNORENOOP present
+constant SQLITE_CHANGESETAPPLY_INVERT present
+constant SQLITE_CHANGESETAPPLY_NOSAVEPOINT present
+constant SQLITE_CHANGESETAPPLY_NOUPDATELOOP present
+constant SQLITE_CHANGESETSTART_INVERT present
+constant SQLITE_CHANGESET_ABORT present
+constant SQLITE_CHANGESET_CONFLICT present
+constant SQLITE_CHANGESET_CONSTRAINT present
+constant SQLITE_CHANGESET_DATA present
+constant SQLITE_CHANGESET_FOREIGN_KEY present
+constant SQLITE_CHANGESET_NOTFOUND present
+constant SQLITE_CHANGESET_OMIT present
+constant SQLITE_CHANGESET_REPLACE present
+constant SQLITE_CHECKPOINT_FULL present
+constant SQLITE_CHECKPOINT_NOOP present
+constant SQLITE_CHECKPOINT_PASSIVE present
+constant SQLITE_CHECKPOINT_RESTART present
+constant SQLITE_CHECKPOINT_TRUNCATE present
+constant SQLITE_CONFIG_COVERING_INDEX_SCAN present
+constant SQLITE_CONFIG_GETMALLOC present
+constant SQLITE_CONFIG_GETMUTEX present
+constant SQLITE_CONFIG_GETPCACHE present
+constant SQLITE_CONFIG_GETPCACHE2 present
+constant SQLITE_CONFIG_HEAP present
+constant SQLITE_CONFIG_LOG present
+constant SQLITE_CONFIG_LOOKASIDE present
+constant SQLITE_CONFIG_MALLOC present
+constant SQLITE_CONFIG_MEMDB_MAXSIZE present
+constant SQLITE_CONFIG_MEMSTATUS present
+constant SQLITE_CONFIG_MMAP_SIZE present
+constant SQLITE_CONFIG_MULTITHREAD present
+constant SQLITE_CONFIG_MUTEX present
+constant SQLITE_CONFIG_PAGECACHE present
+constant SQLITE_CONFIG_PCACHE present
+constant SQLITE_CONFIG_PCACHE2 present
+constant SQLITE_CONFIG_PCACHE_HDRSZ present
+constant SQLITE_CONFIG_PMASZ present
+constant SQLITE_CONFIG_ROWID_IN_VIEW present
+constant SQLITE_CONFIG_SCRATCH present
+constant SQLITE_CONFIG_SERIALIZED present
+constant SQLITE_CONFIG_SINGLETHREAD present
+constant SQLITE_CONFIG_SMALL_MALLOC present
+constant SQLITE_CONFIG_SORTERREF_SIZE present
+constant SQLITE_CONFIG_SQLLOG present
+constant SQLITE_CONFIG_STMTJRNL_SPILL present
+constant SQLITE_CONFIG_URI present
+constant SQLITE_CONFIG_WIN32_HEAPSIZE present
+constant SQLITE_CONSTRAINT present
+constant SQLITE_CONSTRAINT_CHECK present
+constant SQLITE_CONSTRAINT_COMMITHOOK present
+constant SQLITE_CONSTRAINT_DATATYPE present
+constant SQLITE_CONSTRAINT_FOREIGNKEY present
+constant SQLITE_CONSTRAINT_FUNCTION present
+constant SQLITE_CONSTRAINT_NOTNULL present
+constant SQLITE_CONSTRAINT_PINNED present
+constant SQLITE_CONSTRAINT_PRIMARYKEY present
+constant SQLITE_CONSTRAINT_ROWID present
+constant SQLITE_CONSTRAINT_TRIGGER present
+constant SQLITE_CONSTRAINT_UNIQUE present
+constant SQLITE_CONSTRAINT_VTAB present
+constant SQLITE_COPY present
+constant SQLITE_CORRUPT present
+constant SQLITE_CORRUPT_INDEX present
+constant SQLITE_CORRUPT_SEQUENCE present
+constant SQLITE_CORRUPT_VTAB present
+constant SQLITE_CREATE_INDEX present
+constant SQLITE_CREATE_TABLE present
+constant SQLITE_CREATE_TEMP_INDEX present
+constant SQLITE_CREATE_TEMP_TABLE present
+constant SQLITE_CREATE_TEMP_TRIGGER present
+constant SQLITE_CREATE_TEMP_VIEW present
+constant SQLITE_CREATE_TRIGGER present
+constant SQLITE_CREATE_VIEW present
+constant SQLITE_CREATE_VTABLE present
+constant SQLITE_DBCONFIG_DEFENSIVE present
+constant SQLITE_DBCONFIG_DQS_DDL present
+constant SQLITE_DBCONFIG_DQS_DML present
+constant SQLITE_DBCONFIG_ENABLE_ATTACH_CREATE present
+constant SQLITE_DBCONFIG_ENABLE_ATTACH_WRITE present
+constant SQLITE_DBCONFIG_ENABLE_COMMENTS present
+constant SQLITE_DBCONFIG_ENABLE_FKEY present
+constant SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER present
+constant SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION present
+constant SQLITE_DBCONFIG_ENABLE_QPSG present
+constant SQLITE_DBCONFIG_ENABLE_TRIGGER present
+constant SQLITE_DBCONFIG_ENABLE_VIEW present
+constant SQLITE_DBCONFIG_FP_DIGITS present
+constant SQLITE_DBCONFIG_LEGACY_ALTER_TABLE present
+constant SQLITE_DBCONFIG_LEGACY_FILE_FORMAT present
+constant SQLITE_DBCONFIG_LOOKASIDE present
+constant SQLITE_DBCONFIG_MAINDBNAME present
+constant SQLITE_DBCONFIG_MAX present
+constant SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE present
+constant SQLITE_DBCONFIG_RESET_DATABASE present
+constant SQLITE_DBCONFIG_REVERSE_SCANORDER present
+constant SQLITE_DBCONFIG_STMT_SCANSTATUS present
+constant SQLITE_DBCONFIG_TRIGGER_EQP present
+constant SQLITE_DBCONFIG_TRUSTED_SCHEMA present
+constant SQLITE_DBCONFIG_VDBE_TRACE present
+constant SQLITE_DBCONFIG_WRITABLE_SCHEMA present
+constant SQLITE_DBSTATUS_CACHE_HIT present
+constant SQLITE_DBSTATUS_CACHE_MISS present
+constant SQLITE_DBSTATUS_CACHE_SPILL present
+constant SQLITE_DBSTATUS_CACHE_USED present
+constant SQLITE_DBSTATUS_CACHE_USED_SHARED present
+constant SQLITE_DBSTATUS_CACHE_WRITE present
+constant SQLITE_DBSTATUS_DEFERRED_FKS present
+constant SQLITE_DBSTATUS_LOOKASIDE_HIT present
+constant SQLITE_DBSTATUS_LOOKASIDE_MISS_FULL present
+constant SQLITE_DBSTATUS_LOOKASIDE_MISS_SIZE present
+constant SQLITE_DBSTATUS_LOOKASIDE_USED present
+constant SQLITE_DBSTATUS_MAX present
+constant SQLITE_DBSTATUS_SCHEMA_USED present
+constant SQLITE_DBSTATUS_STMT_USED present
+constant SQLITE_DBSTATUS_TEMPBUF_SPILL present
+constant SQLITE_DELETE present
+constant SQLITE_DENY present
+constant SQLITE_DESERIALIZE_FREEONCLOSE present
+constant SQLITE_DESERIALIZE_READONLY present
+constant SQLITE_DESERIALIZE_RESIZEABLE present
+constant SQLITE_DETACH present
+constant SQLITE_DETERMINISTIC present
+constant SQLITE_DIRECTONLY present
+constant SQLITE_DONE present
+constant SQLITE_DROP_INDEX present
+constant SQLITE_DROP_TABLE present
+constant SQLITE_DROP_TEMP_INDEX present
+constant SQLITE_DROP_TEMP_TABLE present
+constant SQLITE_DROP_TEMP_TRIGGER present
+constant SQLITE_DROP_TEMP_VIEW present
+constant SQLITE_DROP_TRIGGER present
+constant SQLITE_DROP_VIEW present
+constant SQLITE_DROP_VTABLE present
+constant SQLITE_EMPTY present
+constant SQLITE_ERROR present
+constant SQLITE_ERROR_KEY present
+constant SQLITE_ERROR_MISSING_COLLSEQ present
+constant SQLITE_ERROR_RESERVESIZE present
+constant SQLITE_ERROR_RETRY present
+constant SQLITE_ERROR_SNAPSHOT present
+constant SQLITE_ERROR_UNABLE present
+constant SQLITE_FAIL present
+constant SQLITE_FCNTL_BEGIN_ATOMIC_WRITE present
+constant SQLITE_FCNTL_BLOCK_ON_CONNECT present
+constant SQLITE_FCNTL_BUSYHANDLER present
+constant SQLITE_FCNTL_CHUNK_SIZE present
+constant SQLITE_FCNTL_CKPT_DONE present
+constant SQLITE_FCNTL_CKPT_START present
+constant SQLITE_FCNTL_CKSM_FILE present
+constant SQLITE_FCNTL_COMMIT_ATOMIC_WRITE present
+constant SQLITE_FCNTL_COMMIT_PHASETWO present
+constant SQLITE_FCNTL_DATA_VERSION present
+constant SQLITE_FCNTL_EXTERNAL_READER present
+constant SQLITE_FCNTL_FILESTAT present
+constant SQLITE_FCNTL_FILE_POINTER present
+constant SQLITE_FCNTL_GET_LOCKPROXYFILE present
+constant SQLITE_FCNTL_HAS_MOVED present
+constant SQLITE_FCNTL_JOURNAL_POINTER present
+constant SQLITE_FCNTL_LAST_ERRNO present
+constant SQLITE_FCNTL_LOCKSTATE present
+constant SQLITE_FCNTL_LOCK_TIMEOUT present
+constant SQLITE_FCNTL_MMAP_SIZE present
+constant SQLITE_FCNTL_NULL_IO present
+constant SQLITE_FCNTL_OVERWRITE present
+constant SQLITE_FCNTL_PDB present
+constant SQLITE_FCNTL_PERSIST_WAL present
+constant SQLITE_FCNTL_POWERSAFE_OVERWRITE present
+constant SQLITE_FCNTL_PRAGMA present
+constant SQLITE_FCNTL_RBU present
+constant SQLITE_FCNTL_RESERVE_BYTES present
+constant SQLITE_FCNTL_RESET_CACHE present
+constant SQLITE_FCNTL_ROLLBACK_ATOMIC_WRITE present
+constant SQLITE_FCNTL_SET_LOCKPROXYFILE present
+constant SQLITE_FCNTL_SIZE_HINT present
+constant SQLITE_FCNTL_SIZE_LIMIT present
+constant SQLITE_FCNTL_SYNC present
+constant SQLITE_FCNTL_SYNC_OMITTED present
+constant SQLITE_FCNTL_TEMPFILENAME present
+constant SQLITE_FCNTL_TRACE present
+constant SQLITE_FCNTL_VFSNAME present
+constant SQLITE_FCNTL_VFS_POINTER present
+constant SQLITE_FCNTL_WAL_BLOCK present
+constant SQLITE_FCNTL_WIN32_AV_RETRY present
+constant SQLITE_FCNTL_WIN32_GET_HANDLE present
+constant SQLITE_FCNTL_WIN32_SET_HANDLE present
+constant SQLITE_FCNTL_ZIPVFS present
+constant SQLITE_FINISH present
+constant SQLITE_FLOAT present
+constant SQLITE_FORMAT present
+constant SQLITE_FULL present
+constant SQLITE_FUNCTION present
+constant SQLITE_GET_LOCKPROXYFILE present
+constant SQLITE_IGNORE present
+constant SQLITE_INDEX_CONSTRAINT_EQ present
+constant SQLITE_INDEX_CONSTRAINT_FUNCTION present
+constant SQLITE_INDEX_CONSTRAINT_GE present
+constant SQLITE_INDEX_CONSTRAINT_GLOB present
+constant SQLITE_INDEX_CONSTRAINT_GT present
+constant SQLITE_INDEX_CONSTRAINT_IS present
+constant SQLITE_INDEX_CONSTRAINT_ISNOT present
+constant SQLITE_INDEX_CONSTRAINT_ISNOTNULL present
+constant SQLITE_INDEX_CONSTRAINT_ISNULL present
+constant SQLITE_INDEX_CONSTRAINT_LE present
+constant SQLITE_INDEX_CONSTRAINT_LIKE present
+constant SQLITE_INDEX_CONSTRAINT_LIMIT present
+constant SQLITE_INDEX_CONSTRAINT_LT present
+constant SQLITE_INDEX_CONSTRAINT_MATCH present
+constant SQLITE_INDEX_CONSTRAINT_NE present
+constant SQLITE_INDEX_CONSTRAINT_OFFSET present
+constant SQLITE_INDEX_CONSTRAINT_REGEXP present
+constant SQLITE_INDEX_SCAN_HEX present
+constant SQLITE_INDEX_SCAN_UNIQUE present
+constant SQLITE_INNOCUOUS present
+constant SQLITE_INSERT present
+constant SQLITE_INTEGER present
+constant SQLITE_INTERNAL present
+constant SQLITE_INTERRUPT present
+constant SQLITE_IOCAP_ATOMIC present
+constant SQLITE_IOCAP_ATOMIC16K present
+constant SQLITE_IOCAP_ATOMIC1K present
+constant SQLITE_IOCAP_ATOMIC2K present
+constant SQLITE_IOCAP_ATOMIC32K present
+constant SQLITE_IOCAP_ATOMIC4K present
+constant SQLITE_IOCAP_ATOMIC512 present
+constant SQLITE_IOCAP_ATOMIC64K present
+constant SQLITE_IOCAP_ATOMIC8K present
+constant SQLITE_IOCAP_BATCH_ATOMIC present
+constant SQLITE_IOCAP_IMMUTABLE present
+constant SQLITE_IOCAP_POWERSAFE_OVERWRITE present
+constant SQLITE_IOCAP_SAFE_APPEND present
+constant SQLITE_IOCAP_SEQUENTIAL present
+constant SQLITE_IOCAP_SUBPAGE_READ present
+constant SQLITE_IOCAP_UNDELETABLE_WHEN_OPEN present
+constant SQLITE_IOERR present
+constant SQLITE_IOERR_ACCESS present
+constant SQLITE_IOERR_AUTH present
+constant SQLITE_IOERR_BADKEY present
+constant SQLITE_IOERR_BEGIN_ATOMIC present
+constant SQLITE_IOERR_BLOCKED present
+constant SQLITE_IOERR_CHECKRESERVEDLOCK present
+constant SQLITE_IOERR_CLOSE present
+constant SQLITE_IOERR_CODEC present
+constant SQLITE_IOERR_COMMIT_ATOMIC present
+constant SQLITE_IOERR_CONVPATH present
+constant SQLITE_IOERR_CORRUPTFS present
+constant SQLITE_IOERR_DATA present
+constant SQLITE_IOERR_DELETE present
+constant SQLITE_IOERR_DELETE_NOENT present
+constant SQLITE_IOERR_DIR_CLOSE present
+constant SQLITE_IOERR_DIR_FSYNC present
+constant SQLITE_IOERR_FSTAT present
+constant SQLITE_IOERR_FSYNC present
+constant SQLITE_IOERR_GETTEMPPATH present
+constant SQLITE_IOERR_IN_PAGE present
+constant SQLITE_IOERR_LOCK present
+constant SQLITE_IOERR_MMAP present
+constant SQLITE_IOERR_NOMEM present
+constant SQLITE_IOERR_RDLOCK present
+constant SQLITE_IOERR_READ present
+constant SQLITE_IOERR_ROLLBACK_ATOMIC present
+constant SQLITE_IOERR_SEEK present
+constant SQLITE_IOERR_SHMLOCK present
+constant SQLITE_IOERR_SHMMAP present
+constant SQLITE_IOERR_SHMOPEN present
+constant SQLITE_IOERR_SHMSIZE present
+constant SQLITE_IOERR_SHORT_READ present
+constant SQLITE_IOERR_TRUNCATE present
+constant SQLITE_IOERR_UNLOCK present
+constant SQLITE_IOERR_VNODE present
+constant SQLITE_IOERR_WRITE present
+constant SQLITE_LAST_ERRNO present
+constant SQLITE_LIMIT_ATTACHED present
+constant SQLITE_LIMIT_COLUMN present
+constant SQLITE_LIMIT_COMPOUND_SELECT present
+constant SQLITE_LIMIT_CTES present
+constant SQLITE_LIMIT_EXPR_DEPTH present
+constant SQLITE_LIMIT_FUNCTION_ARG present
+constant SQLITE_LIMIT_LENGTH present
+constant SQLITE_LIMIT_LIKE_PATTERN_LENGTH present
+constant SQLITE_LIMIT_PARSER_DEPTH present
+constant SQLITE_LIMIT_SCHEMA present
+constant SQLITE_LIMIT_SQL_LENGTH present
+constant SQLITE_LIMIT_TRIGGER_DEPTH present
+constant SQLITE_LIMIT_TRIGGER_STEPS present
+constant SQLITE_LIMIT_VARIABLE_NUMBER present
+constant SQLITE_LIMIT_VDBE_OP present
+constant SQLITE_LIMIT_WORKER_THREADS present
+constant SQLITE_LOCKED present
+constant SQLITE_LOCKED_SHAREDCACHE present
+constant SQLITE_LOCKED_VTAB present
+constant SQLITE_LOCK_EXCLUSIVE present
+constant SQLITE_LOCK_NONE present
+constant SQLITE_LOCK_PENDING present
+constant SQLITE_LOCK_RESERVED present
+constant SQLITE_LOCK_SHARED present
+constant SQLITE_MISMATCH present
+constant SQLITE_MISUSE present
+constant SQLITE_MOVED present
+constant SQLITE_MUTEX_FAST present
+constant SQLITE_MUTEX_RECURSIVE present
+constant SQLITE_MUTEX_STATIC_APP1 present
+constant SQLITE_MUTEX_STATIC_APP2 present
+constant SQLITE_MUTEX_STATIC_APP3 present
+constant SQLITE_MUTEX_STATIC_LRU present
+constant SQLITE_MUTEX_STATIC_LRU2 present
+constant SQLITE_MUTEX_STATIC_MAIN present
+constant SQLITE_MUTEX_STATIC_MASTER present
+constant SQLITE_MUTEX_STATIC_MEM present
+constant SQLITE_MUTEX_STATIC_MEM2 present
+constant SQLITE_MUTEX_STATIC_OPEN present
+constant SQLITE_MUTEX_STATIC_PMEM present
+constant SQLITE_MUTEX_STATIC_PRNG present
+constant SQLITE_MUTEX_STATIC_VFS1 present
+constant SQLITE_MUTEX_STATIC_VFS2 present
+constant SQLITE_MUTEX_STATIC_VFS3 present
+constant SQLITE_NOLFS present
+constant SQLITE_NOMEM present
+constant SQLITE_NOTADB present
+constant SQLITE_NOTFOUND present
+constant SQLITE_NOTICE present
+constant SQLITE_NOTICE_RBU present
+constant SQLITE_NOTICE_RECOVER_ROLLBACK present
+constant SQLITE_NOTICE_RECOVER_WAL present
+constant SQLITE_NULL present
+constant SQLITE_OK present
+constant SQLITE_OK_LOAD_PERMANENTLY present
+constant SQLITE_OK_SYMLINK present
+constant SQLITE_OPEN_AUTOPROXY present
+constant SQLITE_OPEN_CREATE present
+constant SQLITE_OPEN_DELETEONCLOSE present
+constant SQLITE_OPEN_EXCLUSIVE present
+constant SQLITE_OPEN_EXRESCODE present
+constant SQLITE_OPEN_FULLMUTEX present
+constant SQLITE_OPEN_MAIN_DB present
+constant SQLITE_OPEN_MAIN_JOURNAL present
+constant SQLITE_OPEN_MASTER_JOURNAL present
+constant SQLITE_OPEN_MEMORY present
+constant SQLITE_OPEN_NOFOLLOW present
+constant SQLITE_OPEN_NOMUTEX present
+constant SQLITE_OPEN_PRIVATECACHE present
+constant SQLITE_OPEN_READONLY present
+constant SQLITE_OPEN_READWRITE present
+constant SQLITE_OPEN_SHAREDCACHE present
+constant SQLITE_OPEN_SUBJOURNAL present
+constant SQLITE_OPEN_SUPER_JOURNAL present
+constant SQLITE_OPEN_TEMP_DB present
+constant SQLITE_OPEN_TEMP_JOURNAL present
+constant SQLITE_OPEN_TRANSIENT_DB present
+constant SQLITE_OPEN_URI present
+constant SQLITE_OPEN_WAL present
+constant SQLITE_PERM present
+constant SQLITE_PRAGMA present
+constant SQLITE_PREPARE_DONT_LOG present
+constant SQLITE_PREPARE_FROM_DDL present
+constant SQLITE_PREPARE_NORMALIZE present
+constant SQLITE_PREPARE_NO_VTAB present
+constant SQLITE_PREPARE_PERSISTENT present
+constant SQLITE_PROTOCOL present
+constant SQLITE_RANGE present
+constant SQLITE_READ present
+constant SQLITE_READONLY present
+constant SQLITE_READONLY_CANTINIT present
+constant SQLITE_READONLY_CANTLOCK present
+constant SQLITE_READONLY_DBMOVED present
+constant SQLITE_READONLY_DIRECTORY present
+constant SQLITE_READONLY_RECOVERY present
+constant SQLITE_READONLY_ROLLBACK present
+constant SQLITE_RECURSIVE present
+constant SQLITE_REINDEX present
+constant SQLITE_REPLACE present
+constant SQLITE_RESULT_SUBTYPE present
+constant SQLITE_ROLLBACK present
+constant SQLITE_ROW present
+constant SQLITE_SAVEPOINT present
+constant SQLITE_SCANSTAT_COMPLEX present
+constant SQLITE_SCANSTAT_EST present
+constant SQLITE_SCANSTAT_EXPLAIN present
+constant SQLITE_SCANSTAT_NAME present
+constant SQLITE_SCANSTAT_NCYCLE present
+constant SQLITE_SCANSTAT_NLOOP present
+constant SQLITE_SCANSTAT_NVISIT present
+constant SQLITE_SCANSTAT_PARENTID present
+constant SQLITE_SCANSTAT_SELECTID present
+constant SQLITE_SCHEMA present
+constant SQLITE_SCM_BRANCH present
+constant SQLITE_SCM_DATETIME present
+constant SQLITE_SCM_TAGS present
+constant SQLITE_SELECT present
+constant SQLITE_SELFORDER1 present
+constant SQLITE_SERIALIZE_NOCOPY present
+constant SQLITE_SESSION_CONFIG_STRMSIZE present
+constant SQLITE_SESSION_OBJCONFIG_ROWID present
+constant SQLITE_SESSION_OBJCONFIG_SIZE present
+constant SQLITE_SETLK_BLOCK_ON_CONNECT present
+constant SQLITE_SET_LOCKPROXYFILE present
+constant SQLITE_SHM_EXCLUSIVE present
+constant SQLITE_SHM_LOCK present
+constant SQLITE_SHM_NLOCK present
+constant SQLITE_SHM_SHARED present
+constant SQLITE_SHM_UNLOCK present
+constant SQLITE_SOURCE_ID present
+constant SQLITE_STATUS_MALLOC_COUNT present
+constant SQLITE_STATUS_MALLOC_SIZE present
+constant SQLITE_STATUS_MEMORY_USED present
+constant SQLITE_STATUS_PAGECACHE_OVERFLOW present
+constant SQLITE_STATUS_PAGECACHE_SIZE present
+constant SQLITE_STATUS_PAGECACHE_USED present
+constant SQLITE_STATUS_PARSER_STACK present
+constant SQLITE_STATUS_SCRATCH_OVERFLOW present
+constant SQLITE_STATUS_SCRATCH_SIZE present
+constant SQLITE_STATUS_SCRATCH_USED present
+constant SQLITE_STMTSTATUS_AUTOINDEX present
+constant SQLITE_STMTSTATUS_FILTER_HIT present
+constant SQLITE_STMTSTATUS_FILTER_MISS present
+constant SQLITE_STMTSTATUS_FULLSCAN_STEP present
+constant SQLITE_STMTSTATUS_MEMUSED present
+constant SQLITE_STMTSTATUS_REPREPARE present
+constant SQLITE_STMTSTATUS_RUN present
+constant SQLITE_STMTSTATUS_SORT present
+constant SQLITE_STMTSTATUS_VM_STEP present
+constant SQLITE_SUBTYPE present
+constant SQLITE_SYNC_DATAONLY present
+constant SQLITE_SYNC_FULL present
+constant SQLITE_SYNC_NORMAL present
+constant SQLITE_TESTCTRL_ALWAYS present
+constant SQLITE_TESTCTRL_ASSERT present
+constant SQLITE_TESTCTRL_ATOF present
+constant SQLITE_TESTCTRL_BENIGN_MALLOC_HOOKS present
+constant SQLITE_TESTCTRL_BITVEC_TEST present
+constant SQLITE_TESTCTRL_BYTEORDER present
+constant SQLITE_TESTCTRL_EXPIRE_STMTS present
+constant SQLITE_TESTCTRL_EXPLAIN_STMT present
+constant SQLITE_TESTCTRL_EXTRA_SCHEMA_CHECKS present
+constant SQLITE_TESTCTRL_FAULT_INSTALL present
+constant SQLITE_TESTCTRL_FIRST present
+constant SQLITE_TESTCTRL_FK_NO_ACTION present
+constant SQLITE_TESTCTRL_FP_DIGITS present
+constant SQLITE_TESTCTRL_GETOPT present
+constant SQLITE_TESTCTRL_IMPOSTER present
+constant SQLITE_TESTCTRL_INTERNAL_FUNCTIONS present
+constant SQLITE_TESTCTRL_ISINIT present
+constant SQLITE_TESTCTRL_ISKEYWORD present
+constant SQLITE_TESTCTRL_JSON_SELFCHECK present
+constant SQLITE_TESTCTRL_LAST present
+constant SQLITE_TESTCTRL_LOCALTIME_FAULT present
+constant SQLITE_TESTCTRL_LOGEST present
+constant SQLITE_TESTCTRL_NEVER_CORRUPT present
+constant SQLITE_TESTCTRL_ONCE_RESET_THRESHOLD present
+constant SQLITE_TESTCTRL_OPTIMIZATIONS present
+constant SQLITE_TESTCTRL_PARSER_COVERAGE present
+constant SQLITE_TESTCTRL_PENDING_BYTE present
+constant SQLITE_TESTCTRL_PRNG_RESET present
+constant SQLITE_TESTCTRL_PRNG_RESTORE present
+constant SQLITE_TESTCTRL_PRNG_SAVE present
+constant SQLITE_TESTCTRL_PRNG_SEED present
+constant SQLITE_TESTCTRL_RESERVE present
+constant SQLITE_TESTCTRL_RESULT_INTREAL present
+constant SQLITE_TESTCTRL_SCRATCHMALLOC present
+constant SQLITE_TESTCTRL_SEEK_COUNT present
+constant SQLITE_TESTCTRL_SORTER_MMAP present
+constant SQLITE_TESTCTRL_TRACEFLAGS present
+constant SQLITE_TESTCTRL_TUNE present
+constant SQLITE_TESTCTRL_USELONGDOUBLE present
+constant SQLITE_TESTCTRL_VDBE_COVERAGE present
+constant SQLITE_TEXT present
+constant SQLITE_TOOBIG present
+constant SQLITE_TRACE_CLOSE present
+constant SQLITE_TRACE_PROFILE present
+constant SQLITE_TRACE_ROW present
+constant SQLITE_TRACE_STMT present
+constant SQLITE_TRANSACTION present
+constant SQLITE_TXN_NONE present
+constant SQLITE_TXN_READ present
+constant SQLITE_TXN_WRITE present
+constant SQLITE_UPDATE present
+constant SQLITE_UTF16 present
+constant SQLITE_UTF16BE present
+constant SQLITE_UTF16LE present
+constant SQLITE_UTF16_ALIGNED present
+constant SQLITE_UTF8 present
+constant SQLITE_UTF8_ZT present
+constant SQLITE_VERSION present
+constant SQLITE_VERSION_NUMBER present
+constant SQLITE_VTAB_CONSTRAINT_SUPPORT present
+constant SQLITE_VTAB_DIRECTONLY present
+constant SQLITE_VTAB_INNOCUOUS present
+constant SQLITE_VTAB_USES_ALL_SCHEMAS present
+constant SQLITE_WARNING present
+constant SQLITE_WARNING_AUTOINDEX present
+constant SQLITE_WIN32_DATA_DIRECTORY_TYPE present
+constant SQLITE_WIN32_TEMP_DIRECTORY_TYPE present
+constant SQLITE_XFER present
+constant __SQLITESESSION_H_ present
+function sqlite3_aggregate_context typed tested
+function sqlite3_aggregate_count typed tested
+function sqlite3_auto_extension typed tested
+function sqlite3_autovacuum_pages typed tested
+function sqlite3_backup_finish typed tested
+function sqlite3_backup_init typed tested
+function sqlite3_backup_pagecount typed tested
+function sqlite3_backup_remaining typed tested
+function sqlite3_backup_step typed tested
+function sqlite3_bind_blob typed tested
+function sqlite3_bind_blob64 typed tested
+function sqlite3_bind_double typed tested
+function sqlite3_bind_int typed tested
+function sqlite3_bind_int64 typed tested
+function sqlite3_bind_null typed tested
+function sqlite3_bind_parameter_count typed tested
+function sqlite3_bind_parameter_index typed tested
+function sqlite3_bind_parameter_name typed tested
+function sqlite3_bind_pointer typed tested
+function sqlite3_bind_text typed tested
+function sqlite3_bind_text16 typed tested
+function sqlite3_bind_text64 typed tested
+function sqlite3_bind_value typed tested
+function sqlite3_bind_zeroblob typed tested
+function sqlite3_bind_zeroblob64 typed tested
+function sqlite3_blob_bytes typed tested
+function sqlite3_blob_close typed tested
+function sqlite3_blob_open typed tested
+function sqlite3_blob_read typed tested
+function sqlite3_blob_reopen typed tested
+function sqlite3_blob_write typed tested
+function sqlite3_busy_handler typed tested
+function sqlite3_busy_timeout typed tested
+function sqlite3_cancel_auto_extension typed tested
+function sqlite3_carray_bind typed tested
+function sqlite3_carray_bind_v2 typed tested
+function sqlite3_changes typed tested
+function sqlite3_changes64 typed tested
+function sqlite3_clear_bindings typed tested
+function sqlite3_close typed tested
+function sqlite3_close_v2 typed tested
+function sqlite3_collation_needed typed tested
+function sqlite3_collation_needed16 typed tested
+function sqlite3_column_blob typed tested
+function sqlite3_column_bytes typed tested
+function sqlite3_column_bytes16 typed tested
+function sqlite3_column_count typed tested
+function sqlite3_column_database_name typed tested
+function sqlite3_column_database_name16 typed tested
+function sqlite3_column_decltype typed tested
+function sqlite3_column_decltype16 typed tested
+function sqlite3_column_double typed tested
+function sqlite3_column_int typed tested
+function sqlite3_column_int64 typed tested
+function sqlite3_column_name typed tested
+function sqlite3_column_name16 typed tested
+function sqlite3_column_origin_name typed tested
+function sqlite3_column_origin_name16 typed tested
+function sqlite3_column_table_name typed tested
+function sqlite3_column_table_name16 typed tested
+function sqlite3_column_text typed tested
+function sqlite3_column_text16 typed tested
+function sqlite3_column_type typed tested
+function sqlite3_column_value typed tested
+function sqlite3_commit_hook typed tested
+function sqlite3_compileoption_get typed tested
+function sqlite3_compileoption_used typed tested
+function sqlite3_complete typed tested
+function sqlite3_complete16 typed tested
+function sqlite3_config typed tested
+function sqlite3_context_db_handle typed tested
+function sqlite3_create_collation typed tested
+function sqlite3_create_collation16 typed tested
+function sqlite3_create_collation_v2 typed tested
+function sqlite3_create_filename typed tested
+function sqlite3_create_function typed tested
+function sqlite3_create_function16 typed tested
+function sqlite3_create_function_v2 typed tested
+function sqlite3_create_module typed tested
+function sqlite3_create_module_v2 typed tested
+function sqlite3_create_window_function typed tested
+function sqlite3_data_count typed tested
+function sqlite3_database_file_object typed tested
+function sqlite3_db_cacheflush typed tested
+function sqlite3_db_config typed tested
+function sqlite3_db_filename typed tested
+function sqlite3_db_handle typed tested
+function sqlite3_db_mutex typed tested
+function sqlite3_db_name typed tested
+function sqlite3_db_readonly typed tested
+function sqlite3_db_release_memory typed tested
+function sqlite3_db_status typed tested
+function sqlite3_db_status64 typed tested
+function sqlite3_declare_vtab typed tested
+function sqlite3_deserialize typed tested
+function sqlite3_drop_modules typed tested
+function sqlite3_enable_load_extension typed tested
+function sqlite3_enable_shared_cache typed tested
+function sqlite3_errcode typed tested
+function sqlite3_errmsg typed tested
+function sqlite3_errmsg16 typed tested
+function sqlite3_error_offset typed tested
+function sqlite3_errstr typed tested
+function sqlite3_exec typed tested
+function sqlite3_expanded_sql typed tested
+function sqlite3_expired typed tested
+function sqlite3_extended_errcode typed tested
+function sqlite3_extended_result_codes typed tested
+function sqlite3_file_control typed tested
+function sqlite3_filename_database typed tested
+function sqlite3_filename_journal typed tested
+function sqlite3_filename_wal typed tested
+function sqlite3_finalize typed tested
+function sqlite3_free typed tested
+function sqlite3_free_filename typed tested
+function sqlite3_free_table typed tested
+function sqlite3_get_autocommit typed tested
+function sqlite3_get_auxdata typed tested
+function sqlite3_get_clientdata typed tested
+function sqlite3_get_table typed tested
+function sqlite3_global_recover typed tested
+function sqlite3_hard_heap_limit64 typed tested
+function sqlite3_incomplete typed tested
+function sqlite3_initialize typed tested
+function sqlite3_interrupt typed tested
+function sqlite3_is_interrupted typed tested
+function sqlite3_keyword_check typed tested
+function sqlite3_keyword_count typed tested
+function sqlite3_keyword_name typed tested
+function sqlite3_last_insert_rowid typed tested
+function sqlite3_libversion typed tested
+function sqlite3_libversion_number typed tested
+function sqlite3_limit typed tested
+function sqlite3_load_extension typed tested
+function sqlite3_log typed tested
+function sqlite3_malloc typed tested
+function sqlite3_malloc64 typed tested
+function sqlite3_memory_alarm typed tested
+function sqlite3_memory_highwater typed tested
+function sqlite3_memory_used typed tested
+function sqlite3_mprintf typed tested
+function sqlite3_msize typed tested
+function sqlite3_mutex_alloc typed tested
+function sqlite3_mutex_enter typed tested
+function sqlite3_mutex_free typed tested
+function sqlite3_mutex_held not-built
+function sqlite3_mutex_leave typed tested
+function sqlite3_mutex_notheld not-built
+function sqlite3_mutex_try typed tested
+function sqlite3_next_stmt typed tested
+function sqlite3_normalized_sql typed tested
+function sqlite3_open typed tested
+function sqlite3_open16 typed tested
+function sqlite3_open_v2 typed tested
+function sqlite3_os_end typed tested
+function sqlite3_os_init typed tested
+function sqlite3_overload_function typed tested
+function sqlite3_prepare typed tested
+function sqlite3_prepare16 typed tested
+function sqlite3_prepare16_v2 typed tested
+function sqlite3_prepare16_v3 typed tested
+function sqlite3_prepare_v2 typed tested
+function sqlite3_prepare_v3 typed tested
+function sqlite3_preupdate_blobwrite typed tested
+function sqlite3_preupdate_count typed tested
+function sqlite3_preupdate_depth typed tested
+function sqlite3_preupdate_hook typed tested
+function sqlite3_preupdate_new typed tested
+function sqlite3_preupdate_old typed tested
+function sqlite3_profile typed tested
+function sqlite3_progress_handler typed tested
+function sqlite3_randomness typed tested
+function sqlite3_realloc typed tested
+function sqlite3_realloc64 typed tested
+function sqlite3_release_memory typed tested
+function sqlite3_reset typed tested
+function sqlite3_reset_auto_extension typed tested
+function sqlite3_result_blob typed tested
+function sqlite3_result_blob64 typed tested
+function sqlite3_result_double typed tested
+function sqlite3_result_error typed tested
+function sqlite3_result_error16 typed tested
+function sqlite3_result_error_code typed tested
+function sqlite3_result_error_nomem typed tested
+function sqlite3_result_error_toobig typed tested
+function sqlite3_result_int typed tested
+function sqlite3_result_int64 typed tested
+function sqlite3_result_null typed tested
+function sqlite3_result_pointer typed tested
+function sqlite3_result_str typed tested
+function sqlite3_result_subtype typed tested
+function sqlite3_result_text typed tested
+function sqlite3_result_text16 typed tested
+function sqlite3_result_text16be typed tested
+function sqlite3_result_text16le typed tested
+function sqlite3_result_text64 typed tested
+function sqlite3_result_value typed tested
+function sqlite3_result_zeroblob typed tested
+function sqlite3_result_zeroblob64 typed tested
+function sqlite3_rollback_hook typed tested
+function sqlite3_rtree_geometry_callback typed tested
+function sqlite3_rtree_query_callback typed tested
+function sqlite3_serialize typed tested
+function sqlite3_set_authorizer typed tested
+function sqlite3_set_auxdata typed tested
+function sqlite3_set_clientdata typed tested
+function sqlite3_set_errmsg typed tested
+function sqlite3_set_last_insert_rowid typed tested
+function sqlite3_setlk_timeout typed tested
+function sqlite3_shutdown typed tested
+function sqlite3_sleep typed tested
+function sqlite3_snapshot_cmp typed tested
+function sqlite3_snapshot_free typed tested
+function sqlite3_snapshot_get typed tested
+function sqlite3_snapshot_open typed tested
+function sqlite3_snapshot_recover typed tested
+function sqlite3_snprintf typed tested
+function sqlite3_soft_heap_limit typed tested
+function sqlite3_soft_heap_limit64 typed tested
+function sqlite3_sourceid typed tested
+function sqlite3_sql typed tested
+function sqlite3_status typed tested
+function sqlite3_status64 typed tested
+function sqlite3_step typed tested
+function sqlite3_stmt_busy typed tested
+function sqlite3_stmt_explain typed tested
+function sqlite3_stmt_isexplain typed tested
+function sqlite3_stmt_readonly typed tested
+function sqlite3_stmt_scanstatus not-built
+function sqlite3_stmt_scanstatus_reset not-built
+function sqlite3_stmt_scanstatus_v2 not-built
+function sqlite3_stmt_status typed tested
+function sqlite3_str_append typed tested
+function sqlite3_str_appendall typed tested
+function sqlite3_str_appendchar typed tested
+function sqlite3_str_appendf typed tested
+function sqlite3_str_errcode typed tested
+function sqlite3_str_finish typed tested
+function sqlite3_str_free typed tested
+function sqlite3_str_length typed tested
+function sqlite3_str_new typed tested
+function sqlite3_str_reset typed tested
+function sqlite3_str_truncate typed tested
+function sqlite3_str_value typed tested
+function sqlite3_str_vappendf typed tested
+function sqlite3_strglob typed tested
+function sqlite3_stricmp typed tested
+function sqlite3_strlike typed tested
+function sqlite3_strnicmp typed tested
+function sqlite3_system_errno typed tested
+function sqlite3_table_column_metadata typed tested
+function sqlite3_test_control typed tested
+function sqlite3_thread_cleanup typed tested
+function sqlite3_threadsafe typed tested
+function sqlite3_total_changes typed tested
+function sqlite3_total_changes64 typed tested
+function sqlite3_trace typed tested
+function sqlite3_trace_v2 typed tested
+function sqlite3_transfer_bindings typed tested
+function sqlite3_txn_state typed tested
+function sqlite3_unlock_notify typed tested
+function sqlite3_update_hook typed tested
+function sqlite3_uri_boolean typed tested
+function sqlite3_uri_int64 typed tested
+function sqlite3_uri_key typed tested
+function sqlite3_uri_parameter typed tested
+function sqlite3_user_data typed tested
+function sqlite3_value_blob typed tested
+function sqlite3_value_bytes typed tested
+function sqlite3_value_bytes16 typed tested
+function sqlite3_value_double typed tested
+function sqlite3_value_dup typed tested
+function sqlite3_value_encoding typed tested
+function sqlite3_value_free typed tested
+function sqlite3_value_frombind typed tested
+function sqlite3_value_int typed tested
+function sqlite3_value_int64 typed tested
+function sqlite3_value_nochange typed tested
+function sqlite3_value_numeric_type typed tested
+function sqlite3_value_pointer typed tested
+function sqlite3_value_subtype typed tested
+function sqlite3_value_text typed tested
+function sqlite3_value_text16 typed tested
+function sqlite3_value_text16be typed tested
+function sqlite3_value_text16le typed tested
+function sqlite3_value_type typed tested
+function sqlite3_vfs_find typed tested
+function sqlite3_vfs_register typed tested
+function sqlite3_vfs_unregister typed tested
+function sqlite3_vmprintf typed tested
+function sqlite3_vsnprintf typed tested
+function sqlite3_vtab_collation typed tested
+function sqlite3_vtab_config typed tested
+function sqlite3_vtab_distinct typed tested
+function sqlite3_vtab_in typed tested
+function sqlite3_vtab_in_first typed tested
+function sqlite3_vtab_in_next typed tested
+function sqlite3_vtab_nochange typed tested
+function sqlite3_vtab_on_conflict typed tested
+function sqlite3_vtab_rhs_value typed tested
+function sqlite3_wal_autocheckpoint typed tested
+function sqlite3_wal_checkpoint typed tested
+function sqlite3_wal_checkpoint_v2 typed tested
+function sqlite3_wal_hook typed tested
+function sqlite3_win32_set_directory not-built
+function sqlite3_win32_set_directory16 not-built
+function sqlite3_win32_set_directory8 not-built
+function sqlite3changegroup_add typed tested
+function sqlite3changegroup_add_change typed tested
+function sqlite3changegroup_add_strm typed tested
+function sqlite3changegroup_change_begin typed tested
+function sqlite3changegroup_change_blob typed tested
+function sqlite3changegroup_change_double typed tested
+function sqlite3changegroup_change_finish typed tested
+function sqlite3changegroup_change_int64 typed tested
+function sqlite3changegroup_change_null typed tested
+function sqlite3changegroup_change_text typed tested
+function sqlite3changegroup_config typed tested
+function sqlite3changegroup_delete typed tested
+function sqlite3changegroup_new typed tested
+function sqlite3changegroup_output typed tested
+function sqlite3changegroup_output_strm typed tested
+function sqlite3changegroup_schema typed tested
+function sqlite3changeset_apply typed tested
+function sqlite3changeset_apply_strm typed tested
+function sqlite3changeset_apply_v2 typed tested
+function sqlite3changeset_apply_v2_strm typed tested
+function sqlite3changeset_apply_v3 typed tested
+function sqlite3changeset_apply_v3_strm typed tested
+function sqlite3changeset_concat typed tested
+function sqlite3changeset_concat_strm typed tested
+function sqlite3changeset_conflict typed tested
+function sqlite3changeset_finalize typed tested
+function sqlite3changeset_fk_conflicts typed tested
+function sqlite3changeset_invert typed tested
+function sqlite3changeset_invert_strm typed tested
+function sqlite3changeset_new typed tested
+function sqlite3changeset_next typed tested
+function sqlite3changeset_old typed tested
+function sqlite3changeset_op typed tested
+function sqlite3changeset_pk typed tested
+function sqlite3changeset_start typed tested
+function sqlite3changeset_start_strm typed tested
+function sqlite3changeset_start_v2 typed tested
+function sqlite3changeset_start_v2_strm typed tested
+function sqlite3rebaser_configure typed tested
+function sqlite3rebaser_create typed tested
+function sqlite3rebaser_delete typed tested
+function sqlite3rebaser_rebase typed tested
+function sqlite3rebaser_rebase_strm typed tested
+function sqlite3session_attach typed tested
+function sqlite3session_changeset typed tested
+function sqlite3session_changeset_size typed tested
+function sqlite3session_changeset_strm typed tested
+function sqlite3session_config typed tested
+function sqlite3session_create typed tested
+function sqlite3session_delete typed tested
+function sqlite3session_diff typed tested
+function sqlite3session_enable typed tested
+function sqlite3session_indirect typed tested
+function sqlite3session_isempty typed tested
+function sqlite3session_memory_used typed tested
+function sqlite3session_object_config typed tested
+function sqlite3session_patchset typed tested
+function sqlite3session_patchset_strm typed tested
+function sqlite3session_table_filter typed tested
+global sqlite3_data_directory present
+global sqlite3_temp_directory present
+global sqlite3_version present
+struct Fts5PhraseIter present
+struct sqlite3_file present
+struct sqlite3_index_info present
+struct sqlite3_pcache_page present
+struct sqlite3_rtree_geometry present
+struct sqlite3_rtree_query_info present
+struct sqlite3_snapshot present
+struct sqlite3_vtab present
+struct sqlite3_vtab_cursor present
+table Fts5ExtensionApi present
+table fts5_api present
+table fts5_tokenizer present
+table fts5_tokenizer_v2 present
+table sqlite3_io_methods present
+table sqlite3_mem_methods not-applicable
+table sqlite3_module present
+table sqlite3_mutex_methods not-applicable
+table sqlite3_pcache_methods not-applicable
+table sqlite3_pcache_methods2 present
+table sqlite3_vfs present

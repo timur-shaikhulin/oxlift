@@ -1,0 +1,14 @@
+[workspace]
+
+[package]
+name = "safe_slt_api"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ox-sqlite = { path = "@CRATE_PATH@/ox-sqlite" }
+ox-rusqlite = { path = "@CRATE_PATH@/ox-rusqlite" }
+
+[profile.release]
+opt-level = 3
+debug = false

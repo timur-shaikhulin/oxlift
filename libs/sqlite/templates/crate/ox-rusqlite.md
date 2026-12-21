@@ -1,0 +1,142 @@
+<!-- The README of ox-rusqlite, rusqlite's API over SQLite translated to
+safe Rust: core/crate.sh fills the @NAME@ fields (core/repo.py
+facts: versions, and counts from the committed measurement lists) and
+copies it into the crate as README.md, also the crate's documentation, so
+its examples run as doctests. Numbers marked (measured DATE) come from the
+gates. Keep it plain: it is the first thing a new user reads.
+-->
+
+# ox-rusqlite
+
+rusqlite's API over SQLite @SQLITE_VERSION@ translated to safe Rust. The
+crate's root says `#![forbid(unsafe_code)]`, and so does the engine's,
+[ox-sqlite](@REPO_URL@/tree/main/ox-sqlite): no `unsafe` in either, and no
+C compiler.
+
+```toml
+[dependencies]
+ox-rusqlite = { git = "@REPO_URL@" }
+```
+
+This is an unofficial translation of [SQLite](https://sqlite.org). It is not
+affiliated with or endorsed by the SQLite developers, nor with rusqlite. It
+is not on crates.io yet.
+
+## A first example
+
+```rust
+use ox_rusqlite::{params, Connection, Result};
+
+fn main() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch("CREATE TABLE fruit(name TEXT, n INTEGER)")?;
+    db.execute("INSERT INTO fruit VALUES (?1, ?2)", params!["apple", 3])?;
+    db.execute("INSERT INTO fruit VALUES (?1, ?2)", params!["pear", 4])?;
+
+    let mut stmt = db.prepare("SELECT name FROM fruit WHERE n > ?1")?;
+    let names: Vec<String> = stmt.query_map([3], |row| row.get(0))?.collect::<Result<_>>()?;
+    assert_eq!(names, ["pear"]);
+    Ok(())
+}
+```
+
+If you know rusqlite, you know this API. Moving an existing project is
+usually a matter of renaming the dependency:
+
+```toml
+[dependencies]
+rusqlite = { package = "ox-rusqlite", git = "@REPO_URL@" }
+```
+
+## What it is
+
+The crate follows rusqlite: `Connection`, `Statement`, `Row`, `params!`,
+transactions and savepoints, user functions and aggregates, collations,
+hooks, incremental blobs, backup, serialization, sessions and virtual
+tables. rusqlite's own test suite (version @RUSQLITE_VERSION@), compiled
+against this crate, passes @RUSQLITE_PASS@ of the @RUSQLITE_APPLICABLE@
+tests that apply.
+
+It is generated, as the engine is: the translator writes it from one
+pattern bound to SQLite's own API, ox-sqlite's. Nothing in it is written
+by hand. A `Connection` gives access to that API through
+`Connection::capi()`.
+
+The price of the safe engine is speed: it takes about 1.5 times as long
+as C SQLite on SQLite's speedtest1, and about 1.35 times as long on an
+application's mix of inserts, lookups, aggregates, JSON and full-text
+search on a file. If you need C's speed and can accept the engine's
+sharing your program's memory, use rusqlite itself with its bundled C
+build.
+
+## Examples
+
+The common tasks, as rusqlite's code: each example says
+`use ox_rusqlite as rusqlite;` and is otherwise what a rusqlite user writes.
+
+- [open a file in WAL mode with a busy timeout](@REPO_URL@/blob/main/ox-rusqlite/examples/wal_busy_timeout.rs)
+- [parameters by position and by name](@REPO_URL@/blob/main/ox-rusqlite/examples/parameters.rs)
+- [rows into structs](@REPO_URL@/blob/main/ox-rusqlite/examples/rows_into_structs.rs)
+- [a transaction](@REPO_URL@/blob/main/ox-rusqlite/examples/transaction.rs)
+- [connections across threads](@REPO_URL@/blob/main/ox-rusqlite/examples/threads.rs)
+- [a function written in Rust, called from SQL](@REPO_URL@/blob/main/ox-rusqlite/examples/user_function.rs)
+- [a blob read and written in place](@REPO_URL@/blob/main/ox-rusqlite/examples/blob.rs)
+- [a backup](@REPO_URL@/blob/main/ox-rusqlite/examples/backup.rs)
+- [a database as bytes, and back](@REPO_URL@/blob/main/ox-rusqlite/examples/serialize.rs)
+
+Each runs with `cargo run --example NAME` in the crate's folder.
+
+## Differences from rusqlite
+
+- **One process per database file.** While a connection has a file open,
+  another process (the `sqlite3` tool included) is refused it. WAL works
+  inside the process.
+- **Connections take turns.** The connections of one database file share
+  one instance of SQLite, and each call holds it for the call: a pool and
+  threads work, one at a time. Other files and in-memory databases have
+  instances of their own.
+- **No raw pointers.** Whatever needs one is not available:
+  `Connection::handle()`, `ToSqlOutput::Pointer`, `Row::get_pointer`.
+  Use SQLite's own API instead (`Connection::capi()`). A virtual table's
+  `Inserts::on_conflict` and `Updates::on_conflict` take no handle, and
+  `auto_extension::register_auto_extension` takes a Rust function
+  (rusqlite's takes a C one and is `unsafe`). The `pointer` feature and
+  loading C extensions are not available.
+- **Connections are `Send`**, so values held by a virtual table must be
+  `Send` too. The `array` module's `Rc` stays with the statement; SQLite
+  gets a copy of its values.
+
+Every one of rusqlite's tests that safe Rust can express passes
+(@RUSQLITE_PASS@ of @RUSQLITE_APPLICABLE@). Two cannot: SQLite writing
+through a raw pointer, and reading a changeset through `& &mut dyn Read`.
+
+Cargo features with rusqlite's names turn on the same optional
+conversions: `chrono`, `time`, `jiff`, `uuid`, `url`, `serde_json`,
+`i128_blob`, the `csvtab`, `array` and `series` virtual tables, and
+waiting for a shared cache's lock (`unlock_notify`); `modern-full` and
+`bundled-full` turn them on, as rusqlite's do. rusqlite's other features
+(`bundled`, `modern_sqlite`, `functions`, `vtab`, `backup`, `blob`,
+`session`, `preupdate_hook`, `hooks`, `trace`, `limits`, `serialize`,
+`column_metadata`, `column_decltype`, `collation`, `cache`, `wal`,
+`window`, `extra_check` and `fallible_uint`) are accepted, and change
+nothing: the engine always has what they turn on.
+
+## Building
+
+- `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
+  `aarch64-apple-darwin`, `x86_64-pc-windows-msvc` (all CI-verified), and
+  `aarch64-pc-windows-msvc` (enabled in the target guard), as the engine.
+- Requires Rust @RUST_MIN@ or newer (`rust-version = "@RUST_MIN@"`).
+- The engine is one large Rust file (about 18 MB). A first release build
+  of a project that uses it takes under a minute on 8 cores and about
+  2.3 GB of memory (measured 2026-12-20); later builds reuse it. The
+  package is about 3 MB.
+- Its dependencies: ox-sqlite, at the exact version it was generated with,
+  two small iterator crates (`fallible-iterator`,
+  `fallible-streaming-iterator`) and `bitflags`, as rusqlite has them, plus
+  the optional conversion crates of its features.
+
+## Licence
+
+MIT OR Apache-2.0, at your option. SQLite is in the public domain; its
+notice is kept in `NOTICE-SQLITE`.

@@ -1,0 +1,50 @@
+# Speed against C
+
+The translation of SQLite keeps every access inside its instance's
+memory, and that costs time. This page says how it is measured and what
+it is today. The aim is to be as fast as safe Rust allows (decisions.md D65).
+
+## Today
+
+`./oxlift bench --size 100 --runs 7`, 2026-12-20: the engine from the
+optimized program (D66), in one linear memory (D65); SQLite compiled as
+for GCC 5.4 (`-fgnuc-version`) on both sides.
+
+| Workload | C at `-O2` | the translation | Ratio | Instructions |
+| --- | --- | --- | --- | --- |
+| speedtest1 `--size 100 --memdb` (median of 7) | 2.959 s | 4.416 s | **1.49×** | 60.0 G against 30.8 G: 1.9× |
+| the application (median of 7) | 2.078 s | 2.809 s | **1.35×** | |
+
+The application (`./oxlift bench` runs it after speedtest1:
+libs/sqlite/tests/bench/rusqlite on a file in WAL mode, on ox-rusqlite and
+on rusqlite over SQLite 3.55.0's C built with the crates' options) by
+phase: insert 1.57×, index 1.33×, lookup 1.66×, aggregate 1.61×, json
+2.23×, update 1.11×, fts 1.34×, integrity 1.35×.
+
+On this machine a run's times move by a tenth and the instructions by
+less than 1% (`perf stat -e instructions:u`), so a change is judged by
+its instructions and by runs paired in turns. At `--size 10` C runs a
+quarter of a second and its times spread by 40%: compare by the long run.
+
+Where the rest goes (about 5.4 G checks run, four instructions each; the
+interpreter): [safe.md](safe.md), "Speed".
+
+## Method
+
+- **The programs** are the gates' own builds: speedtest1 translated with
+  SQLite and the crates' options (`libs/sqlite/options`) as one program
+  (`safe_progs_build`), and its C build by the pinned clang at `-O2` from
+  the same sources and options. Both give the same results (gate
+  `safe_speed` checks that on every change).
+- **Alone.** `bench` takes the gates' lock, waits for a quiet machine (at
+  most one core of other work, `--max-busy`; it refuses after `--wait`
+  seconds) and measures the other load during the runs.
+- **Pinned and alternating.** Each run is pinned to one CPU (`--cpu`,
+  default 2); C and the translation run in turns, `--runs` times each
+  (default 11) at speedtest1's `--size` (default 10; 100 for a number to
+  state); the report gives the medians, their spread and the ratio.
+- **The machine:** a KVM virtual machine, 8 vCPUs of an AMD EPYC, 23 GB;
+  Linux 6.8; rustc 1.100.0, clang from the pinned LLVM.
+
+Results are in `build/benches/STAMP/` (`bench.txt`, `bench.json`). Run it
+for any change that may affect speed.

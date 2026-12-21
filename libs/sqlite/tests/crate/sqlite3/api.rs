@@ -1,0 +1,725 @@
+//! SQLite's Level 1 API (`capi`, D30) from the safe translation
+//! (./oxlift c --lib): safe code only, the library owning its memory.
+//! Each test checks what the functions return, not only that they run
+//!; text and blobs come back as the library's bytes.
+#![forbid(unsafe_code)]
+
+use ::ox_sqlite::*;
+use std::ffi::CStr;
+
+// SQLite's own constants, from the API
+const OK: i32 = SQLITE_OK;
+
+fn open(l: &mut Library) -> Handle<sqlite3> {
+    l.sqlite3_open(c":memory:").expect("a connection")
+}
+
+fn prepare(l: &mut Library, db: Handle<sqlite3>, sql: &str) -> Handle<sqlite3_stmt> {
+    l.sqlite3_prepare_v2(db, Some(sql.as_bytes())).expect(sql).0.expect("a statement")
+}
+
+/// Runs every statement of `sql` (the tail of each prepare is the next).
+fn exec(l: &mut Library, db: Handle<sqlite3>, sql: &str) {
+    let mut rest: &[u8] = sql.as_bytes();
+    while !rest.is_empty() {
+        let (stmt, tail) = l.sqlite3_prepare_v2(db, Some(rest)).expect(sql);
+        if let Some(s) = stmt {
+            while l.sqlite3_step(s) == Ok(Step::Row) {}
+            assert_eq!(l.sqlite3_finalize(s), Ok(()));
+        }
+        rest = tail;
+    }
+}
+
+#[test]
+fn version() {
+    let mut l = Library::new();
+    assert_eq!(l.sqlite3_libversion(), Some(SQLITE_VERSION));
+    assert_eq!(l.sqlite3_libversion_number(), SQLITE_VERSION_NUMBER);
+    assert_eq!(l.sqlite3_sourceid(), Some(SQLITE_SOURCE_ID));
+}
+
+#[test]
+fn create_insert_select() {
+    let mut l = Library::new();
+    let db = open(&mut l);
+    exec(&mut l, db, "CREATE TABLE t(a INTEGER, b TEXT); INSERT INTO t VALUES (1, 'one'), (2, 'two'), (3, 'three')");
+    assert_eq!(l.sqlite3_changes(db), 3);
+    assert_eq!(l.sqlite3_total_changes64(db), 3);
+    assert_eq!(l.sqlite3_last_insert_rowid(db), 3);
+    let stmt = prepare(&mut l, db, "SELECT a, b FROM t ORDER BY a DESC");
+    assert_eq!(l.sqlite3_column_count(stmt), 2);
+    assert_eq!(l.sqlite3_column_name(stmt, 1), Some(c"b"));
+    assert_eq!(l.sqlite3_stmt_readonly(stmt), 1);
+    let mut rows = Vec::new();
+    while l.sqlite3_step(stmt) == Ok(Step::Row) {
+        let a = l.sqlite3_column_int(stmt, 0);
+        let b = l.sqlite3_column_text(stmt, 1).map(CStr::to_owned);
+        rows.push((a, b.unwrap()));
+    }
+    assert_eq!(l.sqlite3_finalize(stmt), Ok(()));
+    assert_eq!(rows, vec![(3, c"three".to_owned()), (2, c"two".to_owned()), (1, c"one".to_owned())]);
+    assert_eq!(l.sqlite3_close(db), Ok(()));
+}
+
+#[test]
+fn bind_and_read_values() {
+    let mut l = Library::new();
+    let db = open(&mut l);
+    let stmt = prepare(&mut l, db, "SELECT ?1, ?2, ?3, :four, @five, typeof(?1), length(?2)");
+    assert_eq!(l.sqlite3_bind_parameter_count(stmt), 5);
+    assert_eq!(l.sqlite3_bind_parameter_name(stmt, 4), Some(c":four"));
+    assert_eq!(l.sqlite3_bind_parameter_index(stmt, c"@five"), 5);
+    // text with a NUL inside and bytes that are not UTF-8: given and read back as they are
+    assert_eq!(l.sqlite3_bind_text(stmt, 1, Some(b"a\xffb")), Ok(()));
+    assert_eq!(l.sqlite3_bind_blob(stmt, 2, Some(&[0u8, 1, 2, 0, 255])), Ok(()));
+    assert_eq!(l.sqlite3_bind_double(stmt, 3, 2.5), Ok(()));
+    assert_eq!(l.sqlite3_bind_int64(stmt, 4, -(1 << 40)), Ok(()));
+    assert_eq!(l.sqlite3_bind_null(stmt, 5), Ok(()));
+    assert_eq!(l.sqlite3_step(stmt), Ok(Step::Row));
+    assert_eq!(l.sqlite3_column_type(stmt, 0), Datatype::SQLITE_TEXT);
+    assert_eq!(l.sqlite3_column_text(stmt, 0).map(CStr::to_bytes), Some(&b"a\xffb"[..]));
+    assert_eq!(l.sqlite3_column_bytes(stmt, 0), 3);
+    assert_eq!(l.sqlite3_column_blob(stmt, 1), Some(&[0u8, 1, 2, 0, 255][..]));
+    assert_eq!(l.sqlite3_column_double(stmt, 2), 2.5);
+    assert_eq!(l.sqlite3_column_int64(stmt, 3), -(1 << 40));
+    assert_eq!(l.sqlite3_column_type(stmt, 4), Datatype::SQLITE_NULL);
+    assert_eq!(l.sqlite3_column_text(stmt, 4), None);
+    assert_eq!(l.sqlite3_column_text(stmt, 5), Some(c"text"));
+    assert_eq!(l.sqlite3_column_int(stmt, 6), 5);
+    assert_eq!(l.sqlite3_step(stmt), Ok(Step::Done));
+    // what was bound, with its values
+    assert_eq!(l.sqlite3_sql(stmt), Some(c"SELECT ?1, ?2, ?3, :four, @five, typeof(?1), length(?2)"));
+    assert_eq!(l.sqlite3_reset(stmt), Ok(()));
+    assert_eq!(l.sqlite3_bind_text(stmt, 1, Some(b"it's")), Ok(()));
+    let sql = l.sqlite3_expanded_sql(stmt).unwrap();
+    assert!(sql.to_bytes().starts_with(b"SELECT 'it''s', x'00010200ff', 2.5, -1099511627776, NULL"), "{sql:?}");
+    assert_eq!(l.sqlite3_finalize(stmt), Ok(()));
+    // text the library makes is its bytes too: no lossy conversion
+    let stmt = prepare(&mut l, db, "SELECT CAST(x'ff41' AS TEXT)");
+    assert_eq!(l.sqlite3_step(stmt), Ok(Step::Row));
+    assert_eq!(l.sqlite3_column_text(stmt, 0).map(CStr::to_bytes), Some(&b"\xffA"[..]));
+    assert_eq!(l.sqlite3_finalize(stmt), Ok(()));
+}
+
+#[test]
+fn tails_split_statements() {
+    let mut l = Library::new();
+    let db = open(&mut l);
+    let sql = b"SELECT 1; SELECT 2;  ";
+    let (stmt, tail) = l.sqlite3_prepare_v2(db, Some(sql)).unwrap();
+    assert_eq!(tail, b" SELECT 2;  ");
+    assert_eq!(l.sqlite3_finalize(stmt.unwrap()), Ok(()));
+    let rest = tail;
+    let (stmt, tail) = l.sqlite3_prepare_v3(db, Some(rest), PrepareFlags(0)).unwrap();
+    assert_eq!(tail, b"  ");
+    let stmt = stmt.unwrap();
+    assert_eq!(l.sqlite3_step(stmt), Ok(Step::Row));
+    assert_eq!(l.sqlite3_column_int(stmt, 0), 2);
+    assert_eq!(l.sqlite3_finalize(stmt), Ok(()));
+    // only blanks: no statement
+    let (stmt, _) = l.sqlite3_prepare_v2(db, Some(tail)).unwrap();
+    assert!(stmt.is_none());
+}
+
+#[test]
+fn errors_are_reported() {
+    let mut l = Library::new();
+    let db = open(&mut l);
+    let e = l.sqlite3_prepare_v2(db, Some(b"SELEC nonsense")).unwrap_err();
+    assert_eq!((e.code, e.message.as_deref()), (SQLITE_ERROR, Some("near \"SELEC\": syntax error")));
+    assert_eq!(l.sqlite3_errcode(db), ResultCode::SQLITE_ERROR);
+    assert_eq!(l.sqlite3_errmsg(db), Some(c"near \"SELEC\": syntax error"));
+    let utf16: Vec<u16> = "near \"SELEC\": syntax error".encode_utf16().collect();
+    assert_eq!(l.sqlite3_errmsg16(db), Some(utf16));
+    assert_eq!(l.sqlite3_errstr(ResultCode::SQLITE_BUSY), Some(c"database is locked"));
+}
+
+#[test]
+fn utf16() {
+    let mut l = Library::new();
+    let name: Vec<u16> = ":memory:".encode_utf16().collect();
+    let db = l.sqlite3_open16(Some(&name)).unwrap();
+    let sql: Vec<u8> = "SELECT 'héllo'".encode_utf16().flat_map(u16::to_ne_bytes).collect();
+    let stmt = l.sqlite3_prepare16_v2(db, Some(&sql)).unwrap().0.unwrap();
+    assert_eq!(l.sqlite3_step(stmt), Ok(Step::Row));
+    assert_eq!(l.sqlite3_column_text16(stmt, 0), Some("héllo".encode_utf16().collect()));
+    assert_eq!(l.sqlite3_column_text(stmt, 0), Some(c"héllo"));
+    assert_eq!(l.sqlite3_reset(stmt), Ok(()));
+    assert_eq!(l.sqlite3_finalize(stmt), Ok(()));
+    let complete: Vec<u16> = "SELECT 1;".encode_utf16().collect();
+    assert_eq!(l.sqlite3_complete16(Some(&complete)), 1);
+    assert_eq!(l.sqlite3_complete16(Some(&complete[..5])), 0);
+    assert_eq!(l.sqlite3_close(db), Ok(()));
+}
+
+#[test]
+fn statement_text() {
+    let mut l = Library::new();
+    assert_eq!(l.sqlite3_complete(c"SELECT 1;"), 1);
+    assert_eq!(l.sqlite3_complete(c"SELECT 'a;"), 0);
+    let n = l.sqlite3_keyword_count();
+    assert!(n > 100);
+    let mut names = Vec::new();
+    for i in 0..n {
+        let name = l.sqlite3_keyword_name(i).unwrap();
+        names.push(name.unwrap().to_vec());
+    }
+    assert!(names.contains(&b"SELECT".to_vec()));
+    assert_eq!(l.sqlite3_keyword_name(n).map_err(|e| e.code), Err(SQLITE_ERROR));
+}
+
+#[test]
+fn metadata() {
+    let mut l = Library::new();
+    let db = open(&mut l);
+    exec(&mut l, db, "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL COLLATE NOCASE)");
+    let (ty, coll, notnull, pk, autoinc) = l.sqlite3_table_column_metadata(db, None, c"t", Some("name")).unwrap();
+    assert_eq!((ty, coll), (Some(c"TEXT"), Some(c"NOCASE")));
+    assert_eq!((notnull, pk, autoinc), (1, 0, 0));
+    let (_, _, _, pk, autoinc) = l.sqlite3_table_column_metadata(db, None, c"t", Some("id")).unwrap();
+    assert_eq!((pk, autoinc), (1, 1));
+    assert_eq!(l.sqlite3_db_name(db, 0), Some(c"main"));
+    assert_eq!(l.sqlite3_get_autocommit(db), 1);
+    assert_eq!(l.sqlite3_db_readonly(db, c"main"), 0);
+    assert_eq!(l.sqlite3_compileoption_used(c"ENABLE_FTS5"), 1);
+    assert!(l.sqlite3_compileoption_get(0).is_some());
+}
+
+#[test]
+fn status_counters() {
+    let mut l = Library::new();
+    let db = open(&mut l);
+    exec(&mut l, db, "CREATE TABLE t(a); INSERT INTO t VALUES (1)");
+    let (cur, _hi) = l.sqlite3_db_status(db, DbStatus::SQLITE_DBSTATUS_SCHEMA_USED, 0).unwrap();
+    assert!(cur > 0, "{cur}");
+    let (cur, hi) = l.sqlite3_status64(Status::SQLITE_STATUS_MEMORY_USED, 0).unwrap();
+    assert!(cur > 0 && hi >= cur, "{cur} {hi}");
+    let (cur, _hi) = l.sqlite3_status(Status::SQLITE_STATUS_MALLOC_COUNT, 0).unwrap();
+    assert!(cur > 0);
+    // an unknown counter: misuse
+    assert_eq!(l.sqlite3_status(Status(-1), 0).map_err(|e| e.code), Err(SQLITE_MISUSE));
+}
+
+#[test]
+fn filenames() {
+    let mut l = Library::new();
+    let f = l
+        .sqlite3_create_filename(c"/tmp/x.db", c"/tmp/x.db-journal", c"/tmp/x.db-wal", 2, &[c"cache", c"shared", c"n", c"7"])
+        .expect("a filename");
+    assert_eq!(l.filename_text(f), c"/tmp/x.db");
+    assert_eq!(l.sqlite3_filename_database(f), Some(c"/tmp/x.db"));
+    assert_eq!(l.sqlite3_filename_journal(f), Some(c"/tmp/x.db-journal"));
+    assert_eq!(l.sqlite3_filename_wal(f), Some(c"/tmp/x.db-wal"));
+    assert_eq!(l.sqlite3_uri_parameter(f, c"cache"), Some(c"shared"));
+    assert_eq!(l.sqlite3_uri_parameter(f, c"none"), None);
+    assert_eq!(l.sqlite3_uri_key(f, 1), Some(c"n"));
+    assert_eq!(l.sqlite3_uri_int64(f, c"n", 0), 7);
+    assert_eq!(l.sqlite3_uri_boolean(f, c"none", 1), 1);
+    l.sqlite3_free_filename(f);
+    // a database's own: an in-memory database has an empty name
+    let db = open(&mut l);
+    let f = l.sqlite3_db_filename(db, c"main").expect("a filename");
+    assert_eq!(l.filename_text(f), c"");
+}
+
+#[test]
+fn incremental_blobs() {
+    let mut l = Library::new();
+    let db = open(&mut l);
+    exec(&mut l, db, "CREATE TABLE t(b BLOB); INSERT INTO t VALUES (zeroblob(8))");
+    let blob = l.sqlite3_blob_open(db, c"main", c"t", c"b", 1, 1).unwrap();
+    assert_eq!(l.sqlite3_blob_bytes(blob), 8);
+    assert_eq!(l.sqlite3_blob_write(blob, b"abc", 2), Ok(()));
+    let mut buf = [9u8; 6];
+    assert_eq!(l.sqlite3_blob_read(blob, &mut buf, 1), Ok(()));
+    assert_eq!(&buf, b"\0abc\0\0");
+    assert_eq!(l.sqlite3_blob_read(blob, &mut buf, 4).map_err(|e| e.code), Err(SQLITE_ERROR));
+    assert_eq!(l.sqlite3_blob_close(blob), Ok(()));
+}
+
+// ---- stale handles: a handle used after its object was freed
+// panics (Handle: "checked: a stale one panics"), crt's check naming a
+// dangling pointer. The engine is
+// translated without lookaside, so every statement and blob is a block of
+// its own and its freed handle fails crt's check.
+
+/// The code audit's case: a finalized SELECT, stepped after a DELETE was
+/// prepared (with lookaside, into the same slot: it ran the DELETE).
+#[test]
+#[should_panic(expected = "through a dangling pointer")]
+fn stale_statement_step() {
+    let mut l = Library::new();
+    let db = open(&mut l);
+    exec(&mut l, db, "CREATE TABLE t(a); INSERT INTO t VALUES (1), (2)");
+    let select = prepare(&mut l, db, "SELECT a FROM t");
+    assert_eq!(l.sqlite3_finalize(select), Ok(()));
+    let delete = prepare(&mut l, db, "DELETE FROM t");
+    let _ = l.sqlite3_step(select);
+    let _ = delete;
+}
+
+/// A finalized statement's column, with nothing prepared since (with
+/// lookaside: an error whose code was 0, "not an error").
+#[test]
+#[should_panic(expected = "through a dangling pointer")]
+fn stale_statement_column() {
+    let mut l = Library::new();
+    let db = open(&mut l);
+    let s = prepare(&mut l, db, "SELECT 42");
+    assert_eq!(l.sqlite3_step(s), Ok(Step::Row));
+    assert_eq!(l.sqlite3_column_int(s, 0), 42);
+    assert_eq!(l.sqlite3_finalize(s), Ok(()));
+    let _ = l.sqlite3_column_int(s, 0);
+}
+
+#[test]
+#[should_panic(expected = "through a dangling pointer")]
+fn stale_blob() {
+    let mut l = Library::new();
+    let db = open(&mut l);
+    exec(&mut l, db, "CREATE TABLE t(b BLOB); INSERT INTO t VALUES (zeroblob(8))");
+    let blob = l.sqlite3_blob_open(db, c"main", c"t", c"b", 1, 0).unwrap();
+    assert_eq!(l.sqlite3_blob_close(blob), Ok(()));
+    let mut buf = [0u8; 4];
+    let _ = l.sqlite3_blob_read(blob, &mut buf, 0);
+}
+
+#[test]
+fn library_memory() {
+    let mut l = Library::new();
+    let p = l.sqlite3_malloc(10).expect("a block");
+    assert!(l.sqlite3_msize(p) >= 10);
+    l.alloc_bytes(p, 10).copy_from_slice(b"0123456789");
+    let q = l.sqlite3_realloc(Some(p), 20).expect("a block");
+    assert_eq!(&l.alloc_bytes(q, 10)[..], b"0123456789");
+    l.sqlite3_free(q);
+    let mut a = [0u8; 16];
+    let mut b = [0u8; 16];
+    l.sqlite3_randomness(Some(&mut a));
+    l.sqlite3_randomness(Some(&mut b));
+    assert_ne!(a, b);
+}
+
+#[test]
+fn serialize_and_deserialize() {
+    let mut l = Library::new();
+    let db = open(&mut l);
+    exec(&mut l, db, "CREATE TABLE t(a); INSERT INTO t VALUES (42)");
+    let (image, size) = l.sqlite3_serialize(db, Some("main"), SerializeFlags(0));
+    let image = image.expect("a copy");
+    assert!(size >= 512);
+    let mut bytes = l.alloc_bytes(image, size as usize).to_vec();
+    assert_eq!(&bytes[..16], b"SQLite format 3\0");
+    l.sqlite3_free(image);
+    // into another connection: the library keeps (and frees) its copy
+    let db2 = open(&mut l);
+    let flags = (SQLITE_DESERIALIZE_FREEONCLOSE | SQLITE_DESERIALIZE_RESIZEABLE) as u32;
+    assert_eq!(l.sqlite3_deserialize(db2, Some("main"), Some(&mut bytes), size, DeserializeFlags(flags)), Ok(()));
+    let stmt = prepare(&mut l, db2, "SELECT a FROM t");
+    assert_eq!(l.sqlite3_step(stmt), Ok(Step::Row));
+    assert_eq!(l.sqlite3_column_int(stmt, 0), 42);
+    assert_eq!(l.sqlite3_finalize(stmt), Ok(()));
+    exec(&mut l, db2, "INSERT INTO t VALUES (43)");
+    assert_eq!(l.sqlite3_close(db2), Ok(()));
+}
+
+#[test]
+fn dynamic_strings() {
+    let mut l = Library::new();
+    let s = l.sqlite3_str_new(None).expect("a string");
+    l.sqlite3_str_append(s, b"hello, ");
+    l.sqlite3_str_append(s, b"world");
+    assert_eq!(l.sqlite3_str_length(s), 12);
+    assert_eq!(l.sqlite3_str_value(s), Some(c"hello, world"));
+    assert_eq!(l.sqlite3_str_finish(s).as_deref(), Some(c"hello, world"));
+}
+
+#[test]
+fn sessions() {
+    let mut l = Library::new();
+    let db = open(&mut l);
+    exec(&mut l, db, "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)");
+    let session = l.sqlite3session_create(db, c"main").unwrap();
+    assert_eq!(l.sqlite3session_attach(session, Some("t")), Ok(()));
+    exec(&mut l, db, "INSERT INTO t VALUES (1, 'a'), (2, 'b'); UPDATE t SET v = 'c' WHERE id = 2");
+    let mut changeset = l.sqlite3session_changeset(session).unwrap().expect("a changeset");
+    assert_eq!(l.sqlite3session_isempty(session), 0);
+    l.sqlite3session_delete(session);
+
+    // its changes, one by one
+    let iter = l.sqlite3changeset_start(&mut changeset).unwrap();
+    let mut seen = Vec::new();
+    while l.sqlite3changeset_next(iter) == Ok(Step::Row) {
+        let (tab, ncol, op, _indirect) = l.sqlite3changeset_op(iter).unwrap();
+        let tab = tab.unwrap().to_owned();
+        let pk = l.sqlite3changeset_pk(iter).unwrap();
+        assert_eq!(pk, Some(&[1u8, 0][..]));
+        let v = l.sqlite3changeset_new(iter, 1).unwrap();
+        let v = l.sqlite3_value_text(v.unwrap()).map(CStr::to_owned);
+        seen.push((tab, ncol, op, v));
+    }
+    assert_eq!(l.sqlite3changeset_finalize(iter), Ok(()));
+    assert_eq!(
+        seen,
+        vec![(c"t".to_owned(), 2, SQLITE_INSERT, Some(c"a".to_owned())), (c"t".to_owned(), 2, SQLITE_INSERT, Some(c"c".to_owned()))]
+    );
+
+    // inverted, and combined in a group
+    let mut inverted = l.sqlite3changeset_invert(&changeset).unwrap().unwrap();
+    assert_eq!(inverted.len(), changeset.len());
+    let group = l.sqlite3changegroup_new().unwrap();
+    assert_eq!(l.sqlite3changegroup_add(group, &mut changeset), Ok(()));
+    assert_eq!(l.sqlite3changegroup_add(group, &mut inverted), Ok(()));
+    let out = l.sqlite3changegroup_output(group).unwrap();
+    assert_eq!(out, None);   // a change and its inverse cancel: no buffer, as in C
+    l.sqlite3changegroup_delete(group);
+}
+
+#[test]
+fn constants_are_the_headers() {
+    // text constants are C strings, numbers keep C's values
+    // (the version's text and number agree: X.Y.Z is X*1000000 + Y*1000 + Z)
+    let v: Vec<i32> = SQLITE_VERSION.to_str().unwrap().split('.').map(|x| x.parse().unwrap()).collect();
+    assert_eq!(SQLITE_VERSION_NUMBER, v[0] * 1_000_000 + v[1] * 1000 + v[2]);
+    assert_eq!(SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, 6);
+    assert_eq!(SQLITE_IOERR_READ, SQLITE_IOERR | (1 << 8));
+}
+
+#[test]
+fn globals_are_readable() {
+    let mut l = Library::new();
+    assert_eq!(l.sqlite3_version().as_c_str(), SQLITE_VERSION);
+    // unset until a program sets them (they are for Windows, or a PRAGMA)
+    assert_eq!(l.sqlite3_temp_directory(), None);
+    assert_eq!(l.sqlite3_data_directory(), None);
+}
+
+// ---- Level 1 complete: ops' arguments as bytes, get_table,
+// carray, R-Tree's callbacks
+
+#[test]
+fn ops_arguments_as_bytes() {
+    let dir = std::env::temp_dir().join(format!("ox-sqlite-fapi-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = std::ffi::CString::new(dir.join("f.db").to_str().unwrap()).unwrap();
+    let mut l = Library::new();
+    let db = l.sqlite3_open(&path).unwrap();
+    exec(&mut l, db, "CREATE TABLE t(a)");
+    // an int the op reads and writes: -1 asks, the answer written back
+    let mut arg = (-1i32).to_le_bytes();
+    assert_eq!(l.sqlite3_file_control(db, Some("main"), FileControl::SQLITE_FCNTL_PERSIST_WAL, &mut arg), Ok(()));
+    assert!(matches!(i32::from_le_bytes(arg), 0 | 1));
+    // the sessions' options likewise
+    let mut size = (-1i32).to_le_bytes();
+    assert_eq!(l.sqlite3session_config(SessionConfig::SQLITE_SESSION_CONFIG_STRMSIZE, &mut size), Ok(()));
+    assert!(i32::from_le_bytes(size) > 0);
+    let s = l.sqlite3session_create(db, c"main").unwrap();
+    let mut on = (-1i32).to_le_bytes();
+    assert_eq!(l.sqlite3session_object_config(s, SessionObjectConfig::SQLITE_SESSION_OBJCONFIG_ROWID, &mut on), Ok(()));
+    assert_eq!(i32::from_le_bytes(on), 0);
+    l.sqlite3session_delete(s);
+    let g = Some(l.sqlite3changegroup_new().unwrap());
+    let mut p = (-1i32).to_le_bytes();
+    assert_eq!(l.sqlite3changegroup_config(g.unwrap(), ChangegroupConfig::SQLITE_CHANGEGROUP_CONFIG_PATCHSET, &mut p), Ok(()));
+    assert_eq!(i32::from_le_bytes(p), 0);
+    l.sqlite3changegroup_delete(g.unwrap());
+    assert_eq!(l.sqlite3_close(db), Ok(()));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn get_table_and_carray() {
+    let mut l = Library::new();
+    let db = open(&mut l);
+    exec(&mut l, db, "CREATE TABLE t(a, b); INSERT INTO t VALUES (1, 'x'), (2, NULL)");
+    let (table, rows, cols) = l.sqlite3_get_table(db, c"SELECT a, b FROM t ORDER BY a").unwrap();
+    assert_eq!((rows, cols), (2, 2));
+    let t: Vec<Option<String>> = table.unwrap().into_iter().map(|s| s.map(|c| c.into_string().unwrap())).collect();
+    assert_eq!(t, vec![Some("a".into()), Some("b".into()), Some("1".into()), Some("x".into()), Some("2".into()), None]);
+    // an array bound as a table: the library copies it (SQLITE_TRANSIENT)
+    let stmt = prepare(&mut l, db, "SELECT sum(value), count(*) FROM carray(?1)");
+    let mut data: Vec<u8> = [10i64, 20, 30].iter().flat_map(|v| v.to_le_bytes()).collect();
+    assert_eq!(l.sqlite3_carray_bind(stmt, 1, &mut data, 3, CarrayType::SQLITE_CARRAY_INT64), Ok(()));
+    assert_eq!(l.sqlite3_step(stmt), Ok(Step::Row));
+    assert_eq!((l.sqlite3_column_int64(stmt, 0), l.sqlite3_column_int64(stmt, 1)), (60, 3));
+    assert_eq!(l.sqlite3_finalize(stmt), Ok(()));
+    // carray_bind_v2: the array kept, a Rust value dropped with it
+    let stmt = prepare(&mut l, db, "SELECT sum(value) FROM carray(?1)");
+    let mut data: Vec<u8> = [1.5f64, 2.5].iter().flat_map(|v| v.to_le_bytes()).collect();
+    assert_eq!(l.sqlite3_carray_bind_v2(stmt, 1, &mut data, 2, CarrayType::SQLITE_CARRAY_DOUBLE, Some(Box::new(()))), Ok(()));
+    assert_eq!(l.sqlite3_step(stmt), Ok(Step::Row));
+    assert_eq!(l.sqlite3_column_double(stmt, 0), 4.0);
+    assert_eq!(l.sqlite3_finalize(stmt), Ok(()));
+}
+
+#[test]
+fn rtree_callbacks() {
+    let mut l = Library::new();
+    let db = open(&mut l);
+    exec(&mut l, db, "CREATE VIRTUAL TABLE r USING rtree(id, x0, x1); INSERT INTO r VALUES (1, 0, 10), (2, 20, 30), (3, 25, 26)");
+    // a geometry: boxes that start at or after its parameter
+    let rc = l.sqlite3_rtree_geometry_callback(
+        db,
+        c"after",
+        Some(Box::new(|l: &mut Library, g: Option<Handle<sqlite3_rtree_geometry>>, coord: &[f64], res: &mut i32| {
+            let g = g.unwrap();
+            let (n, p) = { let v = l.view(g); (v.nParam(), v.aParam()) };
+            assert_eq!((n, coord.len()), (1, 2));
+            *res = (coord[0] >= l.get(p.unwrap(), 0)) as i32;
+            OK
+        })),
+    );
+    assert_eq!(rc, Ok(()));
+    let stmt = prepare(&mut l, db, "SELECT group_concat(id) FROM (SELECT id FROM r WHERE id MATCH after(20) ORDER BY id)");
+    assert_eq!(l.sqlite3_step(stmt), Ok(Step::Row));
+    assert_eq!(l.sqlite3_column_text(stmt, 0), Some(c"2,3"));
+    assert_eq!(l.sqlite3_finalize(stmt), Ok(()));
+    // a query function: every box, fully within, scored by its start
+    let rc = l.sqlite3_rtree_query_callback(
+        db,
+        c"everywhere",
+        Some(Box::new(|l: &mut Library, q: Option<Handle<sqlite3_rtree_query_info>>| {
+            let q = q.unwrap();
+            let c = l.view(q).aCoord();
+            let x0 = l.get(c.unwrap(), 0);
+            let mut v = l.view_mut(q);
+            v.set_eWithin(2); // (sqlite3rtree.h FULLY_WITHIN)
+            v.set_rScore(x0);
+            OK
+        })),
+    );
+    assert_eq!(rc, Ok(()));
+    let stmt = prepare(&mut l, db, "SELECT count(*) FROM r WHERE id MATCH everywhere()");
+    assert_eq!(l.sqlite3_step(stmt), Ok(Step::Row));
+    assert_eq!(l.sqlite3_column_int64(stmt, 0), 3);
+    assert_eq!(l.sqlite3_finalize(stmt), Ok(()));
+}
+
+fn ext_answer(l: &mut Library, db: Option<Handle<sqlite3>>, _err: &mut Option<std::ffi::CString>) -> i32 {
+    exec(l, db.unwrap(), "CREATE TEMP TABLE ext(x); INSERT INTO ext VALUES (42)");
+    OK
+}
+
+fn ext_refuses(_l: &mut Library, _db: Option<Handle<sqlite3>>, err: &mut Option<std::ffi::CString>) -> i32 {
+    *err = Some(c"no, thanks".to_owned());
+    SQLITE_ERROR
+}
+
+#[test]
+fn auto_extensions_are_fns() {
+    // an extension's entry point is a Rust `fn`: the same `fn` is the same
+    // C function pointer (registered once, cancelled by it)
+    let mut l = Library::new();
+    assert_eq!(l.sqlite3_auto_extension(Some(ext_answer)), Ok(()));
+    assert_eq!(l.sqlite3_auto_extension(Some(ext_answer)), Ok(()));
+    let db = open(&mut l);
+    let stmt = prepare(&mut l, db, "SELECT count(*), sum(x) FROM ext");
+    assert_eq!(l.sqlite3_step(stmt), Ok(Step::Row));
+    assert_eq!((l.sqlite3_column_int64(stmt, 0), l.sqlite3_column_int64(stmt, 1)), (1, 42));
+    assert_eq!(l.sqlite3_finalize(stmt), Ok(()));
+    assert_eq!(l.sqlite3_close(db), Ok(()));
+    // its error: the open fails with the extension's message
+    assert_eq!(l.sqlite3_auto_extension(Some(ext_refuses)), Ok(()));
+    // (the message read from the handle, which is closed)
+    let e = l.sqlite3_open(c":memory:").unwrap_err();
+    assert_eq!(e.code, SQLITE_ERROR);
+    assert!(e.message.unwrap().contains("no, thanks"));
+    assert_eq!(l.sqlite3_cancel_auto_extension(Some(ext_refuses)), 1);
+    assert_eq!(l.sqlite3_cancel_auto_extension(Some(ext_refuses)), 0);
+    let db = open(&mut l);
+    assert_eq!(l.sqlite3_close(db), Ok(()));
+    l.sqlite3_reset_auto_extension();
+    assert_eq!(l.sqlite3_cancel_auto_extension(Some(ext_answer)), 0);
+    // deprecated: the library never calls the alarm
+    assert_eq!(l.sqlite3_memory_alarm(Some(Box::new(|_l: &mut Library, _used: i64, _n: i32| panic!("never called"))), 1 << 20), Ok(()));
+}
+
+#[test]
+fn trace_events_read_by_their_type() {
+    // P and X depend on the event: read with the Library's accessors
+    let mut l = Library::new();
+    let db = open(&mut l);
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let s = seen.clone();
+    let rc = l.sqlite3_trace_v2(
+        db,
+        TraceFlags::SQLITE_TRACE_STMT | TraceFlags::SQLITE_TRACE_ROW,
+        Some(Box::new(move |l: &mut Library, ev: TraceEvent| {
+            let (stmt, what) = match ev {
+                TraceEvent::Stmt { stmt, sql } => (stmt, format!("stmt {}", sql.to_str().unwrap())),
+                TraceEvent::Row { stmt } => (stmt, "row".to_owned()),
+                ev => panic!("{ev:?}"),
+            };
+            let sql = l.sqlite3_sql(stmt).map(|s| s.to_str().unwrap().to_owned());
+            s.lock().unwrap().push((what, sql));
+            0
+        })),
+    );
+    assert_eq!(rc, Ok(()));
+    exec(&mut l, db, "SELECT 1 UNION ALL SELECT 2");
+    let q = Some("SELECT 1 UNION ALL SELECT 2".to_owned());
+    assert_eq!(*seen.lock().unwrap(), vec![("stmt SELECT 1 UNION ALL SELECT 2".to_owned(), q.clone()), ("row".to_owned(), q.clone()), ("row".to_owned(), q)]);
+    assert_eq!(l.sqlite3_trace_v2(db, TraceFlags(0), None), Ok(()));
+}
+
+#[test]
+fn utf16_endianness_deser_dbconfig_and_concurrent_changeset_iters() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    struct Dropped(Arc<AtomicUsize>);
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let one_text = |l: &mut Library, db: Handle<sqlite3>, sql: &str| -> String {
+        let s = prepare(l, db, sql);
+        assert_eq!(l.sqlite3_step(s), Ok(Step::Row), "{sql}");
+        let v = l.sqlite3_column_text(s, 0).unwrap().to_str().unwrap().to_owned();
+        assert_eq!(l.sqlite3_finalize(s), Ok(()));
+        v
+    };
+
+    let mut l = Library::new();
+    let db = open(&mut l);
+
+    // sqlite3_value_text16be and sqlite3_value_text16le decode with the right byte order.
+    let rc = l.sqlite3_create_function_v2(
+        db,
+        c"u16eq",
+        1,
+        FunctionFlags::SQLITE_UTF8,
+        Some(Box::new(|l: &mut Library, ctx: Option<Handle<sqlite3_context>>, args: &[Handle<sqlite3_value>]| {
+            let v = Some(args[0]);
+            let be = l.sqlite3_value_text16be(v.unwrap()).unwrap();
+            let le = l.sqlite3_value_text16le(v.unwrap()).unwrap();
+            l.sqlite3_result_int(ctx.unwrap(), i32::from(be == le && be == "AB€".encode_utf16().collect::<Vec<u16>>()));
+        })),
+        None,
+        None,
+    );
+    assert_eq!(rc, Ok(()));
+    assert_eq!(one_text(&mut l, db, "SELECT u16eq('AB€')"), "1");
+
+    // sqlite3_deserialize with FREEONCLOSE that fails must not UAF on copy-back (szDb > szBuf triggers sqlite3_free).
+    let mut bad = vec![0xFFu8; 4096];
+    let rc = l.sqlite3_deserialize(db, Some("main"), Some(&mut bad[..]), 8192, DeserializeFlags::SQLITE_DESERIALIZE_FREEONCLOSE);
+    assert!(rc.is_err());
+
+    // sqlite3_db_config(SQLITE_DBCONFIG_MAINDBNAME) keeps the C string alive after the call.
+    assert_eq!(l.sqlite3_db_config(db, DbConfig::SQLITE_DBCONFIG_MAINDBNAME, &mut [Arg::Text(c"appdb")]), Ok(()));
+    exec(&mut l, db, "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a')");
+    assert_eq!(one_text(&mut l, db, "SELECT count(*) FROM appdb.t"), "1");
+
+    // sqlite3changeset_start_v2_strm with two simultaneous iterators and same flags (0), plus cleanup on finalize.
+    let make_cs = |l: &mut Library, sql: &str| -> Vec<u8> {
+        let d = open(l);
+        exec(l, d, "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)");
+        let s = l.sqlite3session_create(d, c"main").unwrap();
+        assert_eq!(l.sqlite3session_attach(s, None), Ok(()));
+        exec(l, d, sql);
+        let out = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let o = out.clone();
+        assert_eq!(
+            l.sqlite3session_changeset_strm(
+                s,
+                Some(Box::new(move |_l: &mut Library, b: &[u8]| {
+                    o.lock().unwrap().extend_from_slice(b);
+                    OK
+                })),
+            ),
+            Ok(())
+        );
+        l.sqlite3session_delete(s);
+        assert_eq!(l.sqlite3_close(d), Ok(()));
+        let v = out.lock().unwrap().clone();
+        v
+    };
+    let cs1 = make_cs(&mut l, "INSERT INTO t VALUES (10, 1)");
+    let cs2 = make_cs(&mut l, "INSERT INTO t VALUES (20, 2)");
+    let (d1, d2) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let make_strm = |bytes: Vec<u8>, cnt: Arc<AtomicUsize>| {
+        let at = AtomicUsize::new(0);
+        let guard = Dropped(cnt);
+        Box::new(move |_l: &mut Library, buf: &mut [u8], n: &mut i32| {
+            let _keep = &guard;
+            let pos = at.load(Ordering::SeqCst);
+            let k = (bytes.len() - pos).min(buf.len()).min(4);
+            buf[..k].copy_from_slice(&bytes[pos..pos + k]);
+            at.store(pos + k, Ordering::SeqCst);
+            *n = k as i32;
+            OK
+        }) as Box<dyn Fn(&mut Library, &mut [u8], &mut i32) -> i32 + Send + Sync>
+    };
+    let it1 = l.sqlite3changeset_start_v2_strm(Some(make_strm(cs1, d1.clone())), ChangesetStartFlags(0)).unwrap();
+    let it2 = l.sqlite3changeset_start_v2_strm(Some(make_strm(cs2, d2.clone())), ChangesetStartFlags(0)).unwrap();
+    assert_eq!(d1.load(Ordering::SeqCst), 0);
+    assert_eq!(l.sqlite3changeset_next(it1), Ok(Step::Row));
+    assert_eq!(l.sqlite3changeset_next(it2), Ok(Step::Row));
+    assert_eq!(l.sqlite3changeset_finalize(it1), Ok(()));
+    assert_eq!(d1.load(Ordering::SeqCst), 1);
+    assert_eq!(d2.load(Ordering::SeqCst), 0);
+    assert_eq!(l.sqlite3changeset_finalize(it2), Ok(()));
+    assert_eq!(d2.load(Ordering::SeqCst), 1);
+}
+
+// ---- errors and panics that read well
+
+#[test]
+fn errors_show_sqlites_name_number_message_and_offset() {
+    let mut l = Library::new();
+    let db = open(&mut l);
+    exec(&mut l, db, "CREATE TABLE t(x UNIQUE); INSERT INTO t VALUES (1)");
+    let e = l.sqlite3_exec(db, "INSERT INTO t VALUES (1)", None).unwrap_err();
+    assert_eq!(e.to_string(), "SQLITE_CONSTRAINT_UNIQUE (2067): UNIQUE constraint failed: t.x");
+    let e = l.sqlite3_prepare_v2(db, Some(b"SELECT nosuch FROM t")).unwrap_err();
+    assert_eq!(e.to_string(), "SQLITE_ERROR (1): no such column: nosuch at offset 7");
+    assert_eq!(e.offset, Some(7));
+    // (no offset where SQLite gives none)
+    let e = l.sqlite3_prepare_v2(db, Some(b"SELECT * FROM nowhere")).unwrap_err();
+    assert_eq!((e.to_string().as_str(), e.offset), ("SQLITE_ERROR (1): no such table: nowhere", None));
+    // a code alone: its name and number
+    assert_eq!(ResultCode::SQLITE_BUSY.to_string(), "SQLITE_BUSY");
+    assert_eq!(l.sqlite3_close(db), Ok(()));
+}
+
+#[test]
+fn an_engine_fault_panics_with_the_function_and_a_request() {
+    let mut l = Library::new();
+    let db = open(&mut l);
+    assert_eq!(l.sqlite3_close(db), Ok(()));
+    // a connection used after it was closed: the engine's checked access stops
+    let p = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = l.sqlite3_exec(db, "SELECT 1", None);
+    }))
+    .unwrap_err();
+    let msg = p.downcast_ref::<String>().map(String::as_str).unwrap_or_default();
+    assert!(msg.starts_with("ox-sqlite: sqlite3_exec stopped on a checked access in the translated engine"), "{msg}");
+    assert!(msg.contains("fault of the translation") && msg.contains("please report it"), "{msg}");
+}
+
+#[test]
+fn a_closures_own_panic_goes_through_unchanged() {
+    let mut l = Library::new();
+    let db = open(&mut l);
+    let rc = l.sqlite3_create_function(
+        db,
+        "boom",
+        0,
+        FunctionFlags::SQLITE_UTF8,
+        Some(Box::new(|_l: &mut Library, _ctx: Option<Handle<sqlite3_context>>, _args: &[Handle<sqlite3_value>]| {
+            panic!("mine")
+        })),
+        None,
+        None,
+    );
+    assert_eq!(rc, Ok(()));
+    let s = prepare(&mut l, db, "SELECT boom()");
+    let p = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = l.sqlite3_step(s);
+    }))
+    .unwrap_err();
+    assert_eq!(p.downcast_ref::<&str>(), Some(&"mine"));
+}

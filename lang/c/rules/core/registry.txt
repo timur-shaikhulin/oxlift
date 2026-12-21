@@ -1,0 +1,33 @@
+core 1
+alloc.allocator      since 1  classify  force           calls return a fresh block; the body is not followed (a pool the rules cannot see through)
+alloc.deallocator    since 1  classify  force           calls free their arguments (value: "0,1"; none: the void * ones); the body is not followed
+alloc.reads-header   since 1  emit      force           an allocator's own function: it reads the header before a block, not its bytes
+alloc.family         since 1  emit      -               what frees an Alloc or a Text: the library's allocator family (else the first function that frees a void * alone)
+ptr.role             since 1  classify  force           a pointer's role (value), key Record.field or function.parameter
+bounds.length        since 1  classify  -               [soundness] a buffer's length: a variable index no loop bounds makes it unknown
+api.function         since 1  emit      disable         a function of the API gets a safe signature (disable: a precondition the code does not show)
+api.variadic         since 1  emit      -               C-variadic or byval: no safe signature
+api.classified       since 1  emit      -               the classifier has the function's parameters
+api.param            since 1  emit      -               a parameter's C type and role have a safe Rust type
+api.out-param        since 1  emit      -               [soundness] a T ** is the caller's only when the function stores a fresh T through it
+api.string           since 1  emit      -               a char * is read as a string or a buffer
+api.string-len       since 1  emit      -               a string read up to one integer parameter is a slice
+api.return           since 1  emit      -               the result's C type has a safe Rust type
+api.fresh            since 1  classify  force           [soundness] every pointer it returns is fresh: the caller owns it (Owned, Text, Alloc)
+api.keep             since 1  classify  -               [soundness] an input it may keep: what it creates borrows it (Owned<'a, T>)
+api.alloc-param      since 1  emit      force           [soundness] a void * it frees is an Alloc only when its bytes are not used or kept
+api.alloc-free       since 1  emit      -               an allocation it returns needs a function that frees one
+api.length           since 1  emit      force           [soundness] what bounds a buffer: value "param:NAME" (that parameter), "nul" (a terminator), "function:NAME" (a companion, e.g. sqlite3_column_bytes)
+api.owner            since 1  emit      force           [soundness] who owns a result or an out-parameter's pointer: value "library" (borrowed: valid until the next call), "caller:FREE" (freed with FREE), "into:NAME" (inside that parameter)
+api.kind             since 1  emit      force           what a pointer is when its type does not say: value "userdata" (handed back to callbacks), "bytes", "string"
+api.kept             since 1  emit      force           [soundness] whether the library keeps an input after the call (the classifier's promise is conservative): value "no" (only used during the call, or copied), "yes"
+api.level2           since 1  emit      force           [soundness] a function's role in Level 2, the pattern of rusqlite's shape: value "ROLE; KEY=VALUE; ..." (the constants, SQL and flags the pattern names)
+api.result           since 1  emit      force           what an int result is: value "code" (a result code: Level 1 returns Result), "code ok=CODE[:Name],... [enum=E] [errmsg=PARAM] [db=PARAM] [close=FN] [some=PARAM,...] [early]" (other codes of success, typed by the enum E; an out-parameter that is the message; the handle the message is read from, closed by FN on failure; handles set on success; the statement's connection read before the call, which frees the statement), "value" (a number, not a code); for the error's text: "message" (sqlite3_errmsg), "extended" (sqlite3_extended_errcode), "text" (sqlite3_errstr), "db_of" (sqlite3_db_handle)
+api.nullable         since 1  emit      force           the handle and text parameters whose NULL means something the header documents: value "PARAM,..."; other handles and text are not Option
+api.constants        since 1  emit      force           an int parameter or result that takes a group of the header's constants: value "PARAM=Type(PREFIX_,NAME,...)[ flags]; return=Type(...)": Level 1 types it as Type, a newtype whose constants are the header's (C names, C values); flags: a set (|, &, contains)
+api.event            since 1  emit      force           a callback whose arguments a code selects: value "Enum@K; CODE=Variant(field:KIND@J,...); ...": the closure is given an Enum, its variant chosen by argument K, its fields read from arguments J (KIND: handle RECORD, text, i64 through the pointer)
+api.reach            since 1  emit      force           a record the API reaches outside its functions' types (through SQL, or an op's argument): value "yes"
+api.rustc            since 1  emit      -               rustc accepts the safe signature (else api:NAME is demoted)
+safe.fn              since 1  emit      disable         a function whose pointers all have safe roles is written in safe Rust (disable: keep it unsafe)
+safe.callee          since 1  emit      -               a function in safe Rust calls only functions in safe Rust
+safe.rustc           since 1  emit      -               rustc accepts the function in safe Rust (else it is demoted)

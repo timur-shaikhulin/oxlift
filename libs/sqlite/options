@@ -1,0 +1,63 @@
+# SQLite's compile-time options for the crates (D7): one
+# configuration, every script that translates SQLite for a crate reads it
+# (core/env.sh: SQLITE_CRATE_OPTIONS); the last section is what the
+# checked engine needs on top (SQLITE_SAFE_OPTIONS). One
+# option a line. The SQLite shell and fuzzcheck gates keep their own lists
+# (SQLite's makefile's).
+#
+# libsqlite3-sys 0.40.0's options for its bundled build (its build.rs), so
+# that rusqlite's API over it sees the SQLite it expects:
+-DSQLITE_CORE
+-DSQLITE_DEFAULT_FOREIGN_KEYS=1
+-DSQLITE_ENABLE_API_ARMOR
+-DSQLITE_ENABLE_COLUMN_METADATA
+-DSQLITE_ENABLE_DBSTAT_VTAB
+-DSQLITE_ENABLE_FTS3
+-DSQLITE_ENABLE_FTS3_PARENTHESIS
+-DSQLITE_ENABLE_FTS5
+-DSQLITE_ENABLE_JSON1
+-DSQLITE_ENABLE_LOAD_EXTENSION=1
+-DSQLITE_ENABLE_RTREE
+-DSQLITE_ENABLE_STAT4
+-DSQLITE_SOUNDEX
+-DSQLITE_THREADSAFE=1
+-DSQLITE_USE_URI
+-DHAVE_USLEEP=1
+-DHAVE_ISNAN
+-D_POSIX_THREAD_SAFE_FUNCTIONS
+-DHAVE_LOCALTIME_R
+# what libsqlite3-sys's optional features add (a Cargo feature cannot
+# retranslate SQLite, so they are always on):
+-DSQLITE_ENABLE_UNLOCK_NOTIFY
+-DSQLITE_ENABLE_PREUPDATE_HOOK
+-DSQLITE_ENABLE_SESSION
+# beyond libsqlite3-sys (D21): options that build API
+# functions sqlite3.h declares (snapshots, carray, normalized SQL), and
+# SQL's math functions: exactly these in PRAGMA
+# compile_options beyond the bundled build's. Not SQLITE_ENABLE_STMT_SCANSTATUS
+# (its 3 functions): it makes SQLite 70% slower (speedtest1, C -O2, measured
+# 2026-12-08: 0.328 s against 0.192 s).
+-DSQLITE_ENABLE_SNAPSHOT
+-DSQLITE_ENABLE_CARRAY
+-DSQLITE_ENABLE_NORMALIZE
+-DSQLITE_ENABLE_MATH_FUNCTIONS
+# safe engine only (D50): what the checked engine needs, in
+# the crates, the test programs and the C builds they are compared with;
+# read by core/env.sh as SQLITE_SAFE_OPTIONS and always part of
+# SQLITE_CRATE_OPTIONS. One process per database file (D40): SQLite's
+# unix-excl VFS keeps the WAL index in heap memory and holds the file
+# until it is closed. (No file is mapped: the runtime refuses MAP_SHARED
+# and SQLite reads through the file instead.)
+-DSQLITE_DEFAULT_UNIX_VFS="unix-excl"
+# No lookaside: SQLite's pool of small objects is one block to
+# crt, so a freed statement's or blob's slot kept its generation and an
+# old handle reached the next object made there. Without it, every object
+# is a block of its own and an old pointer fails crt's check.
+-DSQLITE_OMIT_LOOKASIDE
+# The GCC version SQLite reads: clang says 4.2.1, and SQLite then
+# reads big-endian numbers a byte at a time and adds with overflow by
+# comparisons. From 5.4 it uses the builtins, which clang has
+# (__builtin_bswap32, __builtin_add_overflow): one load and a byte swap
+# where the translation had four loads, each with its compare. The C
+# builds it is compared with are made the same way.
+-fgnuc-version=5.4.0

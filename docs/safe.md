@@ -1,0 +1,206 @@
+# How the translation works
+
+`./oxlift c` compiles every unit of a C program with clang's optimizations
+to LLVM IR and runs `ir-rust` once over all of them: the whole program
+becomes one crate of safe Rust, its functions the optimized program's
+(D66). For a library the units are
+also compiled to ClangIR, and `cir-rust`, which knows C's types, writes
+the API over those functions ("A library", below). The crate is
+`#![forbid(unsafe_code)]` and depends on the runtime `crt`
+(`lang/c/crt`), whose library part has no `unsafe` either: the operating
+system comes through `std`, `jiff`, `nix` on Unix, and `file-guard` on
+Windows. Only crt's module `host`,
+which the test programs alone use (the terminal, resource limits, ...),
+calls C with `unsafe`; a library crate such as `ox-sqlite` holds crt
+without `host` (as `src/crt/`) and forbids `unsafe_code` at its root.
+Gate `crate` checks that no Rust file of the package has the
+keyword and that its dependencies are the allowed list
+(`core/repo.py`, `SAFE_DEPS`).
+
+The output is deterministic and behaves as the C build. The C program's
+memory is its instance's own (below): nothing the program does reaches
+outside it. What has no safe Rust stops the translation instead: a call
+to `setjmp`, inline assembly other than `rdtsc`, vector types, `long
+double` values (clang is told to make none of the first kind:
+`IRFLAGS`, lang/c/env.sh).
+
+## Memory (lang/c/crt)
+
+* **One linear memory** (decisions.md D65). An
+  instance's C objects are all in one `Vec<u8>`: the globals at the
+  addresses the translation gives them (`g::NAME`, from 0x10000), then
+  the stack of locals (8 MiB), then the heap, which grows the memory (at
+  most 4 GiB). A pointer, `Ptr(u64)`, is an address in it in its low 32
+  bits; an access takes the bytes at that address after one compare:
+  the address is not below the memory's first (4096: null and offsets
+  from it) and the bytes end inside the memory. The memory ends at least
+  64 KiB below 4 GiB, so an index made from a null pointer is past it
+  whatever offset is added. Pointer arithmetic, differences and
+  comparisons are C's.
+* **What is caught, and what is not.** A deterministic stop (a panic): a
+  null pointer used; an access outside the memory; a function pointer or
+  an object's pointer used as data (their low 32 bits are zero); `free`,
+  `realloc` or the API given what is not a live block's start (a pointer
+  freed already, a pointer into a block, a stale pointer whose address
+  another block has now, a block whose header the program overwrote);
+  the stack or the memory exhausted. Not caught: an access to another
+  object inside the memory (past an object's end, after `free`, a dead
+  local). It does there what it does in C; it cannot leave the instance.
+* **The heap.** A block has a 16-byte header before its bytes (its
+  length, its serial number, its kind, whether it is live) and a size
+  class (16 bytes apart up to 1,024, then eight for each doubling); a
+  freed block is the next block of its class, its bytes zeroed. A heap
+  pointer carries its block's serial number in its high 32 bits, which
+  an access ignores and `free`, `realloc` and the API's liveness test
+  compare with the header: a stale pointer is known from the block now
+  at its address. SQLite is translated without lookaside
+  (`SQLITE_OMIT_LOOKASIDE`, libs/sqlite/options), so each of its objects
+  is a block of its own.
+* **The memory is a slice every function is handed.**
+  A translated function is `fn f(mem: &mut [u8], rt: &mut Runtime, ...)`:
+  the bytes, and the program's state beside them (a function that uses
+  no state, in itself or in what it calls, takes only the bytes). So the memory's address and
+  length are values of the function, kept in registers, and a compare
+  once made for an address holds after stores and calls. crt's byte
+  operations are methods of the slice (the trait `crt::Memory`:
+  `mem.view::<R>(p)`, `mem.ld(p)`, `mem.st(p, v)`, `mem.memcpy`); what
+  needs the state too takes both (`rt.alloca(mem, n)`,
+  `crt::c::malloc(mem, rt, n)`). A slice cannot grow while it is lent: a
+  program's memory is made once (2 GiB of zero pages, used as touched);
+  a library instance's starts at 64 MiB and its owner doubles it between
+  calls when more than half is in use (`Core::grown`), so one call can
+  use at least as much again as is in use.
+* **`Runtime`** is the program's state: `Core` (where the stack and the heap
+  are in the memory, FILEs, mmaps, the C library's state),
+  which it derefs to, and the program's callbacks (`hooks`: qsort's
+  comparison, atexit, threads). A local in memory is the stack's top
+  moved up, zeroed, and given back when its function returns
+  (`rt.framed`); function pointers are `Ptr::func(f::NAME)`, called
+  through a dispatch for each signature; varargs use x86-64's `va_list`
+  layout.
+* **The C library** (`crt::c`, `crt::posix`): stdio with glibc's buffering,
+  strings, printf/scanf, time, files, locks, private mmaps (a copy of the
+  file's bytes; `MAP_SHARED` is refused with `ENODEV`: no memory is shared
+  with another process, so atomic and volatile accesses are plain checked
+  ones, decisions.md D50), qsort (through
+  the program's dispatch), what SQLite's shell and fuzzcheck call. File
+  locks are an instance's own, as a process's (open file description
+  locks through one description per file and `Core`, `F_OFD_*`): two
+  instances in one process exclude each other (D31).
+* **The operating system** (decisions.md D47; 2026-12-20): through
+  `std`, `jiff` (with `tzdb-bundle-platform`), `nix` on Unix, and `file-guard`
+  on Windows, with no `unsafe`. `crt::linux_abi` maps Linux x86-64 guest ABI
+  constants and errnos onto every supported host (`x86_64-unknown-linux-gnu`,
+  `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`,
+  `x86_64-pc-windows-msvc`, and `aarch64-pc-windows-msvc`), rejecting
+  `O_TMPFILE` off Linux with `EOPNOTSUPP`. On Linux, file locks use `nix`'s
+  `F_OFD_*` via `/proc/self/fd`; on macOS, OFD-scoped `File::try_lock*`
+  (`flock(2)`) with per-file range tracking; on Windows, byte-range
+  `file-guard` (`LockFileEx`/`UnlockFileEx` over `Arc<File>`), a virtual-POSIX
+  `/C:/...` path codec, synthetic `WinFd::Dir`/`Urandom`, and rename-aside
+  open-file `unlink`. `stat` is glibc's struct layout; local time is `jiff`'s.
+  What only the safe programs call (the terminal, the user, resource limits,
+  `strftime`, `chdir`, ...) is crt's module `host`, behind its feature `host`,
+  with `unsafe`; the safe crate is made without it.
+
+## The functions: the optimized program (ir-rust)
+
+`ir-rust` (LLVM branch, `clang/tools/ir-rust`; its header says how each
+thing is written) reads the program as LLVM IR after `clang -O2`:
+
+- A function is `fn f(mem: &mut [u8], rt: &mut Runtime, ...)`: the
+  instance's memory as a slice, its state beside it. One that needs no
+  state takes only `mem`: it has no frame, calls nothing of the C
+  library and nothing through a pointer, is called only by its name,
+  and so is everything it calls (in SQLite 134 of 2,374 functions;
+  `ir-rust` stops if such a function's lines name `rt`). An SSA value is a `let`; one
+  that only computes and is used once is written inside its use. Integers
+  are unsigned of the next width Rust has; signed operations cast. A
+  conversion from floating point to an integer gives what the machine's
+  gives where the value does not fit (crt's `ops`).
+- Names are C's: clang is asked to keep them (`-g`,
+  `-fno-discard-value-names`: lang/c/env.sh, `IRFLAGS`; they change
+  nothing in the optimized program). A parameter and a local variable
+  have their C names, a temporary the compiler's (`add`, `call`); a
+  loop's variable is one Rust variable, assigned where C assigns it (a
+  phi and the values that flow into it share a variable where they are
+  never alive at once); a block that only returns is written at each
+  branch to it.
+- Control flow is structured from the dominator tree (labelled blocks and
+  loops, `break` and `continue`), so rustc sees the control flow graph
+  clang made. One shape is written as the C has it: clang turns
+  `while (c) body` into a test before the loop and the same test at its
+  end, and where the two are one test `ir-rust` writes `while c`
+  (`findWhiles`: when it is the same program). Not in a function of more
+  than 1,000 blocks, where any change of shape moves rustc's register
+  allocation: SQLite's interpreter, where one cold loop written that way
+  cost 2 G of speedtest1's 60 G instructions.
+- A pointer is crt's `Ptr`; `p + n` is C's arithmetic on bytes. A load or
+  a store is `mem.read(p, c)`, `mem.write(p, c, v)`: a pointer and a
+  constant offset, a record's field by its C name
+  (`mem.read(pCur, BtCursor::pPage)`). What is checked is that the 4096
+  bytes at the pointer are inside the memory (crt keeps more than that
+  free around its objects), so the accesses through one pointer share a
+  check. A function's locals that live in memory are one frame of crt's
+  stack (`fp`; `mod frame` names their places).
+- A global is at its address in the memory (`g::NAME`); a function whose
+  address is taken has an index (`f::NAME`); a call through a pointer is
+  `call::SIGNATURE`, one look in a table. A C library function is crt's
+  (`crt::c::NAME`).
+
+The engine's Rust is the optimized program's shape (C's small functions
+inlined, its statements where the optimizer put them), not the
+source's, with C's names on it. [examples/](../examples/README.md) has
+small programs beside their Rust and a guide to reading it; the gate
+`examples` keeps them what the translator gives.
+
+## A library: the typed side (cir-rust)
+
+`ir-rust` knows no C types. For a library, `cir-rust` (LLVM branch,
+`clang/lib/CIR/Rust`) reads the ClangIR of the same units and writes what
+needs them: each function of the API as a call of `ir-rust`'s with its
+values converted (`Cv`), the dispatch of each C function-pointer type the
+API calls through (`call_N`, a call of `ir-rust`'s for the signature),
+`obj::SIGNATURE`, which calls a Rust closure the library holds by its own
+type (the API's callbacks), the views of the records the API reaches
+(C's bytes by C's field names, D29), and the API layers themselves
+("A library's API", below). Of a function's body it reads two things:
+which function-pointer types the function calls through (the API offers
+a callback of a type the library calls), and what it does with its
+pointer parameters (the API's pointer facts). It writes no body and has
+no code for one.
+
+## Speed
+
+speedtest1 runs at about 1.5 times C at `-O2` (2026-12-20: 1.49x at
+`--size 100 --memdb`, with twice C's instructions; an application
+1.35x; how it is measured: [bench.md](bench.md)).
+
+Where the time goes (measured 2026-12-20): about 5.4 G checks run on
+speedtest1, four instructions each (C makes 7.5 G loads and stores
+there); `sqlite3VdbeExec` is 24 G of the 60 G instructions against C's
+7.4 G; the other functions are 1.0 to 2.7 times C's.
+
+### Profiling
+
+`perf` needs `sudo sysctl kernel.perf_event_paranoid=2` (until a reboot,
+where the system's default is higher). Counts: `perf stat -e instructions:u,cycles:u ...`.
+Time per runtime call: build the crate with
+`CARGO_PROFILE_RELEASE_DEBUG=line-tables-only`, `perf record -e cycles:u`,
+then charge each sampled address (`perf script -F ip,sym,symoff`, the
+symbol's address from `nm`) to the runtime function the translated code
+called: in `addr2line -i -f`'s inline chain, the frame just inside the
+first one in the translated source (`framed` holds a function's body where
+it has a frame, so the outermost runtime frame is wrong). Call counts: `perf probe -x BIN` and
+`perf stat -e probe_...`; never `perf record` on a probe (every event is
+recorded: 57 GB for one run of speedtest1).
+
+## A library's API
+
+A library's API in safe Rust (`--lib --api-header`): Level 1,
+`Library`, SQLite's own API (D30): 358 of the header's 366
+functions typed and called by a test, 8 not applicable
+(docs/api-coverage.md). Level 2, the crate ox-rusqlite, is rusqlite's shape
+(`Connection::open_in_memory()`, `conn.execute(sql, params![..])`,
+`stmt.query_map(..)`): a pattern of cir-rust bound to SQLite by rules.
+The translated engine is a private module. Design: docs/api.md.

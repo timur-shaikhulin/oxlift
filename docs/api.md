@@ -1,0 +1,178 @@
+# The two safe APIs: ox-sqlite and ox-rusqlite
+
+How the safe crate's public API is generated from SQLite's own sources,
+with no hand-written code in the crate (decisions.md D2, D30).
+
+* **Level 1** (the crate `ox-sqlite`, at its root, decisions.md D38):
+  SQLite's own API, every item of `sqlite3.h`, as close to C as safe Rust
+  allows. What the library returns in its memory is borrowed from it
+  (D32).
+* **Level 2** (the crate `ox-rusqlite`): rusqlite's shape,
+  generated over Level 1 only and measured by rusqlite's own tests.
+
+Three sources of facts cover the API: the header (declarations, SQLite's
+own object tags, its documentation), the implementation (which oxlift
+translates anyway, and which no binding generator normally has), and a
+small file of checked rules for what neither says (libs/sqlite;
+lang/c/rules/README.md). A rule that no longer matches the header or the
+implementation stops the translation (`cir-rust --check-rules`).
+
+A wrong rule is not a safety problem: over the safe engine every pointer
+access is checked, so a wrong ownership or lifetime rule gives a panic in
+the tests, not memory corruption.
+
+## Level 1: SQLite's own API, typed
+
+Level 1 is every item `sqlite3.h` declares with the crates' options, under
+C's names, one Rust function per C function, the same parameters in the
+same order, and no C types. It is complete (docs/api-coverage.md, gate
+`api`: 358 of 366 functions typed, 8 not applicable), so nothing needs a
+raw pointer. Each pointer's Rust type comes from its facts
+(docs/api-facts.md; the generator is EmitCapi.cpp).
+
+How each C type is written:
+
+| C | In Level 1 | From |
+| --- | --- | --- |
+| integer, floating point | the same | header |
+| an opaque object (`sqlite3 *`) | `Handle<T>`; `Option<Handle<T>>` only where NULL means something the header documents (`sqlite3_next_stmt`'s first statement, `sqlite3_realloc`'s new block; rule `api.nullable`); `T **` out: returned (below) | header; null: rule |
+| `const char *` in | `impl AsText` (`&str`, `String`, `&CStr`, `CString`, bytes; copied in with a terminator; freed after the call unless the library keeps it); `Option<&str>` only where NULL means something the header documents (`sqlite3_open_v2`'s VFS, `sqlite3_wal_checkpoint_v2`'s schema; rule `api.nullable`) | header, rule (nul), kept: rule |
+| text the library returns | borrowed from the `Library` until its next call: `Option<&CStr>`, `Option<&[u8]>` (length from a companion: `sqlite3_column_bytes`); never converted | pointer facts |
+| text the caller frees (`sqlite3_mprintf`'s, `*pzErrMsg`) | copied out unchanged, `CString` / `Vec<u8>`, and freed with the function the owner fact names | pointer facts |
+| pointer + length | `&[u8]`, `&mut [u8]` (copied in, and back); the length is not a parameter | pointer facts |
+| an out-parameter (`T **`, `int *`, `char **`) | returned, not a parameter: the result is the outputs, in C's order (`sqlite3_db_status` gives `(cur, hi)`), after C's own result when it has one; a handle set on success is `Handle<T>` (rule `api.result ... some=`); `&i32` in, `&mut i32` read and written | body (the place analysis), rule |
+| a pointer into an input (`*pzTail`) | returned as `&'s [u8]`: the rest of the input slice | rule (into) |
+| buffer + destructor (`sqlite3_bind_text`) | the buffer, copied in; no destructor parameter (SQLITE_TRANSIENT) | header |
+| UTF-16 text | `&[u16]` in (a 0 added), `Vec<u16>` out (copied: the library's bytes are not aligned u16s for safe code) | rule (nul16) |
+| a filename (`sqlite3_filename`) | `Handle<sqlite3_filename>`: it points into a larger buffer SQLite walks; its text `Library::filename_text` | rule |
+| the allocator's memory (`sqlite3_malloc`, `sqlite3_serialize`) | `Handle<Alloc>`, its bytes `Library::alloc_bytes(h, n)` (checked) | rule |
+| an input the library keeps (`sqlite3_deserialize`, `sqlite3changeset_start`) | copied into its own allocator's memory and not freed: the library frees it, or it lives as long as the `Library` | rule (kept) |
+| `...`, `va_list` | `&mut [Arg]`: `Int`, `Uint64`, `Double`, `Text` (copied in for the call), `Ptr` (a handle's: `Arg::from(h)`; `Arg::Ptr(None)` for NULL), `OutInt` / `OutInt64` (written back); 8-byte slots in the library's memory, a `va_list` object over them; a wrong one is the function's error or a checked panic | header |
+| function pointer + user data (+ destructor) | `Option<Box<dyn FnMut(&mut Library, ...) -> R + Send>>`: a function pointer of its own in the library (crt's objects table, the last arm of every `call_N`); while it runs it has the `Library` (its memory lent by value, given back on a panic too); what C passes typed by the callback's facts (`Handle`, `Option<&CStr>` copied out, `&[u8]` / `&mut [u8]`, `&[Handle<sqlite3_value>]`, `&[Option<&CStr>]`, `&mut i32`); user data is what it captures; dropped by the library's destructor (a rule names it: `api.kind X=destructor`), held until replaced (the same function, handles, names, numbers) or the `Library` drops, or for the call when not kept | header; facts of the callback's parameters: header, rules (`xCompare.2=param:1`, `cb*`, `cb*void`); kept: body, rule |
+| `void *` that C code keeps for the user (`sqlite3_bind_pointer`, auxdata, client data) | `Option<Box<dyn Any + Send>>`, dropped through its destructor; the getters `Option<&mut (dyn Any + Send)>` | rule |
+| an argument whose type an op selects and no rule types | `Option<Handle<Void>>`, given its type by `Handle::cast` and read checked (`Library::text`, `Library::get`) | |
+| struct of function pointers (`sqlite3_module`, `sqlite3_vfs`, ...) | C's struct as a Rust struct of closures (D35): `sqlite3_module { iVersion, xCreate: Option<Arc<dyn Fn(...)>>, ... }`, made into C's struct in the library's memory when registered, dropped with the registration; the same `Arc` in two fields is one function in C (an eponymous table's `xCreate = xConnect`); its functions typed by facts of their parameters (rules by the table's name: `xCreate.4=handle_out`) | header, rules |
+| struct with data (`sqlite3_index_info`, `sqlite3_vtab`) | `Handle<R>` (R a `Struct`: its size and Level 1's views), every field through its views: `l.view(h).nConstraint()`, `l.view_mut(h).set_estimatedCost(..)`; a pointer field is `Option<Handle<X>>` (X what C's type points to: a record, `Text`, a number, `Func`, `Void`, `Handle<..>` for a pointer to pointers), read with `l.element(h, i)`, `l.text(h)`, `l.get(h, i)`, `l.handle_at(h, i)`; `l.alloc_record::<R>()` | header (the record) |
+| a result code (`int`, rule `api.result code`) | `Result<T, Error>`, T the outputs (`()` for none): `Error` holds the code the function returned, the extended code and the library's message, read at the failing call (the connection's, when it is this error's; a statement's connection; an out-parameter that is the message, `sqlite3_exec`'s `pzErrMsg`; else `sqlite3_errstr`); `sqlite3_open*` closes the handle it gave on failure, after reading its message; codes of success other than `SQLITE_OK` typed: `Step::{Row, Done}` (`sqlite3_step`, `sqlite3changeset_next`), `BackupStep::{More, Done}`, `SQLITE_DONE` / `SQLITE_NOTFOUND` as `Ok(None)` | rule |
+| an `int` that is not a code (`sqlite3_column_count`, `sqlite3_errcode`) | `i32` | (no rule) |
+| an `int` that takes a group of the header's constants (open flags, `sqlite3_db_config`'s ops, `sqlite3_limit`'s ids, a value's type) | a type of the group: `OpenFlags`, `DbConfig`, `Limit`, `Datatype`, ...: a newtype of C's integer whose constants keep C's names and values (`OpenFlags::SQLITE_OPEN_READWRITE`); a flag set has `\|`, `&`, `contains`; `Display` shows C's names; `.0` and `From` give the integer | rule `api.constants` |
+| a callback's arguments a code selects (`sqlite3_trace_v2`'s P and X) | one enum: `TraceEvent::Stmt { stmt, sql }`, `Profile { stmt, nanoseconds }`, `Row { stmt }`, `Close { db }` | rule `api.event` |
+| constants | `pub const`, C's names | header (bindgen) |
+| global variables | functions of `Library` | header |
+
+An `Error` displays as SQLite's own name, number and message, and the
+SQL's offset where SQLite gives one:
+`SQLITE_CONSTRAINT_UNIQUE (2067): UNIQUE constraint failed: t.x`,
+`SQLITE_ERROR (1): no such column: nosuch at offset 7`; the result codes
+are a group (`ResultCode`, what `sqlite3_errcode` returns). A checked
+access that fails inside the engine panics with a message that names the
+Level 1 function it stopped in, says that a handle used after it was
+freed is the caller's error and anything else a fault of the translation,
+and asks for a report at the repository; a panic of a closure the caller
+gave goes through unchanged.
+
+A pointer whose facts are missing is a handle of what its C type points
+to (`Option<Handle<Void>>` for `void *`) and counts as not typed in the
+report; nothing is guessed. `Library::m` (the engine's memory) is not
+public.
+
+The proof (decisions.md D22): every function is called by a test of the crate
+(libs/sqlite/tests/crate/sqlite3/api.rs); rusqlite's own suite and sqllogictest
+run on Level 2 (gates `rusqlite_api`, `safe_slt_api`).
+
+
+## Level 2: rusqlite's shape, a pattern bound by rules
+
+Level 2 is not written for SQLite. cir-rust holds
+one pattern, "an SQL database API in rusqlite's shape"
+(`clang/lib/CIR/Rust/Level2.rs.inc`): generic Rust that names no
+library: `Connection`, `Statement`, `Rows`, `Row`, `Params` and `params!`,
+`ToSql` / `FromSql`, `Value` / `ValueRef`, `Error` / `ErrorCode`,
+`Transaction` / `Savepoint`, `OpenFlags`. It calls only the module `l1`,
+which EmitLevel2.cpp makes from the library's rules: a rule `api.level2`
+on a function gives its role (`sqlite3_step` is `step`, `sqlite3_prepare_v3`
+is `prepare`, 47 roles) and the constants, SQL and names the pattern needs
+(`ROW=SQLITE_ROW`, `BEGIN_DEFERRED="BEGIN DEFERRED"`,
+`code.ConstraintViolation=SQLITE_CONSTRAINT`,
+`open.SQLITE_OPEN_READ_ONLY=SQLITE_OPEN_READONLY`). Each role's signature
+is checked against the one Level 1 generated for the function; a missing
+role or key stops the translation. A role is typed as C's function (its
+outputs as parameters, a result code as `i32`): `l1` adapts Level 1's
+`Result` and returned outputs back to that shape, so the
+pattern reads as C reads. A library without these rules has no
+Level 2.
+
+How it holds the library (D31, D32): a `Connection` owns its
+`capi::Library` in a `RefCell`, each call borrows it for the call;
+statements, rows and transactions borrow the connection. A row's values
+are copied out of the library when it is stepped to, so `Row::get_ref`
+borrows Rust memory and a closure given a row may use the connection.
+`conn.capi()` reaches Level 1. The translated engine is a private module,
+so `ox-sqlite`'s public face is Level 1 only, at its root: no type
+of the engine or the runtime (`Ptr`, `Runtime`, `Record`) in a public signature.
+
+Level 2 is a crate of its own: `cir-rust --level2-out FILE
+--level2-engine CRATE` writes it as a crate root whose first item is
+`use CRATE as capi;`, so the pattern's `capi::` and `crate::capi::` name the
+engine crate's Level 1; lang/c/translate.py (`--level2-out DIR`) makes its
+package, depending on the engine by path and exact version, and its
+dependencies and features from the pattern's `// oxlift:` lines.
+
+Callbacks: SQL functions, aggregates and window functions,
+collations, the busy handler, hooks (commit, rollback, update, preupdate,
+progress, authorizer, write-ahead log) and `trace_v2` are Level 1
+closures wrapped in rusqlite's types. A closure is given what it needs
+copied out of the library (a function's arguments, a preupdate's row);
+`collation_needed`'s `&Connection` is a connection holding the library
+lent for the call.
+
+The core: `Rows` is rusqlite's
+`FallibleStreamingIterator` and `Rows::map` its `FallibleIterator` (the
+crates are dependencies of the safe crate, named by the pattern: D34),
+the statement cache, pragmas, `Batch`, `TransactionState`, column
+metadata.
+
+Objects: blobs, serialized databases, backups and sessions.
+Two connections are two instances (D31), so a backup from one to the
+other serializes the source and opens it in the destination's library,
+from which the library's own backup steps; a changeset, its iterator and
+a changegroup use a library instance of their own.
+
+Conversions: std's `NonZero*`, and other crates' types
+behind rusqlite's feature names (`chrono`, `time`, `jiff`, `url`, `uuid`,
+`serde_json`, `i128_blob`: the safe crate's optional dependencies, D34).
+
+The safe crate's dependencies are these and nothing else:
+`nix` and `jiff` (the operating system), the two `fallible-*` iterator
+crates, and the optional conversions; gate `crate` checks the manifest
+against that list (`SAFE_DEPS`, core/repo.py) and that no Rust
+file of the package has `unsafe` (the root forbids `unsafe_code`).
+
+Virtual tables: rusqlite's `VTab`, `CreateVTab`, `VTabCursor`,
+`UpdateVTab`, `TransactionVTab` over Level 1's `sqlite3_module`, safe: a
+cursor owns what it reads (it does not borrow its table), tables and
+cursors held by their handles; `IndexInfo` the planner's question copied
+out before `best_index`, its answer written back after;
+`csvtab`, `array` and `series` behind their features. A
+`VTabKind::Eponymous` table's `xCreate` is its `xConnect` (one `Arc`).
+
+Automatic extensions (rusqlite's `auto_extension`): Rust functions in
+one list for the process, run with each connection opened after they are
+registered; registration takes the `AutoExtension` itself, as rusqlite's
+`unsafe` one takes a C function.
+
+Control: `file_control`; an interrupt handle that is `Send` and
+`Sync` (a flag the connection's progress handler sees: the library stays
+the connection's alone).
+
+Measured by rusqlite's own tests compiled against it (gate `rusqlite_api`,
+docs/rusqlite-api.md: 312 of 312 applicable pass, the two
+that need `unsafe` by design not applicable, decisions.md D41).
+
+Instances and files (D31): two instances in one process lock a file as two
+processes would. POSIX record locks belong to the process, so crt takes
+open file description locks (`F_OFD_*`) through one description per file
+and instance: an instance's connections share its locks, other instances
+are excluded (found by rusqlite's `test_default_busy`). What needs two
+connections in one instance (a shared cache, `unlock_notify`) is Level 1's
+(several connections on one `Library`).

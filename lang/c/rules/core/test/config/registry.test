@@ -1,0 +1,3 @@
+The rule registry (Rules.def) as cir-rust prints it: core/registry.txt is
+its checked-in copy, regenerated with `cir-rust --list-rules`.
+RUN: %cir-rust --list-rules | diff -u %rules/core/registry.txt -
