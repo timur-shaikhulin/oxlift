@@ -17,7 +17,9 @@ export OXLIFT_TOML
 SQLITE_VERSION=$(IFS=. read -r a b c _ <<< "$OXLIFT_SOURCE_VERSION"; printf '%d%02d%02d00' "$a" "$b" "${c:-0}")
 SQLITE_AMALGAMATION_SHA3=$OXLIFT_SOURCE_SHA3
 SQLITE_URL=${OXLIFT_SOURCE_URL%/*}                              # the release's folder at sqlite.org
-SQLITE_SRC_SHA3=1f452f4ec87773effe57e6cb21a437383b90837d4ad68873de3cecca3c193f0f
+# (the test sources' sum: sources.txt, by the version; empty for a release
+# it does not list)
+SQLITE_SRC_SHA3=$(awk -v v="$OXLIFT_SOURCE_VERSION" '$1 == v { print $2 }' "$LIB_DIR/sources.txt")
 # rusqlite, whose tests the gate `rusqlite_api` runs on ox-rusqlite (suites/rusqlite_api.sh)
 RUSQLITE_VERSION=0.43.0
 RUSQLITE_SHA256=f172c4812a19b26d1c23cdb0070e69db335503dfa378b910eb857386e5b8beba   # rusqlite-0.43.0.crate, as the crates.io index lists

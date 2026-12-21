@@ -1,0 +1,5 @@
+# The test sources of each SQLite release oxlift knows: VERSION and the
+# SHA3-256 of sqlite-src-NNNNNNN.zip, as sqlite.org lists it (the gates build
+# speedtest1, the shell and the fuzz corpus from it). A release not listed
+# here: libs/sqlite/fetch.sh takes the sum from sqlite.org's own list.
+3.55.0 1f452f4ec87773effe57e6cb21a437383b90837d4ad68873de3cecca3c193f0f

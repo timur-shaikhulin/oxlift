@@ -33,6 +33,13 @@ for i in z.infolist():
 zip sqlite-amalgamation-$SQLITE_VERSION.zip $SQLITE_AMALGAMATION_SHA3
 # (FETCH_ONLY=source, core/library.sh: what is translated, and no more)
 [ "${FETCH_ONLY:-}" = source ] && { echo "== fetched and checked: SQLite $SQLITE_VERSION (the amalgamation)"; exit 0; }
+if [ -z "$SQLITE_SRC_SHA3" ]; then
+  # (a release sources.txt does not list: its sum as sqlite.org's download
+  # page lists it today; said, because nothing here vouches for it)
+  SQLITE_SRC_SHA3=$(python3 "$LIB_DIR/latest.py" | awk -v z="sqlite-src-$SQLITE_VERSION.zip" '$1 == "tests" && index($2, z) { print $3 }')
+  [ -n "$SQLITE_SRC_SHA3" ] || { echo "fetch.sh: SQLite $SQLITE_VERSION's test sources: no sum in libs/sqlite/sources.txt, and sqlite.org lists another release" >&2; exit 1; }
+  echo "fetch.sh: sqlite-src-$SQLITE_VERSION.zip: sum taken from sqlite.org's list ($SQLITE_SRC_SHA3): add it to libs/sqlite/sources.txt" >&2
+fi
 zip sqlite-src-$SQLITE_VERSION.zip $SQLITE_SRC_SHA3
 repo=$dir/slt/sqllogictest.fossil
 tree=$dir/slt/${SLT_CHECKIN:0:10}

@@ -1,0 +1,188 @@
+# The factory of a library's repository: when oxlift has a newer version
+# of its images, or the source a newer release, the repository's input is
+# changed, the library translated again with the new image, the gates and
+# the benchmark run, reports/ written, and a pull request opened that
+# merges by itself when the repository's CI passes. Called by the
+# repository's own workflow, on a schedule or by hand:
+#
+#   jobs:
+#     factory:
+#       uses: timur-shaikhulin/oxlift/.github/workflows/factory.yml@<commit>
+#       permissions: { contents: write, pull-requests: write, actions: write, issues: write }
+#
+# What cannot be made (the translation or a gate fails) becomes an issue
+# of the repository labelled `factory`, with a link to the run: nothing
+# waits open for someone.
+name: factory
+on:
+  workflow_call:
+    inputs:
+      source:
+        description: "also look for a newer release of the source"
+        type: boolean
+        default: true
+      force:
+        description: "translate and propose even if nothing is newer (the reports are measured again)"
+        type: boolean
+        default: false
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+  issues: write
+jobs:
+  look:
+    name: What is newer
+    runs-on: ubuntu-24.04
+    outputs:
+      oxlift: ${{ steps.new.outputs.oxlift }}
+      gates: ${{ steps.new.outputs.gates }}
+      version: ${{ steps.new.outputs.version }}
+      images: ${{ steps.new.outputs.images }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: The newest images of oxlift
+        id: new
+        run: |
+          set -euo pipefail
+          v=$(curl -sSfL https://raw.githubusercontent.com/timur-shaikhulin/oxlift/master/VERSION)
+          for i in oxlift oxlift-gates; do
+            d=$(docker buildx imagetools inspect "ghcr.io/timur-shaikhulin/$i:$v" --format '{{json .Manifest.Digest}}' | tr -d '"')
+            case $d in sha256:*) ;; *) echo "ghcr.io/timur-shaikhulin/$i:$v: no such image"; exit 1 ;; esac
+            echo "${i#oxlift-}=ghcr.io/timur-shaikhulin/$i@$d" | sed 's/^oxlift=/oxlift=/' >> "$GITHUB_OUTPUT"
+          done
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          have=$(sed -n 's/^oxlift *= *"\(.*\)".*/\1/p' oxlift.toml)
+          new=$(grep '^oxlift=' "$GITHUB_OUTPUT" | cut -d= -f2-)
+          if [ "$have" = "$new" ]; then echo "images=same" >> "$GITHUB_OUTPUT"; else echo "images=newer" >> "$GITHUB_OUTPUT"; fi
+          echo "oxlift $v: $new (the repository has: ${have:-none})"
+
+  make:
+    name: Translate, check, measure
+    needs: look
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    container:
+      image: ${{ needs.look.outputs.gates }}
+      options: --security-opt seccomp=unconfined
+    outputs:
+      changed: ${{ steps.what.outputs.changed }}
+      title: ${{ steps.what.outputs.title }}
+      branch: ${{ steps.what.outputs.branch }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: The input
+        id: what
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          cd "$GITHUB_WORKSPACE"
+          F=/opt/oxlift/src/core/factory.py
+          title=
+          if [ "${{ needs.look.outputs.images }}" = newer ]; then
+            python3 $F images . "${{ needs.look.outputs.oxlift }}" "${{ needs.look.outputs.gates }}"
+            title="oxlift ${{ needs.look.outputs.version }}"
+          fi
+          if [ "${{ inputs.source }}" = true ]; then
+            name=$(python3 /opt/oxlift/src/core/libtoml.py get oxlift.toml source.name)
+            have=$(python3 /opt/oxlift/src/core/libtoml.py get oxlift.toml source.version)
+            if [ -x "/opt/oxlift/src/libs/$name/latest.py" ]; then
+              read -r v url sha < <(python3 "/opt/oxlift/src/libs/$name/latest.py" | head -1)
+              if [ "$v" != "$have" ]; then
+                python3 $F source . "$v" "$url" "$sha"
+                title="${title:+$title, }$name $v"
+              fi
+            fi
+          fi
+          if [ -z "$title" ] && [ "${{ inputs.force }}" = true ]; then title="measured again"; fi
+          if [ -z "$title" ]; then echo "changed=false" >> "$GITHUB_OUTPUT"; echo "nothing is newer"; exit 0; fi
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          echo "title=$title" >> "$GITHUB_OUTPUT"
+          echo "branch=factory/$(echo "$title" | tr -c 'A-Za-z0-9.\n' '-' | tr -s '-' | sed 's/-$//')" >> "$GITHUB_OUTPUT"
+          python3 /opt/oxlift/src/core/libtoml.py check oxlift.toml
+      - name: The translation
+        if: steps.what.outputs.changed == 'true'
+        run: oxlift library -o "$GITHUB_WORKSPACE"
+      - name: The gates
+        if: steps.what.outputs.changed == 'true'
+        run: |
+          export OXLIFT_TOML=$GITHUB_WORKSPACE/oxlift.toml OXLIFT_CARGO_OFFLINE=
+          cd /opt/oxlift/src && ./oxlift fetch && ./oxlift test --tier full
+      - name: The benchmark and the crates' weight
+        if: steps.what.outputs.changed == 'true'
+        run: |
+          export OXLIFT_TOML=$GITHUB_WORKSPACE/oxlift.toml OXLIFT_CARGO_OFFLINE=
+          cd /opt/oxlift/src && ./oxlift bench --size 100 --runs 3 --max-busy 8 && ./oxlift run size
+      - name: reports/ and the changelog
+        if: steps.what.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          python3 /opt/oxlift/src/core/reports.py write . 
+          python3 /opt/oxlift/src/core/reports.py check .
+          python3 /opt/oxlift/src/core/factory.py changelog . "Translated again: ${{ steps.what.outputs.title }}."
+          git config user.name "oxlift factory" && git config user.email "factory@oxlift.invalid"
+          git checkout -q -b "${{ steps.what.outputs.branch }}"
+          git add -A oxlift.toml crates platform reports CHANGELOG.md
+          git commit -q -m "${{ steps.what.outputs.title }}" -m "Made by oxlift's factory (run $GITHUB_RUN_ID): the input changed, the library translated again, the gates run, reports/ written."
+          git bundle create /tmp/factory.bundle "HEAD~1..${{ steps.what.outputs.branch }}"
+      - uses: actions/upload-artifact@v4
+        if: steps.what.outputs.changed == 'true'
+        with:
+          name: factory
+          path: /tmp/factory.bundle
+          retention-days: 3
+      - name: The logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: factory-logs
+          path: |
+            /opt/oxlift/src/build/gates/latest/**/*.log
+            /opt/oxlift/src/build/gates/latest/*.result
+          retention-days: 7
+
+  propose:
+    name: The pull request
+    needs: [look, make]
+    if: needs.make.outputs.changed == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: factory
+          path: /tmp/factory
+      - name: Push, propose, let it merge when CI passes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          b="${{ needs.make.outputs.branch }}"
+          git fetch -q /tmp/factory/factory.bundle "$b:$b"
+          git push -q --force origin "$b"
+          pr=$(gh pr list --head "$b" --state open --json number --jq '.[0].number // empty')
+          if [ -z "$pr" ]; then
+            gh pr create --head "$b" --base main --title "${{ needs.make.outputs.title }}" \
+              --body "Made by oxlift's factory ([run $GITHUB_RUN_ID]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)): the input changed, the library was translated again with the image it names, the gates ran and \`reports/\` was written. It merges by itself when \`CI passed\` is green."
+            pr=$(gh pr list --head "$b" --state open --json number --jq '.[0].number')
+          fi
+          gh pr merge "$pr" --auto --squash || echo "(auto-merge could not be set)"
+          # (a pull request made with the workflow's token starts no workflow: the CI is started for its branch)
+          gh workflow run ci.yml --ref "$b"
+
+  failed:
+    name: What cannot be made becomes an issue
+    needs: [look, make, propose]
+    if: failure()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: The issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh label create factory -R "$GITHUB_REPOSITORY" --color 5319e7 --description "The factory could not make or merge a version" 2> /dev/null || true
+          t="The factory could not make a version (oxlift ${{ needs.look.outputs.version }})"
+          n=$(gh issue list -R "$GITHUB_REPOSITORY" --label factory --state open --search "$t in:title" --json number --jq '.[0].number // empty')
+          body="Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID (its logs are the run's artifacts). The fix is made in oxlift, not here."
+          if [ -n "$n" ]; then gh issue comment "$n" -R "$GITHUB_REPOSITORY" --body "$body"; else gh issue create -R "$GITHUB_REPOSITORY" --title "$t" --label factory --body "$body"; fi

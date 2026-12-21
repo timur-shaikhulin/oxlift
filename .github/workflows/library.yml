@@ -26,6 +26,7 @@ on:
         default: '[{"name":"Linux ARM64","os":"ubuntu-24.04-arm"},{"name":"macOS ARM64","os":"macos-14"},{"name":"Windows x86-64","os":"windows-2022"}]'
 permissions:
   contents: read
+  issues: read
 env:
   CARGO_TERM_COLOR: always
 jobs:
@@ -157,10 +158,27 @@ jobs:
       - name: Links, versions, the examples and the READMEs' code
         run: python3 /opt/oxlift/src/core/written.py "$GITHUB_WORKSPACE"
 
+  release:
+    name: A release is allowed
+    # (the release's pull request: not while a bug that users are likely to
+    # hit is open, or a crash, a panic or a differing file of middle likelihood)
+    if: github.head_ref == 'release/next' || github.ref_name == 'release/next'
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          high=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --label likelihood:high --json number --jq '[.[].number] | join(", ")')
+          mid=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --label likelihood:medium --json number,labels --jq '[.[] | select([.labels[].name] | any(. == "crash" or . == "panic" or . == "file-differs")) | .number] | join(", ")')
+          [ -z "$high" ] || echo "open issues labelled likelihood:high: $high"
+          [ -z "$mid" ] || echo "open crash, panic or file-differs issues of likelihood:medium: $mid"
+          [ -z "$high$mid" ] || { echo "a release is blocked while they are open (fixed in oxlift, or closed by the owner as a known limitation)"; exit 1; }
+          echo "no open issue blocks a release"
+
   ci:
     name: CI passed
     if: always()
-    needs: [plan, translate, groups, gates, platform, written]
+    needs: [plan, translate, groups, gates, platform, written, release]
     runs-on: ubuntu-24.04
     steps:
       - name: Every job passed

@@ -11,6 +11,9 @@ holds, as data (status.json) and as a page made from it (STATUS.md).
   reports.py check DIR
       status.json's versions and digests are oxlift.toml's, and STATUS.md
       is exactly what status.json gives.
+  reports.py restamp DIR
+      oxlift.toml's crates' version and images put into the report as it
+      is (a release changes the version and measures nothing).
 
 Speed is told by time and by instructions: a run's times move with the
 machine (a tenth and more), the instructions by less than 1%, so a change
@@ -189,12 +192,31 @@ def check(d):
     return 1 if bad else 0
 
 
+def restamp(d):
+    """The crates' version and the images of oxlift.toml put into the
+    report as it is (a release changes the version and measures nothing)."""
+    t = toml(d)
+    p = os.path.join(d, "reports", "status.json")
+    s = json.load(open(p))
+    s["crates"]["version"] = t["crates"]["version"]
+    s["images"] = dict(t["images"])
+    with open(p, "w") as f:
+        json.dump(s, f, indent=1, sort_keys=True)
+        f.write("\n")
+    with open(os.path.join(d, "reports", "STATUS.md"), "w") as f:
+        f.write(page(s))
+    print(f"== {d}/reports: crates {s['crates']['version']}")
+    return 0
+
+
 def main(argv):
-    if len(argv) < 3 or argv[1] not in ("write", "check"):
+    if len(argv) < 3 or argv[1] not in ("write", "check", "restamp"):
         sys.exit(__doc__)
     d = os.path.abspath(argv[2])
     if argv[1] == "check":
         return check(d)
+    if argv[1] == "restamp":
+        return restamp(d)
     opt = dict(zip(argv[3::2], argv[4::2]))
     date = opt.get("--date") or subprocess.run(["date", "+%Y-%m-%d"], stdout=subprocess.PIPE, text=True).stdout.strip()
     write(d, opt.get("--gates", os.path.join(ROOT, "build", "gates", "latest")),

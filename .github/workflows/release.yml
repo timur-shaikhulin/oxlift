@@ -1,0 +1,156 @@
+# The release of a library's crates. Merging into main is not a release:
+# a release is its own pull request, kept open and up to date, and the
+# publication waits for the owner.
+#
+#   prepare   (a push to main, or by hand with the part to raise): the
+#             branch release/next = main + the crates' next version
+#             ([crates] in oxlift.toml and, through the translator, each
+#             Cargo.toml) + the changelog's unreleased part closed under
+#             it. The pull request "Release X.Y.Z" is opened once and
+#             kept; it never merges by itself.
+#   publish   (a push to main whose crates' version has no tag yet, i.e.
+#             the release's pull request merged): in the environment
+#             `release`, which waits for its required reviewer, the
+#             owner: the tag vX.Y.Z, a GitHub release with that part of
+#             the changelog, and, where the repository's variable
+#             CRATES_IO is `true`, both crates on crates.io by trusted
+#             publishing (no stored token).
+#
+# Called by the repository's own workflow:
+#   jobs:
+#     release:
+#       uses: timur-shaikhulin/oxlift/.github/workflows/release.yml@<commit>
+#       with: { bump: patch }
+#       permissions: { contents: write, pull-requests: write, id-token: write }
+name: release
+on:
+  workflow_call:
+    inputs:
+      bump:
+        description: "the part of the crates' version the next release raises: patch, minor or major"
+        type: string
+        default: patch
+permissions:
+  contents: write
+  pull-requests: write
+  id-token: write
+jobs:
+  plan:
+    name: What a release would be
+    runs-on: ubuntu-24.04
+    outputs:
+      gates: ${{ steps.p.outputs.gates }}
+      version: ${{ steps.p.outputs.version }}
+      tagged: ${{ steps.p.outputs.tagged }}
+      unreleased: ${{ steps.p.outputs.unreleased }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - id: p
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import re, subprocess, tomllib
+          t = tomllib.load(open("oxlift.toml", "rb"))
+          v = t["crates"]["version"]
+          print("gates=" + t["images"]["gates"])
+          print("version=" + v)
+          tagged = subprocess.run(["git", "rev-parse", "-q", "--verify", "refs/tags/v" + v], capture_output=True).returncode == 0
+          print("tagged=" + str(tagged).lower())
+          m = re.search(r"^## Unreleased\s*\n(.*?)(?=^## |\Z)", open("CHANGELOG.md").read(), re.M | re.S)
+          print("unreleased=" + str(bool(m and m.group(1).strip())).lower())
+          PY
+
+  prepare:
+    name: The release's pull request, up to date
+    needs: plan
+    # (the crates' version on main is released, and something is unreleased)
+    if: needs.plan.outputs.tagged == 'true' && needs.plan.outputs.unreleased == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    container: ${{ needs.plan.outputs.gates }}
+    outputs:
+      version: ${{ steps.r.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: r
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          cd "$GITHUB_WORKSPACE"
+          F=/opt/oxlift/src/core/factory.py
+          v=$(python3 $F next . "${{ inputs.bump }}")
+          python3 $F crates . "$v"
+          oxlift library -o .
+          python3 /opt/oxlift/src/core/reports.py restamp .
+          python3 $F release . "$v" "$(date +%Y-%m-%d)"
+          git config user.name "oxlift factory" && git config user.email "factory@oxlift.invalid"
+          git checkout -q -b release/next
+          git add -A oxlift.toml crates platform reports CHANGELOG.md
+          git commit -q -m "Release $v" -m "The crates' version and the changelog's unreleased part closed under it. Merging this is the release: the publication then waits for the owner's approval."
+          git bundle create /tmp/release.bundle HEAD~1..release/next
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: /tmp/release.bundle
+          retention-days: 3
+
+  propose:
+    name: Release ${{ needs.prepare.outputs.version }}
+    needs: prepare
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: /tmp/release
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git fetch -q /tmp/release/release.bundle release/next:release/next
+          git push -q --force origin release/next
+          v="${{ needs.prepare.outputs.version }}"
+          pr=$(gh pr list --head release/next --state open --json number --jq '.[0].number // empty')
+          body="The release of the crates as version $v: \`[crates]\` in oxlift.toml, each Cargo.toml through the translator, and the changelog's unreleased part closed under it. Kept up to date with main. It does not merge by itself; merging it is the release, and the publication then waits for the owner's approval (the environment \`release\`). It cannot merge while an issue labelled \`likelihood:high\` is open."
+          if [ -z "$pr" ]; then gh pr create --head release/next --base main --title "Release $v" --body "$body"
+          else gh pr edit "$pr" --title "Release $v" --body "$body"; fi
+          gh workflow run ci.yml --ref release/next
+
+  publish:
+    name: Publish ${{ needs.plan.outputs.version }}
+    needs: plan
+    # (main holds a crates' version that has no tag: the release's pull request was merged)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.tagged == 'false' && needs.plan.outputs.unreleased == 'false'
+    runs-on: ubuntu-24.04
+    environment: release
+    steps:
+      - uses: actions/checkout@v5
+      - name: The tag and the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          v="${{ needs.plan.outputs.version }}"
+          python3 - "$v" <<'PY' > /tmp/notes.md
+          import re, sys
+          t = open("CHANGELOG.md").read()
+          m = re.search(r"^## " + re.escape(sys.argv[1]) + r" \(.*?\)\s*\n(.*?)(?=^## |\Z)", t, re.M | re.S)
+          print(m.group(1).strip() if m else "")
+          PY
+          gh release create "v$v" --target "$GITHUB_SHA" --title "v$v" --notes-file /tmp/notes.md
+      - name: crates.io, by trusted publishing
+        if: vars.CRATES_IO == 'true'
+        id: auth
+        uses: rust-lang/crates-io-auth-action@v1
+      - name: Both crates
+        if: vars.CRATES_IO == 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: |
+          set -euo pipefail
+          # (the engine first: the other depends on it by exact version)
+          first=$(grep -L 'path = "\.\./' crates/*/Cargo.toml | head -1 | xargs dirname)
+          (cd "$first" && cargo publish)
+          for d in crates/*; do [ "$d" = "$first" ] || (cd "$d" && cargo publish); done
