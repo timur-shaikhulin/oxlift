@@ -325,6 +325,10 @@ def main():
     ap.add_argument("--package-license", metavar="EXPR", help="with --lib: the licence (SPDX expression)")
     ap.add_argument("--package-rust-version", metavar="V", help="with --lib: the minimum Rust (rust-version)")
     ap.add_argument("--package-readme", metavar="PATH", help="with --lib: its README.md, also the crate's documentation")
+    ap.add_argument("--package-readme-path", metavar="REL",
+                    help="with --lib: the manifest's `readme` is REL (a file outside the package, in its "
+                         "repository); the crate's documentation is its description, not that file")
+    ap.add_argument("--level2-readme-path", metavar="REL", help="the same for Level 2's package")
     ap.add_argument("--package-meta", action="append", default=[], metavar="'KEY = VALUE'",
                     help="with --lib: a line of the manifest's [package] (TOML), e.g. description = \"...\"")
     ap.add_argument("--package-file", action="append", default=[], metavar="NAME=PATH",
@@ -440,6 +444,25 @@ def main():
     return safe_build(e, out, name, cirs, c_objs, a)
 
 
+def described(code, meta_lines, rel):
+    """A package whose README is its repository's (the manifest's `readme`
+    is REL): its root `code` documented by its description, every public
+    item documented (the compiler holds it)."""
+    desc, repo = "", ""
+    for m in meta_lines:
+        k, _, v = m.partition("=")
+        if k.strip() == "description":
+            desc = v.strip().strip('"')
+        if k.strip() == "repository":
+            repo = v.strip().strip('"')
+    lines = [desc + "." if desc and not desc.endswith(".") else desc or "A translation made with oxlift."]
+    if repo:
+        lines += ["", f"What it is, how it is checked and how to start: <{repo}>."]
+    doc = "".join("#![doc = " + json.dumps(l) + "]\n" for l in lines)
+    return re.sub(r'^#!\s*\[\s*(deny|forbid)\(unsafe_code\)\s*\]',
+                  lambda m: doc + f"#![{m.group(1)}(unsafe_code)]\n#![deny(missing_docs)]", code, count=1, flags=re.M)
+
+
 def readme(path, out, code, opt):
     """README.md copied into the package OUT, and made the documentation of
     its root `code` (before its unsafe_code attribute): its examples run as
@@ -522,7 +545,10 @@ def level2_package(a, l2, engine_out, engine_pkg, engine_meta, target):
     with open(rs) as f:
         code = f.read()
     meta = "".join(l for l in engine_meta.splitlines(True) if l.startswith(("license =", "rust-version =")))
-    if a.level2_readme:
+    if a.level2_readme_path:
+        code = described(code, a.level2_meta, a.level2_readme_path)
+        meta += f'readme = "{a.level2_readme_path}"\n'
+    elif a.level2_readme:
         code = readme(a.level2_readme, l2, code, "--level2-readme")
         meta += 'readme = "README.md"\n'
     with open(rs, "w") as f:
@@ -710,7 +736,10 @@ def cargo(e, out, name, src, rs, c_objs, a, l2):
         target = target_triple(e, a.extra_flags)
         with open(rs) as f:
             code = f.read()
-        if a.package_readme:
+        if a.package_readme_path:
+            code = described(code, a.package_meta, a.package_readme_path)
+            meta += f'readme = "{a.package_readme_path}"\n'
+        elif a.package_readme:
             code = readme(a.package_readme, out, code, "--package-readme")
             meta += 'readme = "README.md"\n'
         if target == "x86_64-unknown-linux-gnu":

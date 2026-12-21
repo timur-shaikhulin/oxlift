@@ -28,7 +28,61 @@ import tomllib
 import zipfile
 
 REPO_ROOT = pathlib.Path.cwd().resolve()
-GATES_DIR = REPO_ROOT / "gates"
+# Two layouts of a library's repository:
+#   platform/ (core/library.sh): this script, toolchain.lock and the
+#     library's files beside it; the crates in crates/; the data fetched
+#     by data.lock's lines (NAME URL SUM) and checked;
+#   gates/ (core/gates_tree.sh, the earlier one): the gates' tree, the
+#     crates at the root, the data in gates/data.
+PLATFORM_DIR = REPO_ROOT / "platform"
+NEW = (PLATFORM_DIR / "data.lock").is_file()
+GATES_DIR = PLATFORM_DIR if NEW else REPO_ROOT / "gates"
+CRATES_ROOT = REPO_ROOT / "crates" if NEW else REPO_ROOT
+
+
+def lib_path(*parts):
+    """A file of the library's data (its options, suites, tests)."""
+    return PLATFORM_DIR.joinpath(*parts) if NEW else GATES_DIR.joinpath("libs", "sqlite", *parts)
+
+
+def fetched(name):
+    """The dataset NAME of data.lock, fetched once into build/platform-data
+    and checked against its sum; its path."""
+    import hashlib
+    import urllib.request
+    for line in (PLATFORM_DIR / "data.lock").read_text(encoding="utf-8").splitlines():
+        f = line.split()
+        if len(f) == 3 and f[0] == name:
+            url, (kind, _, want) = f[1], f[2].partition(":")
+            break
+    else:
+        raise FileNotFoundError(f"platform/data.lock has no {name}")
+    d = REPO_ROOT / "build" / "platform-data"
+    d.mkdir(parents=True, exist_ok=True)
+    path = d / url.rsplit("/", 1)[1]
+    def digest():
+        h = hashlib.new({"sha3-256": "sha3_256", "sha256": "sha256"}[kind])
+        with path.open("rb") as fh:
+            for block in iter(lambda: fh.read(1 << 20), b""):
+                h.update(block)
+        return h.hexdigest()
+    if not (path.is_file() and digest() == want):
+        for attempt in range(4):
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "oxlift-platform-checks"})
+                with urllib.request.urlopen(req, timeout=120) as r, path.open("wb") as out:
+                    shutil.copyfileobj(r, out, length=1 << 20)
+                break
+            except OSError as e:
+                if attempt == 3:
+                    raise
+                print(f"fetch {name}: {e}; again", flush=True)
+                import time
+                time.sleep(10 * (attempt + 1))
+        got = digest()
+        if got != want:
+            raise RuntimeError(f"{name}: {url} has the {kind} sum {got}, and data.lock names {want}")
+    return path
 
 
 def _read_lock(key, default):
@@ -141,7 +195,7 @@ def manifest_deps(text):
 
 
 def check_no_c_no_unsafe_deps(pkg):
-    d = REPO_ROOT / pkg
+    d = CRATES_ROOT / pkg
     src = d / "src"
     csrc = [
         str(p.relative_to(d))
@@ -212,7 +266,7 @@ def cmd_crate(_args):
 
     # 1. cargo test --release + examples
     for pkg in ("ox-sqlite", "ox-rusqlite"):
-        d = REPO_ROOT / pkg
+        d = CRATES_ROOT / pkg
         run(["cargo", "test", "--release"], cwd=d)
         examples_dir = d / "examples"
         if examples_dir.is_dir():
@@ -228,7 +282,7 @@ def cmd_crate(_args):
         env["CARGO_PROFILE_DEV_DEBUG"] = "0"
         env["CARGO_PROFILE_DEV_INCREMENTAL"] = "false"
         env["RUST_MIN_STACK"] = "16777216"
-        rusq = REPO_ROOT / "ox-rusqlite"
+        rusq = CRATES_ROOT / "ox-rusqlite"
         run(["cargo", "test", "--no-default-features", "--test", "features", "--quiet"], cwd=rusq, env=env)
         for feat in RUSQLITE_FEATURES:
             run(["cargo", "test", "--features", feat, "--test", "features", "--quiet"], cwd=rusq, env=env)
@@ -244,7 +298,7 @@ def cmd_crate(_args):
         doc_target = pathlib.Path(td) / "doc-target"
         other_target = pathlib.Path(td) / "other-target"
         for pkg in ("ox-sqlite", "ox-rusqlite"):
-            d = REPO_ROOT / pkg
+            d = CRATES_ROOT / pkg
             manifest = tomllib.loads((d / "Cargo.toml").read_text(encoding="utf-8"))
             lic = manifest["package"].get("license")
             if lic != "MIT OR Apache-2.0":
@@ -252,7 +306,12 @@ def cmd_crate(_args):
 
             r = run(["cargo", "package", "--list", "--allow-dirty"], cwd=d, capture=True)
             listed = {ln.strip().replace("\\", "/") for ln in r.stdout.splitlines() if ln.strip()}
-            need = {"LICENSE-MIT", "LICENSE-APACHE", "NOTICE-SQLITE", "README.md", "src/lib.rs"}
+            # (the README: the package's own, or the repository's file the
+            # manifest names, which Cargo packs under its own name)
+            readme = pathlib.PurePosixPath(manifest["package"].get("readme", "README.md")).name
+            need = {"LICENSE-MIT", "LICENSE-APACHE", "NOTICE-SQLITE", readme, "src/lib.rs"}
+            if NEW:
+                need.add("NOTICE")
             if pkg == "ox-sqlite":
                 need.add("src/api_consts.rs")
                 need.update(f"src/crt/{f}" for f in CRT_FILES)
@@ -292,7 +351,7 @@ def cmd_msrv(_args):
     ver = run(["rustc", "--version"], capture=True).stdout.strip()
     print(f"MSRV toolchain: {ver}", flush=True)
     for pkg in ("ox-sqlite", "ox-rusqlite"):
-        d = REPO_ROOT / pkg
+        d = CRATES_ROOT / pkg
         manifest = tomllib.loads((d / "Cargo.toml").read_text(encoding="utf-8"))
         rv = manifest["package"].get("rust-version")
         if rv != EXPECTED_MSRV:
@@ -302,13 +361,16 @@ def cmd_msrv(_args):
 
 
 def cmd_rusqlite_api(_args):
-    crates_dir = GATES_DIR / "data" / "crates"
-    crate_archives = sorted(crates_dir.glob("rusqlite-*.crate"))
-    if not crate_archives:
-        raise FileNotFoundError(f"no rusqlite-*.crate in {crates_dir}")
-    archive = crate_archives[0]
-    script = GATES_DIR / "libs" / "sqlite" / "suites" / "rusqlite_api.py"
-    lock_file = GATES_DIR / "libs" / "sqlite" / "tests" / "crate" / "sqlite3" / "rusqlite-api.txt"
+    if NEW:
+        archive = fetched("rusqlite")
+    else:
+        crates_dir = GATES_DIR / "data" / "crates"
+        crate_archives = sorted(crates_dir.glob("rusqlite-*.crate"))
+        if not crate_archives:
+            raise FileNotFoundError(f"no rusqlite-*.crate in {crates_dir}")
+        archive = crate_archives[0]
+    script = lib_path("suites", "rusqlite_api.py")
+    lock_file = lib_path("tests", "crate", "sqlite3", "rusqlite-api.txt")
 
     with tempfile.TemporaryDirectory(prefix="ox-rapi-") as td:
         td_path = pathlib.Path(td)
@@ -321,7 +383,7 @@ def cmd_rusqlite_api(_args):
         out_dir = td_path / "out"
         env = os.environ.copy()
         env["CARGO_OFFLINE"] = ""
-        run([sys.executable, script, src_dir, REPO_ROOT / "ox-rusqlite", out_dir], env=env)
+        run([sys.executable, script, src_dir, CRATES_ROOT / "ox-rusqlite", out_dir], env=env)
 
         report_text = (out_dir / "report.md").read_text(encoding="utf-8")
         print(report_text.split("## What the failures need")[0].strip(), flush=True)
@@ -361,7 +423,7 @@ def cmd_rusqlite_api(_args):
 
 
 def load_sqlite_options(windows):
-    opts_file = GATES_DIR / "libs" / "sqlite" / "options"
+    opts_file = lib_path("options")
     out = []
     for raw in opts_file.read_text(encoding="utf-8").splitlines():
         line = raw.strip()
@@ -440,9 +502,12 @@ def compile_c_sqlite_shell(amalg_dir, out_bin, opts):
 
 
 def cmd_safe_ext(_args):
-    sqlite_data = GATES_DIR / "data" / "sqlite"
-    amalg_zip = sorted(sqlite_data.glob("sqlite-amalgamation-*.zip"))[0]
-    src_zip = sorted(sqlite_data.glob("sqlite-src-*.zip"))[0]
+    if NEW:
+        amalg_zip, src_zip = fetched("sqlite-amalgamation"), fetched("sqlite-src")
+    else:
+        sqlite_data = GATES_DIR / "data" / "sqlite"
+        amalg_zip = sorted(sqlite_data.glob("sqlite-amalgamation-*.zip"))[0]
+        src_zip = sorted(sqlite_data.glob("sqlite-src-*.zip"))[0]
 
     with tempfile.TemporaryDirectory(prefix="ox-ext-") as td:
         td_path = pathlib.Path(td)
@@ -479,10 +544,10 @@ def cmd_safe_ext(_args):
         compile_c_sqlite_shell(amalg_dir, cshell, opts)
 
         runner_dir = td_path / "runner"
-        shutil.copytree(GATES_DIR / "libs" / "sqlite" / "tests" / "ext", runner_dir)
+        shutil.copytree(lib_path("tests", "ext"), runner_dir)
         cargo_toml = runner_dir / "Cargo.toml"
         cargo_toml.write_text(
-            cargo_toml.read_text(encoding="utf-8").replace("@CRATE_PATH@", REPO_ROOT.as_posix()),
+            cargo_toml.read_text(encoding="utf-8").replace("@CRATE_PATH@", CRATES_ROOT.as_posix()),
             encoding="utf-8",
         )
         run(["cargo", "build", "--release", "--manifest-path", runner_dir / "Cargo.toml"])
@@ -529,6 +594,12 @@ def cmd_safe_ext(_args):
 
 
 def extract_sqllogictest(dst_dir):
+    if NEW:
+        # (one .tar.xz, a release's asset: Python reads it without a tool)
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(fetched("sqllogictest"), mode="r:xz") as tf:
+            tf.extractall(dst_dir)
+        return
     parts = sorted((GATES_DIR / "data" / "sqllogictest").glob("sqllogictest-*.tar.zst.*"))
     if not parts:
         raise FileNotFoundError("no sqllogictest-*.tar.zst.* archives found")
@@ -569,10 +640,10 @@ def cmd_slt(args):
         test_root = (slt_dir / "test").resolve()
 
         runner_dir = td_path / "slt_api"
-        shutil.copytree(GATES_DIR / "libs" / "sqlite" / "tests" / "slt_api", runner_dir)
+        shutil.copytree(lib_path("tests", "slt_api"), runner_dir)
         cargo_toml = runner_dir / "Cargo.toml"
         cargo_toml.write_text(
-            cargo_toml.read_text(encoding="utf-8").replace("@CRATE_PATH@", REPO_ROOT.as_posix()),
+            cargo_toml.read_text(encoding="utf-8").replace("@CRATE_PATH@", CRATES_ROOT.as_posix()),
             encoding="utf-8",
         )
         run(["cargo", "build", "--release", "--manifest-path", runner_dir / "Cargo.toml"])

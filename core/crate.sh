@@ -47,7 +47,12 @@ args=(--no-build --lib -o "$out/$LIB_CRATE" --name "$LIB_CRATE"
   --package-file LICENSE-MIT=LICENSE-MIT --package-file LICENSE-APACHE=LICENSE-APACHE)
 [ -n "${LIB_RULES:-}" ] && args+=(--rules "$LIB_RULES")
 [ -n "${LIB_HEADER_DOCS:-}" ] && args+=(--header-docs "$LIB_HEADER_DOCS")
-if [ -n "${LIB_README:-}" ]; then
+# (CRATE_LAYOUT=repo, core/library.sh: the crates as a library's repository
+# holds them, crates/PKG: their README is the repository's, written by
+# hand there, LIB_REPO_README from the package's folder; no template)
+if [ "${CRATE_LAYOUT:-}" = repo ] && [ -n "${LIB_REPO_README:-}" ]; then
+  args+=(--package-readme-path "$LIB_REPO_README")
+elif [ -n "${LIB_README:-}" ]; then
   python3 core/repo.py fill "$LIB_README" "$meta/$LIB_CRATE.md"
   args+=(--package-readme "$meta/$LIB_CRATE.md")
 fi
@@ -71,11 +76,17 @@ if [ -n "${LIB_NOTICE:-}" ]; then
   args+=(--package-file "$LIB_NOTICE=$meta/$LIB_NOTICE")
 fi
 [ -n "${LIB_TESTS:-}" ] && args+=(--crate-tests "$LIB_TESTS")
-[ -n "${LIB_EXAMPLES:-}" ] && args+=(--crate-examples "$LIB_EXAMPLES")
+# (the examples: in a library's repository they are its own, written by
+# hand beside the crates; else each crate carries its cookbook)
+[ "${CRATE_LAYOUT:-}" != repo ] && [ -n "${LIB_EXAMPLES:-}" ] && args+=(--crate-examples "$LIB_EXAMPLES")
 if [ -n "${LIB_CRATE2:-}" ]; then
-  python3 core/repo.py fill "$LIB_README2" "$meta/$LIB_CRATE2.md"
-  args+=(--level2-out "$out/$LIB_CRATE2" --level2-name "$LIB_CRATE2" --level2-readme "$meta/$LIB_CRATE2.md"
-    --level2-tests "$LIB_TESTS2" --level2-examples "$LIB_EXAMPLES2")
+  args+=(--level2-out "$out/$LIB_CRATE2" --level2-name "$LIB_CRATE2" --level2-tests "$LIB_TESTS2")
+  if [ "${CRATE_LAYOUT:-}" = repo ] && [ -n "${LIB_REPO_README2:-}" ]; then
+    args+=(--level2-readme-path "$LIB_REPO_README2")
+  else
+    python3 core/repo.py fill "$LIB_README2" "$meta/$LIB_CRATE2.md"
+    args+=(--level2-readme "$meta/$LIB_CRATE2.md" --level2-examples "$LIB_EXAMPLES2")
+  fi
   for m in "${LIB_META2[@]}"; do args+=(--level2-meta "$m"); done
   args+=(--level2-meta "$authors")
 fi

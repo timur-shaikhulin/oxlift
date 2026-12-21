@@ -40,7 +40,9 @@ LABEL org.opencontainers.image.title="oxlift" \
       org.opencontainers.image.licenses="(MIT OR Apache-2.0) AND Apache-2.0 WITH LLVM-exception" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${REVISION}"
+# (RUSTUP_HOME, CARGO_HOME: fixed, for a runner that sets another HOME)
 ENV DEBIAN_FRONTEND=noninteractive OXLIFT_WORK=/opt/oxlift-work \
+    RUSTUP_HOME=/root/.rustup CARGO_HOME=/root/.cargo \
     PATH=/root/.cargo/bin:/opt/oxlift/src:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 RUN apt-get update -q && apt-get install -y -q --no-install-recommends ca-certificates curl git python3 python3-yaml \
       build-essential libgcc-14-dev libstdc++-14-dev lld zlib1g-dev unzip zstd && rm -rf /var/lib/apt/lists/*
@@ -65,7 +67,9 @@ LABEL org.opencontainers.image.title="oxlift-gates" \
 RUN . /opt/oxlift/src/toolchain.lock && \
     rustup toolchain install "$RUST_MIN_VERSION" --profile minimal && \
     rustup target add "$OTHER_TARGET" --toolchain "$RUSTC_VERSION" && \
-    apt-get update -q && apt-get install -y -q --no-install-recommends gdb tcl-dev tcl && rm -rf /var/lib/apt/lists/*
+    cd /opt/oxlift/src && \
+    pkgs=$(for l in libs/*/lib.sh; do OXLIFT_LIB=$(basename "$(dirname "$l")") bash -c '. core/env.sh > /dev/null 2>&1; echo "${LIB_PACKAGES:-}"'; done) && \
+    apt-get update -q && apt-get install -y -q --no-install-recommends gdb openssl linux-tools-generic $pkgs && rm -rf /var/lib/apt/lists/*
 WORKDIR /work
 ENTRYPOINT ["/opt/oxlift/src/oxlift"]
 CMD ["test", "--list"]

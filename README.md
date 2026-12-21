@@ -336,6 +336,7 @@ The SQLite crates and every test:
 | [docs/safe.md](docs/safe.md) | how the translation works: memory, pointers, the functions from the optimized program, a library's API |
 | [docs/api.md](docs/api.md) | the two APIs and how they are generated |
 | [docs/bench.md](docs/bench.md) | the speed against C, and how it is measured |
+| [docs/library-repo.md](docs/library-repo.md) | a library's repository: one input, the generated zones, the images, the shared CI |
 | [docs/gates-design.md](docs/gates-design.md), [ci-gates.md](docs/ci-gates.md) | the gates: here, and in the ox-sqlite repository's CI |
 
 ## How this project is made

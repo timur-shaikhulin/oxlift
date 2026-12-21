@@ -19,7 +19,7 @@ zip() {   # name, sha3
   [ -d "$dir/${1%.zip}" ] && return
   # (a zip already here, a cache's, is taken when its sum is the pinned one)
   [ -f "$dir/$1" ] && [ "$(openssl dgst -sha3-256 -r "$dir/$1" | cut -d' ' -f1)" = "$2" ] ||
-    curl -sSfL -A "oxlift-setup" -o "$dir/$1" "https://sqlite.org/2026/$1"
+    curl -sSfL -A "oxlift-setup" -o "$dir/$1" "$SQLITE_URL/$1"
   [ "$(openssl dgst -sha3-256 -r "$dir/$1" | cut -d' ' -f1)" = "$2" ] || { echo "fetch.sh: $1: checksum mismatch" >&2; exit 1; }
   # (with the files' modes: configure and its helpers are executables)
   python3 -I -c "
@@ -31,6 +31,8 @@ for i in z.infolist():
         os.chmod(p, i.external_attr >> 16 & 0o777)" "$dir/$1" "$dir"
 }
 zip sqlite-amalgamation-$SQLITE_VERSION.zip $SQLITE_AMALGAMATION_SHA3
+# (FETCH_ONLY=source, core/library.sh: what is translated, and no more)
+[ "${FETCH_ONLY:-}" = source ] && { echo "== fetched and checked: SQLite $SQLITE_VERSION (the amalgamation)"; exit 0; }
 zip sqlite-src-$SQLITE_VERSION.zip $SQLITE_SRC_SHA3
 repo=$dir/slt/sqllogictest.fossil
 tree=$dir/slt/${SLT_CHECKIN:0:10}

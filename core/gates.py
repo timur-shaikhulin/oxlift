@@ -371,7 +371,7 @@ def cache_keys(jobs, G, env):
         _hash_path(base, os.path.join(ROOT, rel), rel)
     tool = subprocess.run(["bash", "-c", 'rustc -V; cargo -V; rustup run "$RUST_MIN_VERSION" rustc -V 2>/dev/null; '
                            'stat -c "%n %s %Y" $LANG_TOOLS 2>/dev/null; '
-                           'echo "$OXLIFT_LIB $LIB_VERSION"; cat "$LIB_DIR/lib.sh" 2>/dev/null'],
+                           'echo "$OXLIFT_LIB $LIB_VERSION"; cat "$LIB_DIR/lib.sh" "${OXLIFT_TOML:-/dev/null}" 2>/dev/null'],
                           env=env, stdout=subprocess.PIPE, text=True).stdout
     base.update(tool.encode())
     by = {j.name: j for j in jobs}

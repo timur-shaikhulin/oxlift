@@ -1,0 +1,174 @@
+# Translate and check a library by its oxlift.toml: what every library's
+# repository's CI calls, so the steps are written once.
+#
+#   jobs:
+#     library:
+#       uses: timur-shaikhulin/oxlift/.github/workflows/library.yml@<commit>
+#
+# With the images oxlift.toml names (by digest):
+#   1. the source is fetched and its sum checked,
+#   2. it is translated,
+#   3. crates/ and platform/ must be byte-identical to the translation
+#      (an edit by hand fails here; so does a "patch" of oxlift that
+#      changes the code),
+#   4. the gates run, one group a runner, in the gates' image,
+#   5. the platform checks run on the other platforms (platform/).
+# A pull request that touches only the hand-written zone (README.md,
+# docs/, examples/) skips 1 to 5 and runs that zone's checks.
+# The last job, "CI passed", is the one a ruleset requires.
+name: library
+on:
+  workflow_call:
+    inputs:
+      platforms:
+        description: "the platform checks' runners, as JSON"
+        type: string
+        default: '[{"name":"Linux ARM64","os":"ubuntu-24.04-arm"},{"name":"macOS ARM64","os":"macos-14"},{"name":"Windows x86-64","os":"windows-2022"}]'
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  plan:
+    name: The input
+    runs-on: ubuntu-24.04
+    outputs:
+      oxlift: ${{ steps.toml.outputs.oxlift }}
+      gates: ${{ steps.toml.outputs.gates }}
+      heavy: ${{ steps.zone.outputs.heavy }}
+      rust: ${{ steps.toml.outputs.rust }}
+      rust_min: ${{ steps.toml.outputs.rust_min }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: oxlift.toml
+        id: toml
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import re, sys, tomllib
+          t = tomllib.load(open("oxlift.toml", "rb"))
+          for k in ("oxlift", "gates"):
+              v = t["images"][k]
+              if not re.fullmatch(r"[a-z0-9./-]+@sha256:[0-9a-f]{64}", v):
+                  sys.exit(f"oxlift.toml: [images] {k} is not NAME@sha256:DIGEST")
+              print(f"{k}={v}")
+          lock = dict(re.findall(r"^(\w+)=([^\s#]+)", open("platform/toolchain.lock").read(), re.M))
+          print("rust=" + lock["RUSTC_VERSION"])
+          print("rust_min=" + lock["RUST_MIN_VERSION"])
+          PY
+      - name: Which zone changed
+        id: zone
+        run: |
+          heavy=true
+          if [ "${{ github.event_name }}" = pull_request ]; then
+            base=${{ github.event.pull_request.base.sha }}
+            if ! git diff --name-only "$base"...HEAD | grep -qvE '^(README\.md|CHANGELOG\.md|CITATION\.cff|docs/|examples/|assets/)'; then heavy=false; fi
+          fi
+          echo "heavy=$heavy" >> "$GITHUB_OUTPUT"; echo "the generated zones are checked: $heavy"
+
+  translate:
+    name: The translation is the one oxlift.toml names
+    needs: plan
+    if: needs.plan.outputs.heavy == 'true'
+    runs-on: ubuntu-24.04
+    container: ${{ needs.plan.outputs.oxlift }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Fetch, translate, compare byte for byte
+        run: oxlift library --check "$GITHUB_WORKSPACE"
+
+  groups:
+    name: The gates' groups
+    needs: plan
+    if: needs.plan.outputs.heavy == 'true'
+    runs-on: ubuntu-24.04
+    container: ${{ needs.plan.outputs.gates }}
+    outputs:
+      groups: ${{ steps.g.outputs.groups }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: g
+        run: |
+          export OXLIFT_TOML=$GITHUB_WORKSPACE/oxlift.toml
+          echo "groups=$(oxlift test --groups | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read().split()))')" >> "$GITHUB_OUTPUT"
+
+  gates:
+    name: Gates, ${{ matrix.group }}
+    needs: [plan, groups]
+    if: needs.plan.outputs.heavy == 'true'
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ needs.plan.outputs.gates }}
+      options: --security-opt seccomp=unconfined
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.groups.outputs.groups) }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Gates
+        run: |
+          export OXLIFT_TOML=$GITHUB_WORKSPACE/oxlift.toml OXLIFT_CARGO_OFFLINE=
+          cd /opt/oxlift/src && ./oxlift fetch && ./oxlift test --group ${{ matrix.group }}
+      - name: The logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gates-${{ matrix.group }}
+          path: |
+            /opt/oxlift/src/build/gates/latest/**/*.log
+            /opt/oxlift/src/build/gates/latest/**/*.err
+            /opt/oxlift/src/build/gates/latest/*.result
+          retention-days: 7
+
+  platform:
+    name: ${{ matrix.check }} (${{ matrix.p.name }})
+    needs: plan
+    if: needs.plan.outputs.heavy == 'true'
+    runs-on: ${{ matrix.p.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        p: ${{ fromJSON(inputs.platforms) }}
+        check: [crate, msrv, rusqlite-api, safe-ext, "slt --shard 0 --total 2", "slt --shard 1 --total 2"]
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust
+        shell: bash
+        run: |
+          v=${{ needs.plan.outputs.rust }}; [ "${{ matrix.check }}" = msrv ] && v=${{ needs.plan.outputs.rust_min }}
+          rustup toolchain install "$v" --profile minimal && rustup default "$v"
+          [ "${{ matrix.check }}" = crate ] && rustup target add i686-unknown-linux-gnu --toolchain "$v" || true
+      - name: The check
+        shell: bash
+        run: |
+          PY=python3; "$PY" -c 'import sys' > /dev/null 2>&1 || PY=python
+          "$PY" platform/platform_gates.py ${{ matrix.check }}
+
+  written:
+    name: The hand-written zone
+    needs: plan
+    runs-on: ubuntu-24.04
+    container: ${{ needs.plan.outputs.gates }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Links, versions, the examples and the READMEs' code
+        run: python3 /opt/oxlift/src/core/written.py "$GITHUB_WORKSPACE"
+
+  ci:
+    name: CI passed
+    if: always()
+    needs: [plan, translate, groups, gates, platform, written]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Every job passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          python3 -c '
+          import json, os, sys
+          bad = [k + " " + v["result"] for k, v in json.loads(os.environ["NEEDS"]).items() if v["result"] not in ("success", "skipped")]
+          print("not passed: " + ", ".join(bad) if bad else "every job passed")
+          sys.exit(1 if bad else 0)'

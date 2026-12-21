@@ -4,13 +4,24 @@
 # (suites/) also the SQLITE_* ones.
 LIB_LANG=c
 LIB_TITLE=SQLite                                # in prose and commit messages
-# The upstream release (fetch.sh: the zips' SHA3-256 as sqlite.org lists them)
-SQLITE_VERSION=3550000                                        # SQLite 3.55.0
-SQLITE_AMALGAMATION_SHA3=d1ae05ff834bde94ce8d795034d3727ea12fae09711b96703539ba580b824214
+# The input: oxlift.toml (core/libtoml.py). What is translated, its sum and
+# the crates' version come from it: the library's repository's file
+# (OXLIFT_TOML), or the one kept here, which the gates translate.
+OXLIFT_TOML=${OXLIFT_TOML:-$LIB_DIR/oxlift.toml}
+eval "$(python3 "$OXLIFT/core/libtoml.py" env "$OXLIFT_TOML")" || { echo "lib.sh: $OXLIFT_TOML" >&2; return 2 2>/dev/null || exit 2; }
+[ "$OXLIFT_SOURCE_NAME" = sqlite ] || { echo "lib.sh: $OXLIFT_TOML is $OXLIFT_SOURCE_NAME's, not sqlite's" >&2; return 2 2>/dev/null || exit 2; }
+export OXLIFT_TOML
+# The upstream release (fetch.sh: the zips' SHA3-256 as sqlite.org lists
+# them): SQLite's number of the version (3.55.0: 3550000), the
+# amalgamation's sum and where it is
+SQLITE_VERSION=$(IFS=. read -r a b c _ <<< "$OXLIFT_SOURCE_VERSION"; printf '%d%02d%02d00' "$a" "$b" "${c:-0}")
+SQLITE_AMALGAMATION_SHA3=$OXLIFT_SOURCE_SHA3
+SQLITE_URL=${OXLIFT_SOURCE_URL%/*}                              # the release's folder at sqlite.org
 SQLITE_SRC_SHA3=1f452f4ec87773effe57e6cb21a437383b90837d4ad68873de3cecca3c193f0f
 # rusqlite, whose tests the gate `rusqlite_api` runs on ox-rusqlite (suites/rusqlite_api.sh)
 RUSQLITE_VERSION=0.43.0
 RUSQLITE_SHA256=f172c4812a19b26d1c23cdb0070e69db335503dfa378b910eb857386e5b8beba   # rusqlite-0.43.0.crate, as the crates.io index lists
+SLT_ARCHIVE_SHA256=bf6a3f90d2890aff942884a9126036a74d8f24a7b3e74d7d62bcaf95f938ffb6   # that check-in as the release asset the platform checks fetch
 SLT_CHECKIN=ab599cbdd0976a63c5cfc7755588f716a7621f27         # sqllogictest (fossil https://sqlite.org/sqllogictest), 2026-10-07: the gate `slt`
 LIB_VERSION=$SQLITE_VERSION
 # What is translated: the amalgamation (fetch.sh puts it there)
@@ -31,7 +42,7 @@ LIB_CRATE=ox-sqlite
 LIB_CRATE2=ox-rusqlite                          # Level 2: rusqlite's API
 # (empty before fetch.sh or prepare.sh has unpacked the sources)
 LIB_UPSTREAM_VERSION=$(sed -n 's/^#define SQLITE_VERSION *"\(.*\)"/\1/p' "$LIB_HEADER" 2>/dev/null || true)
-LIB_CRATE_VERSION=0.1.0+sqlite.$LIB_UPSTREAM_VERSION
+LIB_CRATE_VERSION=$OXLIFT_CRATES_VERSION+sqlite.$LIB_UPSTREAM_VERSION
 LIB_REPO_URL=https://github.com/timur-shaikhulin/ox-sqlite
 LIB_META=("description = \"SQLite $LIB_UPSTREAM_VERSION translated to safe Rust by oxlift, with SQLite's own API\""
   "repository = \"$LIB_REPO_URL\"" 'keywords = ["sqlite", "database", "sql", "safe", "translation"]'
@@ -46,6 +57,24 @@ LIB_EXAMPLES2=$LIB_DIR/tests/crate/examples/ox-rusqlite
 LIB_LOCKS=$LIB_DIR/tests/crate/sqlite3           # the reports' locks (core/reports)
 LIB_README=$LIB_DIR/templates/crate/ox-sqlite.md
 LIB_README2=$LIB_DIR/templates/crate/ox-rusqlite.md
+# In the library's repository (crates/PKG, core/library.sh) each crate's
+# README is the repository's own, written by hand: where it is, from the
+# package's folder
+LIB_REPO_README=../../README.md
+LIB_REPO_README2=../../docs/ox-rusqlite.md
+# What the checks on the other platforms read of this folder
+# (core/platform_gates.py; core/library.sh copies them into platform/)
+LIB_PLATFORM_FILES="options suites/rusqlite_api.py tests/ext tests/slt_api tests/crate/sqlite3/rusqlite-api.txt"
+# and the data they fetch, each with its sum: a line `NAME URL SUM`
+lib_platform_data() {
+  echo "sqlite-amalgamation $SQLITE_URL/sqlite-amalgamation-$SQLITE_VERSION.zip sha3-256:$SQLITE_AMALGAMATION_SHA3"
+  echo "sqlite-src $SQLITE_URL/sqlite-src-$SQLITE_VERSION.zip sha3-256:$SQLITE_SRC_SHA3"
+  echo "rusqlite https://static.crates.io/crates/rusqlite/rusqlite-$RUSQLITE_VERSION.crate sha256:$RUSQLITE_SHA256"
+  # (the check-in's tree as one archive: a release's asset of oxlift's
+  # repository, made as data.sh makes the gates' copy; sqlite.org's own
+  # tarball service refuses automated fetches under load)
+  echo "sqllogictest https://github.com/timur-shaikhulin/oxlift/releases/download/data-sqllogictest-${SLT_CHECKIN:0:10}/sqllogictest-${SLT_CHECKIN:0:10}.tar.xz sha256:$SLT_ARCHIVE_SHA256"
+}
 # The upstream's notice, kept with the translation: sqlite3.h's first
 # comment (its public-domain dedication and blessing)
 LIB_NOTICE=NOTICE-SQLITE

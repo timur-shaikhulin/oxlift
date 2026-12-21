@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 import sys
+import tomllib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -43,6 +44,12 @@ def words(items):
 def facts():
     t = lock(os.path.join(ROOT, "toolchain.lock"))
     t.update(lock(os.path.join(HERE, "lib.sh")))
+    # (what is translated: the input, oxlift.toml: core/libtoml.py)
+    with open(os.environ.get("OXLIFT_TOML") or os.path.join(HERE, "oxlift.toml"), "rb") as f:
+        src = tomllib.load(f)["source"]
+    a, b, c = (src["version"].split(".") + ["0"])[:3]
+    t["SQLITE_VERSION"] = f"{int(a)}{int(b):02d}{int(c):02d}00"
+    t["SQLITE_AMALGAMATION_SHA3"] = src["sha3"]
     v = int(t["SQLITE_VERSION"])
     f = {
         "SQLITE_VERSION": f"{v // 1000000}.{v // 10000 % 100}.{v // 100 % 100}",

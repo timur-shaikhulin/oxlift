@@ -11,7 +11,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 . "$here/core/env.sh"
 echo "== work directory: $WORK"
-SUDO=; [ "$(id -u)" = 0 ] || SUDO=sudo
+SUDO=; [ "$(id -u)" = 0 ] || SUDO="sudo -E"     # (root, as in an image's build: no sudo)
 
 echo "== 1. system packages"
 pkgs="build-essential git python3 python3-yaml gdb curl zlib1g-dev unzip"
@@ -21,9 +21,9 @@ for l in "$here"/libs/*/lib.sh; do
 done
 # (non-interactive: no package's dialog, e.g. needrestart's, may wait for input)
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l
-$SUDO -E apt-get update -q
+$SUDO apt-get update -q
 # shellcheck disable=SC2086
-$SUDO -E apt-get install -y -q $pkgs
+$SUDO apt-get install -y -q $pkgs
 
 echo "== 2. rustc $RUSTC_VERSION"
 if ! command -v rustup > /dev/null; then

@@ -95,7 +95,7 @@ def key(kind, args):
 # and scripts.
 INPUTS = ("oxlift", "core/tstore.py", "core/env.sh", "toolchain.lock")
 INPUT_SUFFIXES = (".c", ".h", ".cpp", ".hpp")
-LIB_FILES = ("lib.sh", "options", "header_docs.py", "DEFAULT")
+LIB_FILES = ("lib.sh", "oxlift.toml", "options", "header_docs.py", "DEFAULT")
 
 
 def inputs(root, rev="HEAD"):

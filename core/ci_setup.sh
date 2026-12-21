@@ -9,13 +9,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 . ./toolchain.lock
-SUDO=; [ "$(id -u)" = 0 ] || SUDO=sudo
+SUDO=; [ "$(id -u)" = 0 ] || SUDO="sudo -E"     # (root, as in an image's build: no sudo)
 echo "== 1. system packages" >&2
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l
-$SUDO -E apt-get update -q >&2
+$SUDO apt-get update -q >&2
 pkgs=$(python3 -c 'import sys; sys.path.insert(0, "core"); import langs; print(" ".join(p for m in langs.modules() for p in m.CI_PACKAGES))')
 # shellcheck disable=SC2086
-$SUDO -E apt-get install -y -q build-essential zlib1g-dev zstd python3-yaml $pkgs >&2
+$SUDO apt-get install -y -q build-essential zlib1g-dev zstd python3-yaml $pkgs >&2
 echo "== 2. rustc $RUSTC_VERSION, $RUST_MIN_VERSION" >&2
 command -v rustup > /dev/null || { curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal >&2; . "$HOME/.cargo/env"; }
 rustup toolchain install "$RUSTC_VERSION" --profile minimal >&2
