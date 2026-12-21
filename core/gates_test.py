@@ -176,6 +176,8 @@ class Registry(unittest.TestCase):
         # generated repository's gates/ has the run's library only)
         both = {"lit", "gates_test", "crt", "safe", "examples"} | {f"{n}_crate" for n in gates.libraries() if not gates.lib_gates(n)}
         smoke_only = {"safe_check", "crate_check", "api_ux_check"}
+        # (a place may name gates it cannot run: OXLIFT_SKIP_GATES)
+        both -= set(os.environ.get("OXLIFT_SKIP_GATES", "").split())
         self.assertEqual(names["smoke"], both | smoke_only)
         self.assertTrue(both < names["full"])
         self.assertFalse(smoke_only & names["full"])

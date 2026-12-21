@@ -940,8 +940,10 @@ fn wal_backup_to_memory_and_restore_readonly() -> std::result::Result<(), Box<dy
     if enforced {
         assert_eq!(std::fs::metadata(dir.join("src.db-wal"))?.len(), 0);
     }
-    std::fs::remove_file(dir.join("src.db-wal"))?;
-    std::fs::remove_file(dir.join("src.db-shm"))?;
+    if enforced {
+        std::fs::remove_file(dir.join("src.db-wal"))?;
+        std::fs::remove_file(dir.join("src.db-shm"))?;
+    }
     Connection::open(&wal_path)?.execute_batch("PRAGMA journal_mode = DELETE")?;
     set_readonly(true)?;
     restored.restore(::ox_rusqlite::MAIN_DB, &wal_path, None::<fn(Progress)>)?;
