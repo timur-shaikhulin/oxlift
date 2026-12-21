@@ -1,0 +1,21 @@
+# How to cite oxlift. A DOI and an arXiv identifier are added here when
+# they exist.
+cff-version: 1.2.0
+message: "If you use oxlift or a crate it made, please cite it as below."
+type: software
+title: "oxlift: C libraries into safe Rust crates"
+abstract: "A deterministic translator from C to safe Rust. It reads the C program as clang's optimizer leaves it and writes Rust without unsafe, over a runtime that keeps every access inside the program's own memory. SQLite translated by it is the crates ox-sqlite and ox-rusqlite."
+authors:
+  - family-names: Shaikhulin
+    given-names: Timur
+repository-code: "https://github.com/timur-shaikhulin/oxlift"
+url: "https://github.com/timur-shaikhulin/oxlift"
+license:
+  - MIT
+  - Apache-2.0
+keywords:
+  - C
+  - Rust
+  - translation
+  - memory safety
+  - SQLite
