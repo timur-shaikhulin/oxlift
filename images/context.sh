@@ -8,7 +8,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 rm -rf .llvm-ctx && mkdir .llvm-ctx
-git ls-files -z -- toolchain.lock core/env.sh core/bootstrap.sh core/langs.py core/check_toolchain.sh core/libtoml.py \
+git ls-files -z -- toolchain.lock core/env.sh core/bootstrap.sh core/langs.py core/check_toolchain.sh core/libtoml.py core/rustc_mem.py \
     lang/c/env.sh lang/c/setup.sh lang/c/module.py lang/c/doctor.sh lang/c/llvm lang/c/rules \
     libs/DEFAULT 'libs/*/lib.sh' 'libs/*/oxlift.toml' 'libs/*/options' 'libs/*/*.rules.cpp' 'libs/*/sources.txt' 'libs/*/test' |
   while IFS= read -r -d '' f; do install -D -m "$(stat -c %a "$f")" "$f" ".llvm-ctx/$f"; done

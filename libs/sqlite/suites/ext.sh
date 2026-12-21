@@ -21,7 +21,8 @@ a=$WORK/sqlite/sqlite-amalgamation-$SQLITE_VERSION
 t=$WORK/sqlite/sqlite-src-$SQLITE_VERSION
 crate=$(realpath -m "${SAFE_EXT_CRATE:-build/gates/latest/crate}")
 out=$(realpath -m "${SAFE_EXT_OUT:-build/safe_ext}")
-cc=${SAFE_EXT_CC:-/usr/bin/clang}
+# (the machine's clang; where there is none, as in oxlift's image, the translator's)
+cc=${SAFE_EXT_CC:-/usr/bin/clang}; [ -x "$cc" ] || cc=$CLANG_C
 [ -f "$crate/ox-sqlite/src/lib.rs" ] && [ -f "$crate/ox-rusqlite/src/lib.rs" ] || { echo "error: no safe crates (ox-sqlite, ox-rusqlite) in $crate"; exit 2; }
 [ -f "$a/sqlite3.c" ] && [ -f "$t/test/dbfuzz.c" ] || { echo "error: fetch first: core/fetch.sh"; exit 2; }
 

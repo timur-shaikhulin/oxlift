@@ -47,6 +47,7 @@ LABEL org.opencontainers.image.title="oxlift" \
 # (RUSTUP_HOME, CARGO_HOME: fixed, for a runner that sets another HOME)
 ENV DEBIAN_FRONTEND=noninteractive OXLIFT_WORK=/opt/oxlift-work \
     RUSTUP_HOME=/root/.rustup CARGO_HOME=/root/.cargo \
+    USER=root OXLIFT_SKIP_GATES=lit \
     PATH=/root/.cargo/bin:/opt/oxlift/src:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 RUN apt-get update -q && apt-get install -y -q --no-install-recommends ca-certificates curl git python3 python3-yaml \
       build-essential libgcc-14-dev libstdc++-14-dev lld zlib1g-dev unzip zstd && rm -rf /var/lib/apt/lists/*
@@ -73,7 +74,7 @@ RUN . /opt/oxlift/src/toolchain.lock && \
     rustup target add "$OTHER_TARGET" --toolchain "$RUSTC_VERSION" && \
     cd /opt/oxlift/src && \
     pkgs=$(for l in libs/*/lib.sh; do OXLIFT_LIB=$(basename "$(dirname "$l")") bash -c '. core/env.sh > /dev/null 2>&1; echo "${LIB_PACKAGES:-}"'; done) && \
-    apt-get update -q && apt-get install -y -q --no-install-recommends gdb openssl linux-tools-generic $pkgs && rm -rf /var/lib/apt/lists/*
+    apt-get update -q && apt-get install -y -q --no-install-recommends gdb openssl rsync file time bc cpio jq xz-utils $pkgs && rm -rf /var/lib/apt/lists/*
 WORKDIR /work
 ENTRYPOINT ["/opt/oxlift/src/oxlift"]
 CMD ["test", "--list"]

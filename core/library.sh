@@ -67,7 +67,8 @@ find "$work/tree" -name target -prune -o -name __pycache__ -prune -exec rm -rf {
 if [ -n "$check" ]; then
   bad=0
   for z in crates platform; do
-    if ! diff -r "$dir/$z" "$work/tree/$z" > "$work/$z.diff" 2>&1; then
+    # (not a build's products, which git ignores there)
+    if ! diff -r -x target -x Cargo.lock -x __pycache__ "$dir/$z" "$work/tree/$z" > "$work/$z.diff" 2>&1; then
       echo "FAIL $z/ is not the translation $OXLIFT_TOML names:"; head -20 "$work/$z.diff"; bad=1
     fi
   done

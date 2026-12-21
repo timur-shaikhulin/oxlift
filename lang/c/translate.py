@@ -514,6 +514,28 @@ def notice(a, out, pkg):
         f.write(text.replace("@PACKAGE@", pkg))
 
 
+def stamp_copied(a, folder, what):
+    """The first lines of the Rust files a package is given as they are
+    written in oxlift (its runtime, its tests): what each is, that it is
+    not edited in the package, and the package's licence. Not "generated
+    from" the library: these are not translations of it."""
+    if not (a.lib and os.path.isdir(folder)):
+        return
+    line = f"// {what} oxlift ({OXLIFT_URL}), copied here by it. Do not edit.\n"
+    if a.package_license:
+        line += f"// SPDX-License-Identifier: {a.package_license}\n"
+    for d, _, files in sorted(os.walk(folder)):
+        for n in sorted(files):
+            p = os.path.join(d, n)
+            if not n.endswith(".rs"):
+                continue
+            with open(p) as f:
+                code = f.read()
+            if not code.startswith(line):
+                with open(p, "w") as f:
+                    f.write(line + code)
+
+
 def stamp(a, dirs):
     """The first lines of every Rust file the translators wrote under dirs:
     that oxlift generated it, from what (--origin), and, for a package with
@@ -788,6 +810,10 @@ def cargo(e, out, name, src, rs, c_objs, a, l2):
     if a.lib:
         notice(a, out, pkg)
     stamp(a, [src] + ([os.path.join(l2, "src")] if l2 else []))
+    stamp_copied(a, os.path.join(src, "crt"), "The runtime of")
+    for pkg_dir in [out] + ([l2] if l2 else []):
+        stamp_copied(a, os.path.join(pkg_dir, "tests"), "A test of this crate, from")
+        stamp_copied(a, os.path.join(pkg_dir, "examples"), "An example of this crate, from")
     with open(os.path.join(out, "Cargo.toml"), "w") as f:
         prof = "" if a.lib else 'panic = "abort"\n'
         crt_path = os.environ.get("OXLIFT_RUNTIME") or os.path.join(HERE, "crt")

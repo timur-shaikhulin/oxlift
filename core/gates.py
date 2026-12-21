@@ -161,7 +161,10 @@ def registry(tier, replay=False):
         else:
             jobs.append(J(f"{name}_crate", f"LIB_CRATE_OUT=$G/{name}/crate ./oxlift --lib {name} crate", 1, 2, 120,
                           tiers=SMOKE, inputs=(f"libs/{name}", "LICENSE-MIT", "LICENSE-APACHE")))
-    return [j for j in jobs if tier in j.tiers]
+    # (OXLIFT_SKIP_GATES: gates a place cannot run; oxlift's image has no
+    # llvm-lit, so the translator's own lit tests are not run there)
+    skip = set(os.environ.get("OXLIFT_SKIP_GATES", "").split())
+    return [j for j in jobs if tier in j.tiers and j.name not in skip]
 
 
 def machine():

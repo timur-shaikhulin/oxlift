@@ -46,6 +46,9 @@ IRFLAGS="-O2 -fno-vectorize -fno-slp-vectorize -fno-pic -D__NO_CTYPE -g -fno-dis
 # library's declarations from its public header (oxlift c --lib)
 BINDGEN=$WORK/tools/bindgen-$BINDGEN_VERSION/bin/bindgen
 export LIBCLANG_PATH=${OXLIFT_LIBCLANG:-$LLVM_BUILD/lib}
+# (and its clang, which bindgen asks for the headers' folders: the pinned
+# one, not whichever the machine has, or none, as in an image)
+[ -n "${OXLIFT_LIBCLANG:-}" ] || export CLANG_PATH=$LLVM_BUILD/bin/clang
 # The GCC installation the lock names (its start files and libgcc), not
 # whichever is newest on the machine.
 GCC_INSTALL_DIR=/usr/lib/gcc/x86_64-linux-gnu/${GCC_VERSION%%.*}
