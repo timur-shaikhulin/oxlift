@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The API's pointer facts (docs/api-facts.md): for every
+"""The API's pointer facts: for every
 pointer parameter and pointer result of the library's API, what a safe
 signature needs to know, each fact with its source (header, body, llvm,
 rule). From cir-rust's api.json (--api-facts).

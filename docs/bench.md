@@ -2,7 +2,7 @@
 
 The translation of SQLite keeps every access inside its instance's
 memory, and that costs time. This page says how it is measured and what
-it is today. The aim is to be as fast as safe Rust allows (decisions.md D65).
+it is today. The aim is to be as fast as safe Rust allows (D65).
 
 ## Today
 

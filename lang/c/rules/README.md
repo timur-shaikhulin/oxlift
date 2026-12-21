@@ -56,5 +56,5 @@ then its targets: a parameter by name, a callback's parameter as
 them, `LIB_RULES`; the SQLite scripts pass it). A library needs no rule
 file to be translated: `libs/tinyhash` has none.
 `cir-rust --check-rules sqlite` prints them as the translator reads them.
-`lang/c/classify.py FILE` shows what the classifier decided for a C file. `./oxlift report api-facts --write` writes every pointer fact
-of the API, and where it came from, to `docs/api-facts.md`.
+`lang/c/classify.py FILE` shows what the classifier decided for a C file. `./oxlift report api-facts` prints every pointer fact
+of the API, and where it came from.

@@ -1,7 +1,7 @@
 # oxlift: the application's design
 
 One application, `oxlift`, with one command, that turns C libraries into
-safe Rust crates (docs/decisions.md: D62, D63). The C translator is a module
+safe Rust crates (D62, D63). The C translator is a module
 of it and a library is a directory of data. This is the design as
 built; changes to it are written here.
 
@@ -113,7 +113,7 @@ what the shared tools need:
 | `LIB_CRATE_VERSION`, `LIB_META`, `LIB_META2` | `0.1.0+sqlite.3.55.0`, ... | the packages' version and manifest lines |
 | `LIB_TESTS`, `LIB_EXAMPLES`, `LIB_README` (and `...2`) | `tests/crate/sqlite3`, ... | each crate's tests, examples and README template |
 | `LIB_LOCKS` | `tests/crate/sqlite3` | the reports' committed lists |
-| `LIB_NOTICE`, `lib_notice`, `LIB_NOTICE_CHECK` | `NOTICE-SQLITE`, a function, a phrase of it | the upstream's notice each crate carries (beside the crate's own `NOTICE`, which core/crate.sh writes from `LIB_TITLE`, the upstream's version and the root's `NOTICE`: decisions.md D68) |
+| `LIB_NOTICE`, `lib_notice`, `LIB_NOTICE_CHECK` | `NOTICE-SQLITE`, a function, a phrase of it | the upstream's notice each crate carries (beside the crate's own `NOTICE`, which core/crate.sh writes from `LIB_TITLE`, the upstream's version and the root's `NOTICE`: D68) |
 | `LIB_FEATURES2` | `bundled-full,session,...` | Level 2's features checked to build |
 | `LIB_REPO_URL` | `https://github.com/timur-shaikhulin/ox-sqlite` | the generated repository |
 | `LIB_PACKAGES` | `tcl8.6-dev fossil` | the system packages its suites need |

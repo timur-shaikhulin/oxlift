@@ -22,8 +22,7 @@ again. What that leaves, and where it goes:
 
 A change is done when the full gates pass (`./oxlift test --tier full`),
 the translation is byte-identical on two runs, and the documents say what
-is true after it ([docs/development.md](docs/development.md),
-[docs/decisions.md](docs/decisions.md)).
+is true after it ([docs/development.md](docs/development.md)).
 
 ## Licence of contributions
 

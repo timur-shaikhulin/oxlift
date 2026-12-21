@@ -11,7 +11,7 @@
 #                             `api_ux`): a new entry, or one gone, is a
 #                             change to commit with --write
 #   libs/sqlite/suites/api_ux.sh --write   also: commit-ready copies: the lock, and the
-#                             report into docs/api-ux.md (below its
+#                             report into LIB_REPORT_DOCS/api-ux.md (below its
 #                             "## Summary" line)
 # The exceptions and their reasons: libs/sqlite/tests/crate/sqlite3/api-ux-reasons.txt.
 # Needs the safe crates: UX_CRATE, the folder of ox-sqlite and ox-rusqlite
@@ -25,7 +25,7 @@ out=$(realpath -m "${UX_OUT:-build/api_ux}")
 src=$WORK/crates/rusqlite-$RUSQLITE_VERSION
 lock=libs/sqlite/tests/crate/sqlite3/api-ux.txt
 reasons=libs/sqlite/tests/crate/sqlite3/api-ux-reasons.txt
-doc=docs/api-ux.md
+doc=${LIB_REPORT_DOCS:+$LIB_REPORT_DOCS/api-ux.md}     # the report's document, when its folder is named
 [ -f "$crate/ox-sqlite/api.json" ] && [ -f "$crate/ox-rusqlite/src/lib.rs" ] ||
   { echo "error: no safe crates (ox-sqlite with api.json, ox-rusqlite) in $crate"; exit 2; }
 [ -f "$src/Cargo.toml" ] || { echo "error: no rusqlite (run core/fetch.sh)"; exit 2; }
@@ -56,8 +56,12 @@ case "${1:-}" in
   --write)
     cp "$out/lock.txt" "$lock"
     for c in ox-sqlite ox-rusqlite; do cp "$out/api-$c.txt" "$(dirname "$lock")/api-$c.txt"; done
-    { sed -n '1,/^## Summary$/p' "$doc" | sed '$d'; cat "$out/report.md"; } > "$out/doc.md" && cp "$out/doc.md" "$doc"
-    echo "== wrote $lock and $doc" ;;
+    if [ -n "$doc" ] && [ -f "$doc" ]; then
+      { sed -n '1,/^## Summary$/p' "$doc" | sed '$d'; cat "$out/report.md"; } > "$out/doc.md" && cp "$out/doc.md" "$doc"
+      echo "== wrote $lock and $doc"
+    else
+      echo "== wrote $lock (the report: $out/report.md; LIB_REPORT_DOCS=DIR writes it into DIR/api-ux.md)"
+    fi ;;
   --check)
     # the public API, as committed
     for c in ox-sqlite ox-rusqlite; do

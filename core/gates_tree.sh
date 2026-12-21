@@ -12,7 +12,7 @@
 #   OUT    made anew:
 #     run, README.md        the one command, and what it runs
 #     oxlift core/ lang/ libs/DEFAULT libs/LIB/ docs/ci-gates.md
-#     toolchain.lock LICENSE-*
+#     toolchain.lock LICENSE-* NOTICE
 #                           the gates' sources as here (not the translator's:
 #                           lang/*/llvm, lang/*/rules, the library's rules; of libs/, the run's library)
 #     translations/         STORE (core/tstore.py)
@@ -41,7 +41,8 @@ if bad:
 P
   [ -z "$(git status --porcelain)" ] || { echo "gates_tree.sh: uncommitted changes here" >&2; exit 1; }
 fi
-parts=(oxlift core lang libs/DEFAULT "libs/$OXLIFT_LIB" docs/ci-gates.md toolchain.lock LICENSE-MIT LICENSE-APACHE)
+# (NOTICE: core/crate.sh takes the copyright line of the crates' notices from it)
+parts=(oxlift core lang libs/DEFAULT "libs/$OXLIFT_LIB" docs/ci-gates.md toolchain.lock LICENSE-MIT LICENSE-APACHE NOTICE)
 rm -rf "$out"; mkdir -p "$out"
 if [ "${GATES_DIRTY:-0}" = 1 ]; then
   git ls-files -z --cached --others --exclude-standard -- "${parts[@]}" | while IFS= read -r -d '' f; do

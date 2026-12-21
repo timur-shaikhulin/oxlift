@@ -1,9 +1,9 @@
 # The two safe APIs: ox-sqlite and ox-rusqlite
 
 How the safe crate's public API is generated from SQLite's own sources,
-with no hand-written code in the crate (decisions.md D2, D30).
+with no hand-written code in the crate (D2, D30).
 
-* **Level 1** (the crate `ox-sqlite`, at its root, decisions.md D38):
+* **Level 1** (the crate `ox-sqlite`, at its root, D38):
   SQLite's own API, every item of `sqlite3.h`, as close to C as safe Rust
   allows. What the library returns in its memory is borrowed from it
   (D32).
@@ -25,10 +25,10 @@ the tests, not memory corruption.
 
 Level 1 is every item `sqlite3.h` declares with the crates' options, under
 C's names, one Rust function per C function, the same parameters in the
-same order, and no C types. It is complete (docs/api-coverage.md, gate
+same order, and no C types. It is complete (gate
 `api`: 358 of 366 functions typed, 8 not applicable), so nothing needs a
 raw pointer. Each pointer's Rust type comes from its facts
-(docs/api-facts.md; the generator is EmitCapi.cpp).
+(`./oxlift report api-facts`; the generator is EmitCapi.cpp).
 
 How each C type is written:
 
@@ -76,7 +76,7 @@ to (`Option<Handle<Void>>` for `void *`) and counts as not typed in the
 report; nothing is guessed. `Library::m` (the engine's memory) is not
 public.
 
-The proof (decisions.md D22): every function is called by a test of the crate
+The proof (D22): every function is called by a test of the crate
 (libs/sqlite/tests/crate/sqlite3/api.rs); rusqlite's own suite and sqllogictest
 run on Level 2 (gates `rusqlite_api`, `safe_slt_api`).
 
@@ -165,9 +165,9 @@ Control: `file_control`; an interrupt handle that is `Send` and
 `Sync` (a flag the connection's progress handler sees: the library stays
 the connection's alone).
 
-Measured by rusqlite's own tests compiled against it (gate `rusqlite_api`,
-docs/rusqlite-api.md: 312 of 312 applicable pass, the two
-that need `unsafe` by design not applicable, decisions.md D41).
+Measured by rusqlite's own tests compiled against it (gate `rusqlite_api`:
+312 of 312 applicable pass, the two
+that need `unsafe` by design not applicable, D41).
 
 Instances and files (D31): two instances in one process lock a file as two
 processes would. POSIX record locks belong to the process, so crt takes

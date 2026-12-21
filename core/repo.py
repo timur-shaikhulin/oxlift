@@ -171,7 +171,7 @@ def assemble(safe_out, out, previous=None):
     if LIB.NOTICE:
         shutil.copy(os.path.join(safe_out, first, LIB.NOTICE), os.path.join(out, LIB.NOTICE))
     # the repository's own notice (the first crate's, under the repository's
-    # name) and how to cite it (docs/decisions.md D68)
+    # name) and how to cite it (D68)
     lines = open(os.path.join(safe_out, first, "NOTICE")).read().split("\n")
     with open(os.path.join(out, "NOTICE"), "w") as f:
         f.write("\n".join([REPO_URL.rsplit("/", 1)[1]] + lines[1:]))

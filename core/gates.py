@@ -78,7 +78,7 @@ KEEP_RUNS = 3        # the last runs keep their builds; older ones their logs an
 KEEP_ENTRIES = 2     # the cache keeps this many keys per job
 BENCH = os.path.join(ROOT, "build", "benches")
 # the benchmark against C -O2, the median of the runs: reported (no bar
-# is set: the aim is docs/decisions.md D65's)
+# is set: the aim is D65's)
 BENCH_MAX = None
 # the gates of the translator itself: a replayed run has none to run
 REPLAY_SKIP = ("lit", "det", "examples")

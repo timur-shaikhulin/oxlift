@@ -335,9 +335,7 @@ The SQLite crates and every test:
 | [docs/development.md](docs/development.md) | working on oxlift: commands, gates, determinism, the LLVM branch |
 | [docs/safe.md](docs/safe.md) | how the translation works: memory, pointers, the functions from the optimized program, a library's API |
 | [docs/api.md](docs/api.md) | the two APIs and how they are generated |
-| [docs/decisions.md](docs/decisions.md) | the priorities, the decisions in force, and when work is done |
 | [docs/bench.md](docs/bench.md) | the speed against C, and how it is measured |
-| [docs/api-coverage.md](docs/api-coverage.md), [api-facts.md](docs/api-facts.md), [api-ux.md](docs/api-ux.md), [rusqlite-api.md](docs/rusqlite-api.md) | the measured reports the gates check |
 | [docs/gates-design.md](docs/gates-design.md), [ci-gates.md](docs/ci-gates.md) | the gates: here, and in the ox-sqlite repository's CI |
 
 ## How this project is made

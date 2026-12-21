@@ -52,7 +52,7 @@ if [ -n "${LIB_README:-}" ]; then
   args+=(--package-readme "$meta/$LIB_CRATE.md")
 fi
 for m in "${LIB_META[@]}"; do args+=(--package-meta "$m"); done
-# who made it and from what (docs/decisions.md D68): the copyright line is
+# who made it and from what (D68): the copyright line is
 # NOTICE's, here at the root; the authors are its holders; each generated
 # Rust file's first line names the library and its version; each package
 # has a NOTICE (an upstream of its own is told it is not theirs)

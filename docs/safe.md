@@ -26,7 +26,7 @@ double` values (clang is told to make none of the first kind:
 
 ## Memory (lang/c/crt)
 
-* **One linear memory** (decisions.md D65). An
+* **One linear memory** (D65). An
   instance's C objects are all in one `Vec<u8>`: the globals at the
   addresses the translation gives them (`g::NAME`, from 0x10000), then
   the stack of locals (8 MiB), then the heap, which grows the memory (at
@@ -82,12 +82,12 @@ double` values (clang is told to make none of the first kind:
   strings, printf/scanf, time, files, locks, private mmaps (a copy of the
   file's bytes; `MAP_SHARED` is refused with `ENODEV`: no memory is shared
   with another process, so atomic and volatile accesses are plain checked
-  ones, decisions.md D50), qsort (through
+  ones, D50), qsort (through
   the program's dispatch), what SQLite's shell and fuzzcheck call. File
   locks are an instance's own, as a process's (open file description
   locks through one description per file and `Core`, `F_OFD_*`): two
   instances in one process exclude each other (D31).
-* **The operating system** (decisions.md D47; 2026-12-20): through
+* **The operating system** (D47; 2026-12-20): through
   `std`, `jiff` (with `tzdb-bundle-platform`), `nix` on Unix, and `file-guard`
   on Windows, with no `unsafe`. `crt::linux_abi` maps Linux x86-64 guest ABI
   constants and errnos onto every supported host (`x86_64-unknown-linux-gnu`,
@@ -200,7 +200,7 @@ recorded: 57 GB for one run of speedtest1).
 A library's API in safe Rust (`--lib --api-header`): Level 1,
 `Library`, SQLite's own API (D30): 358 of the header's 366
 functions typed and called by a test, 8 not applicable
-(docs/api-coverage.md). Level 2, the crate ox-rusqlite, is rusqlite's shape
+(gate `api`). Level 2, the crate ox-rusqlite, is rusqlite's shape
 (`Connection::open_in_memory()`, `conn.execute(sql, params![..])`,
 `stmt.query_map(..)`): a pattern of cir-rust bound to SQLite by rules.
 The translated engine is a private module. Design: docs/api.md.

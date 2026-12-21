@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""How much of SQLite's C API the safe crate covers (docs/api-coverage.md).
+"""How much of SQLite's C API the safe crate covers.
 The measure of the API's coverage (D20): every item sqlite3.h
 declares is in the safe API with Rust types, or listed as not applicable.
 
