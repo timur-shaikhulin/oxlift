@@ -27,8 +27,6 @@ on:
 permissions:
   contents: read
   issues: read
-env:
-  CARGO_TERM_COLOR: always
 jobs:
   plan:
     name: The input
