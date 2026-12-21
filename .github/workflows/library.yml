@@ -73,6 +73,8 @@ jobs:
     needs: plan
     if: needs.plan.outputs.heavy == 'true'
     runs-on: ubuntu-24.04
+    # (a container's steps run in sh unless told otherwise)
+    defaults: { run: { shell: bash } }
     container: ${{ needs.plan.outputs.oxlift }}
     steps:
       - uses: actions/checkout@v5
@@ -84,6 +86,8 @@ jobs:
     needs: plan
     if: needs.plan.outputs.heavy == 'true'
     runs-on: ubuntu-24.04
+    # (a container's steps run in sh unless told otherwise)
+    defaults: { run: { shell: bash } }
     container: ${{ needs.plan.outputs.gates }}
     outputs:
       groups: ${{ steps.g.outputs.groups }}
@@ -99,6 +103,8 @@ jobs:
     needs: [plan, groups]
     if: needs.plan.outputs.heavy == 'true'
     runs-on: ubuntu-24.04
+    # (a container's steps run in sh unless told otherwise)
+    defaults: { run: { shell: bash } }
     container:
       image: ${{ needs.plan.outputs.gates }}
       options: --security-opt seccomp=unconfined
@@ -152,6 +158,8 @@ jobs:
     name: The hand-written zone
     needs: plan
     runs-on: ubuntu-24.04
+    # (a container's steps run in sh unless told otherwise)
+    defaults: { run: { shell: bash } }
     container: ${{ needs.plan.outputs.gates }}
     steps:
       - uses: actions/checkout@v5

@@ -21,7 +21,7 @@
 #     release:
 #       uses: timur-shaikhulin/oxlift/.github/workflows/release.yml@<commit>
 #       with: { bump: patch }
-#       permissions: { contents: write, pull-requests: write, id-token: write }
+#       permissions: { contents: write, pull-requests: write, id-token: write, actions: write }
 name: release
 on:
   workflow_call:
@@ -34,6 +34,7 @@ permissions:
   contents: write
   pull-requests: write
   id-token: write
+  actions: write      # (the CI is started for the release's branch)
 jobs:
   plan:
     name: What a release would be
@@ -67,6 +68,8 @@ jobs:
     # (the crates' version on main is released, and something is unreleased)
     if: needs.plan.outputs.tagged == 'true' && needs.plan.outputs.unreleased == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
+    # (a container's steps run in sh unless told otherwise)
+    defaults: { run: { shell: bash } }
     container: ${{ needs.plan.outputs.gates }}
     outputs:
       version: ${{ steps.r.outputs.version }}

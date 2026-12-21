@@ -66,6 +66,8 @@ jobs:
     needs: look
     runs-on: ubuntu-24.04
     timeout-minutes: 340
+    # (a container's steps run in sh unless told otherwise)
+    defaults: { run: { shell: bash } }
     container:
       image: ${{ needs.look.outputs.gates }}
       options: --security-opt seccomp=unconfined
