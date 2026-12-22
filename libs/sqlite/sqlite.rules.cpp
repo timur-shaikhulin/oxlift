@@ -364,9 +364,16 @@ OXLIFT_LIBRARY(sqlite) {
        "prep.SQLITE_PREPARE_FROM_DDL=SQLITE_PREPARE_FROM_DDL; "
        "BEGIN_DEFERRED=\"BEGIN DEFERRED\"; BEGIN_IMMEDIATE=\"BEGIN IMMEDIATE\"; BEGIN_EXCLUSIVE=\"BEGIN EXCLUSIVE\"; "
        "COMMIT=\"COMMIT\"; ROLLBACK=\"ROLLBACK\"; SAVEPOINT=\"SAVEPOINT \"; RELEASE=\"RELEASE \"; "
-       "ROLLBACK_TO=\"ROLLBACK TO \"",
-       "prepares; transactions and savepoints are SQL (the guard of D10)",
-       "rusqlite src/transaction.rs; https://sqlite.org/lang_transaction.html, lang_savepoint.html");
+       "ROLLBACK_TO=\"ROLLBACK TO \"; "
+       // (what a write does, for the wait of its commit: the first words of
+       // statements that change rows; in a program, what no transaction can
+       // hold, and where a constraint's code and what it leaves are)
+       "EXPLAIN=\"EXPLAIN \"; CHANGES_ROWS=\"INSERT UPDATE DELETE REPLACE WITH\"; "
+       "NOT_IN_TRANSACTION=\"AutoCommit Savepoint Vacuum JournalMode Checkpoint\"; OPCODE=\"opcode\"; "
+       "HALTS=\"Halt HaltIfNull\"; HALT_CODE=\"p1\"; HALT_ACTION=\"p2\"; "
+       "VIRTUAL_UPDATE=\"VUpdate\"; VIRTUAL_UPDATE_ACTION=\"p5\"",
+       "prepares; transactions and savepoints are SQL (the guard of D10); what a write's program says of it",
+       "rusqlite src/transaction.rs; https://sqlite.org/lang_transaction.html, lang_savepoint.html, opcode.html");
   fact(Rule::ApiLevel2, {"sqlite3_step"}, "step; ROW=SQLITE_ROW; DONE=SQLITE_DONE", "steps", rusqlite);
   fact(Rule::ApiLevel2, {"sqlite3_reset"}, "reset", "resets", rusqlite);
   fact(Rule::ApiLevel2, {"sqlite3_finalize"}, "finalize", "finalizes", rusqlite);
@@ -562,8 +569,9 @@ OXLIFT_LIBRARY(sqlite) {
        "fcntl.PowerSafeOverwrite=SQLITE_FCNTL_POWERSAFE_OVERWRITE; fcntl.MMapSize=SQLITE_FCNTL_MMAP_SIZE; "
        "fcntl.HasMoved=SQLITE_FCNTL_HAS_MOVED; fcntl.LockTimeout=SQLITE_FCNTL_LOCK_TIMEOUT; "
        "fcntl.BlockOnConnect=SQLITE_FCNTL_BLOCK_ON_CONNECT; fcntl.DataVersion=SQLITE_FCNTL_DATA_VERSION; "
-       "fcntl.ReserveBytes=SQLITE_FCNTL_RESERVE_BYTES",
-       "a file's control; rusqlite's FileControl", "rusqlite 0.43 (src/lib.rs): Connection::file_control");
+       "fcntl.ReserveBytes=SQLITE_FCNTL_RESERVE_BYTES; fcntl.LockState=SQLITE_FCNTL_LOCKSTATE",
+       "a file's control; rusqlite's FileControl; the lock that a connection holds",
+       "rusqlite 0.43 (src/lib.rs): Connection::file_control; https://sqlite.org/c3ref/c_fcntl_begin_atomic_write.html");
   // virtual tables: rusqlite's vtab over Level 1's sqlite3_module
   const char *rusqliteVtab = "rusqlite 0.43 (src/vtab/mod.rs): the C function its module's code calls";
   fact(Rule::ApiLevel2, {"sqlite3_create_module_v2"}, "create_module; CONSTRAINT=SQLITE_CONSTRAINT",
@@ -660,7 +668,7 @@ OXLIFT_LIBRARY(sqlite) {
        "applies a changeset; rusqlite's ConflictType, ConflictAction", rusqliteObj);
   // the core, completed
   fact(Rule::ApiLevel2, {"sqlite3_keyword_check"}, "keyword_check", "a keyword (pragmas' SQL)", rusqliteCb);
-  fact(Rule::ApiLevel2, {"sqlite3_txn_state"}, "txn_state", "a schema's transaction state", rusqliteCb);
+  fact(Rule::ApiLevel2, {"sqlite3_txn_state"}, "txn_state; TXN_WRITE=SQLITE_TXN_WRITE", "a schema's transaction state", rusqliteCb);
   fact(Rule::ApiLevel2, {"sqlite3_db_release_memory"}, "db_release_memory", "frees memory", rusqliteCb);
   fact(Rule::ApiLevel2, {"sqlite3_column_database_name"}, "column_database_name", "a column's database", rusqliteCb);
   fact(Rule::ApiLevel2, {"sqlite3_column_table_name"}, "column_table_name", "a column's table", rusqliteCb);

@@ -752,6 +752,133 @@ fn a_write_that_gives_rows_is_not_lost_to_a_reader() -> Result<()> {
 }
 
 #[test]
+fn a_write_that_waits_for_a_reader_runs_once() -> Result<()> {
+    use ::ox_rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use ::ox_rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::mpsc::channel;
+    let d = dir("once");
+    let path = d.join("o.db");
+    let a = Connection::open(&path)?;
+    a.execute_batch("CREATE TABLE t(x, n)")?;
+    let mut b = Connection::open(&path)?;
+    b.execute_batch("INSERT INTO t VALUES (0, 0), (0, 0)")?;
+    let (event, events) = channel();
+    let e = event.clone();
+    b.create_scalar_function("f", 0, Default::default(), move |_| Ok(e.send("function").is_ok()))?;
+    let e = event.clone();
+    b.update_hook(Some(move |_, _: &str, _: &str, _| e.send("update").unwrap()))?;
+    let e = event.clone();
+    b.commit_hook(Some(move || e.send("commit").is_err()))?;
+    let e = event.clone();
+    b.rollback_hook(Some(move || e.send("rollback").unwrap()))?;
+    let e = event.clone();
+    b.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(move |_: TraceEvent<'_>| e.send("statement").unwrap()))?;
+    b.authorizer(Some(move |c: AuthContext<'_>| {
+        if matches!(c.action, AuthAction::Transaction { .. }) {
+            event.send("transaction").unwrap();
+        }
+        Authorization::Allow
+    }))?;
+    // it asks here each time it would wait
+    let ((ask, asked), (answer, answered)) = (channel(), channel());
+    b.busy_handler(Some(move |n: i32| ask.send(n).is_ok() && answered.recv().unwrap_or(false)))?;
+    a.execute_batch("BEGIN; SELECT count(*) FROM t")?;
+    let h = std::thread::spawn(move || b.execute("INSERT INTO t VALUES (f(), changes())", []));
+    let c = Connection::open(&path)?;
+    c.busy_timeout(Duration::ZERO)?;
+    for n in 0..3 {
+        assert_eq!(asked.recv().unwrap(), n);
+        // no new reader comes in, and the old one cannot write any more
+        assert_eq!(code(count(&c)), 5);
+        assert!(a.execute("DELETE FROM t", []).is_err());
+        if n == 2 {
+            a.execute_batch("COMMIT")?;
+        }
+        answer.send(true).unwrap();
+    }
+    assert_eq!(h.join().unwrap()?, 1);
+    assert_eq!(events.iter().collect::<Vec<_>>(), ["statement", "function", "update", "commit"]);
+    assert_eq!(c.query_row("SELECT max(n) FROM t", [], |r| r.get::<_, i64>(0))?, 2);
+    drop((a, c));
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+#[test]
+fn a_write_that_waits_for_a_reader_ends_as_without_one() -> Result<()> {
+    use std::sync::{Arc, atomic::{AtomicI32, Ordering::SeqCst}};
+    let d = dir("ends");
+    let path = d.join("e.db");
+    let a = Connection::open(&path)?;
+    a.execute_batch(
+        "CREATE TABLE t(x UNIQUE); INSERT INTO t VALUES (1); CREATE TABLE l(x);
+         CREATE TABLE p(x INTEGER PRIMARY KEY); CREATE TABLE c(x REFERENCES p DEFERRABLE INITIALLY DEFERRED);
+         CREATE VIEW v AS SELECT x FROM t;
+         CREATE TRIGGER v1 INSTEAD OF INSERT ON v BEGIN INSERT INTO l VALUES (new.x); SELECT RAISE(FAIL, 'no') WHERE new.x = 1; END",
+    )?;
+    let mut b = Connection::open(&path)?;
+    b.execute_batch("PRAGMA foreign_keys = ON")?;
+    let [calls, waits, rollbacks] = [(); 3].map(|()| Arc::new(AtomicI32::new(0)));
+    let n = calls.clone();
+    b.create_scalar_function("f", 1, Default::default(), move |c| {
+        n.fetch_add(1, SeqCst);
+        c.get::<i64>(0)
+    })?;
+    let n = rollbacks.clone();
+    b.rollback_hook(Some(move || drop(n.fetch_add(1, SeqCst))))?;
+    let reading = "BEGIN; SELECT count(*) FROM t";
+    let rows = "SELECT (SELECT group_concat(x) FROM t) || ' ' || (SELECT count(*) FROM l) || ' ' || (SELECT count(*) FROM c)";
+    // what it gives, how often it waits when it may three times, and the
+    // rows of t, l and c when the reader ends instead
+    for (sql, result, waited, after) in [
+        ("INSERT INTO t VALUES (f(2))", 0, 3, "1,2 0 0"),
+        ("UPDATE t SET x = f(3) WHERE x = 2", 0, 3, "1,3 0 0"),
+        // (a change undone has nothing to wait for)
+        ("INSERT INTO t VALUES (f(4)), (1)", 2067, 0, ""),
+        ("INSERT OR ROLLBACK INTO t VALUES (f(4)), (1)", 2067, 0, ""),
+        ("INSERT INTO c VALUES (f(9))", 787, 0, ""),
+        // (and one that is not, has)
+        ("INSERT OR FAIL INTO t VALUES (f(4)), (1), (5)", 2067, 3, "1,3,4 0 0"),
+        ("INSERT INTO v VALUES (f(1))", 1811, 3, "1,3,4 1 0"),
+        ("/* it */ VACUUM", 0, 3, "1,3,4 1 0"),
+    ] {
+        let before = a.query_row(rows, [], |r| r.get::<_, String>(0))?;
+        for n in [&calls, &waits, &rollbacks] {
+            n.store(0, SeqCst);
+        }
+        let once = i32::from(sql.contains("f("));
+        a.execute_batch(reading)?;
+        let n = waits.clone();
+        b.busy_handler(Some(move |_: i32| n.fetch_add(1, SeqCst) < 2))?;
+        assert_eq!(code(b.execute(sql, [])), if waited > 0 { 5 } else { result }, "{sql}");
+        assert_eq!([&calls, &waits, &rollbacks].map(|n| n.load(SeqCst)), [once, waited, once], "{sql}");
+        assert!(b.is_autocommit(), "{sql}");
+        a.execute_batch("COMMIT")?;
+        assert_eq!(a.query_row(rows, [], |r| r.get::<_, String>(0))?, before, "{sql}");
+        if waited == 0 {
+            continue;
+        }
+        calls.store(0, SeqCst);
+        a.execute_batch(reading)?;
+        let (ask, asked) = std::sync::mpsc::channel();
+        b.busy_handler(Some(move |_: i32| {
+            std::thread::sleep(Duration::from_millis(1));
+            ask.send(()).is_ok()
+        }))?;
+        let h = std::thread::spawn(move || (code(b.execute(sql, [])), b));
+        asked.recv().unwrap();
+        a.execute_batch("COMMIT")?;
+        let r;
+        (r, b) = h.join().unwrap();
+        assert_eq!((r, calls.load(SeqCst)), (result, once), "{sql}");
+        assert_eq!(a.query_row(rows, [], |r| r.get::<_, String>(0))?, after, "{sql}");
+    }
+    drop((a, b));
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+#[test]
 fn closing_a_written_blob_waits_for_a_reader() -> Result<()> {
     let d = dir("blob-close");
     let path = d.join("b.db");

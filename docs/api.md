@@ -194,7 +194,27 @@ result code, so it is run again until the time is up. A commit made by a
 reset or a close cannot be made again, because the library has rolled back
 by then: so a write that gives rows (`RETURNING`) outside a transaction is
 run to its end at its first step, its rows kept, and a written blob is closed
-in a transaction that `COMMIT` ends. Not covered: SQL run on
+in a transaction that `COMMIT` ends. The same holds for any write whose
+commit has to wait for a reader (rollback journal): running it again would
+run its functions and hooks again and let new readers in. So when another
+connection of the instance reads, or the write has waited once, it runs in a
+transaction of our own and only its `COMMIT` is asked for again; the caller's
+authorizer, trace and progress callbacks are not told of that. What this
+leaves different from the original:
+
+- after a write whose commit failed, `changes` and `total_changes` count its
+  rows;
+- a trace's profile event comes before the commit's or rollback's hook;
+- a `CREATE TABLE` whose commit waits too long ends the connection's own open
+  queries (`SQLITE_ABORT_ROLLBACK`);
+- an `OR FAIL` whose commit waits too long says "database is locked", not the
+  constraint's text; with a trigger that has `RAISE(FAIL)`, a constraint that
+  aborts waits for the reader first;
+- a reader outside the instance (another process, `vfs=unix`) makes the write
+  run twice;
+- `VACUUM` and `PRAGMA journal_mode` are run again as they wait.
+
+Not covered: SQL run on
 the `&Connection` a callback is given neither waits nor changes the timeout
 of the connection that called it.
 

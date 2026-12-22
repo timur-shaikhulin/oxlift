@@ -9828,7 +9828,7 @@ index 0000000000..920cf3dc40
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/EmitLevel2.cpp b/clang/lib/CIR/Rust/EmitLevel2.cpp
 new file mode 100644
-index 0000000000..8009ac04b0
+index 0000000000..152af7bf52
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/EmitLevel2.cpp
 @@ -0,0 +1,615 @@
@@ -10071,7 +10071,7 @@ index 0000000000..8009ac04b0
 +                       "BEGIN_IMMEDIATE",    "BEGIN_EXCLUSIVE", "COMMIT",         "ROLLBACK",        "SAVEPOINT",
 +                       "RELEASE", "ROLLBACK_TO", "UTF8",  "ERROR",           "CONSTRAINT_FUNCTION", "CONSTRAINT",
 +                       "BUSY",    "BUSY_TIMEOUT_PRAGMA", "BUSY_TIMEOUT_GET",
-+                       "SHARED_CACHE", "SHARED_MEMORY_VFS", "CHECKPOINT_PRAGMA", "DATA_VERSION_PRAGMA", "PAGE_COUNT_PRAGMA", "LOCK_EXCLUSIVE"};
++                       "SHARED_CACHE", "SHARED_MEMORY_VFS", "CHECKPOINT_PRAGMA", "EXPLAIN", "CHANGES_ROWS", "NOT_IN_TRANSACTION", "OPCODE", "HALTS", "HALT_CODE", "HALT_ACTION", "VIRTUAL_UPDATE", "VIRTUAL_UPDATE_ACTION", "TXN_WRITE", "DATA_VERSION_PRAGMA", "PAGE_COUNT_PRAGMA", "LOCK_EXCLUSIVE"};
 +
 +/// A comma list at depth 0 (types contain `<a, b>`).
 +std::vector<std::string> splitTypes(StringRef s) {
@@ -12596,10 +12596,10 @@ index 0000000000..ed770db01a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..e51de67815
+index 0000000000..266ab78fd3
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,9076 @@
+@@ -0,0 +1,9312 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -14273,6 +14273,8 @@ index 0000000000..e51de67815
 +/// has an instance of its own.
 +struct Instance {
 +    lib: std::sync::Mutex<capi::Library<'static>>,
++    /// the connections open in it
++    dbs: std::sync::Mutex<Vec<l1::Db>>,
 +    /// the thread whose call holds `lib` (0: none), to refuse a call that
 +    /// would wait for itself
 +    holder: std::sync::atomic::AtomicU64,
@@ -14316,7 +14318,16 @@ index 0000000000..e51de67815
 +
 +impl LibCell {
 +    fn new(lib: capi::Library<'static>) -> LibCell {
-+        LibCell(Arc::new(Instance { lib: std::sync::Mutex::new(lib), holder: std::sync::atomic::AtomicU64::new(0) }))
++        LibCell(Arc::new(Instance {
++            lib: std::sync::Mutex::new(lib),
++            dbs: Default::default(),
++            holder: std::sync::atomic::AtomicU64::new(0),
++        }))
++    }
++
++    /// The connections open in the instance.
++    fn dbs(&self) -> std::sync::MutexGuard<'_, Vec<l1::Db>> {
++        self.0.dbs.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 +    }
 +
 +    /// The library, for a call. A call made while this thread already
@@ -14455,7 +14466,18 @@ index 0000000000..e51de67815
 +struct Written {
 +    /// each row's values and their types, the current one first
 +    rows: std::collections::VecDeque<(Vec<Value>, Vec<i32>)>,
-+    /// the library's code after the last row
++    /// the error after the last row
++    error: Option<Error>,
++}
++
++/// A transaction of our own around a write (`Connection::begin_own`).
++struct OwnTransaction {
++    /// its COMMIT and its ROLLBACK
++    commit: l1::Stmt,
++    rollback: l1::Stmt,
++    /// `total_changes` before the write
++    changes: i64,
++    /// the library's code at the write's end
 +    end: i32,
 +}
 +
@@ -14488,6 +14510,27 @@ index 0000000000..e51de67815
 +    }
 +}
 +
++/// Whether `sql`, a statement that writes, changes rows: by its first word,
++/// after blanks, comments and empty statements.
++fn changes_rows(mut sql: &[u8]) -> bool {
++    loop {
++        let skip = match sql {
++            [b'-', b'-', ..] => sql.iter().position(|c| *c == b'\n').unwrap_or(sql.len()),
++            [b'/', b'*', rest @ ..] => rest.windows(2).position(|w| w == b"*/").map_or(sql.len(), |i| i + 4),
++            [c, ..] if c.is_ascii_whitespace() || *c == b';' => 1,
++            _ => break,
++        };
++        sql = &sql[skip..];
++    }
++    let word = &sql[..sql.iter().position(|c| !c.is_ascii_alphabetic()).unwrap_or(sql.len())];
++    l1::CHANGES_ROWS.split(' ').any(|w| w.as_bytes().eq_ignore_ascii_case(word))
++}
++
++/// The column `name` of an instruction, a row of `EXPLAIN`.
++fn instruction_column(l: &mut Lib, row: l1::Stmt, name: &str) -> i32 {
++    (0..l1::column_count(l, row)).find(|i| l1::column_name(l, row, *i).is_some_and(|n| n.to_bytes() == name.as_bytes())).unwrap_or(0)
++}
++
 +/// A connection to a database, with the library instance of its file.
 +pub struct Connection {
 +    lib: LibCell,
@@ -14497,6 +14540,9 @@ index 0000000000..e51de67815
 +    busy: Arc<std::sync::Mutex<Busy>>,
 +    /// set by the library's busy handler: it would have waited
 +    busy_wanted: Arc<std::sync::atomic::AtomicBool>,
++    /// a statement of our own is being made or run: the caller's
++    /// authorizer, trace and progress callbacks are not told
++    own: Arc<std::sync::atomic::AtomicBool>,
 +    /// lent to a closure the library calls (`with_lent_connection`): the
 +    /// library's busy handler is the calling connection's
 +    lent_to_callback: bool,
@@ -14596,6 +14642,7 @@ index 0000000000..e51de67815
 +        self.flush_prepared_statement_cache();
 +        let mut l = self.lib.borrow_mut();
 +        let _ = l1::close(&mut l, self.db);
++        self.lib.dbs().retain(|db| *db != self.db);
 +    }
 +}
 +
@@ -14671,6 +14718,7 @@ index 0000000000..e51de67815
 +            lib: LibCell(self.lib.0.clone()),
 +            busy: self.busy.clone(),
 +            busy_wanted: self.busy_wanted.clone(),
++            own: self.own.clone(),
 +            lent_to_callback: self.lent_to_callback,
 +            db: self.db,
 +            path: self.path.clone(),
@@ -14738,9 +14786,10 @@ index 0000000000..e51de67815
 +        };
 +        let busy_wanted = Arc::new(std::sync::atomic::AtomicBool::new(false));
 +        record_busy(&mut lib.borrow_mut(), db, &busy_wanted);
++        lib.dbs().push(db);
 +        // (rusqlite's default: a busy timeout of 5 seconds)
 +        let busy = Arc::new(std::sync::Mutex::new(Busy::Timeout(std::time::Duration::from_secs(5))));
-+        Ok(Connection { lib, busy, busy_wanted, lent_to_callback: false, db, path, transaction_behavior: Cell::new(TransactionBehavior::Deferred),
++        Ok(Connection { lib, busy, busy_wanted, own: Default::default(), lent_to_callback: false, db, path, transaction_behavior: Cell::new(TransactionBehavior::Deferred),
 +            closed: Cell::new(false), cache: RefCell::new(Default::default()), cache_capacity: Cell::new(STATEMENT_CACHE_DEFAULT_CAPACITY),
 +            interrupt: RefCell::new(None),
 +            progress: RefCell::new(None),
@@ -14789,6 +14838,139 @@ index 0000000000..e51de67815
 +    /// there is no time left.
 +    fn wait_wanted(&self, count: i32, start: std::time::Instant) -> bool {
 +        self.busy_wanted.load(std::sync::atomic::Ordering::Relaxed) && self.wait(count, start)
++    }
++
++    /// Whether a write outside a transaction may have to wait at its commit
++    /// for a reader, which only a rollback journal makes it do: another
++    /// connection of the instance reads (`waited`: this write has waited
++    /// already, maybe for one not known here).
++    fn commit_may_wait(&self, l: &mut Lib, waited: bool) -> bool {
++        if self.lent_to_callback || !waited && !self.lib.dbs().iter().any(|db| *db != self.db && l1::txn_state(l, *db, None) > 0) {
++            return false;
++        }
++        for i in 0.. {
++            let Some(name) = l1::db_name(l, self.db, i).map(CStr::to_owned) else { break };
++            if name.as_c_str() == l1::TEMP_DB {
++                continue;
++            }
++            // (a connection that holds a lock while it reads nothing has the
++            // file in write-ahead-log mode, or for itself)
++            let mut lock = 0i32.to_ne_bytes();
++            l1::file_control(l, self.db, Some(&name), l1::fcntl::LockState, &mut lock);
++            if i32::from_ne_bytes(lock) == 0 || l1::txn_state(l, self.db, Some(&name)) > 0 {
++                return true;
++            }
++        }
++        false
++    }
++
++    /// Makes `call`, which prepares or steps a statement of our own.
++    fn with_own<R>(&self, l: &mut Lib, call: impl FnOnce(&mut Lib) -> R) -> R {
++        self.own.store(true, std::sync::atomic::Ordering::Relaxed);
++        let r = call(l);
++        self.own.store(false, std::sync::atomic::Ordering::Relaxed);
++        r
++    }
++
++    /// Prepares a statement of our own.
++    fn prepare_own(&self, l: &mut Lib, sql: &[u8]) -> Option<l1::Stmt> {
++        let (mut stmt, mut tail) = (None, &[][..]);
++        self.with_own(l, |l| l1::prepare(l, self.db, sql, 0, &mut stmt, &mut tail));
++        stmt
++    }
++
++    /// Whether the program of `stmt` has an instruction that `is` says yes
++    /// to, given its name and its row. `None`: not known. (Asking it of a
++    /// statement that changes rows sets `changes` to 0.)
++    fn program_has(&self, l: &mut Lib, stmt: l1::Stmt, is: impl Fn(&mut Lib, &str, l1::Stmt) -> bool) -> Option<bool> {
++        let sql = [l1::EXPLAIN.as_bytes(), l1::sql(l, stmt)?.to_bytes()].concat();
++        let program = self.prepare_own(l, &sql)?;
++        self.with_own(l, |l| {
++            let mut has = false;
++            let opcode = instruction_column(l, program, l1::OPCODE);
++            while !has && l1::step(l, program) == l1::ROW {
++                let op = l1::column_text(l, program, opcode).map(CStr::to_owned).unwrap_or_default();
++                has = is(l, op.to_str().unwrap_or_default(), program);
++            }
++            (l1::finalize(l, program) == l1::OK).then_some(has)
++        })
++    }
++
++    /// Begins a transaction of our own for the write `stmt`, whose COMMIT
++    /// can then wait: the library can be asked for it again without running
++    /// the write again, and keeps new readers out meanwhile. `None`: it is
++    /// not begun, as the write cannot be in one.
++    fn begin_own(&self, l: &mut Lib, stmt: l1::Stmt) -> Option<OwnTransaction> {
++        // (a connection that writes already does not commit when this one
++        // ends: it has a blob open to be written)
++        if l1::txn_state(l, self.db, None) == l1::TXN_WRITE {
++            return None;
++        }
++        if !changes_rows(l1::sql(l, stmt)?.to_bytes())
++            && self.program_has(l, stmt, |_, op, _| l1::NOT_IN_TRANSACTION.split(' ').any(|n| n == op))?
++        {
++            return None;
++        }
++        let changes = l1::total_changes(l, self.db);
++        let all = [l1::BEGIN_DEFERRED, l1::COMMIT, l1::ROLLBACK].map(|sql| self.prepare_own(l, sql.as_bytes()));
++        self.with_own(l, |l| {
++            if let [Some(begin), Some(commit), Some(rollback)] = all {
++                if l1::step(l, begin) == l1::DONE {
++                    l1::finalize(l, begin);
++                    return Some(OwnTransaction { commit, rollback, changes, end: l1::OK });
++                }
++            }
++            for s in all.into_iter().flatten() {
++                l1::finalize(l, s);
++            }
++            None
++        })
++    }
++
++    /// Whether a write that broke a constraint in our own transaction leaves
++    /// the changes made before that (`OR FAIL`), to be committed.
++    fn keeps_changes(&self, l: &mut Lib, stmt: l1::Stmt, own: &OwnTransaction) -> bool {
++        if l1::get_autocommit(l, self.db) != 0 {
++            return false;
++        }
++        // (`changes` is 0 if they were undone; if it is 0, a trigger may
++        // have made some: the instructions with its code say)
++        if l1::changes(l, self.db) > 0 && l1::total_changes(l, self.db) > own.changes {
++            return true;
++        }
++        let fail = i64::from(l1::conflict::FAIL);
++        let value = |l: &mut Lib, row, name| {
++            let i = instruction_column(l, row, name);
++            l1::column_int64(l, row, i)
++        };
++        self.program_has(l, stmt, |l, op, row| {
++            if op == l1::VIRTUAL_UPDATE {
++                return value(l, row, l1::VIRTUAL_UPDATE_ACTION) == fail;
++            }
++            // (what the constraint gives, and what becomes of the changes)
++            l1::HALTS.split(' ').any(|n| n == op)
++                && value(l, row, l1::HALT_CODE) == i64::from(own.end)
++                && value(l, row, l1::HALT_ACTION) == fail
++        })
++        .unwrap_or(true)
++    }
++
++    /// Ends our own transaction, what is not committed rolled back: the code
++    /// of its write.
++    fn end_own(&self, l: &mut Lib, own: &mut Option<OwnTransaction>) -> i32 {
++        let Some(OwnTransaction { commit, rollback, end, .. }) = own.take() else { return l1::OK };
++        self.with_own(l, |l| {
++            l1::reset(l, commit);
++            if l1::get_autocommit(l, self.db) == 0 {
++                // (a rollback calls the caller's hook, which is not told
++                // of a write that has not begun)
++                let wrote = l1::txn_state(l, self.db, None) == l1::TXN_WRITE;
++                l1::step(l, if wrote { rollback } else { commit });
++            }
++            l1::finalize(l, commit);
++            l1::finalize(l, rollback);
++        });
++        end
 +    }
 +
 +    /// `retrying` for a call that gives a `Result`.
@@ -15074,7 +15256,12 @@ index 0000000000..e51de67815
 +        self.flush_prepared_statement_cache();
 +        let r = {
 +            let mut l = self.lib.borrow_mut();
-+            l1::close(&mut l, self.db)
++            let r = l1::close(&mut l, self.db);
++            if r == l1::OK {
++                // (with the instance held: nobody asks for a closed one)
++                self.lib.dbs().retain(|db| *db != self.db);
++            }
++            r
 +        };
 +        if r == l1::OK {
 +            self.closed.set(true);
@@ -15202,11 +15389,15 @@ index 0000000000..e51de67815
 +        let flag = self.interrupt.borrow().clone();
 +        let user = self.progress.borrow().clone();
 +        let db = self.db;
++        let own = self.own.clone();
 +        let (period, cb): (c_int, Option<Box<dyn Fn(&mut Lib) -> i32 + Send + Sync>>) = match (flag, user) {
 +            (None, None) => (0, None),
 +            (None, Some((n, f))) => (
 +                n,
 +                Some(Box::new(move |_l: &mut Lib| {
++                    if own.load(std::sync::atomic::Ordering::Relaxed) {
++                        return 0;
++                    }
 +                    let mut g = f.lock().unwrap_or_else(|e| e.into_inner());
 +                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut **g)) {
 +                        Ok(r) => i32::from(r),
@@ -15225,6 +15416,9 @@ index 0000000000..e51de67815
 +                (
 +                    period,
 +                    Some(Box::new(move |l: &mut Lib| {
++                        if own.load(std::sync::atomic::Ordering::Relaxed) {
++                            return 0;
++                        }
 +                        if flag.swap(false, std::sync::atomic::Ordering::SeqCst) {
 +                            l1::interrupt(l, db);
 +                            return 1;
@@ -15601,8 +15795,8 @@ index 0000000000..e51de67815
 +    conn: &'conn Connection,
 +    stmt: l1::Stmt,
 +    busy_use: BusyUse,
-+    /// it writes and gives rows (see `step_written`)
-+    writes_rows: bool,
++    /// it writes (see `step_write`)
++    writes: bool,
 +    /// the rows of such a statement, run to its end
 +    written: RefCell<Option<Written>>,
 +    meta: Box<StmtMeta>,
@@ -15698,18 +15892,22 @@ index 0000000000..e51de67815
 +        }
 +    }
 +
-+    fn new(conn: &'conn Connection, stmt: l1::Stmt, busy_use: BusyUse) -> Statement<'conn> {
-+        let (meta, writes_rows) = {
++    fn new(conn: &'conn Connection, stmt: l1::Stmt, mut busy_use: BusyUse) -> Statement<'conn> {
++        let (meta, writes) = {
 +            let mut l = conn.lib.borrow_mut();
 +            let meta = Self::read_meta(&mut l, stmt);
-+            let writes_rows = !meta.names.is_empty() && l1::stmt_readonly(&mut l, stmt) == 0;
-+            (meta, writes_rows)
++            let writes = l1::stmt_readonly(&mut l, stmt) == 0;
++            // (a change of rows that only has the pragma's name in it)
++            if busy_use != BusyUse::Plain && writes && l1::sql(&mut l, stmt).is_some_and(|s| changes_rows(s.to_bytes())) {
++                busy_use = BusyUse::Plain;
++            }
++            (meta, writes)
 +        };
 +        Statement {
 +            conn,
 +            stmt,
 +            busy_use,
-+            writes_rows,
++            writes,
 +            written: RefCell::new(None),
 +            meta,
 +            finalized: false,
@@ -15897,10 +16095,19 @@ index 0000000000..e51de67815
 +    }
 +
 +    /// Steps it, waiting for a lock as the connection waits: the
-+    /// library's code.
-+    fn step_code(&self) -> i32 {
++    /// library's code, or the error.
++    fn step_code(&self) -> Result<i32> {
++        if self.writes && self.busy_use == BusyUse::Plain {
++            return self.step_write();
++        }
++        let r = self.step_waiting();
++        if r == l1::ROW || r == l1::DONE { Ok(r) } else { Err(self.conn.error(r)) }
++    }
++
++    /// `step_code` for a statement that is not a plain write: the library's
++    /// code.
++    fn step_waiting(&self) -> i32 {
 +        match self.busy_use {
-+            BusyUse::Plain if self.writes_rows => self.step_written(),
 +            BusyUse::Plain => self.conn.retrying(|l| l1::step(l, self.stmt)),
 +            BusyUse::Timeout => self.conn.retrying(|l| {
 +                let first = l1::stmt_busy(l, self.stmt) == 0;
@@ -15942,54 +16149,74 @@ index 0000000000..e51de67815
 +        }
 +    }
 +
-+    /// Steps a write that gives rows (`RETURNING`). Outside a transaction
-+    /// it is run to its end at once and its rows are kept: the library has
-+    /// made every change before the first row, and commits when the
-+    /// statement ends. If that has to wait for a lock, the library rolls the
-+    /// write back, so waiting is running it again: only while the caller has
-+    /// seen no row, and never in a reset, which cannot be made again.
-+    fn step_written(&self) -> i32 {
++    /// Steps a write. Outside a transaction it is run to its end at once and
++    /// its rows (`RETURNING`) are kept: the library has made every change
++    /// before the first row, and commits when the statement ends. If that
++    /// has to wait for a lock, the library rolls the write back, so waiting
++    /// would be running it again, its functions and hooks too: a write that
++    /// may have to is run in a transaction of our own, and the wait is at
++    /// its COMMIT.
++    fn step_write(&self) -> Result<i32> {
 +        if let Some(w) = &mut *self.written.borrow_mut() {
 +            w.rows.pop_front();
-+            if !w.rows.is_empty() {
-+                return l1::ROW;
-+            }
-+            let end = w.end;
-+            if end != l1::DONE {
-+                // (sets the connection's error to the statement's again)
-+                let mut l = self.conn.lib.borrow_mut();
-+                l1::reset(&mut l, self.stmt);
-+            }
-+            return end;
++            return match w.error.take_if(|_| w.rows.is_empty()) {
++                Some(e) => Err(e),
++                None => Ok(if w.rows.is_empty() { l1::DONE } else { l1::ROW }),
++            };
 +        }
++        let conn = self.conn;
 +        let mut rows = std::collections::VecDeque::new();
-+        let mut whole = false;
-+        let end = self.conn.retrying(|l| {
-+            rows.clear();
-+            whole = l1::stmt_busy(l, self.stmt) == 0 && l1::get_autocommit(l, self.conn.db) != 0;
-+            let mut r = l1::step(l, self.stmt);
-+            while whole && r == l1::ROW {
-+                rows.push_back((self.row_values_in(l), self.row_types_in(l)));
-+                r = l1::step(l, self.stmt);
++        let mut error = None;
++        let mut own = None;
++        let mut waited = false;
++        let end = conn.retrying(|l| {
++            if own.is_none() {
++                rows.clear();
++                error = None;
++                // (one without rows, alone in its instance, is only stepped)
++                let plain = self.meta.names.is_empty() && !waited && Arc::strong_count(&conn.lib.0) == 1;
++                let whole = !plain && l1::get_autocommit(l, conn.db) != 0 && l1::stmt_busy(l, self.stmt) == 0;
++                if whole && conn.commit_may_wait(l, waited) {
++                    own = conn.begin_own(l, self.stmt);
++                }
++                waited = true;
++                let mut r = l1::step(l, self.stmt);
++                while whole && r == l1::ROW {
++                    rows.push_back((self.row_values_in(l), self.row_types_in(l)));
++                    r = l1::step(l, self.stmt);
++                }
++                if r != l1::ROW && r != l1::DONE {
++                    error = Some(error_of(l, conn.db, r));
++                }
++                let Some(o) = &mut own else { return r };
++                o.end = r;
++                if r != l1::DONE && !(r & 0xff == l1::CONSTRAINT && conn.keeps_changes(l, self.stmt, o)) {
++                    return conn.end_own(l, &mut own);
++                }
 +            }
-+            r
++            if let Some(o) = &own {
++                let r = conn.with_own(l, |l| l1::step(l, o.commit));
++                if r != l1::DONE {
++                    return r;
++                }
++            }
++            conn.end_own(l, &mut own)
 +        });
-+        if rows.is_empty() {
-+            return end;
++        if own.is_some() {
++            // (its COMMIT failed, or has waited too long)
++            let mut l = conn.lib.borrow_mut();
++            error = Some(error_of(&mut l, conn.db, end));
++            conn.end_own(&mut l, &mut own);
 +        }
-+        *self.written.borrow_mut() = Some(Written { rows, end });
-+        l1::ROW
++        if rows.is_empty() {
++            return error.map_or(Ok(end), Err);
++        }
++        *self.written.borrow_mut() = Some(Written { rows, error });
++        Ok(l1::ROW)
 +    }
 +
 +    fn step(&self) -> Result<bool> {
-+        let r = self.step_code();
-+        if r == l1::ROW {
-+            Ok(true)
-+        } else if r == l1::DONE {
-+            Ok(false)
-+        } else {
-+            Err(self.conn.error(r))
-+        }
++        Ok(self.step_code()? == l1::ROW)
 +    }
 +
 +    fn reset(&self) -> i32 {
@@ -16006,12 +16233,12 @@ index 0000000000..e51de67815
 +        self.conn.clear_idle_interrupt();
 +        let r = self.step_code();
 +        let rr = self.reset();
-+        if r == l1::DONE {
-+            if rr == l1::OK { Ok(self.conn.changes() as usize) } else { Err(self.conn.error(rr)) }
-+        } else if r == l1::ROW {
++        if r? == l1::ROW {
 +            Err(Error::ExecuteReturnedResults)
++        } else if rr == l1::OK {
++            Ok(self.conn.changes() as usize)
 +        } else {
-+            Err(self.conn.error(r))
++            Err(self.conn.error(rr))
 +        }
 +    }
 +
@@ -16617,6 +16844,7 @@ index 0000000000..e51de67815
 +        lib: LibCell::new(lib),
 +        busy: Arc::new(std::sync::Mutex::new(Busy::No)),
 +        busy_wanted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
++        own: Default::default(),
 +        lent_to_callback: true,
 +        db,
 +        path: None,
@@ -17767,10 +17995,14 @@ index 0000000000..e51de67815
 +            F: for<'r> FnMut(AuthContext<'r>) -> Authorization + Send + 'static,
 +        {
 +            type A = Box<dyn Fn(&mut Lib, i32, Option<&CStr>, Option<&CStr>, Option<&CStr>, Option<&CStr>) -> i32 + Send + Sync>;
++            let own = self.own.clone();
 +            let cb = hook.map(|f| {
 +                let f = std::sync::Mutex::new(f);
 +                Box::new(
 +                    move |_l: &mut Lib, code: i32, a1: Option<&CStr>, a2: Option<&CStr>, db: Option<&CStr>, acc: Option<&CStr>| -> i32 {
++                        if own.load(std::sync::atomic::Ordering::Relaxed) {
++                            return l1::OK;
++                        }
 +                        let s = |x: Option<&CStr>| x.map(|c| c.to_string_lossy().into_owned());
 +                        let (a1, a2, db, acc) = (s(a1), s(a2), s(db), s(acc));
 +                        let mut g = f.lock().unwrap_or_else(|e| e.into_inner());
@@ -17942,9 +18174,13 @@ index 0000000000..e51de67815
 +        where
 +            F: FnMut(TraceEvent<'_>) + Send + 'static,
 +        {
++            let own = self.own.clone();
 +            let cb = trace_fn.map(|f| {
 +                let f = std::sync::Mutex::new(f);
 +                Box::new(move |l: &mut Lib, ev: capi::TraceEvent| -> i32 {
++                    if own.load(std::sync::atomic::Ordering::Relaxed) {
++                        return l1::OK;
++                    }
 +                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
 +                        let mut f = f.lock().unwrap_or_else(|e| e.into_inner());
 +                        match ev {
