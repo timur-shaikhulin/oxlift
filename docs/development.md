@@ -138,6 +138,18 @@ paths it reads (`inputs`) and, for a build, the folder its dependants read
 | `confidential` | nothing in the repository, nor in its commits not pushed yet, carries the marker of the project's private files (`core/confidential.py`, which also runs in CI on every push and pull request) |
 | `tinyhash_crate` | the second library's crate, made from its directory of data alone, passes the crate checks and its tests |
 
+### On a pull request
+
+`.github/workflows/gates.yml` builds the image `gates` from the pull
+request and runs every gate in it, a group a machine
+(`images/gates.sh`); the job `Gates passed` is the one to wait for. So a
+change can be made and proven without a machine that builds LLVM: a
+change of the translator is a change of `lang/c/llvm/oxlift-clang.patch`.
+When a gate fails, the run's artifact `gates-GROUP` has the failed gates'
+logs and, where a gate compares with committed files (the examples, the
+APIs' lists, the rules' registry), `expected.diff`: those files as this
+translator makes them, for `git apply` if the change is meant.
+
 The gates that compare against a committed list fail on any change, good
 or bad. When a change is meant, rerun the tool with `--write` and commit
 the list with the change. (`--write` also prints the report as Markdown;
@@ -206,7 +218,7 @@ check-public`), or carries the marker of the project's private files
 A change of the translator reaches ox-sqlite by a new version of oxlift:
 
 1. Raise `VERSION` (library-repo.md, "The images", says which part).
-2. Run the workflow `images`: `gh workflow run images.yml`. To try the
+2. Pushed to `master`, that starts the workflow `images`. To try the
    images here first: `images/context.sh`, then `docker build -f
    images/Dockerfile --target oxlift .` (`--target gates` for the other).
 3. ox-sqlite's workflow `factory` finds the new images (every night, or

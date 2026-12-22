@@ -14,7 +14,10 @@ on:
         description: "push to GHCR (false: build only)"
         type: boolean
         default: true
+  # (a merge that raises VERSION makes that version's images)
   push:
+    branches: [master]
+    paths: [VERSION]
     tags: ["v*"]
 permissions:
   contents: read
