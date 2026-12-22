@@ -12602,10 +12602,10 @@ index 0000000000..ed770db01a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..6081f68886
+index 0000000000..3c4d9bfbf3
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,9453 @@
+@@ -0,0 +1,9437 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -15485,10 +15485,7 @@ index 0000000000..6081f68886
 +                        return 0;
 +                    }
 +                    let mut g = f.lock().unwrap_or_else(|e| e.into_inner());
-+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut **g)) {
-+                        Ok(r) => i32::from(r),
-+                        Err(_) => 1,
-+                    }
++                    i32::from(std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut **g)).unwrap_or_default())
 +                })),
 +            ),
 +            (Some(interrupt), user) => {
@@ -15514,7 +15511,7 @@ index 0000000000..6081f68886
 +                                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut **g));
 +                                // (it may have raised it itself)
 +                                interrupt.give(l, db);
-+                                return r.map_or(1, i32::from);
++                                return i32::from(r.unwrap_or_default());
 +                            }
 +                        }
 +                        0
@@ -18014,7 +18011,7 @@ index 0000000000..6081f68886
 +
 +    impl Connection {
 +        /// Calls `hook` before each commit (`true`: the commit becomes a
-+        /// rollback).
++        /// rollback; a panic counts as `false`).
 +        pub fn commit_hook<F>(&mut self, hook: Option<F>) -> Result<()>
 +        where
 +            F: FnMut() -> bool + Send + 'static,
@@ -18023,10 +18020,7 @@ index 0000000000..6081f68886
 +                let f = std::sync::Mutex::new(f);
 +                Box::new(move |_l: &mut Lib| -> i32 {
 +                    let mut g = f.lock().unwrap_or_else(|e| e.into_inner());
-+                    match catch_unwind(AssertUnwindSafe(&mut *g)) {
-+                        Ok(r) => i32::from(r),
-+                        Err(_) => 1,
-+                    }
++                    i32::from(catch_unwind(AssertUnwindSafe(&mut *g)).unwrap_or_default())
 +                }) as Box<dyn Fn(&mut Lib) -> i32 + Send + Sync>
 +            });
 +            let mut l = self.lib.borrow_mut();
@@ -18105,7 +18099,7 @@ index 0000000000..6081f68886
 +        }
 +
 +        /// Calls `handler` every `num_ops` virtual machine steps (`true`:
-+        /// interrupt).
++        /// interrupt; a panic counts as `false`).
 +        pub fn progress_handler<F>(&mut self, num_ops: c_int, handler: Option<F>) -> Result<()>
 +        where
 +            F: FnMut() -> bool + Send + 'static,
@@ -18157,7 +18151,7 @@ index 0000000000..6081f68886
 +        }
 +
 +        /// Calls `hook` after each commit in write-ahead-log mode, with the
-+        /// log's number of pages.
++        /// log's number of pages (a panic counts as `Ok`).
 +        pub fn wal_hook<F>(&mut self, hook: Option<F>) -> Result<()>
 +        where
 +            F: FnMut(&mut Wal<'_>, c_int) -> Result<()> + Send + 'static,
@@ -18171,7 +18165,8 @@ index 0000000000..6081f68886
 +                    match catch_unwind(AssertUnwindSafe(|| g(&mut wal, pages))) {
 +                        Ok(Ok(())) => l1::OK,
 +                        Ok(Err(Error::SqliteFailure(e, _))) => e.extended_code,
-+                        _ => l1::ERROR,
++                        Ok(Err(_)) => l1::ERROR,
++                        Err(_) => l1::OK,
 +                    }
 +                }) as Box<dyn Fn(&mut Lib, Option<l1::Db>, Option<&CStr>, i32) -> i32 + Send + Sync>
 +            });
@@ -21245,6 +21240,11 @@ index 0000000000..6081f68886
 +        aux: Option<T::Aux>,
 +    }
 +
++    /// What a table's or cursor's method returns: a panic in it is an error.
++    fn call<R>(f: impl FnOnce() -> Result<R>) -> Result<R> {
++        catch_unwind(AssertUnwindSafe(f)).unwrap_or(Err(Error::UnwindingPanic))
++    }
++
 +    /// An error as the table's message, and its code.
 +    fn vtab_error(l: &mut Lib, vt: Option<Handle<capi::sqlite3_vtab>>, err: Error) -> i32 {
 +        let (code, msg) = match err {
@@ -21278,10 +21278,10 @@ index 0000000000..6081f68886
 +            let r = {
 +                let mut c = VTabConnection { lib: l.relend(), db };
 +                let aux = g.aux.as_ref();
-+                catch_unwind(AssertUnwindSafe(|| make(&mut c, aux, module, database, table, rest)))
++                call(|| make(&mut c, aux, module, database, table, rest))
 +            };
 +            match r {
-+                Ok(Ok((sql, table))) => {
++                Ok((sql, table)) => {
 +                    let rc = l1::declare_vtab(l, db, &sql);
 +                    if rc != l1::OK {
 +                        return rc;
@@ -21291,7 +21291,7 @@ index 0000000000..6081f68886
 +                    *vt = Some(h);
 +                    l1::OK
 +                }
-+                Ok(Err(e)) => {
++                Err(e) => {
 +                    let (code, msg) = match e {
 +                        Error::SqliteFailure(e, s) => (e.extended_code, s),
 +                        e => (l1::ERROR, Some(e.to_string())),
@@ -21299,7 +21299,6 @@ index 0000000000..6081f68886
 +                    *err = msg.and_then(|m| CString::new(m).ok());
 +                    code
 +                }
-+                Err(_) => l1::ERROR,
 +            }
 +        })
 +    }
@@ -21316,16 +21315,15 @@ index 0000000000..6081f68886
 +            let Some(t) = g.tables.get_mut(&vt) else { return l1::MISUSE };
 +            let r = {
 +                let lib = types::lend(l);
-+                catch_unwind(AssertUnwindSafe(|| up(t, &lib, db, argv)))
++                call(|| up(t, &lib, db, argv))
 +            };
 +            match r {
-+                Ok(Ok(Some(id))) => {
++                Ok(Some(id)) => {
 +                    *rowid = id;
 +                    l1::OK
 +                }
-+                Ok(Ok(None)) => l1::OK,
-+                Ok(Err(e)) => vtab_error(l, Some(vt), e),
-+                Err(_) => l1::ERROR,
++                Ok(None) => l1::OK,
++                Err(e) => vtab_error(l, Some(vt), e),
 +            }
 +        })
 +    }
@@ -21336,10 +21334,9 @@ index 0000000000..6081f68886
 +            let Some(vt) = vt else { return l1::MISUSE };
 +            let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
 +            let Some(t) = g.tables.get_mut(&vt) else { return l1::MISUSE };
-+            match catch_unwind(AssertUnwindSafe(|| f(t))) {
-+                Ok(Ok(())) => l1::OK,
-+                Ok(Err(e)) => vtab_error(l, Some(vt), e),
-+                Err(_) => l1::ERROR,
++            match call(|| f(t)) {
++                Ok(()) => l1::OK,
++                Err(e) => vtab_error(l, Some(vt), e),
 +            }
 +        })
 +    }
@@ -21355,19 +21352,12 @@ index 0000000000..6081f68886
 +                    let Some(vt) = vt else { return l1::OK };
 +                    let t = st.lock().unwrap_or_else(|e| e.into_inner()).tables.remove(&vt);
 +                    if let (Some(tbl), Some(destroy)) = (t.as_ref(), destroy) {
-+                        match catch_unwind(AssertUnwindSafe(|| destroy(tbl))) {
-+                            Ok(Ok(())) => {}
-+                            Ok(Err(e)) => {
-+                                let rc = vtab_error(l, Some(vt), e);
-+                                if let Some(tbl) = t {
-+                                    st.lock().unwrap_or_else(|e| e.into_inner()).tables.insert(vt, tbl);
-+                                }
-+                                return rc;
++                        if let Err(e) = call(|| destroy(tbl)) {
++                            let rc = vtab_error(l, Some(vt), e);
++                            if let Some(tbl) = t {
++                                st.lock().unwrap_or_else(|e| e.into_inner()).tables.insert(vt, tbl);
 +                            }
-+                            Err(_) => {
-+                                let _ = catch_unwind(AssertUnwindSafe(|| drop(t)));
-+                                return l1::ERROR;
-+                            }
++                            return rc;
 +                        }
 +                    }
 +                    let _ = catch_unwind(AssertUnwindSafe(|| drop(t)));
@@ -21390,14 +21380,13 @@ index 0000000000..6081f68886
 +                    let g = st_bi.lock().unwrap_or_else(|e| e.into_inner());
 +                    let Some(t) = g.tables.get(&vt) else { return l1::MISUSE };
 +                    let mut info = IndexInfo::read(l, h);
-+                    match catch_unwind(AssertUnwindSafe(|| t.best_index(&mut info))) {
-+                        Ok(Ok(true)) => {
++                    match call(|| t.best_index(&mut info)) {
++                        Ok(true) => {
 +                            info.write(l, h);
 +                            l1::OK
 +                        }
-+                        Ok(Ok(false)) => l1::CONSTRAINT,
-+                        Ok(Err(e)) => vtab_error(l, Some(vt), e),
-+                        Err(_) => l1::ERROR,
++                        Ok(false) => l1::CONSTRAINT,
++                        Err(e) => vtab_error(l, Some(vt), e),
 +                    }
 +                })),
 +                xDestroy: Some(if module.eponymous { disconnect.clone() } else { Arc::new(gone(s(&st), module.destroy)) }),
@@ -21406,15 +21395,14 @@ index 0000000000..6081f68886
 +                    let Some(vt) = vt else { return l1::MISUSE };
 +                    let mut g = st_open.lock().unwrap_or_else(|e| e.into_inner());
 +                    let Some(t) = g.tables.get_mut(&vt) else { return l1::MISUSE };
-+                    match catch_unwind(AssertUnwindSafe(|| t.open())) {
-+                        Ok(Ok(c)) => {
++                    match call(|| t.open()) {
++                        Ok(c) => {
 +                            let Some(h) = l.alloc_record::<capi::sqlite3_vtab_cursor>() else { return l1::NOMEM };
 +                            g.cursors.insert(h, c);
 +                            *cur = Some(h);
 +                            l1::OK
 +                        }
-+                        Ok(Err(e)) => vtab_error(l, Some(vt), e),
-+                        Err(_) => l1::ERROR,
++                        Err(e) => vtab_error(l, Some(vt), e),
 +                    }
 +                })),
 +                xClose: Some(Arc::new(move |l: &mut Lib, cur: Option<Handle<capi::sqlite3_vtab_cursor>>| {
@@ -21443,32 +21431,30 @@ index 0000000000..6081f68886
 +                            #[cfg(feature = "array")]
 +                            arrays,
 +                        };
-+                        catch_unwind(AssertUnwindSafe(|| c.filter(idx_num, idx_str.as_deref(), &f)))
++                        call(|| c.filter(idx_num, idx_str.as_deref(), &f))
 +                    };
 +                    match r {
-+                        Ok(Ok(())) => l1::OK,
-+                        Ok(Err(e)) => {
++                        Ok(()) => l1::OK,
++                        Err(e) => {
 +                            let vt = l.view(cur).pVtab();
 +                            vtab_error(l, vt, e)
 +                        }
-+                        Err(_) => l1::ERROR,
 +                    }
 +                })),
 +                xNext: Some(Arc::new(move |l: &mut Lib, cur: Option<Handle<capi::sqlite3_vtab_cursor>>| {
 +                    let Some(cur) = cur else { return l1::MISUSE };
 +                    let mut g = st_next.lock().unwrap_or_else(|e| e.into_inner());
 +                    let Some(c) = g.cursors.get_mut(&cur) else { return l1::MISUSE };
-+                    let r = catch_unwind(AssertUnwindSafe(|| c.next()));
++                    let r = call(|| c.next());
 +                    if interrupt.stops(l, db) {
 +                        return l1::INTERRUPT;
 +                    }
 +                    match r {
-+                        Ok(Ok(())) => l1::OK,
-+                        Ok(Err(e)) => {
++                        Ok(()) => l1::OK,
++                        Err(e) => {
 +                            let vt = l.view(cur).pVtab();
 +                            vtab_error(l, vt, e)
 +                        }
-+                        Err(_) => l1::ERROR,
 +                    }
 +                })),
 +                xEof: Some(Arc::new(move |_l: &mut Lib, cur: Option<Handle<capi::sqlite3_vtab_cursor>>| {
@@ -21482,31 +21468,29 @@ index 0000000000..6081f68886
 +                    let Some(c) = g.cursors.get(&cur) else { return l1::MISUSE };
 +                    let r = {
 +                        let mut cx = Context { lib: l.relend(), ctx };
-+                        catch_unwind(AssertUnwindSafe(|| c.column(&mut cx, i)))
++                        call(|| c.column(&mut cx, i))
 +                    };
 +                    match r {
-+                        Ok(Ok(())) => l1::OK,
-+                        Ok(Err(e)) => {
++                        Ok(()) => l1::OK,
++                        Err(e) => {
 +                            let vt = l.view(cur).pVtab();
 +                            vtab_error(l, vt, e)
 +                        }
-+                        Err(_) => l1::ERROR,
 +                    }
 +                })),
 +                xRowid: module.rowid.then(|| -> RowidFn { Arc::new(move |l: &mut Lib, cur: Option<Handle<capi::sqlite3_vtab_cursor>>, rowid: &mut i64| {
 +                    let Some(cur) = cur else { return l1::MISUSE };
 +                    let g = st_rowid.lock().unwrap_or_else(|e| e.into_inner());
 +                    let Some(c) = g.cursors.get(&cur) else { return l1::MISUSE };
-+                    match catch_unwind(AssertUnwindSafe(|| c.rowid())) {
-+                        Ok(Ok(r)) => {
++                    match call(|| c.rowid()) {
++                        Ok(r) => {
 +                            *rowid = r;
 +                            l1::OK
 +                        }
-+                        Ok(Err(e)) => {
++                        Err(e) => {
 +                            let vt = l.view(cur).pVtab();
 +                            vtab_error(l, vt, e)
 +                        }
-+                        Err(_) => l1::ERROR,
 +                    }
 +                }) }),
 +                xUpdate: module.update.map(|up| updater(s(&st), up, self.db)),
