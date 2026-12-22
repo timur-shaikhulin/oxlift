@@ -350,9 +350,10 @@ OXLIFT_LIBRARY(sqlite) {
        "open.SQLITE_OPEN_FULL_MUTEX=SQLITE_OPEN_FULLMUTEX; open.SQLITE_OPEN_SHARED_CACHE=SQLITE_OPEN_SHAREDCACHE; "
        "open.SQLITE_OPEN_PRIVATE_CACHE=SQLITE_OPEN_PRIVATECACHE; open.SQLITE_OPEN_NOFOLLOW=SQLITE_OPEN_NOFOLLOW; "
        "open.SQLITE_OPEN_EXRESCODE=SQLITE_OPEN_EXRESCODE; "
-       "open_default=SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE|SQLITE_OPEN_URI|SQLITE_OPEN_NOMUTEX",
-       "opens a connection; the flags and their default",
-       "rusqlite src/lib.rs OpenFlags, InnerConnection::open_with_flags");
+       "open_default=SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE|SQLITE_OPEN_URI|SQLITE_OPEN_NOMUTEX; "
+       "SHARED_CACHE=\"shared\"; SHARED_MEMORY_VFS=\"memdb\"",
+       "opens a connection; the flags and their default; what a name says of a memory database that connections share",
+       "rusqlite src/lib.rs OpenFlags, InnerConnection::open_with_flags; https://sqlite.org/inmemorydb.html");
   fact(Rule::ApiLevel2, {"sqlite3_close"}, "close", "closes it", rusqlite);
   fact(Rule::ApiLevel2, {"sqlite3_extended_result_codes"}, "extended_result_codes", "extended codes on open", rusqlite);
   fact(Rule::ApiLevel2, {"sqlite3_db_filename"}, "db_filename; MAIN_DB=c\"main\"; TEMP_DB=c\"temp\"",
