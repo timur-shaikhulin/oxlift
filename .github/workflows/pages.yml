@@ -1,0 +1,47 @@
+# The website, https://oxlift.dev (docs/site), built and published on GitHub
+# Pages: when it changes on master, once a day (the figures come from
+# ox-sqlite's status report), and by hand. A pull request only builds it.
+name: pages
+on:
+  push:
+    branches: [master]
+    paths: ["docs/site/**", ".github/workflows/pages.yml"]
+  pull_request:
+    paths: ["docs/site/**", ".github/workflows/pages.yml"]
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    name: The site
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: ox-sqlite's status report
+        run: curl -fsSL --retry 3 -o docs/site/data/status.json https://raw.githubusercontent.com/timur-shaikhulin/ox-sqlite/main/reports/status.json
+      - run: python3 docs/site/build.py
+      - uses: actions/upload-pages-artifact@v3
+        if: github.event_name != 'pull_request'
+        with:
+          path: docs/site/dist
+  deploy:
+    name: Published
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.pages.outputs.page_url }}
+    steps:
+      - id: pages
+        uses: actions/deploy-pages@v4
