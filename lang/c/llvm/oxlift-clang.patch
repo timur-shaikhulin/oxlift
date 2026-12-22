@@ -7515,10 +7515,10 @@ index 0000000000..2c503b638a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/EmitCapi.cpp b/clang/lib/CIR/Rust/EmitCapi.cpp
 new file mode 100644
-index 0000000000..920cf3dc40
+index 0000000000..15eec705a0
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/EmitCapi.cpp
-@@ -0,0 +1,2307 @@
+@@ -0,0 +1,2313 @@
 +//===- EmitCapi.cpp - Level 1: the C API in safe Rust -------------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -9768,10 +9768,18 @@ index 0000000000..920cf3dc40
 +         "    impl<'a> std::ops::Deref for Relent<'a> { type Target = Library<'a>; fn deref(&self) -> &Library<'a> { &self.lib } }\n"
 +         "    impl<'a> std::ops::DerefMut for Relent<'a> { fn deref_mut(&mut self) -> &mut Library<'a> { &mut self.lib } }\n"
 +         "    impl Drop for Relent<'_> { fn drop(&mut self) { std::mem::swap(self.home, &mut self.lib.m); } }\n\n"
-+         "    impl Default for Library<'static> { fn default() -> Self { let (mem, m) = engine::new_mem(); Library { buf: Buf::Own(mem), m } } }\n\n"
++         "    impl Default for Library<'static> { fn default() -> Self { Library::try_new().unwrap_or_else(|| panic!(\"{}\", crt::NO_MEMORY)) } }\n\n"
 +         "    impl Library<'static> {\n"
 +         "        /// A new library: its own memory and state, one instance of the library.\n"
-+         "        pub fn new() -> Library<'static> { Library::default() }\n    }\n\n"
++         "        /// Panics when the system has no memory for one.\n"
++         "        pub fn new() -> Library<'static> { Library::default() }\n"
++         "\n"
++         "        /// A new library, or None when the system has no memory for one (what\n"
++         "        /// Level 2 makes an error of).\n"
++         "        #[doc(hidden)]\n"
++         "        pub fn try_new() -> Option<Library<'static>> { let (mem, m) = engine::new_mem()?; Some(Library { buf: Buf::Own(mem), m }) }\n"
++         "    }\n"
++         "\n"
 +         "    impl<'m> Library<'m> {\n"
 +         "        /// The memory and the state, for a call of the engine. The library's own\n"
 +         "        /// memory is grown first when more than half of it is in use: it cannot\n"
@@ -9796,9 +9804,7 @@ index 0000000000..920cf3dc40
 +         "        /// brings it back.\n"
 +         "        pub fn detach(&mut self) -> Library<'static> {\n"
 +         "            // (what is in use: the rest is zero pages, touched by neither side)\n"
-+         "            let (mem, n) = (self.mem(), self.m.in_use());\n"
-+         "            let mut v = vec![0u8; mem.len()];\n"
-+         "            v[..n].copy_from_slice(&mem[..n]);\n"
++         "            let v = self.m.copied(self.mem());\n"
 +         "            Library { buf: Buf::Fixed(v), m: std::mem::replace(&mut self.m, Runtime::empty()) }\n"
 +         "        }\n\n"
 +         "        /// The memory and the state of `d`, which `detach` gave, back in this library.\n"
@@ -9806,7 +9812,7 @@ index 0000000000..920cf3dc40
 +         "            let Library { buf, m } = d;\n"
 +         "            let v = match buf { Buf::Own(v) | Buf::Fixed(v) => v, Buf::Lent(_) => unreachable!() };\n"
 +         "            let mem: &mut [u8] = match &mut self.buf { Buf::Own(o) | Buf::Fixed(o) => &mut o[..], Buf::Lent(s) => &mut **s };\n"
-+         "            assert_eq!(mem.len(), v.len(), \"rejoin: not the library detach gave\");\n"
++         "            assert!(v.len() <= mem.len(), \"rejoin: not the library detach gave\");\n"
 +         "            let n = m.in_use();\n"
 +         "            mem[..n].copy_from_slice(&v[..n]);\n"
 +         "            self.m = m;\n"
@@ -12596,10 +12602,10 @@ index 0000000000..ed770db01a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..ad69c7b634
+index 0000000000..6081f68886
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,9441 @@
+@@ -0,0 +1,9453 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -12709,17 +12715,29 @@ index 0000000000..ad69c7b634
 +}
 +
 +/// The library's description of a result code (its errstr), from an
-+/// instance kept for the purpose by each thread.
++/// instance made for the purpose; each thread keeps what was said.
 +fn code_to_string(code: i32) -> String {
-+    thread_local!(static LIB: RefCell<Option<capi::Library<'static>>> = const { RefCell::new(None) });
-+    LIB.with(|c| {
-+        let mut c = c.borrow_mut();
-+        let l = c.get_or_insert_with(capi::Library::new);
-+        match l1::errstr(l, code) {
++    thread_local!(static SAID: RefCell<std::collections::BTreeMap<i32, String>> = const { RefCell::new(std::collections::BTreeMap::new()) });
++    SAID.with(|c| {
++        if let Some(s) = c.borrow().get(&code) {
++            return s.clone();
++        }
++        let Some(mut l) = capi::Library::try_new() else {
++            return if code & 0xff == l1::NOMEM { "out of memory" } else { "Unknown error code" }.to_owned();
++        };
++        let s = match l1::errstr(&mut l, code) {
 +            Some(s) => s.to_string_lossy().into_owned(),
 +            None => "Unknown error code".to_owned(),
-+        }
++        };
++        c.borrow_mut().insert(code, s.clone());
++        s
 +    })
++}
++
++/// A new instance of the library, or the library's own error when there is
++/// no memory for one.
++fn new_library() -> Result<capi::Library<'static>> {
++    capi::Library::try_new().ok_or_else(|| error_from_code(l1::NOMEM, None))
 +}
 +
 +const UNKNOWN_COLUMN: usize = usize::MAX;
@@ -14785,7 +14803,7 @@ index 0000000000..ad69c7b634
 +    fn open_c_only(path: &CStr, flags: OpenFlags, vfs: Option<&CStr>) -> Result<Connection> {
 +        // First in a library of its own: the full path the library gives
 +        // the file says which instance the connection belongs to (D46).
-+        let mut lib = capi::Library::new();
++        let mut lib = new_library()?;
 +        let first = open_in(&mut lib, path, flags.bits(), vfs)?;
 +        let file = l1::db_filename(&mut lib, first, l1::MAIN_DB)
 +            .map(|f| lib.filename_text(f).to_bytes().to_vec())
@@ -19915,7 +19933,7 @@ index 0000000000..ad69c7b634
 +    impl Changeset {
 +        /// The changes undone.
 +        pub fn invert(&self) -> Result<Changeset> {
-+            let mut l = capi::Library::new();
++            let mut l = new_library()?;
 +            let mut out = None;
 +            check(l1::changeset_invert(&mut l, &self.cs, Some(&mut out)))?;
 +            Ok(Changeset { cs: out.unwrap_or_default() })
@@ -19928,7 +19946,7 @@ index 0000000000..ad69c7b634
 +
 +        /// Both's changes.
 +        pub fn concat(a: &Changeset, b: &Changeset) -> Result<Changeset> {
-+            let mut l = capi::Library::new();
++            let mut l = new_library()?;
 +            let mut out = None;
 +            let (mut x, mut y) = (a.cs.clone(), b.cs.clone());
 +            check(l1::changeset_concat(&mut l, &mut x, &mut y, Some(&mut out)))?;
@@ -19964,7 +19982,7 @@ index 0000000000..ad69c7b634
 +
 +    impl ChangesetIter<'_> {
 +        fn of<'a>(mut cs: Vec<u8>) -> Result<ChangesetIter<'a>> {
-+            let mut lib = capi::Library::new();
++            let mut lib = new_library()?;
 +            let mut it = None;
 +            check(l1::changeset_start(&mut lib, &mut it, &mut cs))?;
 +            Ok(ChangesetIter { lib, it, item: None, phantom: std::marker::PhantomData })
@@ -20146,7 +20164,7 @@ index 0000000000..ad69c7b634
 +    impl Changegroup {
 +        /// An empty group.
 +        pub fn new() -> Result<Self> {
-+            let mut lib = capi::Library::new();
++            let mut lib = new_library()?;
 +            let mut cg = None;
 +            check(l1::changegroup_new(&mut lib, &mut cg))?;
 +            Ok(Changegroup { lib, cg: cg.expect("a changegroup") })
@@ -24301,10 +24319,10 @@ index 0000000000..0e83849880
 +  )
 diff --git a/clang/tools/ir-rust/ir-rust.cpp b/clang/tools/ir-rust/ir-rust.cpp
 new file mode 100644
-index 0000000000..7a088d333d
+index 0000000000..59c646ff80
 --- /dev/null
 +++ b/clang/tools/ir-rust/ir-rust.cpp
-@@ -0,0 +1,2877 @@
+@@ -0,0 +1,2878 @@
 +//===- ir-rust.cpp - the optimized program to safe Rust over crt ----------===//
 +//
 +// oxlift (its docs/safe.md): the C program as
@@ -27094,12 +27112,13 @@ index 0000000000..7a088d333d
 +    }
 +    line("];");
 +    line("");
-+    line("pub fn new_mem() -> (Vec<u8>, Runtime) {");
-+    line(std::string("    let (mem, mut rt) = Runtime::") + (Lib ? "for_library" : "new") + "(&GLOBALS);");
++    // (a library's memory may be refused: its owner says so in its own way)
++    line(std::string("pub fn new_mem() -> ") + (Lib ? "Option<(Vec<u8>, Runtime)>" : "(Vec<u8>, Runtime)") + " {");
++    line(std::string("    let (mem, mut rt) = Runtime::") + (Lib ? "for_library(&GLOBALS)?;" : "new(&GLOBALS);"));
 +    line("    rt.hooks.cmp = Some(hook_cmp);");
 +    line("    rt.hooks.void0 = Some(" + Void0 + ");");
 +    line("    rt.hooks.thread = Some(" + Thread + ");");
-+    line("    (mem, rt)");
++    line(Lib ? "    Some((mem, rt))" : "    (mem, rt)");
 +    line("}");
 +    if (Main && !Lib) {
 +      line("");
