@@ -276,9 +276,10 @@ def cmd_crate(_args):
         env["CARGO_PROFILE_DEV_OPT_LEVEL"] = "0"
         env["CARGO_PROFILE_DEV_DEBUG"] = "0"
         env["CARGO_PROFILE_DEV_INCREMENTAL"] = "false"
-        env["RUST_MIN_STACK"] = "16777216"
         rusq = CRATES_ROOT / "ox-rusqlite"
-        run(["cargo", "test", "--no-default-features", "--test", "features", "--quiet"], cwd=rusq, env=env)
+        # (debug builds, on the 2 MB a test's thread has: no RUST_MIN_STACK, ox-sqlite#67)
+        env.pop("RUST_MIN_STACK", None)
+        run(["cargo", "test", "--no-default-features", "--test", "features", "--test", "stack", "--quiet"], cwd=rusq, env=env)
         for feat in RUSQLITE_FEATURES:
             run(["cargo", "test", "--features", feat, "--test", "features", "--quiet"], cwd=rusq, env=env)
         run(

@@ -29,6 +29,13 @@ pub mod ops;
 
 use std::fmt as sfmt;
 
+// `#[cfg_attr(debug_assertions, inline)] #[cfg_attr(not(debug_assertions),
+// inline(always))]` on the small functions here: always inlined, but not in
+// a debug build. There rustc gives every inlined copy stack of its own, never
+// shared: SQLite's interpreter, with 3,400 loads and stores, took 1.4 MB
+// of stack for one call, and `SELECT 1` did not fit a test's 2 MB thread
+// (ox-sqlite#67; libs/sqlite/tests/crate/rusqlite/stack.rs holds it).
+
 /// A C pointer: an address in the program's memory in its low 32 bits (an
 /// instance's memory is at most 4 GiB), and in its high 32 bits what tells
 /// allocations apart: a heap block's serial number, so that `free`,
@@ -69,18 +76,18 @@ impl Ptr {
 
     /// The global at address `a` (the translation's `g::NAME`: it lays the
     /// globals out, `Global::addr`).
-    #[inline(always)]
+    #[cfg_attr(debug_assertions, inline)] #[cfg_attr(not(debug_assertions), inline(always))]
     pub const fn global(a: u32) -> Ptr {
         Ptr(a as u64)
     }
     /// The address (the low 32 bits).
-    #[inline(always)]
+    #[cfg_attr(debug_assertions, inline)] #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn off(self) -> u32 {
         self.0 as u32
     }
     /// What tells its allocation from others at its address (the high 32
     /// bits): a heap block's serial number.
-    #[inline(always)]
+    #[cfg_attr(debug_assertions, inline)] #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn serial(self) -> u32 {
         (self.0 >> 32) as u32
     }
@@ -136,7 +143,7 @@ impl Ptr {
 /// value moves (an address out of range is caught at the access).
 impl std::ops::Add<i64> for Ptr {
     type Output = Ptr;
-    #[inline(always)]
+    #[cfg_attr(debug_assertions, inline)] #[cfg_attr(not(debug_assertions), inline(always))]
     fn add(self, n: i64) -> Ptr {
         Ptr(self.0.wrapping_add(n as u64))
     }
@@ -144,7 +151,7 @@ impl std::ops::Add<i64> for Ptr {
 
 impl std::ops::Sub<i64> for Ptr {
     type Output = Ptr;
-    #[inline(always)]
+    #[cfg_attr(debug_assertions, inline)] #[cfg_attr(not(debug_assertions), inline(always))]
     fn sub(self, n: i64) -> Ptr {
         Ptr(self.0.wrapping_sub(n as u64))
     }
@@ -345,11 +352,11 @@ macro_rules! scalar {
     ($($t:ty),*) => {$(
         impl Scalar for $t {
             const SIZE: usize = std::mem::size_of::<$t>();
-            #[inline(always)]
+            #[cfg_attr(debug_assertions, inline)] #[cfg_attr(not(debug_assertions), inline(always))]
             fn read(b: &[u8]) -> Self {
                 <$t>::from_le_bytes(b[..Self::SIZE].try_into().unwrap())
             }
-            #[inline(always)]
+            #[cfg_attr(debug_assertions, inline)] #[cfg_attr(not(debug_assertions), inline(always))]
             fn write(self, b: &mut [u8]) {
                 b[..Self::SIZE].copy_from_slice(&self.to_le_bytes());
             }
@@ -370,11 +377,11 @@ impl Scalar for bool {
 
 impl Scalar for Ptr {
     const SIZE: usize = 8;
-    #[inline(always)]
+    #[cfg_attr(debug_assertions, inline)] #[cfg_attr(not(debug_assertions), inline(always))]
     fn read(b: &[u8]) -> Self {
         Ptr(u64::read(b))
     }
-    #[inline(always)]
+    #[cfg_attr(debug_assertions, inline)] #[cfg_attr(not(debug_assertions), inline(always))]
     fn write(self, b: &mut [u8]) {
         self.0.write(b)
     }
@@ -394,7 +401,7 @@ pub trait Record {
 }
 
 /// A field of a view: the T at offset o of its record's bytes.
-#[inline(always)]
+#[cfg_attr(debug_assertions, inline)] #[cfg_attr(not(debug_assertions), inline(always))]
 pub fn get<T: Scalar>(b: &[u8], o: usize) -> T {
     match b.get(o..o + T::SIZE) {
         Some(f) => T::read(f),
@@ -402,7 +409,7 @@ pub fn get<T: Scalar>(b: &[u8], o: usize) -> T {
     }
 }
 
-#[inline(always)]
+#[cfg_attr(debug_assertions, inline)] #[cfg_attr(not(debug_assertions), inline(always))]
 pub fn set<T: Scalar>(b: &mut [u8], o: usize, v: T) {
     let n = b.len();
     match b.get_mut(o..o + T::SIZE) {
@@ -413,7 +420,7 @@ pub fn set<T: Scalar>(b: &mut [u8], o: usize, v: T) {
 
 /// A bit-field of a view: `size` bits from bit `at` of the unit of `w`
 /// bits at offset o (little-endian), sign-extended when `signed`.
-#[inline(always)]
+#[cfg_attr(debug_assertions, inline)] #[cfg_attr(not(debug_assertions), inline(always))]
 pub fn get_bits(b: &[u8], o: usize, w: u32, at: u32, size: u32, signed: bool) -> i128 {
     let n = w.div_ceil(8) as usize;
     let Some(u) = b.get(o..o + n) else { field_fail(b.len(), o, n) };
@@ -425,7 +432,7 @@ pub fn get_bits(b: &[u8], o: usize, w: u32, at: u32, size: u32, signed: bool) ->
     if signed { (v as i128) >> (128 - size) } else { (v >> (128 - size)) as i128 }
 }
 
-#[inline(always)]
+#[cfg_attr(debug_assertions, inline)] #[cfg_attr(not(debug_assertions), inline(always))]
 pub fn set_bits(b: &mut [u8], o: usize, w: u32, at: u32, size: u32, _signed: bool, v: i128) {
     let n = w.div_ceil(8) as usize;
     let have = b.len();
@@ -597,21 +604,21 @@ pub struct Runtime {
 
 impl std::ops::Deref for Runtime {
     type Target = Core;
-    #[inline(always)]
+    #[cfg_attr(debug_assertions, inline)] #[cfg_attr(not(debug_assertions), inline(always))]
     fn deref(&self) -> &Core {
         &self.core
     }
 }
 
 impl std::ops::DerefMut for Runtime {
-    #[inline(always)]
+    #[cfg_attr(debug_assertions, inline)] #[cfg_attr(not(debug_assertions), inline(always))]
     fn deref_mut(&mut self) -> &mut Core {
         &mut self.core
     }
 }
 
 /// The index in the memory of p's address (below `BASE`: past any length).
-#[inline(always)]
+#[cfg_attr(debug_assertions, inline)] #[cfg_attr(not(debug_assertions), inline(always))]
 fn at(p: Ptr) -> usize {
     p.off().wrapping_sub(BASE) as usize
 }
@@ -645,13 +652,13 @@ pub trait Memory {
     fn memcpy(&mut self, d: Ptr, s: Ptr, n: u64) -> Ptr;
 
     /// A record's view at p, to read its fields (D29).
-    #[inline(always)]
+    #[cfg_attr(debug_assertions, inline)] #[cfg_attr(not(debug_assertions), inline(always))]
     fn view<R: Record>(&self, p: Ptr) -> R::View<'_> {
         R::view(self.bytes(p, R::SIZE))
     }
 
     /// A record's view at p, to write its fields.
-    #[inline(always)]
+    #[cfg_attr(debug_assertions, inline)] #[cfg_attr(not(debug_assertions), inline(always))]
     fn view_mut<R: Record>(&mut self, p: Ptr) -> R::ViewMut<'_> {
         R::view_mut(self.bytes_mut(p, R::SIZE))
     }
@@ -788,7 +795,7 @@ pub trait Memory {
 impl Memory for [u8] {
     /// The n bytes at p: inside the memory (one compare; a null pointer's
     /// address is below the memory's first), or `fail`.
-    #[inline(always)]
+    #[cfg_attr(debug_assertions, inline)] #[cfg_attr(not(debug_assertions), inline(always))]
     fn bytes(&self, p: Ptr, n: usize) -> &[u8] {
         let i = at(p);
         match self.get(i..i.wrapping_add(n)) {
@@ -797,7 +804,7 @@ impl Memory for [u8] {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(debug_assertions, inline)] #[cfg_attr(not(debug_assertions), inline(always))]
     fn bytes_mut(&mut self, p: Ptr, n: usize) -> &mut [u8] {
         let i = at(p);
         if i.wrapping_add(n) > self.len() || i.wrapping_add(n) < i {
@@ -841,25 +848,25 @@ pub struct M<'a> {
 
 impl std::ops::Deref for M<'_> {
     type Target = Core;
-    #[inline(always)]
+    #[cfg_attr(debug_assertions, inline)] #[cfg_attr(not(debug_assertions), inline(always))]
     fn deref(&self) -> &Core {
         self.core
     }
 }
 
 impl std::ops::DerefMut for M<'_> {
-    #[inline(always)]
+    #[cfg_attr(debug_assertions, inline)] #[cfg_attr(not(debug_assertions), inline(always))]
     fn deref_mut(&mut self) -> &mut Core {
         self.core
     }
 }
 
 impl Memory for M<'_> {
-    #[inline(always)]
+    #[cfg_attr(debug_assertions, inline)] #[cfg_attr(not(debug_assertions), inline(always))]
     fn bytes(&self, p: Ptr, n: usize) -> &[u8] {
         self.mem.bytes(p, n)
     }
-    #[inline(always)]
+    #[cfg_attr(debug_assertions, inline)] #[cfg_attr(not(debug_assertions), inline(always))]
     fn bytes_mut(&mut self, p: Ptr, n: usize) -> &mut [u8] {
         self.mem.bytes_mut(p, n)
     }
@@ -1216,7 +1223,7 @@ impl M<'_> {
     /// A local in memory, n zero bytes, freed when the enclosing `framed`
     /// returns: the stack's top moves up (inline; the translation passes
     /// a constant size).
-    #[inline(always)]
+    #[cfg_attr(debug_assertions, inline)] #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn alloca(&mut self, n: u64) -> Ptr {
         let mut a = self.sp;
         let size = n.max(1).next_multiple_of(16);
@@ -1323,7 +1330,7 @@ impl Core {
     }
 
     /// Unique non-zero instance id (`0` for `Runtime::empty`).
-    #[inline(always)]
+    #[cfg_attr(debug_assertions, inline)] #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn id(&self) -> u64 {
         self.id
     }
@@ -1393,7 +1400,7 @@ impl Core {
     }
 
     /// The locals above `mark` end (a frame's end).
-    #[inline(always)]
+    #[cfg_attr(debug_assertions, inline)] #[cfg_attr(not(debug_assertions), inline(always))]
     fn pop_to(&mut self, mark: u32) {
         self.sp = mark;
     }
@@ -1508,7 +1515,7 @@ impl Core {
     // state (crt's own code uses `M`)
 
     /// A local in memory, n zero bytes (`M::alloca`).
-    #[inline(always)]
+    #[cfg_attr(debug_assertions, inline)] #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn alloca(&mut self, mem: &mut [u8], n: u64) -> Ptr {
         M { mem, core: self }.alloca(n)
     }
@@ -1714,7 +1721,7 @@ impl Runtime {
     pub fn framed<R>(&mut self, body: impl FnOnce(&mut Self) -> R) -> R {
         struct Guard<'a>(&'a mut Runtime, u32);
         impl Drop for Guard<'_> {
-            #[inline(always)]
+            #[cfg_attr(debug_assertions, inline)] #[cfg_attr(not(debug_assertions), inline(always))]
             fn drop(&mut self) {
                 self.0.core.pop_to(self.1);
             }

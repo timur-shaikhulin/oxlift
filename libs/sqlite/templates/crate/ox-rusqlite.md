@@ -132,6 +132,9 @@ nothing: the engine always has what they turn on.
   of a project that uses it takes under a minute on 8 cores and about
   2.3 GB of memory (measured 2026-12-20); later builds reuse it. The
   package is about 3 MB.
+- In a debug build, an expression nested a few hundred levels deep needs
+  more stack than a thread's usual 2 MB: give the thread more, or build
+  the engine with `opt-level = 1` (`[profile.dev.package.ox-sqlite]`).
 - Its dependencies: ox-sqlite, at the exact version it was generated with,
   two small iterator crates (`fallible-iterator`,
   `fallible-streaming-iterator`) and `bitflags`, as rusqlite has them, plus

@@ -24337,10 +24337,10 @@ index 0000000000..0e83849880
 +  )
 diff --git a/clang/tools/ir-rust/ir-rust.cpp b/clang/tools/ir-rust/ir-rust.cpp
 new file mode 100644
-index 0000000000..59c646ff80
+index 0000000000..8b85e7f92c
 --- /dev/null
 +++ b/clang/tools/ir-rust/ir-rust.cpp
-@@ -0,0 +1,2878 @@
+@@ -0,0 +1,2883 @@
 +//===- ir-rust.cpp - the optimized program to safe Rust over crt ----------===//
 +//
 +// oxlift (its docs/safe.md): the C program as
@@ -26796,9 +26796,14 @@ index 0000000000..59c646ff80
 +    line("/// its open files): crt's.");
 +    line("pub type Runtime = crt::Runtime;");
 +    line("");
++    // The prelude's small functions are always inlined, but not in a debug
++    // build: rustc gives each inlined copy stack of its own there, and
++    // SQLite's interpreter took 1.4 MB (ox-sqlite#67; crt's lib.rs says more).
++    const std::string Inline = "#[cfg_attr(debug_assertions, inline)] "
++                               "#[cfg_attr(not(debug_assertions), inline(always))]";
 +    line("/// A call with variadic arguments: they are an area of crt's stack, which");
 +    line("/// the callee reads as C's va_list and which is freed after the call.");
-+    line("#[inline(always)]");
++    line(Inline);
 +    line("fn va_call<R>(mem: &mut [u8], rt: &mut Runtime, args: &[Va], f: impl FnOnce(&mut [u8], &mut Runtime, Ptr) -> R) -> R {");
 +    line("    let mark = rt.stack_mark();");
 +    line("    let va = rt.va(mem, args);");
@@ -26807,14 +26812,14 @@ index 0000000000..59c646ff80
 +    line("    r");
 +    line("}");
 +    line("/// An integer of N bytes at p (a width Rust has no type for).");
-+    line("#[inline(always)]");
++    line(Inline);
 +    line("fn ldn<const N: usize>(mem: &[u8], p: Ptr) -> u128 {");
 +    line("    let b = mem.ld_rec::<N>(p);");
 +    line("    let mut x = [0u8; 16];");
 +    line("    x[..N].copy_from_slice(&b);");
 +    line("    u128::from_le_bytes(x)");
 +    line("}");
-+    line("#[inline(always)]");
++    line(Inline);
 +    line("fn stn<const N: usize>(mem: &mut [u8], p: Ptr, v: u128) {");
 +    line("    let mut b = [0u8; N];");
 +    line("    b.copy_from_slice(&v.to_le_bytes()[..N]);");
@@ -26822,7 +26827,7 @@ index 0000000000..59c646ff80
 +    line("}");
 +    line("/// The index in the memory of address p + c (the address is p's low 32");
 +    line("/// bits; c is added to the index, so null and what is near it stay outside).");
-+    line("#[inline(always)]");
++    line(Inline);
 +    line("fn ix(p: Ptr, c: i64) -> usize {");
 +    line("    (p.addr().wrapping_sub(4096) as u32 as usize).wrapping_add(c as usize)");
 +    line("}");
@@ -26845,15 +26850,15 @@ index 0000000000..59c646ff80
 +    line("    fn write_far<T: crt::Scalar>(&mut self, p: Ptr, lo: i64, c: usize, v: T);");
 +    line("}");
 +    line("impl Access for [u8] {");
-+    line("    #[inline(always)]");
++    line("    " + Inline);
 +    line("    fn read<T: crt::Scalar>(&self, p: Ptr, c: usize) -> T {");
 +    line("        self.read_far(p, 0, c)");
 +    line("    }");
-+    line("    #[inline(always)]");
++    line("    " + Inline);
 +    line("    fn write<T: crt::Scalar>(&mut self, p: Ptr, c: usize, v: T) {");
 +    line("        self.write_far(p, 0, c, v)");
 +    line("    }");
-+    line("    #[inline(always)]");
++    line("    " + Inline);
 +    line("    fn read_far<T: crt::Scalar>(&self, p: Ptr, lo: i64, c: usize) -> T {");
 +    line("        let i = ix(p, lo);");
 +    line("        match self.get(i..i.wrapping_add(4096)) {");
@@ -26861,7 +26866,7 @@ index 0000000000..59c646ff80
 +    line("            None => outside(p, lo, 4096),");
 +    line("        }");
 +    line("    }");
-+    line("    #[inline(always)]");
++    line("    " + Inline);
 +    line("    fn write_far<T: crt::Scalar>(&mut self, p: Ptr, lo: i64, c: usize, v: T) {");
 +    line("        let i = ix(p, lo);");
 +    line("        match self.get_mut(i..i.wrapping_add(4096)) {");
@@ -26901,17 +26906,17 @@ index 0000000000..59c646ff80
 +    line("    fn cv(self) -> T;");
 +    line("}");
 +    line("macro_rules! cv_to {");
-+    line("    ($a:ty; $($b:ty),*) => { $(impl Cv<$b> for $a { #[inline(always)] fn cv(self) -> $b { self as $b } })* };");
++    line("    ($a:ty; $($b:ty),*) => { $(impl Cv<$b> for $a { " + Inline + " fn cv(self) -> $b { self as $b } })* };");
 +    line("}");
 +    line("macro_rules! cv_all {");
 +    line("    ($($a:ty),*) => { $(cv_to!($a; u8, u16, u32, u64, usize, i8, i16, i32, i64, isize);)* };");
 +    line("}");
 +    line("cv_all!(u8, u16, u32, u64, usize, i8, i16, i32, i64, isize);");
-+    line("impl Cv<Ptr> for Ptr { #[inline(always)] fn cv(self) -> Ptr { self } }");
-+    line("impl Cv<f64> for f64 { #[inline(always)] fn cv(self) -> f64 { self } }");
-+    line("impl Cv<f32> for f32 { #[inline(always)] fn cv(self) -> f32 { self } }");
-+    line("impl Cv<()> for () { #[inline(always)] fn cv(self) {} }");
-+    line("impl Cv<bool> for bool { #[inline(always)] fn cv(self) -> bool { self } }");
++    line("impl Cv<Ptr> for Ptr { " + Inline + " fn cv(self) -> Ptr { self } }");
++    line("impl Cv<f64> for f64 { " + Inline + " fn cv(self) -> f64 { self } }");
++    line("impl Cv<f32> for f32 { " + Inline + " fn cv(self) -> f32 { self } }");
++    line("impl Cv<()> for () { " + Inline + " fn cv(self) {} }");
++    line("impl Cv<bool> for bool { " + Inline + " fn cv(self) -> bool { self } }");
 +    line("");
 +    line("pub mod g {");
 +    for (const GlobalVariable *G : Gs)
