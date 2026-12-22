@@ -1,0 +1,297 @@
+[
+ {
+  "tab": "SQLite: a linked list",
+  "fn": "sqlite3CloseSavepoints",
+  "src": "sqlite",
+  "note": "clang put SQLite’s own free inside the loop and dropped its null test, because the loop has already made it. The names are still C’s.",
+  "pairs": [
+   [
+    "1",
+    "1"
+   ],
+   [
+    "2-3",
+    "2-3,7"
+   ],
+   [
+    "4",
+    "4-5"
+   ],
+   [
+    "5",
+    "6"
+   ],
+   [
+    "7",
+    "9"
+   ],
+   [
+    "8",
+    "10"
+   ],
+   [
+    "9",
+    "11"
+   ]
+  ],
+  "c": [
+   "SQLITE_PRIVATE void sqlite3CloseSavepoints(sqlite3 *db){",
+   "  while( db->pSavepoint ){",
+   "    Savepoint *pTmp = db->pSavepoint;",
+   "    db->pSavepoint = pTmp->pNext;",
+   "    sqlite3DbFree(db, pTmp);",
+   "  }",
+   "  db->nSavepoint = 0;",
+   "  db->nStatement = 0;",
+   "  db->isTransactionSavepoint = 0;",
+   "}"
+  ],
+  "rust_code": [
+   "pub fn sqlite3CloseSavepoints(mem: &mut [u8], rt: &mut Runtime, db: Ptr) {",
+   "    let mut pTmp: Ptr = mem.read(db, sqlite3::pSavepoint);",
+   "    while !pTmp.is_null() {",
+   "        let pNext: Ptr = mem.read(pTmp, Savepoint::pNext);",
+   "        mem.write(db, sqlite3::pSavepoint, pNext);",
+   "        sqlite3DbFreeNN(mem, rt, db, pTmp);",
+   "        pTmp = mem.read(db, sqlite3::pSavepoint);",
+   "    }",
+   "    mem.write(db, sqlite3::nSavepoint, 0u32);",
+   "    mem.write(db, sqlite3::nStatement, 0u32);",
+   "    mem.write(db, sqlite3::isTransactionSavepoint, 0u8);",
+   "    return;",
+   "}"
+  ]
+ },
+ {
+  "tab": "SQLite: recursion",
+  "fn": "fts3ExprCheckDepth",
+  "src": "sqlite",
+  "note": "C calls itself twice. clang turned the second call into a loop, and oxlift reads the program after clang has optimized it, so the Rust has a loop too.",
+  "pairs": [
+   [
+    "1",
+    "1"
+   ],
+   [
+    "3",
+    "2-4,16-18"
+   ],
+   [
+    "4-5",
+    "5-7,19-21"
+   ],
+   [
+    "7",
+    "9-11"
+   ],
+   [
+    "8",
+    "12-14"
+   ],
+   [
+    "9",
+    "8,15,22"
+   ]
+  ],
+  "c": [
+   "static int fts3ExprCheckDepth(Fts3Expr *p, int nMaxDepth){",
+   "  int rc = SQLITE_OK;",
+   "  if( p ){",
+   "    if( nMaxDepth<0 ){",
+   "      rc = SQLITE_TOOBIG;",
+   "    }else{",
+   "      rc = fts3ExprCheckDepth(p->pLeft, nMaxDepth-1);",
+   "      if( rc==SQLITE_OK ){",
+   "        rc = fts3ExprCheckDepth(p->pRight, nMaxDepth-1);",
+   "      }",
+   "    }",
+   "  }",
+   "  return rc;",
+   "}"
+  ],
+  "rust_code": [
+   "pub fn fts3ExprCheckDepth(mem: &mut [u8], mut p: Ptr, mut nMaxDepth: u32) -> u32 {",
+   "    if p.is_null() {",
+   "        return 0;",
+   "    }",
+   "    if (nMaxDepth as i32) < 0 {",
+   "        return 18;",
+   "    }",
+   "    loop {",
+   "        let pLeft: Ptr = mem.read(p, Fts3Expr::pLeft);",
+   "        let nMaxDepth_2: u32 = nMaxDepth.wrapping_sub(1);",
+   "        let rc: u32 = fts3ExprCheckDepth(mem, pLeft, nMaxDepth_2);",
+   "        if rc != 0 {",
+   "            return rc;",
+   "        }",
+   "        p = mem.read(p, Fts3Expr::pRight);",
+   "        if p.is_null() {",
+   "            return 0;",
+   "        }",
+   "        if (nMaxDepth as i32) < 1 {",
+   "            return 18;",
+   "        }",
+   "        nMaxDepth = nMaxDepth_2;",
+   "    }",
+   "}"
+  ]
+ },
+ {
+  "tab": "Reverse a string",
+  "fn": "reverse",
+  "src": "reverse",
+  "note": "Every byte is read and written through mem. An index that runs off the end of the memory stops with a panic.",
+  "pairs": [
+   [
+    "1",
+    "1"
+   ],
+   [
+    "2",
+    "2,6"
+   ],
+   [
+    "3",
+    "3-5,7,16-19"
+   ],
+   [
+    "4",
+    "8-9"
+   ],
+   [
+    "5",
+    "10-14"
+   ],
+   [
+    "6",
+    "15"
+   ]
+  ],
+  "c": [
+   "void reverse(char *s) {",
+   "    size_t i = 0, j = strlen(s);",
+   "    while (i < j) {",
+   "        char c = s[i];",
+   "        s[i++] = s[--j];",
+   "        s[j] = c;",
+   "    }",
+   "}"
+  ],
+  "rust_code": [
+   "pub fn reverse(mem: &mut [u8], rt: &mut Runtime, s: Ptr) {",
+   "    let mut j: u64 = crt::c::strlen(mem, rt, s).cv();",
+   "    if j == 0 {",
+   "        return;",
+   "    }",
+   "    let mut i: u64 = 0;",
+   "    loop {",
+   "        let arrayidx: Ptr = s + (i as i64);",
+   "        let c: u8 = mem.read(arrayidx, 0);",
+   "        j = j.wrapping_sub(1);",
+   "        let arrayidx_2: Ptr = s + (j as i64);",
+   "        let v: u8 = mem.read(arrayidx_2, 0);",
+   "        i = i.wrapping_add(1);",
+   "        mem.write(arrayidx, 0, v);",
+   "        mem.write(arrayidx_2, 0, c);",
+   "        if i < j {",
+   "            continue;",
+   "        }",
+   "        return;",
+   "    }",
+   "}"
+  ]
+ },
+ {
+  "tab": "A qsort callback",
+  "fn": "by_value",
+  "src": "sort",
+  "note": "The Rust keeps integers unsigned, so they wrap as the compiled C’s do, and casts to signed where C compares signed numbers.",
+  "pairs": [
+   [
+    "1",
+    "1"
+   ],
+   [
+    "2",
+    "2-3"
+   ],
+   [
+    "3",
+    "4-5"
+   ]
+  ],
+  "c": [
+   "static int by_value(const void *a, const void *b) {",
+   "    int x = *(const int *)a, y = *(const int *)b;",
+   "    return (x > y) - (x < y);",
+   "}"
+  ],
+  "rust_code": [
+   "pub fn by_value(mem: &mut [u8], rt: &mut Runtime, a: Ptr, b: Ptr) -> u32 {",
+   "    let x: u32 = mem.read(a, 0);",
+   "    let y: u32 = mem.read(b, 0);",
+   "    let sub: u32 = (((x as i32) > (y as i32)) as u32).wrapping_sub(((x as i32) < (y as i32)) as u32);",
+   "    return sub;",
+   "}"
+  ]
+ },
+ {
+  "tab": "A null-pointer bug",
+  "fn": "main",
+  "rust": "c_main",
+  "src": "bug",
+  "note": "If the argument has no colon, strchr returns null and the C writes through it. The system kills the C program, if you are lucky. The Rust panics and says why:",
+  "pairs": [
+   [
+    "1",
+    "1-2"
+   ],
+   [
+    "2-3",
+    "3-5"
+   ],
+   [
+    "4",
+    "6-7"
+   ],
+   [
+    "5",
+    "8"
+   ],
+   [
+    "6",
+    "9-10"
+   ],
+   [
+    "7",
+    "11"
+   ]
+  ],
+  "c": [
+   "int main(int argc, char **argv) {",
+   "    if (argc < 2)",
+   "        return 2;",
+   "    char *colon = strchr(argv[1], ':');",
+   "    *colon = '\\0';",
+   "    printf(\"key %s, value %s\\n\", argv[1], colon + 1);",
+   "    return 0;",
+   "}"
+  ],
+  "rust_code": [
+   "pub fn c_main(mem: &mut [u8], rt: &mut Runtime, argc: u32, argv: Ptr) -> u32 {",
+   "    rt.framed(|rt| {",
+   "        if (argc as i32) < 2 {",
+   "            return 2;",
+   "        }",
+   "        let v: Ptr = mem.read(argv, 8);",
+   "        let colon: Ptr = crt::c::strchr(mem, rt, v, 58);",
+   "        mem.write(colon, 0, 0u8);",
+   "        let v_2: Ptr = mem.read(argv, 8);",
+   "        va_call(mem, rt, &[Va::P(v_2), Va::P(colon + 1)], |mem, rt, va__| crt::c::printf(mem, rt, Ptr::global(g::_str), va__));",
+   "        return 0;",
+   "    })",
+   "}"
+  ],
+  "output": "access of 4096 bytes at NULL + 0: outside the memory"
+ }
+]

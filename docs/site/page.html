@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>oxlift: SQLite in safe Rust</title>
+<meta name="claude:search" content="Home page of oxlift, a translator from C to safe Rust, and of its first library, ox-sqlite. A Rust developer reads what it is, compares a C function with its translation line by line, browses five side-by-side code samples, tries memory bugs in an interactive picture, sees the speed against C and the limits, and copies the line that adds ox-rusqlite to a project. White page with quiet blue-green and a small vermilion accent.">
+<meta name="description" content="SQLite's own C code, translated to safe Rust by a program. ox-rusqlite has rusqlite's API: switch by one line in Cargo.toml.">
+<meta property="og:title" content="SQLite in safe Rust. Its own code, not a rewrite.">
+<meta property="og:description" content="SQLite's own C code, translated to safe Rust by a program, with rusqlite's API.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://oxlift.dev/">
+<link rel="canonical" href="https://oxlift.dev/">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/plex-sans.woff2" as="font" type="font/woff2" crossorigin>
+<style>
+/* Colour. Neutral ground about 60%, text and quiet surfaces about 30%. The accent
+   means one thing, "this is oxlift's Rust", and stays small. Links and buttons are the
+   blue-green family of SQLite's own site. Type: IBM Plex Sans and Mono, one family
+   for prose and code; the mono has a dotted zero and distinct 1, l and I. */
+@font-face{font-family:"Plex Sans";src:url(fonts/plex-sans.woff2) format("woff2");font-weight:100 700;font-display:swap}
+@font-face{font-family:"Plex Mono";src:url(fonts/plex-mono-400.woff2) format("woff2");font-weight:400;font-display:swap}
+:root{color-scheme:light dark;
+--bg:light-dark(#fff,#10191d);--surface:light-dark(#f4f7f8,#162227);--line:light-dark(#d9e1e4,#2b3b42);
+--ink:light-dark(#17252c,#e4ecef);--soft:light-dark(#50626b,#a0b2ba);
+--link:light-dark(#0a5a73,#7fc6dc);--btn:light-dark(#12404f,#cfe6ee);--btn-ink:light-dark(#fff,#10262e);
+--c:light-dark(#edf2f4,#1a282e);--rust:light-dark(#fcf2ee,#2a211f);--accent:light-dark(#cf4c28,#ec7a58);--mark:light-dark(#f6d3c6,#5a3428);--bar:light-dark(#b9c7cd,#4c616a);
+--kw:light-dark(#0a5a73,#86c9de);--lit:light-dark(#8c4326,#e3a88f)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-behavior:smooth;scroll-padding-top:24px;-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.6 "Plex Sans",system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3,p,pre,ul,ol,dl,dd,figure{margin:0;padding:0}ul,ol{list-style:none}
+h1,h2,h3{font-weight:600;text-wrap:balance}h2{font-size:clamp(27px,2.6vw,36px);line-height:1.18;letter-spacing:-.018em}h3{font-size:18px;line-height:1.35}
+a{color:var(--link);text-underline-offset:3px;text-decoration-thickness:1px}
+code,pre,.b{font-family:"Plex Mono",ui-monospace,monospace}code{font-size:.92em;overflow-wrap:anywhere}
+pre{font-size:14px;line-height:1.6;overflow-x:auto}
+.k{color:var(--kw)}.v{color:var(--lit)}.m{color:var(--soft)}
+:focus-visible{outline:2px solid var(--link);outline-offset:3px;border-radius:2px}
+.wrap{max-width:1296px;margin:0 auto;padding-inline:clamp(20px,3.6vw,48px)}
+.lead{margin-top:14px;max-width:42em;color:var(--soft)}.note{color:var(--soft);font-size:15px}
+.copy{font:600 15px/1 "Plex Sans",sans-serif;min-height:44px;padding:0 18px;border:0;border-radius:6px;background:var(--btn);color:var(--btn-ink);cursor:pointer}
+.try{display:flex;flex-wrap:wrap;gap:8px;margin-top:28px}
+.try button{font:500 15px/1.2 "Plex Sans",sans-serif;min-height:44px;padding:8px 16px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink);cursor:pointer}
+.try button:hover{border-color:var(--soft)}.try button[aria-pressed=true],.try button[aria-selected=true]{background:var(--btn);border-color:var(--btn);color:var(--btn-ink)}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}html{scroll-behavior:auto}}
+</style>
+</head>
+<body>
+
+<style>
+.head{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0 32px;padding-block:18px}
+.head svg{display:block;margin-left:-7px;width:134px;height:auto}
+.head nav{display:flex;flex-wrap:wrap;gap:0 28px;font-size:16px}.head nav a{color:var(--soft);text-decoration:none;padding:10px 0;white-space:nowrap}.head nav a:hover{color:var(--ink);text-decoration:underline}
+.hero{--h:124px;--gap:10px;display:grid;grid-template-columns:minmax(0,10fr) minmax(0,13fr);gap:var(--gap);padding-block:clamp(16px,3vh,48px) clamp(64px,8vw,104px)}
+.hero h1{grid-column:1/-1;font-size:clamp(35px,4.5vw,60px);letter-spacing:-.028em;line-height:1.08;margin-bottom:16px}.hero h1 span{display:block}
+.say{grid-area:2/1;padding:0 28px 22px 0}.say>p:first-child{font-size:18px;color:var(--soft)}.say code{color:var(--ink)}
+.add{display:flex;gap:8px;margin-top:18px;align-items:stretch}
+.add pre{flex:1;padding:10px 14px;background:var(--surface);border:1px solid var(--line);border-radius:6px;font-size:13.5px;white-space:pre-wrap;overflow-wrap:anywhere}
+.say .note{margin-top:10px}
+.b{min-height:var(--h);display:flex;flex-direction:column;justify-content:center;width:100%;margin:0;border:0;border-radius:4px;padding:5px 16px;text-align:left;font-size:13px;line-height:1.46;color:var(--ink);cursor:pointer;transition:opacity .18s}
+.b>span{display:block;white-space:pre-wrap;overflow-wrap:anywhere;padding-left:calc(var(--i,0)*1ch + 2ch);text-indent:-2ch}
+.slim{display:none}.cb{background:var(--c);position:relative;z-index:1}.rb{background:var(--rust)}
+.c1{grid-area:3/1}.c2{grid-area:4/1}.c3{grid-area:5/1}.r1{grid-area:2/2;align-self:end}.r2{grid-area:3/2}.r3{grid-area:4/2}
+.why{grid-area:5/2;align-self:center;padding:0 16px;font-size:18px;line-height:1.5;color:var(--soft);max-width:34em}
+.hero[data-on="1"] .b:not([data-n="1"]),.hero[data-on="2"] .b:not([data-n="2"]),.hero[data-on="3"] .b:not([data-n="3"]){opacity:.35}
+.hero[data-on="1"] .r1,.hero[data-on="2"] .r2,.hero[data-on="3"] .r3{background:var(--mark)}
+@media(min-width:901px) and (prefers-reduced-motion:no-preference){.rb{animation:lift .7s cubic-bezier(.2,.75,.2,1) both}.r2{animation-delay:.08s}.r3{animation-delay:.16s}.why{animation:show .3s .6s both}@keyframes show{from{opacity:0}}@keyframes lift{from{opacity:0;transform:translate(-22%,calc(var(--h) + var(--gap)))}}}
+@media(max-width:900px){.hero{--h:0px;grid-template-columns:minmax(0,1fr);row-gap:6px}.hero>*{grid-area:auto!important}.say{padding:0 0 20px}.say>p:first-child{font-size:17px}.b{padding:12px 14px}.rb{margin-left:24px;width:calc(100% - 24px);margin-bottom:12px}.c1{order:1}.r1{order:2}.c2{order:3}.r2{order:4}.c3{order:5}.r3{order:6}.wide{display:none}.slim{display:inline}.why{order:7;padding:6px 0 0;min-height:6em}}
+@media(max-width:620px){.head nav a:not(:last-child){display:none}}
+@media(max-width:480px){.add{flex-direction:column}.add .copy{align-self:flex-start}}
+</style>
+<header class="wrap head"><a href="#top" aria-label="oxlift, top of the page" style="color:inherit"><!--LOGO--></a>
+<nav aria-label="Main"><a href="#samples">Samples</a><a href="#safe">What safe means</a><a href="#speed">Speed</a><a href="#fit">When to use it</a><a href="https://github.com/timur-shaikhulin/ox-sqlite">GitHub</a></nav></header>
+
+<main id="top">
+<section class="wrap hero" id="hero">
+<h1><span>SQLite in safe Rust.</span> <span>Its own code, not a rewrite.</span></h1>
+<div class="say"><p>oxlift translates SQLite {{sqlite}} from C to Rust. If you use rusqlite, one line in <code>Cargo.toml</code> switches you over:</p>
+<div class="add"><pre id="dep" tabindex="0">{{dep}}</pre><button class="copy" type="button" data-copy="dep">Copy</button></div>
+<p class="note">{{release_note}}</p></div>
+<button type="button" class="b cb c1" data-n="1" aria-describedby="why"><span data-hl="c">static SQLITE_NOINLINE void jsonAppendCharExpand(JsonString *p, char c){</span></button>
+<div class="b rb r1" data-n="1"><span data-hl="rust">pub fn jsonAppendCharExpand(mem: &amp;mut [u8], rt: &amp;mut Runtime, p: Ptr, c: u8) {</span></div>
+<button type="button" class="b cb c2" data-n="2" aria-describedby="why"><span data-hl="c" style="--i:2">if( jsonStringGrow(p,1) ) return;</span></button>
+<div class="b rb r2" data-n="2"><span data-hl="rust" style="--i:4">let call_: u32 = jsonStringGrow(mem, rt, p, 1);</span><span data-hl="rust" style="--i:4">if call_ != 0 {</span><span data-hl="rust" style="--i:8">return;</span><span data-hl="rust" style="--i:4">}</span></div>
+<button type="button" class="b cb c3" data-n="3" aria-describedby="why"><span data-hl="c" style="--i:2">p-&gt;zBuf[p-&gt;nUsed++] = c;</span><span data-hl="c">}</span></button>
+<div class="b rb r3" data-n="3"><span data-hl="rust" style="--i:4">let zBuf: Ptr = mem.read(p, JsonString::zBuf);</span><span data-hl="rust" style="--i:4">let nUsed: u64 = mem.read(p, JsonString::nUsed);</span><span data-hl="rust" style="--i:4">mem.write(p, JsonString::nUsed, nUsed.wrapping_add(1));</span><span data-hl="rust" style="--i:4">mem.write(zBuf + (nUsed as i64), 0, c);</span><span data-hl="rust" style="--i:4">return;</span><span data-hl="rust">}</span></div>
+<p class="why" id="why" aria-live="polite">A function from SQLite’s C, and the Rust oxlift writes for it, unedited. Each C line becomes the Rust <span class="wide">one step up and to the right.</span><span class="slim">below it.</span></p>
+</section>
+
+<style>
+.read{background:var(--surface);border-block:1px solid var(--line)}.read .wrap{padding-block:clamp(56px,7vw,96px)}
+.duo{display:grid;grid-template-columns:minmax(0,10fr) minmax(0,13fr);gap:12px;margin-top:16px}
+.pane{border:1px solid var(--line);border-radius:6px;background:var(--bg);padding:0 0 14px;overflow:hidden}
+.pane h3{display:flex;align-items:center;gap:9px;font-size:15px;padding:10px 16px;margin-bottom:10px;border-bottom:1px solid var(--line)}
+.pane h3::before{content:"";width:13px;height:14px;background:repeating-linear-gradient(var(--bar) 0 3px,transparent 3px 5.5px)}.pr h3::before{background:repeating-linear-gradient(var(--accent) 0 3px,transparent 3px 5.5px)}
+.pane pre{font-size:13.5px;line-height:1.6;overflow:visible}
+.pane pre>span{display:block;white-space:pre-wrap;overflow-wrap:anywhere;padding:0 16px 0 calc(var(--i)*1ch + 16px + 2ch);text-indent:-2ch}
+.pane span[data-g]{cursor:pointer}.pane pre>span.hot{background:var(--mark)}
+.says{margin-top:18px;max-width:42em}
+.msg{display:block;margin-top:12px;padding:12px 16px;background:var(--bg);border:1px solid var(--line);border-radius:6px;font-size:14px;line-height:1.5}
+.read .note{margin-top:16px}
+@media(max-width:900px){.duo{grid-template-columns:minmax(0,1fr);gap:8px}.pane pre{font-size:13px}}
+</style>
+<section class="read" id="samples"><div class="wrap">
+<h2>Read the translation yourself</h2>
+<p class="lead">C on one side and what oxlift writes for it on the other, unedited. Point at a line, or tap it, to find its pair.</p>
+<div class="tabs try" role="tablist" aria-label="Code samples">
+{{sample_tabs}}
+</div>
+{{sample_panels}}
+<p class="note"><a href="https://github.com/timur-shaikhulin/oxlift/tree/main/examples">More programs and a guide to reading the Rust</a></p>
+</div></section>
+
+<style>
+.safe .wrap{padding-block:clamp(64px,8vw,112px)}
+.mem{container-type:inline-size;position:relative;height:clamp(150px,15vw,190px);margin-top:20px;background:var(--surface);border:1px solid var(--line);border-radius:6px;overflow:hidden}
+.mem::before{content:"";position:absolute;inset:0;background:repeating-linear-gradient(90deg,var(--line) 0 1px,transparent 1px calc(100cqw/48))}
+.own{position:absolute;inset:0 25%;background:var(--rust);border-inline:2px solid var(--accent)}.own::before{content:"";position:absolute;inset:0;opacity:.6;background:repeating-linear-gradient(90deg,var(--mark) 0 1px,transparent 1px calc(100cqw/48))}
+.mem b{position:absolute;top:0;z-index:2;padding:8px 14px;font-size:15px;font-weight:600;line-height:1.3}
+.mem em{display:none;font-style:normal}.mem .l1{left:0;background:var(--surface)}.mem .l2{left:calc(25% + 2px);background:var(--rust)}.mem .l3{right:0;background:var(--surface)}
+.hit{position:absolute;bottom:0;height:50%;width:calc(100cqw/16);left:var(--x);background:var(--accent);transition:left .45s cubic-bezier(.2,.75,.2,1);z-index:1}
+.wall{position:absolute;top:0;bottom:0;width:4px;left:var(--w);background:var(--ink);opacity:0;transition:opacity .2s .3s;z-index:3}
+.mem.stop .wall{opacity:1}.mem.stop .hit{background:repeating-linear-gradient(45deg,var(--soft) 0 2px,transparent 2px 7px)}
+.out{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px 48px;margin-top:22px}
+.out h3{font-size:15px;color:var(--soft);font-weight:500}.out p{margin-top:2px;font-size:20px;line-height:1.42;max-width:26em;min-height:2.84em}
+.safe .fine{margin-top:22px;padding-top:18px;border-top:1px solid var(--line);font-size:16px;color:var(--soft)}.safe .fine span{display:block;max-width:52em}
+@media(max-width:700px){.out{grid-template-columns:minmax(0,1fr)}.out p{min-height:0;font-size:18px}.mem b{font-size:13px;padding:7px 6px 7px 8px}.mem b span{display:none}.mem em{display:inline}}
+</style>
+<section class="safe" id="safe"><div class="wrap">
+<h2>What “safe” means here</h2>
+<p class="lead">Everything SQLite keeps in memory lives in one array of bytes that belongs to it, and every access is checked against that array. Pick a memory bug to see how far it gets.</p>
+<div class="try" id="try" role="group" aria-label="Memory bugs">
+<button type="button" aria-pressed="true">Past the end of the memory</button><button type="button" aria-pressed="false">Null pointer</button><button type="button" aria-pressed="false">Double free</button><button type="button" aria-pressed="false">Past an object, still inside</button></div>
+<div class="mem stop" id="mem" style="--x:75%;--w:75%" aria-hidden="true"><b class="l1">Your <span>program</span><em>app</em></b><div class="own"></div><b class="l2">SQLite’s memory</b><b class="l3">Your <span>program</span><em>app</em></b><i class="hit"></i><i class="wall"></i></div>
+<div class="out" aria-live="polite"><div><h3>SQLite in C</h3><p id="inc">Reads or overwrites your program’s data, or crashes.</p></div><div><h3>ox-sqlite</h3><p id="inr">Stops with a panic. Your program’s memory is not touched.</p></div></div>
+<p class="fine"><span>Both crates, and the runtime under them, say <code>#![forbid(unsafe_code)]</code>. They reach the operating system through Rust’s standard library, <code>nix</code>, <code>jiff</code> and <code>file-guard</code>, which use <code>unsafe</code> inside.</span></p>
+</div></section>
+
+<style>
+.same{border-top:1px solid var(--line)}.same .wrap{padding-block:clamp(64px,8vw,112px)}
+.big{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:28px 48px;margin-top:36px}
+.big dt{font-size:clamp(30px,3.1vw,42px);font-weight:600;letter-spacing:-.025em;line-height:1.15;font-variant-numeric:tabular-nums;white-space:nowrap}.big dd{margin-top:6px;max-width:23em;color:var(--soft)}
+.bugs{margin-top:52px}
+.grid{display:grid;grid-template-columns:repeat(43,minmax(0,1fr));gap:5px 4px;margin-top:16px}.grid i{height:14px;border-radius:2px;background:var(--bar)}.grid i.m{background:var(--accent)}
+.bugs p{margin-top:16px;max-width:46em;color:var(--soft)}
+@media(max-width:860px){.big{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}.big div:first-child{grid-column:1/-1}.grid{grid-template-columns:repeat(22,minmax(0,1fr))}}
+</style>
+<section class="same"><div class="wrap">
+<h2>Tested against the C it came from</h2>
+<p class="lead">The same C is also built by clang. Both run the same tests and the answers are compared. If they differ, the translation is wrong and <a href="https://github.com/timur-shaikhulin/ox-sqlite/issues">we want the report</a>.</p>
+<dl class="big">
+<div><dt>11.9 million</dt><dd>sqllogictest queries with the same results as C</dd></div>
+<div><dt>46,391</dt><dd>SQL cases from SQLite’s fuzzcheck corpus with the same output as C</dd></div>
+<div><dt>{{rq_pass}}</dt><dd>of rusqlite’s own tests pass on ox-rusqlite and none fail. Another {{rq_na}} don’t apply to it.</dd></div>
+</dl>
+<div class="bugs"><h3>Would the tests notice a bug? 129 were planted to find out.</h3>
+<div class="grid" id="bugs" role="img" aria-label="129 planted bugs: 112 caught by the tests, 17 missed"></div>
+<p>The tests caught 112. The 17 at the end got past them. Each of those has a test now, and <a href="https://github.com/timur-shaikhulin/ox-sqlite-qa/blob/main/reports/oracle-strength.md">the report lists them</a>.</p></div>
+</div></section>
+
+<style>
+.speed{background:var(--surface);border-block:1px solid var(--line)}.speed .wrap{padding-block:clamp(56px,7vw,96px)}
+.runs{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:36px 56px;margin-top:34px}
+.run p{margin-bottom:12px;font-weight:500;min-height:3.2em;display:flex;align-items:flex-end}
+.bar{display:grid;grid-template-columns:84px minmax(0,1fr) auto;align-items:center;gap:0 12px;margin-top:8px;font-size:16px}
+.bar i{display:block;height:18px;border-radius:2px;background:var(--bar)}.bar.x i{background:var(--accent)}.bar b{font-weight:500;font-variant-numeric:tabular-nums;min-width:6.6em}
+.speed .note{margin-top:30px;max-width:52em}
+@media(max-width:860px){.runs{grid-template-columns:minmax(0,1fr)}.run p{min-height:0}}
+</style>
+<section class="speed" id="speed"><div class="wrap">
+<h2>The checks cost about {{ratio_words}} C’s time</h2>
+<p class="lead">Shorter is faster. C is the same SQLite, compiled by clang at <code>-O2</code>.</p>
+<div class="runs">{{speed_rows}}</div>
+<p class="note">Measured {{date}} on {{machine}}. Times move by a tenth or more between runs. The figures come from <a href="https://github.com/timur-shaikhulin/ox-sqlite/blob/main/reports/STATUS.md">the status report</a>, which the pipeline writes.</p>
+</div></section>
+
+<style>
+.fit .wrap{padding-block:clamp(64px,8vw,112px);display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:48px 56px}
+.fit h2{font-size:clamp(23px,2vw,27px)}.fit ul{margin-top:18px;border-top:1px solid var(--line)}.fit li{padding:14px 0;border-bottom:1px solid var(--line)}
+@media(max-width:860px){.fit .wrap{grid-template-columns:minmax(0,1fr)}}
+</style>
+<section class="fit" id="fit"><div class="wrap">
+<div><h2>Use it when</h2><ul>
+<li>your program opens databases or runs SQL that you don’t trust, and a memory bug in SQLite must not become one in your program;</li>
+<li>you want SQLite without a C compiler in the build;</li>
+<li>you are porting C code that calls SQLite: <code>ox-sqlite</code> keeps the C API, function by function, with safe types.</li>
+</ul></div>
+<div class="no"><h2>Stay with C SQLite when</h2><ul>
+<li>speed matters more than isolation;</li>
+<li>several processes open one database file. Here a second process is refused;</li>
+<li>many threads read one file at once. Here its connections take turns;</li>
+<li>you load C extensions, rely on memory-mapped I/O, or need more than 4 GiB of memory for one instance;</li>
+<li>you build for a 32-bit or big-endian target.</li>
+</ul></div>
+</div></section>
+
+<style>
+.use{border-top:1px solid var(--line)}.use .wrap{padding-block:clamp(64px,8vw,112px)}
+.use .two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:36px 24px;margin-top:30px}
+.use h3+p{margin:4px 0 16px;max-width:34em;color:var(--soft);min-height:3.2em}
+.use pre{background:var(--surface);border:1px solid var(--line);border-radius:6px;padding:16px 18px;font-size:13px}
+.use .note{margin-top:24px}
+@media(max-width:1000px){.use .two{grid-template-columns:minmax(0,1fr)}.use h3+p{min-height:0}}
+</style>
+<section class="use"><div class="wrap">
+<h2>Two crates from one translation</h2>
+<div class="two">
+<div><h3>ox-rusqlite</h3><p>rusqlite’s API. Code written for rusqlite stays as it is.</p>
+<pre tabindex="0" data-hl="rust">use ox_rusqlite::{params, Connection, Result};
+
+fn main() -&gt; Result&lt;()&gt; {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch("CREATE TABLE fruit(name TEXT, n INTEGER)")?;
+    db.execute("INSERT INTO fruit VALUES (?1, ?2)", params!["apple", 3])?;
+    db.execute("INSERT INTO fruit VALUES (?1, ?2)", params!["pear", 4])?;
+    let total: i64 =
+        db.query_row("SELECT sum(n) FROM fruit", [], |row| row.get(0))?;
+    assert_eq!(total, 7);
+    Ok(())
+}</pre></div>
+<div><h3>ox-sqlite</h3><p>SQLite’s own API: the same names and arguments, with handles and slices in place of pointers.</p>
+<pre tabindex="0" data-hl="rust">use ox_sqlite::*;
+
+fn main() -&gt; Result&lt;()&gt; {
+    let mut lib = Library::new();
+    let db = lib.sqlite3_open(":memory:")?;
+    let (stmt, _rest) = lib.sqlite3_prepare_v2(db, Some(b"SELECT 6 * 7"))?;
+    let stmt = stmt.expect("a statement");
+    assert_eq!(lib.sqlite3_step(stmt)?, Step::Row);
+    assert_eq!(lib.sqlite3_column_int(stmt, 0), 42);
+    lib.sqlite3_finalize(stmt)?;
+    lib.sqlite3_close(db)?;
+    Ok(())
+}</pre></div>
+</div>
+<p class="note">Checked in CI on {{platforms}}.</p>
+</div></section>
+
+<style>
+.made{background:light-dark(#12333f,#0b1316);color:#e8f0f3;border-block:1px solid var(--line)}.made a:not(.go){color:inherit}.made :focus-visible{outline-color:#fff}
+.made .wrap{padding-block:clamp(64px,8vw,104px);display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:36px 72px}
+.made ol{counter-reset:s;border-top:1px solid #3d5b66}.made li{counter-increment:s;display:grid;grid-template-columns:32px minmax(0,1fr);padding:14px 0;border-bottom:1px solid #3d5b66}.made li::before{content:counter(s);color:#a9c3cd}
+.made p{margin-top:16px;max-width:34em;color:#c9d9df}.made .go{display:inline-flex;align-items:center;min-height:46px;margin-top:26px;padding:0 18px;background:#fff;color:#12333f;font-weight:600;font-size:16px;text-decoration:none;border-radius:6px}
+@media(max-width:860px){.made .wrap{grid-template-columns:minmax(0,1fr)}}
+footer .wrap{padding-block:36px 52px;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:16px 64px;font-size:15px}
+footer p{max-width:52em;color:var(--soft)}footer p+p{margin-top:8px}footer ul{display:flex;flex-wrap:wrap;gap:0 24px}footer li a{display:inline-block;padding:10px 0}
+@media(max-width:860px){footer .wrap{grid-template-columns:minmax(0,1fr)}}
+</style>
+<section class="made"><div class="wrap">
+<div><h2>The crates are generated, never edited by hand</h2>
+<p>A fix goes into oxlift and arrives with the next translation.</p>
+<p>Timur Shaikhulin founded oxlift, leads it and takes the decisions. AI agents, Claude and Google Antigravity, write its code. A change is accepted when the tests against C pass.</p>
+<p>The project is open to contributors and partners. A second C library, a stronger test, or an input where ox-sqlite and SQLite differ would help most.</p>
+<a class="go" href="https://github.com/timur-shaikhulin/oxlift/blob/main/CONTRIBUTING.md">How to contribute</a></div>
+<ol>
+<li>One file names the SQLite release and the version of oxlift.</li>
+<li>clang compiles and optimizes the C.</li>
+<li>oxlift writes the optimized program as Rust. It stops with an error on anything it can’t translate, instead of guessing.</li>
+<li>CI translates again and fails if one byte of the crates differs.</li>
+<li>The tests compare the crates with the C build.</li>
+</ol>
+</div></section>
+</main>
+
+<footer><div class="wrap">
+<div><p>An unofficial translation, not made, endorsed by or affiliated with the SQLite developers or rusqlite’s.</p>
+<p>MIT or Apache-2.0, at your option. SQLite itself is in the public domain.</p></div>
+<ul><li><a href="https://github.com/timur-shaikhulin/ox-sqlite">ox-sqlite</a></li><li><a href="https://github.com/timur-shaikhulin/oxlift">oxlift</a></li><li><a href="https://github.com/timur-shaikhulin/ox-sqlite-qa">Test reports</a></li></ul>
+</div></footer>
+
+<script>
+{
+const $=i=>document.getElementById(i),hero=$('hero'),why=$('why'),first=why.innerHTML;
+const notes=["SQLite’s memory, mem, is a slice that every function is handed. A Ptr is an address in it, not a Rust reference.",
+"The same call and the same early return, under the same names.",
+"One C statement is two reads and two writes. If one would land outside SQLite’s memory, it panics instead."];
+const pick=n=>{n?hero.dataset.on=n:delete hero.dataset.on;if(why.dataset.n===String(n))return;why.dataset.n=n;if(n)why.textContent=notes[n-1];else why.innerHTML=first};
+let kept=0;
+hero.querySelectorAll('.b').forEach(b=>{const n=+b.dataset.n;
+b.addEventListener('click',()=>{kept=kept===n?0:n;pick(kept)});b.addEventListener('focus',()=>pick(n));b.addEventListener('blur',()=>pick(kept));
+b.addEventListener('pointerenter',e=>e.pointerType==='mouse'&&pick(n));b.addEventListener('pointerleave',e=>e.pointerType==='mouse'&&pick(kept))});
+const tabs=[...document.querySelectorAll('[role=tab]')];
+const open=t=>{tabs.forEach(x=>{const on=x===t;x.setAttribute('aria-selected',on);x.tabIndex=on?0:-1;$(x.getAttribute('aria-controls')).hidden=!on})};
+tabs.forEach((t,i)=>{t.addEventListener('click',()=>open(t));t.addEventListener('keydown',e=>{const d={ArrowRight:1,ArrowLeft:-1}[e.key];if(!d)return;e.preventDefault();const n=tabs[(i+d+tabs.length)%tabs.length];open(n);n.focus()})});
+document.querySelectorAll('.duo').forEach(d=>{const hot=g=>d.querySelectorAll('[data-g]').forEach(s=>s.classList.toggle('hot',s.dataset.g===g));
+d.addEventListener('pointerover',e=>e.pointerType==='mouse'&&hot(e.target.closest('[data-g]')?.dataset.g));d.addEventListener('pointerleave',e=>e.pointerType==='mouse'&&hot());d.addEventListener('click',e=>hot(e.target.closest('[data-g]')?.dataset.g))});
+const cases=[["75%","75%","Reads or overwrites your program’s data, or crashes.","Stops with a panic. Your program’s memory is not touched."],
+["18.75%","calc(25% - 8px)","Usually crashes the whole program. C promises nothing.","Stops with a panic."],
+["47.9%",0,"Can corrupt the heap, which your program shares.","Stops with a panic: the block is no longer live."],
+["60.4%",0,"Can spoil whatever is next to it, SQLite’s data or yours.","Not caught. It can spoil SQLite’s own data, and so your database, but nothing outside."]];
+const bs=[...$('try').children];
+bs.forEach((b,i)=>b.addEventListener('click',()=>{const c=cases[i],m=$('mem');bs.forEach(x=>x.setAttribute('aria-pressed',x===b));m.style.setProperty('--x',c[0]);if(c[1])m.style.setProperty('--w',c[1]);m.classList.toggle('stop',!!c[1]);$('inc').textContent=c[2];$('inr').textContent=c[3]}));
+$('bugs').innerHTML=Array.from({length:129},(_,i)=>i>111?'<i class="m"></i>':'<i></i>').join('');
+document.querySelectorAll('[data-copy]').forEach(b=>b.addEventListener('click',async()=>{const s=$(b.dataset.copy);try{await navigator.clipboard.writeText(s.textContent);b.textContent='Copied'}catch{getSelection().selectAllChildren(s);b.textContent='Selected'}setTimeout(()=>b.textContent='Copy',1800)}));
+}
+</script>
+</body>
+</html>
