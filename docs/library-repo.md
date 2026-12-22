@@ -102,7 +102,11 @@ own CI calls:
 5. the platform checks run on Linux ARM64, macOS ARM64 and Windows x86-64
    from `platform/`;
 
-and the hand-written zone's checks. A pull request that touches only that
+and the hand-written zone's checks. Where the CI is started by hand or by
+another workflow (the factory's and the release's pull requests: GitHub
+starts none for a pull request a workflow opens), the library's `ci.yml`
+writes its result on the commit as the status `CI passed`, which the
+ruleset counts. A pull request that touches only that
 zone skips 1 to 5. The last job, `CI passed`, is the one a ruleset
 requires.
 

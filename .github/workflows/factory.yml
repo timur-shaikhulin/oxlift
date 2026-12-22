@@ -179,7 +179,14 @@ jobs:
             pr=$(gh pr list --head "$b" --state open --json number --jq '.[0].number')
           fi
           gh pr merge "$pr" --auto --squash || echo "(auto-merge could not be set)"
-          # (a pull request made with the workflow's token starts no workflow: the CI is started for its branch)
+          # (an earlier proposal that has not merged is this one's past)
+          gh pr list --state open --json number,headRefName --jq '.[] | select(.headRefName | startswith("factory/")) | "\(.number) \(.headRefName)"' |
+          while read -r n h; do
+            [ "$h" = "$b" ] || gh pr close "$n" --delete-branch --comment "Replaced by #$pr."
+          done
+          # (a pull request made with the workflow's token starts no workflow:
+          # the CI is started for its branch, and says its result on the
+          # commit itself, where the ruleset looks: the caller's ci.yml)
           gh workflow run ci.yml --ref "$b"
 
   failed:
