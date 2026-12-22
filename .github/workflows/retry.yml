@@ -1,14 +1,15 @@
 # A CI run that failed because GitHub had no machine for a job ("The job was
 # not acquired by Runner", macOS above all) is started again, its failed
 # jobs only, up to `attempts` times. A job that ran and failed is a
-# failure: nothing is started again for it alone. Called by the
-# repository's own workflow:
+# failure: nothing is started again for it alone, and when it is the CI of
+# the factory's pull request, which nobody waits for, it becomes an issue
+# labelled `factory`. Called by the repository's own workflow:
 #
 #   on: { workflow_run: { workflows: [CI], types: [completed] } }
 #   jobs:
 #     retry:
 #       uses: timur-shaikhulin/oxlift/.github/workflows/retry.yml@<commit>
-#       permissions: { actions: write, checks: read }
+#       permissions: { actions: write, checks: read, issues: write }
 name: retry
 on:
   workflow_call:
@@ -19,6 +20,7 @@ on:
 permissions:
   actions: write
   checks: read
+  issues: write
 jobs:
   retry:
     name: No machine
@@ -29,6 +31,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RUN: ${{ github.event.workflow_run.id }}
           ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
         shell: bash
         run: |
           jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/attempts/$ATTEMPT/jobs?per_page=100" --paginate --jq '.jobs[] | select(.conclusion == "cancelled" and (.steps | length) == 0) | "\(.id) \(.name)"')
@@ -37,6 +41,15 @@ jobs:
             [ -n "$id" ] || continue
             if gh api "repos/$GITHUB_REPOSITORY/check-runs/$id/annotations" --jq '.[].message' | grep -q "not acquired by Runner"; then echo "no machine: $name"; n=$((n + 1)); fi
           done <<< "$jobs"
-          if [ "$n" = 0 ]; then echo "every job had a machine: a failure is a failure"; exit 0; fi
+          if [ "$n" = 0 ]; then
+            echo "every job had a machine: a failure is a failure"
+            case "$BRANCH $CONCLUSION" in factory/*" failure") ;; *) exit 0 ;; esac
+            gh label create factory -R "$GITHUB_REPOSITORY" --color 5319e7 --description "The factory could not make or merge a version" 2> /dev/null || true
+            t="The factory's pull request did not pass CI ($BRANCH)"
+            body="Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$RUN. The fix is made in oxlift, not here."
+            i=$(gh issue list -R "$GITHUB_REPOSITORY" --label factory --state open --limit 100 --json number,title | T="$t" jq -r '[.[] | select(.title == env.T) | .number][0] // empty')
+            if [ -n "$i" ]; then gh issue comment "$i" -R "$GITHUB_REPOSITORY" --body "$body"; else gh issue create -R "$GITHUB_REPOSITORY" --title "$t" --label factory --body "$body"; fi
+            exit 0
+          fi
           gh run rerun "$RUN" -R "$GITHUB_REPOSITORY" --failed
           echo "started again (attempt $((ATTEMPT + 1)))"

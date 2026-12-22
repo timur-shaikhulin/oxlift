@@ -8,7 +8,7 @@ import sys
 import urllib.request
 
 PAGE = "https://sqlite.org/download.html"
-req = urllib.request.Request(PAGE, headers={"User-Agent": "oxlift-factory"})
+req = urllib.request.Request(PAGE, headers={"User-Agent": "oxlift"})
 text = urllib.request.urlopen(req, timeout=60).read().decode("utf-8", "replace")
 rows = re.findall(r"^PRODUCT,([\d.]+),(\S+),\d+,([0-9a-f]{64})$", text, re.M)
 amalg = [r for r in rows if "/sqlite-amalgamation-" in r[1]]
