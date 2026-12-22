@@ -15,6 +15,8 @@ cd "$(dirname "$0")/.."
 group=$1 out=$2
 mkdir -p "$out"
 compared=(examples README.md lang/c/rules/core/registry.txt libs/sqlite/tests/crate/sqlite3)
+# (cargo may fetch the crates' dependencies: the image holds none)
+export OXLIFT_CARGO_OFFLINE=
 . core/env.sh
 # (the files as committed, to see what a write changes)
 was=$(mktemp -d)
@@ -39,6 +41,7 @@ rc=$?
 G=build/gates/latest
 for r in $(grep -ls '^FAIL' "$G"/*.result); do
   n=$(basename "$r" .result)
+  [ -f "$G/$n.log" ] || continue       # (not run: a gate it needs failed)
   echo "::group::the end of $n's log"; tail -60 "$G/$n.log"; echo "::endgroup::"
   cp "$r" "$G/$n.log" "$out/"
 done
