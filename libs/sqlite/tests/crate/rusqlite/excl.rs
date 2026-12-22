@@ -485,3 +485,111 @@ fn a_checkpoint_waits_for_a_reader() -> Result<()> {
     let _ = std::fs::remove_dir_all(&d);
     Ok(())
 }
+
+#[test]
+fn a_write_that_gives_rows_is_not_lost_to_a_reader() -> Result<()> {
+    // It commits when it ends, which in a rollback journal has to wait for
+    // the readers: the library rolls back what it cannot commit.
+    let d = dir("returning");
+    let path = d.join("r.db");
+    let a = Connection::open(&path)?;
+    a.execute_batch("CREATE TABLE t(a INTEGER PRIMARY KEY, b BLOB); INSERT INTO t VALUES (1, x'0102')")?;
+    let reading = "BEGIN; SELECT count(*) FROM t";
+    let count = |sql: &str| a.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    let b = Connection::open(&path)?;
+    assert_eq!(while_held(&a, reading, move || b.query_row("INSERT INTO t(b) VALUES (x'03') RETURNING a", [], |r| r.get::<_, i64>(0)))?, 2);
+    assert_eq!(count("SELECT count(*) FROM t"), 2);
+    // each row once
+    let b = Connection::open(&path)?;
+    let rows = while_held(&a, reading, move || {
+        let mut s = b.prepare("INSERT INTO t(a) VALUES (?1), (?1 + 1) RETURNING a, b")?;
+        s.query_map([10], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<Vec<u8>>>(1)?)))?.collect::<Result<Vec<_>>>()
+    })?;
+    assert_eq!(rows, [(10, None), (11, None)]);
+    assert_eq!(count("SELECT count(*) FROM t"), 4);
+    // executed, it is an error as in rusqlite, and still written
+    let b = Connection::open(&path)?;
+    assert!(while_held(&a, reading, move || b.execute("DELETE FROM t WHERE a >= 10 RETURNING a", [])).is_err());
+    assert_eq!(count("SELECT count(*) FROM t"), 2);
+    // a statement kept in the cache, again; and some rows not read
+    let b = Connection::open(&path)?;
+    for n in [20, 30] {
+        let mut s = b.prepare_cached("INSERT INTO t(a) VALUES (?1), (?1 + 1) RETURNING a")?;
+        assert_eq!(s.query_row([n], |r| r.get::<_, i64>(0))?, n);
+    }
+    assert_eq!(count("SELECT count(*) FROM t WHERE a >= 20"), 4);
+    // in a transaction it is stepped row by row, and rolls back with it
+    b.execute_batch("BEGIN")?;
+    b.query_row("INSERT INTO t(a) VALUES (40) RETURNING a", [], |_| Ok(()))?;
+    assert!(!b.is_autocommit());
+    b.execute_batch("ROLLBACK")?;
+    assert_eq!(count("SELECT count(*) FROM t WHERE a = 40"), 0);
+    // the time up: the row, then the error
+    a.execute_batch(reading)?;
+    b.busy_timeout(Duration::from_millis(50))?;
+    {
+        let mut s = b.prepare("INSERT INTO t(a) VALUES (50) RETURNING a")?;
+        let mut rows = s.query([])?;
+        assert_eq!(rows.next()?.unwrap().get::<_, i64>(0)?, 50);
+        let e = rows.next().map(|_| ()).unwrap_err();
+        assert_eq!(e.sqlite_error_code(), Some(ErrorCode::DatabaseBusy), "{e}");
+        assert!(e.to_string().contains("locked"), "{e}");
+    }
+    a.execute_batch("COMMIT")?;
+    assert_eq!(count("SELECT count(*) FROM t WHERE a = 50"), 0);
+    drop((a, b));
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+#[test]
+fn closing_a_written_blob_waits_for_a_reader() -> Result<()> {
+    let d = dir("blob-close");
+    let path = d.join("b.db");
+    let a = Connection::open(&path)?;
+    a.execute_batch("CREATE TABLE t(a INTEGER PRIMARY KEY, b BLOB); INSERT INTO t VALUES (1, x'0102'), (2, x'0304')")?;
+    let reading = "BEGIN; SELECT count(*) FROM t";
+    let blob = |n: i64| a.query_row("SELECT hex(b) FROM t WHERE a = ?1", [n], |r| r.get::<_, String>(0)).unwrap();
+    let b = Connection::open(&path)?;
+    while_held(&a, reading, move || {
+        let mut blob = b.blob_open("main", "t", "b", 1, false)?;
+        blob.write_at(&[9, 9], 0)?;
+        blob.close()?;
+        assert!(b.is_autocommit());
+        Ok::<_, ::ox_rusqlite::Error>(())
+    })?;
+    assert_eq!(blob(1), "0909");
+    // two at once commit with the last
+    let b = Connection::open(&path)?;
+    while_held(&a, reading, move || {
+        let mut x = b.blob_open("main", "t", "b", 1, false)?;
+        let mut y = b.blob_open("main", "t", "b", 2, false)?;
+        x.write_at(&[7, 7], 0)?;
+        y.write_at(&[8, 8], 0)?;
+        x.close()?;
+        y.close()
+    })?;
+    assert_eq!((blob(1), blob(2)), ("0707".to_owned(), "0808".to_owned()));
+    // the time up: an error, nothing written, and no transaction left open
+    let b = Connection::open(&path)?;
+    b.busy_timeout(Duration::from_millis(50))?;
+    a.execute_batch(reading)?;
+    let mut x = b.blob_open("main", "t", "b", 1, false)?;
+    x.write_at(&[1, 1], 0)?;
+    let e = x.close().unwrap_err();
+    assert_eq!(e.sqlite_error_code(), Some(ErrorCode::DatabaseBusy), "{e}");
+    assert!(b.is_autocommit());
+    a.execute_batch("COMMIT")?;
+    assert_eq!(blob(1), "0707");
+    // in a transaction, it is the transaction that commits
+    b.execute_batch("BEGIN")?;
+    let mut x = b.blob_open("main", "t", "b", 1, false)?;
+    x.write_at(&[1, 1], 0)?;
+    x.close()?;
+    assert!(!b.is_autocommit());
+    b.execute_batch("ROLLBACK")?;
+    assert_eq!(blob(1), "0707");
+    drop((a, b));
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}

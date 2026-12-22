@@ -12431,10 +12431,10 @@ index 0000000000..ed770db01a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..827113b8f1
+index 0000000000..eea7b779ef
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,8746 @@
+@@ -0,0 +1,8850 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -14246,6 +14246,14 @@ index 0000000000..827113b8f1
 +    })));
 +}
 +
++/// The rows of a write that has run to its end, not yet given to the caller.
++struct Written {
++    /// each row's values and their types, the current one first
++    rows: std::collections::VecDeque<(Vec<Value>, Vec<i32>)>,
++    /// the library's code after the last row
++    end: i32,
++}
++
 +/// What a statement has to do with waiting for a lock, by its SQL.
 +#[derive(Clone, Copy, PartialEq, Eq)]
 +enum BusyUse {
@@ -14936,6 +14944,20 @@ index 0000000000..827113b8f1
 +        false
 +    }
 +
++    /// How many statements that write are being stepped (an open blob that
++    /// can be written is one).
++    #[cfg(feature = "blob")]
++    fn active_writes(&self) -> usize {
++        let mut l = self.lib.borrow_mut();
++        let mut n = 0;
++        let mut s = l1::next_stmt(&mut l, self.db, None);
++        while let Some(h) = s {
++            n += usize::from(l1::stmt_busy(&mut l, h) != 0 && l1::stmt_readonly(&mut l, h) == 0);
++            s = l1::next_stmt(&mut l, self.db, Some(h));
++        }
++        n
++    }
++
 +    /// Writes dirty pages of open transactions to the database file.
 +    pub fn cache_flush(&self) -> Result<()> {
 +        let r = {
@@ -15405,6 +15427,10 @@ index 0000000000..827113b8f1
 +    conn: &'conn Connection,
 +    stmt: l1::Stmt,
 +    busy_use: BusyUse,
++    /// it writes and gives rows (see `step_written`)
++    writes_rows: bool,
++    /// the rows of such a statement, run to its end
++    written: RefCell<Option<Written>>,
 +    meta: Box<StmtMeta>,
 +    finalized: bool,
 +    /// its SQL, when it came from the statement cache (and goes back)
@@ -15499,14 +15525,18 @@ index 0000000000..827113b8f1
 +    }
 +
 +    fn new(conn: &'conn Connection, stmt: l1::Stmt, busy_use: BusyUse) -> Statement<'conn> {
-+        let meta = {
++        let (meta, writes_rows) = {
 +            let mut l = conn.lib.borrow_mut();
-+            Self::read_meta(&mut l, stmt)
++            let meta = Self::read_meta(&mut l, stmt);
++            let writes_rows = !meta.names.is_empty() && l1::stmt_readonly(&mut l, stmt) == 0;
++            (meta, writes_rows)
 +        };
 +        Statement {
 +            conn,
 +            stmt,
 +            busy_use,
++            writes_rows,
++            written: RefCell::new(None),
 +            meta,
 +            finalized: false,
 +            cache_key: None,
@@ -15696,6 +15726,7 @@ index 0000000000..827113b8f1
 +    /// library's code.
 +    fn step_code(&self) -> i32 {
 +        match self.busy_use {
++            BusyUse::Plain if self.writes_rows => self.step_written(),
 +            BusyUse::Plain => self.conn.retrying(|l| l1::step(l, self.stmt)),
 +            BusyUse::Timeout => self.conn.retrying(|l| {
 +                let first = l1::stmt_busy(l, self.stmt) == 0;
@@ -15737,6 +15768,45 @@ index 0000000000..827113b8f1
 +        }
 +    }
 +
++    /// Steps a write that gives rows (`RETURNING`). Outside a transaction
++    /// it is run to its end at once and its rows are kept: the library has
++    /// made every change before the first row, and commits when the
++    /// statement ends. If that has to wait for a lock, the library rolls the
++    /// write back, so waiting is running it again: only while the caller has
++    /// seen no row, and never in a reset, which cannot be made again.
++    fn step_written(&self) -> i32 {
++        if let Some(w) = &mut *self.written.borrow_mut() {
++            w.rows.pop_front();
++            if !w.rows.is_empty() {
++                return l1::ROW;
++            }
++            let end = w.end;
++            if end != l1::DONE {
++                // (sets the connection's error to the statement's again)
++                let mut l = self.conn.lib.borrow_mut();
++                l1::reset(&mut l, self.stmt);
++            }
++            return end;
++        }
++        let mut rows = std::collections::VecDeque::new();
++        let mut whole = false;
++        let end = self.conn.retrying(|l| {
++            rows.clear();
++            whole = l1::stmt_busy(l, self.stmt) == 0 && l1::get_autocommit(l, self.conn.db) != 0;
++            let mut r = l1::step(l, self.stmt);
++            while whole && r == l1::ROW {
++                rows.push_back((self.row_values_in(l), self.row_types_in(l)));
++                r = l1::step(l, self.stmt);
++            }
++            r
++        });
++        if rows.is_empty() {
++            return end;
++        }
++        *self.written.borrow_mut() = Some(Written { rows, end });
++        l1::ROW
++    }
++
 +    fn step(&self) -> Result<bool> {
 +        let r = self.step_code();
 +        if r == l1::ROW {
@@ -15749,6 +15819,7 @@ index 0000000000..827113b8f1
 +    }
 +
 +    fn reset(&self) -> i32 {
++        *self.written.borrow_mut() = None;
 +        let mut l = self.conn.lib.borrow_mut();
 +        l1::reset(&mut l, self.stmt)
 +    }
@@ -15773,22 +15844,28 @@ index 0000000000..827113b8f1
 +    /// The values of the current row, copied out of the library (text as
 +    /// its bytes, `row_types` saying it is text).
 +    fn row_values(&self) -> Vec<Value> {
-+        let mut l = self.conn.lib.borrow_mut();
-+        let n = l1::column_count(&mut l, self.stmt).max(0);
++        if let Some((values, _)) = self.written.borrow_mut().as_mut().and_then(|w| w.rows.front_mut()) {
++            return std::mem::take(values);
++        }
++        self.row_values_in(&mut self.conn.lib.borrow_mut())
++    }
++
++    fn row_values_in(&self, l: &mut Lib) -> Vec<Value> {
++        let n = l1::column_count(l, self.stmt).max(0);
 +        let mut out = Vec::with_capacity(n as usize);
 +        for i in 0..n {
-+            let t = l1::column_type(&mut l, self.stmt, i);
++            let t = l1::column_type(l, self.stmt, i);
 +            out.push(if t == l1::INTEGER {
-+                Value::Integer(l1::column_int64(&mut l, self.stmt, i))
++                Value::Integer(l1::column_int64(l, self.stmt, i))
 +            } else if t == l1::FLOAT {
-+                Value::Real(l1::column_double(&mut l, self.stmt, i))
++                Value::Real(l1::column_double(l, self.stmt, i))
 +            } else if t == l1::TEXT {
 +                // the text (converted to UTF-8 by the library), then its
 +                // bytes: NULs inside kept
-+                let _ = l1::column_text(&mut l, self.stmt, i);
-+                Value::Blob(l1::column_blob(&mut l, self.stmt, i).map(<[u8]>::to_vec).unwrap_or_default())
++                let _ = l1::column_text(l, self.stmt, i);
++                Value::Blob(l1::column_blob(l, self.stmt, i).map(<[u8]>::to_vec).unwrap_or_default())
 +            } else if t == l1::BLOB {
-+                Value::Blob(l1::column_blob(&mut l, self.stmt, i).map(<[u8]>::to_vec).unwrap_or_default())
++                Value::Blob(l1::column_blob(l, self.stmt, i).map(<[u8]>::to_vec).unwrap_or_default())
 +            } else {
 +                Value::Null
 +            });
@@ -15798,9 +15875,15 @@ index 0000000000..827113b8f1
 +
 +    /// The types of the current row's values.
 +    fn row_types(&self) -> Vec<i32> {
-+        let mut l = self.conn.lib.borrow_mut();
-+        let n = l1::column_count(&mut l, self.stmt).max(0);
-+        (0..n).map(|i| l1::column_type(&mut l, self.stmt, i)).collect()
++        if let Some((_, types)) = self.written.borrow_mut().as_mut().and_then(|w| w.rows.front_mut()) {
++            return std::mem::take(types);
++        }
++        self.row_types_in(&mut self.conn.lib.borrow_mut())
++    }
++
++    fn row_types_in(&self, l: &mut Lib) -> Vec<i32> {
++        let n = l1::column_count(l, self.stmt).max(0);
++        (0..n).map(|i| l1::column_type(l, self.stmt, i)).collect()
 +    }
 +
 +    fn bind_parameter<P: ?Sized + ToSql>(&self, param: &P, ndx: usize) -> Result<()> {
@@ -18338,6 +18421,7 @@ index 0000000000..827113b8f1
 +    pub struct Blob<'conn> {
 +        conn: &'conn Connection,
 +        blob: Option<l1::Blob>,
++        write: bool,
 +        pos: i32,
 +    }
 +
@@ -18364,7 +18448,7 @@ index 0000000000..827113b8f1
 +                if r != l1::OK && self.busy_wanted.load(std::sync::atomic::Ordering::Relaxed) { l1::BUSY } else { r }
 +            });
 +            self.decode(r)?;
-+            Ok(Blob { conn: self, blob, pos: 0 })
++            Ok(Blob { conn: self, blob, write: !read_only, pos: 0 })
 +        }
 +    }
 +
@@ -18410,11 +18494,31 @@ index 0000000000..827113b8f1
 +
 +        fn close_(&mut self) -> Result<()> {
 +            let Some(b) = self.blob.take() else { return Ok(()) };
++            let conn = self.conn;
++            // Outside a transaction, closing it commits what was written,
++            // and what the library cannot commit at once it rolls back: a
++            // close cannot wait. So the commit is a statement of its own,
++            // which can. (A connection alone in its instance has nobody to
++            // wait for.)
++            let commit = if self.write && Arc::strong_count(&conn.lib.0) > 1 && conn.is_autocommit() && conn.active_writes() == 1 {
++                // (none if the authorizer refuses it)
++                conn.prepare(l1::COMMIT).ok().filter(|_| conn.execute_batch(l1::BEGIN_DEFERRED).is_ok())
++            } else {
++                None
++            };
 +            let r = {
-+                let mut l = self.conn.lib.borrow_mut();
++                let mut l = conn.lib.borrow_mut();
 +                l1::blob_close(&mut l, b)
 +            };
-+            self.conn.decode(r)
++            let mut done = conn.decode(r);
++            if let Some(commit) = commit {
++                done = done.and_then(|()| commit.step().map(|_| ()));
++                drop(commit);
++                if done.is_err() && !conn.is_autocommit() {
++                    let _ = conn.execute_batch(l1::ROLLBACK);
++                }
++            }
++            done
 +        }
 +
 +        /// Writes `buf` at `write_start` (all of it, or an error).
