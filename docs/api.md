@@ -197,4 +197,10 @@ open file description locks (`F_OFD_*`) through one description per file
 and instance: an instance's connections share its locks, other instances
 are excluded (found by rusqlite's `test_default_busy`). What needs two
 connections in one instance (a shared cache, `unlock_notify`) is Level 1's
-(several connections on one `Library`).
+(several connections on one `Library`), but for the main databases of
+Level 2's connections: those of one file (D46), or of one shared memory
+database, share an instance. A memory database is known by the name in its
+URI, decoded as the library does, where the name, the flags or the VFS could
+make it shared; whether it is, the library says. Not covered: a shared
+memory database attached to a connection of another instance is an empty one
+of its own.

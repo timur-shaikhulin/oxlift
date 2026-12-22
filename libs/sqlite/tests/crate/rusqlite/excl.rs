@@ -802,3 +802,60 @@ fn closing_a_written_blob_waits_for_a_reader() -> Result<()> {
     let _ = std::fs::remove_dir_all(&d);
     Ok(())
 }
+
+#[test]
+fn a_shared_memory_database_however_it_is_named() -> Result<()> {
+    let plain = OpenFlags::default();
+    let shared = plain | OpenFlags::SQLITE_OPEN_SHARED_CACHE;
+    let id = std::process::id();
+    let both = |one: &str, two: &str, flags: OpenFlags| -> Result<bool> {
+        let name = |s: &str| format!("file:{}", s.replace('@', &format!("ox-names-{id}")));
+        let a = Connection::open_with_flags(name(one), flags)?;
+        a.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (7)")?;
+        let b = Connection::open_with_flags(name(two), flags)?;
+        Ok(b.query_row("SELECT x FROM t", [], |r| r.get::<_, i64>(0)).is_ok_and(|x| x == 7))
+    };
+    for (one, two, flags) in [
+        ("/@1?vfs=memdb", "/@1?vfs=memdb", plain),
+        ("@2?mode=memory", "@2?mode=memory", shared),
+        ("@3?mode=memory&cache=shared", "@3?cache=shared&mode=memory", plain),
+        ("@4?mode=memory&cache=shared", "@4?mode=memory", shared),
+        ("@5?mode=memory&cache=shared", "@%35?mode=memory&%63ache=sh%61red#x", plain),
+        ("//localhost/@6?mode=memory&cache=shared", "/@6?mode=memory&cache=shared", plain),
+    ] {
+        assert!(both(one, two, flags)?, "{one} {two}");
+    }
+    for (one, two, flags) in [
+        ("@7?mode=memory", "@7?mode=memory", plain),
+        ("@8?mode=memory&cache=private", "@8?mode=memory&cache=private", shared),
+        ("@9?mode=memory&cache=shared", "@9x?mode=memory&cache=shared", plain),
+        ("/@10?vfs=memdb", "/@10?mode=memory&cache=shared", plain),
+    ] {
+        assert!(!both(one, two, flags)?, "{one} {two}");
+    }
+    // the VFS by its argument
+    let name = format!("/ox-names-{id}");
+    let a = Connection::open_with_flags_and_vfs(&name, plain, "memdb")?;
+    a.execute_batch("CREATE TABLE t(x)")?;
+    let b = Connection::open(format!("file:{name}?vfs=memdb"))?;
+    b.execute("INSERT INTO t VALUES (1)", [])?;
+    assert_eq!(a.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0))?, 1);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_name_that_is_not_utf_8_is_no_path() -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let d = dir("bytes");
+    let path = d.join(std::ffi::OsStr::from_bytes(b"n\xff.db"));
+    let a = Connection::open(&path)?;
+    a.execute_batch("CREATE TABLE t(x)")?;
+    assert!(path.exists());
+    assert_eq!(a.path(), None);
+    let b = Connection::open(d.join("n\u{fffd}.db"))?;
+    assert!(b.path().is_some_and(|p| Path::new(p).exists()));
+    drop((a, b));
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}

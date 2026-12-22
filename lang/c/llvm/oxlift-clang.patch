@@ -9663,7 +9663,7 @@ index 0000000000..c133f3d7a3
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/EmitLevel2.cpp b/clang/lib/CIR/Rust/EmitLevel2.cpp
 new file mode 100644
-index 0000000000..fd260006fb
+index 0000000000..8009ac04b0
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/EmitLevel2.cpp
 @@ -0,0 +1,615 @@
@@ -9906,7 +9906,7 @@ index 0000000000..fd260006fb
 +                       "BEGIN_IMMEDIATE",    "BEGIN_EXCLUSIVE", "COMMIT",         "ROLLBACK",        "SAVEPOINT",
 +                       "RELEASE", "ROLLBACK_TO", "UTF8",  "ERROR",           "CONSTRAINT_FUNCTION", "CONSTRAINT",
 +                       "BUSY",    "BUSY_TIMEOUT_PRAGMA", "BUSY_TIMEOUT_GET",
-+                       "CHECKPOINT_PRAGMA", "DATA_VERSION_PRAGMA", "PAGE_COUNT_PRAGMA", "LOCK_EXCLUSIVE"};
++                       "SHARED_CACHE", "SHARED_MEMORY_VFS", "CHECKPOINT_PRAGMA", "DATA_VERSION_PRAGMA", "PAGE_COUNT_PRAGMA", "LOCK_EXCLUSIVE"};
 +
 +/// A comma list at depth 0 (types contain `<a, b>`).
 +std::vector<std::string> splitTypes(StringRef s) {
@@ -12431,10 +12431,10 @@ index 0000000000..ed770db01a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..ea3fc96102
+index 0000000000..e51de67815
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,9036 @@
+@@ -0,0 +1,9076 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -14188,11 +14188,51 @@ index 0000000000..ea3fc96102
 +
 +/// The instances of the database files open in this process (D46), by
 +/// the file's full path as the library gives it, or a shared memory
-+/// database's name.
-+fn instances() -> &'static std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<Instance>>> {
-+    static ALL: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<Instance>>>> =
++/// database's name (`shared_memory_name`).
++fn instances() -> &'static std::sync::Mutex<std::collections::HashMap<Vec<u8>, std::sync::Weak<Instance>>> {
++    static ALL: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<Vec<u8>, std::sync::Weak<Instance>>>> =
 +        std::sync::OnceLock::new();
 +    ALL.get_or_init(Default::default)
++}
++
++/// The name another connection may share the memory database `path` by (a
++/// shared cache, or the VFS whose files are in memory). Whether two of one
++/// name are one database the library says, in the instance they then both
++/// use: a name for a database that is not shared costs only turns taken, a
++/// missing one loses the sharing. `None`: no name, or nothing that could share.
++fn shared_memory_name(path: &CStr, flags: OpenFlags, vfs: Option<&CStr>) -> Option<Vec<u8>> {
++    let p = path.to_bytes();
++    let in_vfs = vfs.is_some_and(|v| v.to_bytes() == l1::SHARED_MEMORY_VFS.as_bytes());
++    let Some(uri) = p.strip_prefix(b"file:") else {
++        return in_vfs.then(|| p.to_vec());
++    };
++    let has = |word: &str| p.windows(word.len()).any(|w| w == word.as_bytes());
++    let could_share = in_vfs
++        || flags.contains(OpenFlags::SQLITE_OPEN_SHARED_CACHE)
++        || has(l1::SHARED_CACHE)
++        || has(l1::SHARED_MEMORY_VFS)
++        || p.contains(&b'%');
++    // the path as the library reads it: after an authority, up to the
++    // parameters or a fragment, %hh a byte, a zero byte its end
++    let uri = match uri.strip_prefix(b"//") {
++        Some(u) => &u[u.iter().position(|c| *c == b'/').unwrap_or(u.len())..],
++        None => uri,
++    };
++    let mut rest = uri.split(|c| matches!(c, b'?' | b'#')).next().unwrap_or_default();
++    let mut name = Vec::with_capacity(rest.len());
++    let hex = |c: Option<&u8>| c.and_then(|c| char::from(*c).to_digit(16)).map(|d| d as u8);
++    while let Some((&c, after)) = rest.split_first() {
++        rest = after;
++        match (c, hex(after.first()), hex(after.get(1))) {
++            (b'%', Some(0), Some(0)) => break,
++            (b'%', Some(h), Some(l)) => {
++                name.push(h << 4 | l);
++                rest = &after[2..];
++            }
++            _ => name.push(c),
++        }
++    }
++    (could_share && !name.is_empty()).then_some(name)
 +}
 +
 +/// Opens `path` in `l`: the connection, or the error (as rusqlite: the
@@ -14484,20 +14524,19 @@ index 0000000000..ea3fc96102
 +        let mut lib = capi::Library::new();
 +        let first = open_in(&mut lib, path, flags.bits(), vfs)?;
 +        let file = l1::db_filename(&mut lib, first, l1::MAIN_DB)
-+            .map(|f| lib.filename_text(f).to_string_lossy().into_owned())
++            .map(|f| lib.filename_text(f).to_bytes().to_vec())
 +            .unwrap_or_default();
-+        let p = path.to_bytes();
 +        let key = if !file.is_empty() {
 +            #[cfg(windows)]
 +            {
-+                file.replace('\\', "/").to_ascii_lowercase()
++                file.iter().map(|c| if *c == b'\\' { b'/' } else { c.to_ascii_lowercase() }).collect::<Vec<u8>>()
 +            }
 +            #[cfg(not(windows))]
 +            {
-+                file.clone()
++                file
 +            }
-+        } else if p.starts_with(b"file:") && p.windows(12).any(|w| w == b"cache=shared") {
-+            format!("memory:{}", path.to_string_lossy())
++        } else if let Some(name) = shared_memory_name(path, flags, vfs) {
++            [b"memory:", &name[..]].concat()
 +        } else {
 +            return Connection::with(LibCell::new(lib), first);
 +        };
@@ -14529,7 +14568,8 @@ index 0000000000..ea3fc96102
 +        let path = {
 +            let mut l = lib.borrow_mut();
 +            l1::extended_result_codes(&mut l, db, 1);
-+            l1::db_filename(&mut l, db, l1::MAIN_DB).map(|f| l.filename_text(f).to_string_lossy().into_owned())
++            // (as rusqlite: no path when it is not UTF-8)
++            l1::db_filename(&mut l, db, l1::MAIN_DB).and_then(|f| l.filename_text(f).to_str().ok().map(str::to_owned))
 +        };
 +        let busy_wanted = Arc::new(std::sync::atomic::AtomicBool::new(false));
 +        record_busy(&mut lib.borrow_mut(), db, &busy_wanted);
@@ -17756,7 +17796,7 @@ index 0000000000..ea3fc96102
 +                            capi::TraceEvent::Close { db } => {
 +                                let autocommit = l1::get_autocommit(l, db) != 0;
 +                                let filename = l1::db_filename(l, db, l1::MAIN_DB)
-+                                    .map(|f| l.filename_text(f).to_string_lossy().into_owned());
++                                    .and_then(|f| l.filename_text(f).to_str().ok().map(str::to_owned));
 +                                f(TraceEvent::Close(ConnRef { autocommit, filename, phantom: std::marker::PhantomData }));
 +                            }
 +                            capi::TraceEvent::Other(_) => {}
