@@ -392,7 +392,7 @@ index 0000000000..d1ac772658
 +RULE(ApiKind, "api.kind", 1, false, Force, Emit,
 +     "what a pointer is when its type does not say: value \"userdata\" (handed back to callbacks), \"bytes\", \"string\"")
 +RULE(ApiKept, "api.kept", 1, true, Force, Emit,
-+     "whether the library keeps an input after the call (the classifier's promise is conservative): value \"no\" (only used during the call, or copied), \"yes\"")
++     "whether the library keeps an input after the call (the classifier's promise is conservative): value \"no\" (only used during the call, or copied), \"yes\"; an input that is copied, with the copy's end: \"static\" (C wants a static string: one copy for each text), \"handle\" (freed with the handle the function gives), \"destructor\" (freed when the library calls the function's destructor), \"flag:PARAM=N\" (the library frees it, told by bit N of PARAM)")
 +RULE(ApiLevel2, "api.level2", 1, true, Force, Emit,
 +     "a function's role in Level 2, the pattern of rusqlite's shape: value \"ROLE; KEY=VALUE; ...\" (the constants, SQL and flags the pattern names)")
 +RULE(ApiResult, "api.result", 1, false, Force, Emit,
@@ -6963,7 +6963,7 @@ new file mode 100644
 index 0000000000..2c503b638a
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/EmitApiFacts.cpp
-@@ -0,0 +1,549 @@
+@@ -0,0 +1,550 @@
 +//===- EmitApiFacts.cpp - The API's pointer facts --------------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -7284,8 +7284,9 @@ index 0000000000..2c503b638a
 +      }
 +      // kept: a rule, the place analysis, else the classifier's promise
 +      if (auto k = i >= 0 ? ruleFact(keptM, i, t, isConst) : std::nullopt) {
-+        if (k->value != "yes" && k->value != "no")
-+          throw Unsupported("api.kept " + cn + ": \"" + k->value + "\" is not yes or no");
++        if (k->value != "yes" && k->value != "no" && k->value != "static" && k->value != "handle" &&
++            k->value != "destructor" && !StringRef(k->value).starts_with("flag:"))
++          throw Unsupported("api.kept " + cn + ": \"" + k->value + "\" is not yes, no, static, handle, destructor or flag:PARAM=N");
 +        F["kept"] = *k;
 +      }
 +      if (i >= 0 && !F.count("kept")) {
@@ -7518,7 +7519,7 @@ new file mode 100644
 index 0000000000..0f1790913d
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/EmitCapi.cpp
-@@ -0,0 +1,2338 @@
+@@ -0,0 +1,2394 @@
 +//===- EmitCapi.cpp - Level 1: the C API in safe Rust -------------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -7915,7 +7916,7 @@ index 0000000000..0f1790913d
 +
 +    /// The arguments in the library's memory: 8 bytes each (text and the
 +    /// places written are copies, `va_done` frees them); no memory for one: `short`.
-+    fn va_area(mem: &mut [u8], m: &mut Runtime, short: &mut bool, args: &mut [Arg<'_>]) -> Ptr {
++    fn va_area(mem: &mut [u8], m: &mut Runtime, short: &mut bool, args: &mut [Arg<'_>], keep_text: bool) -> Ptr {
 +        let area = copied(short, m.malloc(mem, 8 * args.len().max(1) as u64));
 +        for (i, a) in args.iter().enumerate() {
 +            if *short {
@@ -7927,7 +7928,11 @@ index 0000000000..0f1790913d
 +                Arg::Uint64(v) => mem.st(at, *v),
 +                Arg::Double(v) => mem.st(at, *v),
 +                Arg::Ptr(p) => mem.st(at, p.map_or(Ptr::NULL, |h| h.ptr)),
-+                Arg::Text(s) => { let p = copied(short, m.new_bytes(mem, s.to_bytes_with_nul())); mem.st(at, p) }
++                Arg::Text(s) => {
++                    let b = s.to_bytes_with_nul();
++                    let p = copied(short, if keep_text { m.static_bytes(mem, b) } else { m.new_bytes(mem, b) });
++                    mem.st(at, p)
++                }
 +                Arg::OutInt(x) => { let p = place(mem, m, short, **x); mem.st(at, p) }
 +                Arg::OutInt64(x) => { let p = place(mem, m, short, **x); mem.st(at, p) }
 +            }
@@ -8355,6 +8360,13 @@ index 0000000000..0f1790913d
 +    auto kindOf = [&](int i) { const ApiPtr *f = fact(i); return f ? f->get("kind") : std::string(); };
 +    auto nullable = [&](int i) { const ApiPtr *f = fact(i); return f && f->get("null") == "allowed"; };
 +    auto kept = [&](int i) { const ApiPtr *f = fact(i); return f && f->get("kept") == "yes"; };
++    // the end of the copy of an input the library keeps ("static", "handle", ...; "": none named)
++    auto keptUntil = [&](int i) -> std::string {
++      const ApiPtr *f = fact(i);
++      std::string k = f ? f->get("kept") : "";
++      return k == "yes" || k == "no" ? "" : k;
++    };
++    std::string keptByDtor, keptByHandle;   // the copies that the destructor, the given handle's end free
 +    std::string why;
 +
 +    // the parameters a Rust type carries: a slice's length, an allocation's
@@ -8460,6 +8472,7 @@ index 0000000000..0f1790913d
 +    std::vector<std::string> tableObjs, tableBlocks;   // a method table's closures (a Vec each), its C struct
 +
 +    std::vector<std::string> ps, pre, args = {"mem", "m"}, post0, post, late, notes;
++    std::map<int, std::string> argBits;   // bits added to a flags parameter
 +    bool needA = false, needS = false;
 +    // a buffer the function writes a text to, from its start, and the
 +    // function that makes the same text in a block of its own ("cut=FN")
@@ -8561,7 +8574,7 @@ index 0000000000..0f1790913d
 +      }
 +      if (k == "va_list") {   // the arguments, laid out as a va_list reads them
 +        ps.push_back(pn + ": &mut [Arg<'_>]");
-+        pre.push_back("let v" + std::to_string(i) + " = va_area(mem, m, &mut short, " + pn + "); let " + a +
++        pre.push_back("let v" + std::to_string(i) + " = va_area(mem, m, &mut short, " + pn + ", false); let " + a +
 +                      " = copied(&mut short, m.malloc(mem, 24)); if !short { mem.va_start(" + a + ", v" + std::to_string(i) + "); }");
 +        args.push_back(a);
 +        post.push_back("va_done(mem, m, v" + std::to_string(i) + ", " + pn + ", false); m.free(mem, " + a + ");");
@@ -8664,7 +8677,10 @@ index 0000000000..0f1790913d
 +        continue;
 +      }
 +      if (k == "bytes_in" || k == "bytes_out") {
-+        bool out = k == "bytes_out", keep = kept(i) && (int)i != copied, textKey = false;
++        bool out = k == "bytes_out", textKey = false;
++        std::string until = (int)i != copied ? keptUntil(i) : "";
++        bool byFlag = StringRef(until).starts_with("flag:");
++        bool keep = (kept(i) && (int)i != copied) || !until.empty();
 +        Ty e = t->kind == Kind::Ptr ? t->elem : nullptr;
 +        std::string ty, bytes, s = opt ? "s" : pn;
 +        if (sliceLen.count(i)) {
@@ -8700,13 +8716,20 @@ index 0000000000..0f1790913d
 +          continue;
 +        }
 +        if (keep)
-+          notes.push_back("The library keeps `" + pn + "`: its copy lives until the library frees it or the `Library` is dropped.");
++          notes.push_back("The library keeps `" + pn + "`: " +
++                          (until == "static"   ? "one copy for each text, until the `Library` is dropped."
++                           : until == "handle" ? "its copy is freed with the handle this gives."
++                           : byFlag || until == "destructor"
++                               ? "its copy is freed when the library is done with it."
++                               : "its copy lives until the library frees it or the `Library` is dropped."));
 +        ps.push_back(pn + ": " + sigOpt(ty));
 +        if (!out && !sliceLen.count(i)) {
 +          keyParts.push_back(textKey && !opt ? "AsText::text_bytes(&" + pn + ")" : pn);
 +          hasNameKey = true;
 +        }
-+        std::string c = copyIn(bytes, keep, (int)i == cutAt ? "cut" : "short");
++        // (a copy the library frees itself is its own allocator's)
++        std::string c = until == "static" ? "copied(&mut short, m.static_bytes(mem, " + bytes + "))"
++                                          : copyIn(bytes, keep && (until.empty() || byFlag), (int)i == cutAt ? "cut" : "short");
 +        pre.push_back("let " + a + " = " +
 +                      (opt ? "match " + pn + (out ? ".as_deref()" : "") + " { Some(s) => " + c + ", None => Ptr::NULL };"
 +                           : c + ";"));
@@ -8729,6 +8752,21 @@ index 0000000000..0f1790913d
 +        }
 +        if (!keep)
 +          post.push_back("m.free(mem, " + a + ");");
++        if (until == "destructor")
++          keptByDtor = a;
++        if (until == "handle")
++          keptByHandle = a;
++        if (byFlag) {
++          // told to free it, always; not called, or refused before it
++          // took it (a misuse), the library has not
++          auto [flags, bit] = StringRef(until).substr(5).split('=');
++          int j = paramIdx(flags.str());
++          unsigned n;
++          if (j < 0 || !scalar(ft->params[j]) || bit.getAsInteger(10, n) || ft->ret->kind != Kind::Int || freeOf.empty())
++            throw Unsupported("api.kept " + cn + ": " + until + " needs a flags parameter, a bit, an int result and sqlite3_free");
++          argBits[j] = " | " + bit.str();
++          post.push_back("if r != 0 && m.is_live(mem, " + a + ") { engine::" + freeOf + "(mem, m, " + a + "); }");
++        }
 +        continue;
 +      }
 +      if (k == "in" || k == "out" || k == "inout") {
@@ -8860,26 +8898,45 @@ index 0000000000..0f1790913d
 +          StringRef(ans.value).split(items, ';', -1, false);
 +          for (StringRef it : items) {
 +            auto [tk, tv] = it.split('=');
-+            if (tk.trim() == "..." && tv.trim() == "yes")
++            if (tk.trim() == "..." && tv.trim() == "static")
 +              keepVa = true;
 +          }
 +        }
 +      }
 +      ps.push_back("args: &mut [Arg<'_>]");
-+      pre.push_back("let va = va_area(mem, m, &mut short, args);");
++      std::string keepArg = keepVa ? "true" : "false";
++      pre.push_back("let va = va_area(mem, m, &mut short, args, " + keepArg + ");");
 +      args.push_back("va");
-+      std::string keepArg = keepVa ? (ft->ret->kind == Kind::Int ? "r == 0" : "true") : "false";
 +      post.push_back("va_done(mem, m, va, args, " + keepArg + ");");
 +      notes.push_back("C's `...` is `args`, each an `Arg` (a wrong one is the function's error, or a checked panic).");
 +    }
++    for (auto &[j, bits] : argBits)
++      if (why.empty())
++        args.at(2 + j) += bits;   // (after mem and m, an argument for each parameter)
++
 +    // the closures' lifetime: the library's destructor of them, held by
 +    // the Library, or the call
 +    Ty rt = ft->ret;
++    if (why.empty() && !keptByHandle.empty()) {
++      if (ownerOutPn.empty() || rt->kind != Kind::Int)
++        throw Unsupported("api.kept " + cn + ": handle needs a handle it gives and an int result");
++      post.push_back("{ let own = (*" + ownerOutPn + ").map_or(Ptr::NULL, |h| h.ptr); if r == 0 && !own.is_null() { m.keep_for(own, " +
++                     keptByHandle + "); } else { m.free(mem, " + keptByHandle + "); } }");
++    }
++    if (why.empty() && !keptByDtor.empty() && (dtorAt < 0 || valueAt < 0))
++      throw Unsupported("api.kept " + cn + ": destructor needs a destructor with its value");
 +    if (why.empty() && dtorAt >= 0) {
 +      std::string a = "a" + std::to_string(dtorAt), d = ckClosureType(ft->params[dtorAt]->elem);
 +      if (!ckDispatch.count(ckSig(ft->params[dtorAt]->elem)))
 +        why = "the library never calls its destructor through a pointer";
-+      else if (valueAt >= 0)
++      else if (valueAt >= 0 && !keptByDtor.empty()) {
++        // (it frees the copy too, so there is one also without a value;
++        // not called for want of memory: the value is dropped as if)
++        std::string v = "a" + std::to_string(valueAt), own = "!" + v + ".is_null() && !mem" + std::to_string(valueAt);
++        pre.push_back("let " + a + " = if short { if " + own + " { m.free_object(" + v + "); } Ptr::NULL } else { let own = " + own +
++                      "; let d = m.reserve_object(); m.set_object(d, Box::new(Box::new(move |mem: &mut [u8], m: &mut Runtime, p: Ptr| { "
++                      "if own { m.free_object(p); } m.free(mem, " + keptByDtor + "); m.free_object(d); }) as Box<" + d + ">)); d };");
++      } else if (valueAt >= 0)
 +        pre.push_back("let " + a + " = if a" + std::to_string(valueAt) + ".is_null() || mem" + std::to_string(valueAt) +
 +                      " { Ptr::NULL } else { let d = m.reserve_object(); m.set_object(d, Box::new(Box::new("
 +                      "move |mem: &mut [u8], m: &mut Runtime, p: Ptr| { m.free_object(p); m.free_object(d); }) as Box<" + d + ">)); d };");
@@ -8951,7 +9008,7 @@ index 0000000000..0f1790913d
 +    if (why.empty() && !ownerIn.empty() &&
 +        (cn == "sqlite3_close" || cn == "sqlite3_close_v2" || cn == "sqlite3session_delete" ||
 +         cn == "sqlite3changeset_finalize")) {
-+      post.push_back("let __dead = " + ownerIn + "; if !__dead.is_null() && !m.is_live(mem, __dead) { m.release_held_for(__dead); }");
++      post.push_back("let __dead = " + ownerIn + "; if !__dead.is_null() && !m.is_live(mem, __dead) { m.release_held_for(mem, __dead); }");
 +    }
 +    std::string ret, wrap = "r", early;
 +    bool shared = !late.empty();

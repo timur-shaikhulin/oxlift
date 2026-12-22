@@ -44,6 +44,11 @@ pub struct Objects {
     /// objects held for a registration that has no destructor of its own
     /// (a busy handler, a hook): `(owner, objs)` by a key, replaced by the next with the key
     held: HashMap<String, (Ptr, Vec<Ptr>)>,
+    /// bytes an object of the program reads as long as it lives (a
+    /// changeset, by its iterator): `(owner, block)`
+    kept: Vec<(Ptr, Ptr)>,
+    /// texts the program holds as C's static strings, one block for each
+    texts: HashMap<Vec<u8>, Ptr>,
 }
 
 impl Ptr {
@@ -190,10 +195,33 @@ impl Runtime {
         }
     }
 
-    /// Frees every held registration associated with `owner`.
-    pub fn release_held_for(&mut self, owner: Ptr) {
+    /// Keeps the block p (`new_bytes`) until `release_held_for(owner)`.
+    pub fn keep_for(&mut self, owner: Ptr, p: Ptr) {
+        self.objects.kept.push((owner, p));
+    }
+
+    /// The bytes b as C's static string: the same block for the same
+    /// bytes, until the memory is dropped. NULL: no memory for it.
+    pub fn static_bytes(&mut self, mem: &mut [u8], b: &[u8]) -> Ptr {
+        if let Some(p) = self.objects.texts.get(b) {
+            return *p;
+        }
+        let p = self.new_bytes(mem, b);
+        if !p.is_null() {
+            self.objects.texts.insert(b.to_vec(), p);
+        }
+        p
+    }
+
+    /// Frees every held registration associated with `owner`, and the bytes
+    /// kept for it.
+    pub fn release_held_for(&mut self, mem: &mut [u8], owner: Ptr) {
         if owner.is_null() {
             return;
+        }
+        while let Some(i) = self.objects.kept.iter().position(|(o, _)| *o == owner) {
+            let (_, p) = self.objects.kept.swap_remove(i);
+            self.free(mem, p);
         }
         let keys: Vec<String> = self
             .objects
@@ -309,6 +337,23 @@ mod tests {
     use super::*;
 
     type F = dyn FnMut(&mut Runtime, i32) -> i32 + Send;
+
+    #[test]
+    fn bytes_kept_for_an_owner_and_static_ones() {
+        let (mut mem_, mut state_) = Runtime::new(&[]);
+        let (mem, m) = (&mut mem_[..], &mut state_);
+        let (a, b) = (m.new_bytes(mem, b"a"), m.new_bytes(mem, b"b"));
+        let kept: Vec<Ptr> = [a, b, a].iter().map(|o| { let p = m.new_bytes(mem, b"bytes"); m.keep_for(*o, p); p }).collect();
+        m.release_held_for(mem, a);
+        assert_eq!(kept.iter().map(|p| m.is_live(mem, *p)).collect::<Vec<_>>(), [false, true, false]);
+        m.release_held_for(mem, a);   // (nothing of it is left)
+        m.release_held_for(mem, b);
+        assert!(!m.is_live(mem, kept[1]));
+        let t = m.static_bytes(mem, b"text\0");
+        assert_eq!(m.static_bytes(mem, b"text\0"), t);
+        assert_ne!(m.static_bytes(mem, b"other\0"), t);
+        assert_eq!(super::super::Memory::c_str(mem, t), c"text");
+    }
 
     #[test]
     fn closures_and_values() {

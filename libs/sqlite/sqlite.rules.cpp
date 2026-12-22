@@ -295,11 +295,11 @@ OXLIFT_LIBRARY(sqlite) {
             "sqlite3.h: the text the API is given is copied (the names of functions, collations, modules, "
             "the SQL of a statement); the exceptions are the pointer types of sqlite3_bind_pointer and "
             "sqlite3_result_pointer and SQLITE_DBCONFIG_MAINDBNAME (variadic)").value = "*=no";
-  fact(Rule::ApiKept, {"sqlite3_bind_pointer"}, "zPTtype=yes", "a static string it keeps",
+  fact(Rule::ApiKept, {"sqlite3_bind_pointer"}, "zPTtype=static", "a static string it keeps",
        "sqlite3.h sqlite3_bind_pointer: \"The T parameter should be a static string\"");
-  fact(Rule::ApiKept, {"sqlite3_result_pointer"}, "zPType=yes", "a static string it keeps",
+  fact(Rule::ApiKept, {"sqlite3_result_pointer"}, "zPType=static", "a static string it keeps",
        "sqlite3.h sqlite3_bind_pointer: \"The T parameter should be a static string\"");
-  fact(Rule::ApiKept, {"sqlite3_db_config"}, "...=yes",
+  fact(Rule::ApiKept, {"sqlite3_db_config"}, "...=static",
        "SQLITE_DBCONFIG_MAINDBNAME keeps the schema name pointer",
        "sqlite3.h sqlite3_db_config: SQLITE_DBCONFIG_MAINDBNAME keeps the pointer until the connection closes");
   fact(Rule::ApiKept, {"sqlite3_blob_read", "sqlite3_blob_write"}, "z=no", "copied during the call",
@@ -331,11 +331,13 @@ OXLIFT_LIBRARY(sqlite) {
   fact(Rule::ApiKept, {"sqlite3rebaser_configure"}, "pRebase=no", "copied into the rebaser",
        "sqlite3session.h sqlite3rebaser_configure");
   fact(Rule::ApiKept, {"sqlite3rebaser_rebase"}, "pIn=no", "read during the call", "sqlite3session.h sqlite3rebaser_rebase");
-  fact(Rule::ApiKept, {"sqlite3changeset_start", "sqlite3changeset_start_v2"}, "pChangeset=yes",
+  fact(Rule::ApiKept, {"sqlite3changeset_start", "sqlite3changeset_start_v2"}, "pChangeset=handle",
        "the iterator reads it until it is finalized",
        "sqlite3session.h sqlite3changeset_start: the changeset must remain valid while the iterator is used");
-  fact(Rule::ApiKept, {"sqlite3_deserialize"}, "zSchema=no; pData=yes", "the database's memory",
-       "sqlite3.h sqlite3_deserialize: \"... the database uses the buffer P\"");
+  fact(Rule::ApiKept, {"sqlite3_deserialize"}, "zSchema=no; pData=flag:mFlags=1",
+       "the database's memory: a copy that is the library's own, so it always frees it (SQLITE_DESERIALIZE_FREEONCLOSE)",
+       "sqlite3.h sqlite3_deserialize: \"... the database uses the buffer P\"; \"... SQLite should take ownership of this "
+       "memory and automatically free it when it has finished using it\"");
   // ---- Level 2 (D30): the function that plays each role of
   // cir-rust's pattern "an SQL database API in rusqlite's shape", and the
   // constants, SQL and names the pattern needs. The names of the error
@@ -729,6 +731,9 @@ OXLIFT_LIBRARY(sqlite) {
        "*=nul; pArg=slice", "the option's argument: as long as it is", "sqlite3session.h sqlite3session_config");
   fact(Rule::ApiLength, {"sqlite3_carray_bind", "sqlite3_carray_bind_v2"}, "*=nul; aData=slice",
        "the array: nData elements of the type mFlags gives, as bytes", "sqlite3.h sqlite3_carray_bind");
+  fact(Rule::ApiKept, {"sqlite3_carray_bind_v2"}, "*=no; aData=destructor", "used until the destructor is called",
+       "sqlite3.h sqlite3_carray_bind_v2: \"SQLite will invoke the function X with argument D when it is finished using "
+       "the data in P\"");
   fact(Rule::ApiKept, {"sqlite3_carray_bind"}, "*=no; aData=no", "copied: its destructor is SQLITE_TRANSIENT",
        "sqlite3.h sqlite3_carray_bind: \"If xDel is SQLITE_TRANSIENT, carray makes a copy\"");
   fact(Rule::ApiKind, {"sqlite3_get_table"}, "*void=userdata; pazResult=strings_out", "the result table: strings",

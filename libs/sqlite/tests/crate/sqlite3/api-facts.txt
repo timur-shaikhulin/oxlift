@@ -154,7 +154,7 @@ sqlite3_bind_parameter_name -1 (result) kind=borrowed length=nul owner=library
 sqlite3_bind_parameter_name 0 pStmt kind=handle null=allowed
 sqlite3_bind_pointer 0 pStmt kind=handle null=allowed
 sqlite3_bind_pointer 2 pPtr kind=userdata kept=yes
-sqlite3_bind_pointer 3 zPTtype kind=bytes_in length=nul access=read null=allowed kept=yes
+sqlite3_bind_pointer 3 zPTtype kind=bytes_in length=nul access=read null=allowed kept=static
 sqlite3_bind_pointer 4 xDestructor kind=destructor null=allowed kept=yes
 sqlite3_bind_pointer 4 xDestructor.0 kind=userdata
 sqlite3_bind_text 0 pStmt kind=handle null=allowed
@@ -199,7 +199,7 @@ sqlite3_carray_bind 2 aData kind=bytes_out length=slice access=write kept=no
 sqlite3_carray_bind 5 xDestroy kind=destructor kept=yes
 sqlite3_carray_bind 5 xDestroy.0 kind=userdata
 sqlite3_carray_bind_v2 0 pStmt kind=handle null=allowed
-sqlite3_carray_bind_v2 2 aData kind=bytes_out length=slice access=write kept=yes
+sqlite3_carray_bind_v2 2 aData kind=bytes_out length=slice access=write kept=destructor
 sqlite3_carray_bind_v2 5 xDestroy kind=destructor kept=yes
 sqlite3_carray_bind_v2 5 xDestroy.0 kind=userdata
 sqlite3_carray_bind_v2 6 pDestroy kind=userdata kept=yes
@@ -381,7 +381,7 @@ sqlite3_declare_vtab 0 db kind=handle null=allowed kept=yes
 sqlite3_declare_vtab 1 zCreateTable kind=bytes_in length=nul access=read null=allowed kept=no
 sqlite3_deserialize 0 db kind=handle null=allowed kept=yes
 sqlite3_deserialize 1 zSchema kind=bytes_in length=nul access=read null=allowed kept=no
-sqlite3_deserialize 2 pData kind=bytes_out length=param:szBuf access=write null=allowed kept=yes
+sqlite3_deserialize 2 pData kind=bytes_out length=param:szBuf access=write null=allowed kept=flag:mFlags=1
 sqlite3_drop_modules 0 db kind=handle null=allowed
 sqlite3_drop_modules 1 azNames kind=strings length=nul null=allowed
 sqlite3_enable_load_extension 0 db kind=handle null=allowed
@@ -632,7 +632,7 @@ sqlite3_result_int64 0 pCtx kind=handle null=allowed
 sqlite3_result_null 0 pCtx kind=handle null=allowed
 sqlite3_result_pointer 0 pCtx kind=handle null=allowed
 sqlite3_result_pointer 1 pPtr kind=userdata kept=yes
-sqlite3_result_pointer 2 zPType kind=bytes_in length=nul access=read null=allowed kept=yes
+sqlite3_result_pointer 2 zPType kind=bytes_in length=nul access=read null=allowed kept=static
 sqlite3_result_pointer 3 xDestructor kind=destructor null=allowed kept=yes
 sqlite3_result_pointer 3 xDestructor.0 kind=userdata
 sqlite3_result_str 0 pCtx kind=handle null=allowed
@@ -1074,7 +1074,7 @@ sqlite3changeset_pk 0 pIter kind=handle null=no
 sqlite3changeset_pk 1 pabPK kind=string_out length=out:pnCol owner=library access=write null=no
 sqlite3changeset_pk 2 pnCol kind=out access=write null=allowed kept=no
 sqlite3changeset_start 0 pp kind=handle_out access=write null=no
-sqlite3changeset_start 2 pChangeset kind=bytes_out length=param:nChangeset access=write kept=yes
+sqlite3changeset_start 2 pChangeset kind=bytes_out length=param:nChangeset access=write kept=handle
 sqlite3changeset_start_strm 0 pp kind=handle_out access=write null=no
 sqlite3changeset_start_strm 1 xInput kind=callback null=allowed kept=yes
 sqlite3changeset_start_strm 1 xInput.0 kind=userdata
@@ -1082,7 +1082,7 @@ sqlite3changeset_start_strm 1 xInput.1 kind=bytes_out length=param:2
 sqlite3changeset_start_strm 1 xInput.2 kind=inout access=both
 sqlite3changeset_start_strm 2 pIn kind=userdata kept=yes
 sqlite3changeset_start_v2 0 pp kind=handle_out access=write null=no
-sqlite3changeset_start_v2 2 pChangeset kind=bytes_out length=param:nChangeset access=write kept=yes
+sqlite3changeset_start_v2 2 pChangeset kind=bytes_out length=param:nChangeset access=write kept=handle
 sqlite3changeset_start_v2_strm 0 pp kind=handle_out access=write null=no
 sqlite3changeset_start_v2_strm 1 xInput kind=callback null=allowed kept=yes
 sqlite3changeset_start_v2_strm 1 xInput.0 kind=userdata
