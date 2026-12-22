@@ -9828,7 +9828,7 @@ index 0000000000..920cf3dc40
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/EmitLevel2.cpp b/clang/lib/CIR/Rust/EmitLevel2.cpp
 new file mode 100644
-index 0000000000..152af7bf52
+index 0000000000..bc55e507d5
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/EmitLevel2.cpp
 @@ -0,0 +1,615 @@
@@ -10071,7 +10071,7 @@ index 0000000000..152af7bf52
 +                       "BEGIN_IMMEDIATE",    "BEGIN_EXCLUSIVE", "COMMIT",         "ROLLBACK",        "SAVEPOINT",
 +                       "RELEASE", "ROLLBACK_TO", "UTF8",  "ERROR",           "CONSTRAINT_FUNCTION", "CONSTRAINT",
 +                       "BUSY",    "BUSY_TIMEOUT_PRAGMA", "BUSY_TIMEOUT_GET",
-+                       "SHARED_CACHE", "SHARED_MEMORY_VFS", "CHECKPOINT_PRAGMA", "EXPLAIN", "CHANGES_ROWS", "NOT_IN_TRANSACTION", "OPCODE", "HALTS", "HALT_CODE", "HALT_ACTION", "VIRTUAL_UPDATE", "VIRTUAL_UPDATE_ACTION", "TXN_WRITE", "DATA_VERSION_PRAGMA", "PAGE_COUNT_PRAGMA", "LOCK_EXCLUSIVE"};
++                       "SHARED_CACHE", "SHARED_MEMORY_VFS", "CHECKPOINT_PRAGMA", "INTERRUPT", "EXPLAIN", "CHANGES_ROWS", "NOT_IN_TRANSACTION", "OPCODE", "HALTS", "HALT_CODE", "HALT_ACTION", "VIRTUAL_UPDATE", "VIRTUAL_UPDATE_ACTION", "TXN_WRITE", "DATA_VERSION_PRAGMA", "PAGE_COUNT_PRAGMA", "LOCK_EXCLUSIVE"};
 +
 +/// A comma list at depth 0 (types contain `<a, b>`).
 +std::vector<std::string> splitTypes(StringRef s) {
@@ -12596,10 +12596,10 @@ index 0000000000..ed770db01a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..266ab78fd3
+index 0000000000..ad69c7b634
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,9312 @@
+@@ -0,0 +1,9441 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -12609,9 +12609,9 @@ index 0000000000..266ab78fd3
 +// function or constant that plays each role. A `Connection` uses the
 +// `capi::Library` instance of its database file (D46: one per file in a
 +// process, shared by its connections; a memory database has its own);
-+// every call holds it for the call; a row's values are copied out of the
-+// library when it is stepped to, so `Row` and `ValueRef` borrow only Rust
-+// memory.
++// every call holds it for the call; a row's value is copied out of the
++// library when it is first asked for, so `Row` and `ValueRef` borrow only
++// Rust memory.
 +
 +// The pattern's dependencies (rusqlite's, re-exported: their traits are
 +// how its rows are iterated), read by the crate's maker:
@@ -12654,7 +12654,7 @@ index 0000000000..266ab78fd3
 +use fallible_streaming_iterator::FallibleStreamingIterator;
 +
 +use std::borrow::Cow;
-+use std::cell::{Cell, RefCell};
++use std::cell::{Cell, OnceCell, RefCell};
 +use std::ffi::{c_int, CStr, CString, NulError};
 +use std::fmt;
 +use std::path::Path;
@@ -14552,25 +14552,76 @@ index 0000000000..266ab78fd3
 +    closed: Cell<bool>,
 +    /// prepared statements kept for `prepare_cached`: by their SQL, the
 +    /// most recently used last
-+    cache: RefCell<std::collections::VecDeque<(String, (l1::Stmt, BusyUse))>>,
++    cache: RefCell<std::collections::VecDeque<(String, KeptStmt)>>,
 +    cache_capacity: Cell<usize>,
-+    /// the interrupt handles' flag, once one is taken
-+    interrupt: RefCell<Option<Arc<std::sync::atomic::AtomicBool>>>,
++    /// the interrupt its handles raise
++    interrupt: Arc<Interrupt>,
 +    /// the caller's progress handler, preserved across interrupt-handle calls
 +    progress: RefCell<Option<(c_int, Arc<std::sync::Mutex<Box<dyn FnMut() -> bool + Send>>>)>>,
 +}
 +
++/// The interrupt a connection's handles raise. It is given to the library
++/// where the library looks for one: when a statement is stepped or prepared,
++/// and while one runs (the progress handler, the caller's functions).
++#[derive(Default)]
++struct Interrupt {
++    /// a handle was taken: the progress handler looks for an interrupt
++    watched: std::sync::atomic::AtomicBool,
++    raised: std::sync::atomic::AtomicBool,
++    /// it is not given now, and stops only the statement that runs: a
++    /// transaction of our own must be ended, and the library ends none once
++    /// it is interrupted; or the statement has waited for a lock, and the
++    /// library would drop it when the statement starts again
++    held: std::sync::atomic::AtomicBool,
++}
++
++impl Interrupt {
++    fn is_raised(&self) -> bool {
++        self.raised.load(std::sync::atomic::Ordering::SeqCst)
++    }
++
++    /// Gives it, if one is raised, to the library, which stops the
++    /// statements that run, and drops it when one starts and no other runs.
++    fn give(&self, l: &mut Lib, db: l1::Db) {
++        if self.is_raised() && !self.is_held() {
++            self.raised.store(false, std::sync::atomic::Ordering::SeqCst);
++            l1::interrupt(l, db);
++        }
++    }
++
++    fn is_held(&self) -> bool {
++        self.held.load(std::sync::atomic::Ordering::Relaxed)
++    }
++
++    /// `give` after code of the caller's, which may have taken long or have
++    /// raised it: whether that code must end the statement with INTERRUPT,
++    /// as it is held.
++    fn stops(&self, l: &mut Lib, db: l1::Db) -> bool {
++        self.give(l, db);
++        self.is_raised()
++    }
++
++    fn hold(&self, held: bool) {
++        self.held.store(held, std::sync::atomic::Ordering::Relaxed);
++    }
++}
++
++/// How many of the library's steps may pass before a statement that runs
++/// stops: some 10 microseconds of a plain query (more when a step does much),
++/// for less than 1% of its time.
++const INTERRUPT_PERIOD: c_int = 500;
++
 +/// Interrupts a connection from any thread (`Connection::get_interrupt_handle`).
 +#[derive(Clone)]
 +pub struct InterruptHandle {
-+    flag: Arc<std::sync::atomic::AtomicBool>,
++    interrupt: Arc<Interrupt>,
 +}
 +
 +impl InterruptHandle {
 +    /// Interrupts the connection's statements (the one running stops with
 +    /// `OperationInterrupted`).
 +    pub fn interrupt(&self) {
-+        self.flag.store(true, std::sync::atomic::Ordering::SeqCst);
++        self.interrupt.raised.store(true, std::sync::atomic::Ordering::SeqCst);
 +    }
 +}
 +
@@ -14726,7 +14777,7 @@ index 0000000000..266ab78fd3
 +            closed: Cell::new(true),
 +            cache: RefCell::new(Default::default()),
 +            cache_capacity: Cell::new(0),
-+            interrupt: RefCell::new(self.interrupt.borrow().clone()),
++            interrupt: self.interrupt.clone(),
 +            progress: RefCell::new(None),
 +        }
 +    }
@@ -14791,7 +14842,7 @@ index 0000000000..266ab78fd3
 +        let busy = Arc::new(std::sync::Mutex::new(Busy::Timeout(std::time::Duration::from_secs(5))));
 +        Ok(Connection { lib, busy, busy_wanted, own: Default::default(), lent_to_callback: false, db, path, transaction_behavior: Cell::new(TransactionBehavior::Deferred),
 +            closed: Cell::new(false), cache: RefCell::new(Default::default()), cache_capacity: Cell::new(STATEMENT_CACHE_DEFAULT_CAPACITY),
-+            interrupt: RefCell::new(None),
++            interrupt: Default::default(),
 +            progress: RefCell::new(None),
 +        })
 +    }
@@ -14803,8 +14854,7 @@ index 0000000000..266ab78fd3
 +    /// lock can go on (oxlift D46). An answer the library gives without
 +    /// asking to wait (a deadlock it sees) is returned as it is.
 +    fn retrying(&self, mut call: impl FnMut(&mut LibraryGuard<'_>) -> i32) -> i32 {
-+        let start = std::time::Instant::now();
-+        let mut count = 0;
++        let (mut start, mut count) = (None, 0);
 +        loop {
 +            let r = self.attempt(count > 0, &mut call);
 +            // a shared cache's table another connection holds:
@@ -14814,11 +14864,34 @@ index 0000000000..266ab78fd3
 +            if r == l1::notify::LOCKED_SHAREDCACHE && self.wait_unlock() {
 +                continue;
 +            }
-+            if r & 0xff != l1::BUSY || !self.wait_wanted(count, start) {
++            if r & 0xff != l1::BUSY || !self.wait_wanted(count, &mut start) {
 +                return r;
 +            }
 +            count += 1;
 +        }
++    }
++
++    /// `retrying` for a call that starts a statement. An interrupt does not
++    /// end a wait, but stops the statement once it has its lock (a COMMIT of
++    /// our own, for which it is held, is not stopped).
++    fn retrying_start(&self, mut call: impl FnMut(&mut LibraryGuard<'_>) -> i32) -> i32 {
++        let (mut again, mut stopping) = (false, false);
++        let r = self.retrying(|l| {
++            if again && self.interrupt.is_raised() && !self.interrupt.is_held() {
++                self.interrupt.hold(true);
++                if !stopping {
++                    self.sync_progress(l, 1);
++                }
++                stopping = true;
++            }
++            again = true;
++            call(l)
++        });
++        if stopping {
++            self.interrupt.hold(false);
++            self.sync_progress(&mut self.lib.borrow_mut(), INTERRUPT_PERIOD);
++        }
++        r
 +    }
 +
 +    /// Makes `call` in the instance once (`again`: after a wait); whether
@@ -14836,7 +14909,7 @@ index 0000000000..266ab78fd3
 +
 +    /// Waits, if the last `attempt` would have: `false` if it would not, or
 +    /// there is no time left.
-+    fn wait_wanted(&self, count: i32, start: std::time::Instant) -> bool {
++    fn wait_wanted(&self, count: i32, start: &mut Option<std::time::Instant>) -> bool {
 +        self.busy_wanted.load(std::sync::atomic::Ordering::Relaxed) && self.wait(count, start)
 +    }
 +
@@ -14917,6 +14990,7 @@ index 0000000000..266ab78fd3
 +            if let [Some(begin), Some(commit), Some(rollback)] = all {
 +                if l1::step(l, begin) == l1::DONE {
 +                    l1::finalize(l, begin);
++                    self.interrupt.hold(true);
 +                    return Some(OwnTransaction { commit, rollback, changes, end: l1::OK });
 +                }
 +            }
@@ -14970,6 +15044,7 @@ index 0000000000..266ab78fd3
 +            l1::finalize(l, commit);
 +            l1::finalize(l, rollback);
 +        });
++        self.interrupt.hold(false);
 +        end
 +    }
 +
@@ -15065,15 +15140,15 @@ index 0000000000..266ab78fd3
 +        true
 +    }
 +
-+    /// Waits before the next try (`count` waits so far, since `start`), or
-+    /// says to give up.
-+    fn wait(&self, count: i32, start: std::time::Instant) -> bool {
++    /// Waits before the next try (`count` waits so far, since `start`,
++    /// which the first sets), or says to give up.
++    fn wait(&self, count: i32, start: &mut Option<std::time::Instant>) -> bool {
 +        // the delays of the library's own busy timeout, in milliseconds
 +        const DELAYS: [u64; 12] = [1, 2, 5, 10, 15, 20, 25, 25, 25, 50, 50, 100];
 +        match &mut *self.busy() {
 +            Busy::No => false,
 +            Busy::Timeout(limit) => {
-+                let spent = start.elapsed();
++                let spent = start.get_or_insert_with(std::time::Instant::now).elapsed();
 +                if spent >= *limit {
 +                    return false;
 +                }
@@ -15106,7 +15181,6 @@ index 0000000000..266ab78fd3
 +    /// Runs every statement of `sql` (each stepped to completion).
 +    pub fn execute_batch(&self, sql: &str) -> Result<()> {
 +        CString::new(sql)?;
-+        self.clear_idle_interrupt();
 +        let mut rest = sql.as_bytes();
 +        while !rest.is_empty() {
 +            let (stmt, tail) = self.prepare_part(rest, 0)?;
@@ -15205,6 +15279,7 @@ index 0000000000..266ab78fd3
 +        let mut tail: &[u8] = &[];
 +        let mut busy_use = BusyUse::Plain;
 +        let r = self.retrying(|l| {
++            self.interrupt.give(l, self.db);
 +            let r = l1::prepare(l, self.db, sql, flags, &mut stmt, &mut tail);
 +            busy_use = BusyUse::of(if r == l1::OK { &sql[..sql.len() - tail.len()] } else { sql });
 +            if busy_use != BusyUse::Timeout {
@@ -15356,41 +15431,34 @@ index 0000000000..266ab78fd3
 +    /// an interrupt handle).
 +    #[must_use]
 +    pub fn is_interrupted(&self) -> bool {
-+        if self.interrupt.borrow().as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst)) {
++        if self.interrupt.is_raised() {
 +            return true;
 +        }
 +        let mut l = self.lib.borrow_mut();
 +        l1::is_interrupted(&mut l, self.db) != 0
 +    }
 +
-+    /// A handle that interrupts this connection from any thread:
-+    /// it raises a flag the connection's progress handler sees within a few
-+    /// of the library's steps, and the handler interrupts as
-+    /// `sqlite3_interrupt` does (the library is the connection's alone: no
-+    /// other thread touches it).
++    /// A handle that interrupts this connection from any thread, as
++    /// `sqlite3_interrupt` does: the statements that run stop, the next time
++    /// they are stepped or within `INTERRUPT_PERIOD` of the library's steps,
++    /// and one that starts when no other runs is not stopped.
 +    pub fn get_interrupt_handle(&self) -> InterruptHandle {
-+        let flag = self.interrupt.borrow_mut().get_or_insert_with(Default::default).clone();
-+        self.sync_progress();
-+        InterruptHandle { flag }
-+    }
-+
-+    fn clear_idle_interrupt(&self) {
-+        if self.interrupt.borrow().is_some() && !self.is_busy() {
-+            if let Some(flag) = self.interrupt.borrow().as_ref() {
-+                flag.store(false, std::sync::atomic::Ordering::SeqCst);
-+            }
++        if !self.interrupt.watched.swap(true, std::sync::atomic::Ordering::Relaxed) {
++            self.sync_progress(&mut self.lib.borrow_mut(), INTERRUPT_PERIOD);
 +        }
++        InterruptHandle { interrupt: self.interrupt.clone() }
 +    }
 +
 +    /// The progress handler: the user's (every `num_ops` steps), and the
-+    /// interrupt handles' flag checked (every `INTERRUPT_PERIOD` steps).
-+    fn sync_progress(&self) {
-+        const INTERRUPT_PERIOD: c_int = 8;
-+        let flag = self.interrupt.borrow().clone();
++    /// handles' interrupt looked for (every `interrupt_period` steps).
++    fn sync_progress(&self, l: &mut Lib, interrupt_period: c_int) {
++        let watched = self.interrupt.watched.load(std::sync::atomic::Ordering::Relaxed);
++        let interrupt = watched.then(|| self.interrupt.clone());
 +        let user = self.progress.borrow().clone();
 +        let db = self.db;
 +        let own = self.own.clone();
-+        let (period, cb): (c_int, Option<Box<dyn Fn(&mut Lib) -> i32 + Send + Sync>>) = match (flag, user) {
++        let busy_wanted = self.busy_wanted.clone();
++        let (period, cb): (c_int, Option<Box<dyn Fn(&mut Lib) -> i32 + Send + Sync>>) = match (interrupt, user) {
 +            (None, None) => (0, None),
 +            (None, Some((n, f))) => (
 +                n,
@@ -15405,32 +15473,30 @@ index 0000000000..266ab78fd3
 +                    }
 +                })),
 +            ),
-+            (Some(flag), user) => {
-+                let every_and_fn = user.map(|(n, f)| {
-+                    let period = n.min(INTERRUPT_PERIOD);
-+                    let every = (i64::from(n) + i64::from(period) - 1) / i64::from(period);
-+                    (period, every, f)
-+                });
-+                let period = every_and_fn.as_ref().map_or(INTERRUPT_PERIOD, |(p, _, _)| *p);
-+                let k = std::sync::atomic::AtomicI64::new(0);
++            (Some(interrupt), user) => {
++                // (the user's period in equal parts, or nearly)
++                let period = user.as_ref().map_or(interrupt_period, |(n, _)| n / (1 + (n - 1) / interrupt_period));
++                let steps = std::sync::atomic::AtomicI64::new(0);
 +                (
 +                    period,
 +                    Some(Box::new(move |l: &mut Lib| {
 +                        if own.load(std::sync::atomic::Ordering::Relaxed) {
 +                            return 0;
 +                        }
-+                        if flag.swap(false, std::sync::atomic::Ordering::SeqCst) {
-+                            l1::interrupt(l, db);
++                        // (a statement refused a lock ends here too: it waits)
++                        if interrupt.is_raised() && !busy_wanted.load(std::sync::atomic::Ordering::Relaxed) {
++                            interrupt.give(l, db);
 +                            return 1;
 +                        }
-+                        if let Some((_, every, f)) = &every_and_fn {
-+                            if k.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 >= *every {
-+                                k.store(0, std::sync::atomic::Ordering::Relaxed);
++                        if let Some((n, f)) = &user {
++                            let (n, done) = (i64::from(*n), i64::from(period) + steps.load(std::sync::atomic::Ordering::Relaxed));
++                            steps.store(if done >= n { done - n } else { done }, std::sync::atomic::Ordering::Relaxed);
++                            if done >= n {
 +                                let mut g = f.lock().unwrap_or_else(|e| e.into_inner());
-+                                return match std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut **g)) {
-+                                    Ok(r) => i32::from(r),
-+                                    Err(_) => 1,
-+                                };
++                                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut **g));
++                                // (it may have raised it itself)
++                                interrupt.give(l, db);
++                                return r.map_or(1, i32::from);
 +                            }
 +                        }
 +                        0
@@ -15438,8 +15504,7 @@ index 0000000000..266ab78fd3
 +                )
 +            }
 +        };
-+        let mut l = self.lib.borrow_mut();
-+        l1::progress_handler(&mut l, self.db, period, cb);
++        l1::progress_handler(l, self.db, period, cb);
 +    }
 +
 +    /// Sets the connection's error code and message (`sqlite3_set_errmsg`).
@@ -15781,14 +15846,34 @@ index 0000000000..266ab78fd3
 +
 +// ---- statements
 +
++/// What the library says of a statement; the texts are read when first
++/// asked for.
++#[derive(Default)]
 +struct StmtMeta {
-+    reprepares: i32,
-+    names: Vec<String>,
-+    decl_types: Vec<Option<String>>,
-+    params: Vec<Option<String>>,
-+    origin: std::cell::OnceCell<Vec<[Option<CString>; 3]>>,
-+    next: std::cell::OnceCell<Box<StmtMeta>>,
++    /// how many times the library had prepared the statement again: its
++    /// columns may be others after the next time (`current_meta`)
++    reprepares: Cell<i32>,
++    columns: usize,
++    params: usize,
++    names: OnceCell<Vec<String>>,
++    decl_types: OnceCell<Vec<Option<String>>>,
++    param_names: OnceCell<Vec<Option<String>>>,
++    origin: OnceCell<Vec<[Option<CString>; 3]>>,
++    next: OnceCell<Box<StmtMeta>>,
 +}
++
++/// A library's statement, with what is known of it (the statement cache
++/// keeps both).
++struct KeptStmt {
++    stmt: l1::Stmt,
++    busy_use: BusyUse,
++    writes: bool,
++    meta: StmtMeta,
++}
++
++/// The values of a row, each with its type (text as its bytes), copied out
++/// of the library when first asked for.
++type RowValues = Vec<OnceCell<(Value, i32)>>;
 +
 +/// A prepared statement; finalized when dropped.
 +pub struct Statement<'conn> {
@@ -15799,7 +15884,10 @@ index 0000000000..266ab78fd3
 +    writes: bool,
 +    /// the rows of such a statement, run to its end
 +    written: RefCell<Option<Written>>,
-+    meta: Box<StmtMeta>,
++    meta: StmtMeta,
++    /// it is at a row, and `meta` was looked at there: it is not prepared
++    /// again before the next step
++    at_row: Cell<bool>,
 +    finalized: bool,
 +    /// its SQL, when it came from the statement cache (and goes back)
 +    cache_key: Option<String>,
@@ -15850,27 +15938,13 @@ index 0000000000..266ab78fd3
 +}
 +
 +impl<'conn> Statement<'conn> {
-+    fn read_meta(l: &mut Lib, stmt: l1::Stmt) -> Box<StmtMeta> {
-+        let reprepares = l1::stmt_status(l, stmt, StatementStatus::RePrepare as i32, 0);
-+        let n = l1::column_count(l, stmt).max(0);
-+        let mut names = Vec::with_capacity(n as usize);
-+        let mut decl_types = Vec::with_capacity(n as usize);
-+        for i in 0..n {
-+            names.push(l1::column_name(l, stmt, i).map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
-+            decl_types.push(l1::column_decltype(l, stmt, i).map(|s| s.to_string_lossy().into_owned()));
++    fn read_meta(l: &mut Lib, stmt: l1::Stmt) -> StmtMeta {
++        StmtMeta {
++            reprepares: Cell::new(l1::stmt_status(l, stmt, StatementStatus::RePrepare as i32, 0)),
++            columns: l1::column_count(l, stmt).max(0) as usize,
++            params: l1::bind_parameter_count(l, stmt).max(0) as usize,
++            ..StmtMeta::default()
 +        }
-+        let np = l1::bind_parameter_count(l, stmt).max(0);
-+        let params = (1..=np)
-+            .map(|i| l1::bind_parameter_name(l, stmt, i).map(|s| s.to_string_lossy().into_owned()))
-+            .collect();
-+        Box::new(StmtMeta {
-+            reprepares,
-+            names,
-+            decl_types,
-+            params,
-+            origin: std::cell::OnceCell::new(),
-+            next: std::cell::OnceCell::new(),
-+        })
 +    }
 +
 +    fn current_meta(&self) -> &StmtMeta {
@@ -15878,18 +15952,25 @@ index 0000000000..266ab78fd3
 +        while let Some(next) = cur.next.get() {
 +            cur = next;
 +        }
-+        let rep = {
-+            let mut l = self.conn.lib.borrow_mut();
-+            l1::stmt_status(&mut l, self.stmt, StatementStatus::RePrepare as i32, 0)
-+        };
-+        if rep == cur.reprepares {
++        if self.at_row.get() {
++            return cur;
++        }
++        let mut l = self.conn.lib.borrow_mut();
++        if l1::stmt_status(&mut l, self.stmt, StatementStatus::RePrepare as i32, 0) == cur.reprepares.get() {
 +            cur
 +        } else {
-+            cur.next.get_or_init(|| {
-+                let mut l = self.conn.lib.borrow_mut();
-+                Self::read_meta(&mut l, self.stmt)
-+            })
++            cur.next.get_or_init(|| Box::new(Self::read_meta(&mut l, self.stmt)))
 +        }
++    }
++
++    /// The names of the columns of `meta`, the current one.
++    fn names<'s>(&self, meta: &'s StmtMeta) -> &'s [String] {
++        meta.names.get_or_init(|| {
++            let mut l = self.conn.lib.borrow_mut();
++            (0..meta.columns as i32)
++                .map(|i| l1::column_name(&mut l, self.stmt, i).map(|s| s.to_string_lossy().into_owned()).unwrap_or_default())
++                .collect()
++        })
 +    }
 +
 +    fn new(conn: &'conn Connection, stmt: l1::Stmt, mut busy_use: BusyUse) -> Statement<'conn> {
@@ -15903,13 +15984,18 @@ index 0000000000..266ab78fd3
 +            }
 +            (meta, writes)
 +        };
++        Statement::of(conn, KeptStmt { stmt, busy_use, writes, meta })
++    }
++
++    fn of(conn: &'conn Connection, kept: KeptStmt) -> Statement<'conn> {
 +        Statement {
 +            conn,
-+            stmt,
-+            busy_use,
-+            writes,
++            stmt: kept.stmt,
++            busy_use: kept.busy_use,
++            writes: kept.writes,
 +            written: RefCell::new(None),
-+            meta,
++            meta: kept.meta,
++            at_row: Cell::new(false),
 +            finalized: false,
 +            cache_key: None,
 +            #[cfg(feature = "array")]
@@ -16009,13 +16095,20 @@ index 0000000000..266ab78fd3
 +    /// The name of parameter `index` (from 1).
 +    #[must_use]
 +    pub fn parameter_name(&self, index: usize) -> Option<&str> {
-+        index.checked_sub(1).and_then(|i| self.current_meta().params.get(i)).and_then(|n| n.as_deref())
++        let names = self.meta.param_names.get_or_init(|| {
++            let mut l = self.conn.lib.borrow_mut();
++            (1..=self.meta.params as i32)
++                .map(|i| l1::bind_parameter_name(&mut l, self.stmt, i).map(|s| s.to_string_lossy().into_owned()))
++                .collect()
++        });
++        index.checked_sub(1).and_then(|i| names.get(i)).and_then(|n| n.as_deref())
 +    }
 +
 +    /// The number of its parameters.
 +    #[must_use]
 +    pub fn parameter_count(&self) -> usize {
-+        self.current_meta().params.len()
++        // (its SQL's: the same when it is prepared again)
++        self.meta.params
 +    }
 +
 +    /// Binds one parameter.
@@ -16066,23 +16159,22 @@ index 0000000000..266ab78fd3
 +    /// The number of its result's columns.
 +    #[must_use]
 +    pub fn column_count(&self) -> usize {
-+        self.current_meta().names.len()
++        self.current_meta().columns
 +    }
 +
 +    /// Its result's column names.
 +    pub fn column_names(&self) -> impl DoubleEndedIterator<Item = &str> + ExactSizeIterator {
-+        self.current_meta().names.iter().map(String::as_str)
++        self.names(self.current_meta()).iter().map(String::as_str)
 +    }
 +
 +    /// The name of column `col`.
 +    pub fn column_name(&self, col: usize) -> Result<&str> {
-+        self.current_meta().names.get(col).map(String::as_str).ok_or(Error::InvalidColumnIndex(col))
++        self.names(self.current_meta()).get(col).map(String::as_str).ok_or(Error::InvalidColumnIndex(col))
 +    }
 +
 +    /// The index of the column named `name` (any case).
 +    pub fn column_index(&self, name: &str) -> Result<usize> {
-+        self.current_meta()
-+            .names
++        self.names(self.current_meta())
 +            .iter()
 +            .position(|n| n.eq_ignore_ascii_case(name))
 +            .ok_or_else(|| Error::InvalidColumnName(String::from(name)))
@@ -16090,8 +16182,14 @@ index 0000000000..266ab78fd3
 +
 +    /// Its result's columns.
 +    pub fn columns(&self) -> impl DoubleEndedIterator<Item = Column<'_>> + ExactSizeIterator {
-+        let m = self.current_meta();
-+        m.names.iter().zip(&m.decl_types).map(|(n, t)| Column { name: n, decl_type: t.as_deref() })
++        let meta = self.current_meta();
++        let decl_types = meta.decl_types.get_or_init(|| {
++            let mut l = self.conn.lib.borrow_mut();
++            (0..meta.columns as i32)
++                .map(|i| l1::column_decltype(&mut l, self.stmt, i).map(|s| s.to_string_lossy().into_owned()))
++                .collect()
++        });
++        self.names(meta).iter().zip(decl_types).map(|(n, t)| Column { name: n, decl_type: t.as_deref() })
 +    }
 +
 +    /// Steps it, waiting for a lock as the connection waits: the
@@ -16104,14 +16202,20 @@ index 0000000000..266ab78fd3
 +        if r == l1::ROW || r == l1::DONE { Ok(r) } else { Err(self.conn.error(r)) }
 +    }
 +
++    /// Steps it once in the library.
++    fn step_in(&self, l: &mut Lib) -> i32 {
++        self.conn.interrupt.give(l, self.conn.db);
++        l1::step(l, self.stmt)
++    }
++
 +    /// `step_code` for a statement that is not a plain write: the library's
 +    /// code.
 +    fn step_waiting(&self) -> i32 {
 +        match self.busy_use {
-+            BusyUse::Plain => self.conn.retrying(|l| l1::step(l, self.stmt)),
-+            BusyUse::Timeout => self.conn.retrying(|l| {
++            BusyUse::Plain => self.conn.retrying_start(|l| self.step_in(l)),
++            BusyUse::Timeout => self.conn.retrying_start(|l| {
 +                let first = l1::stmt_busy(l, self.stmt) == 0;
-+                let r = l1::step(l, self.stmt);
++                let r = self.step_in(l);
 +                if !first || r != l1::ROW || l1::stmt_readonly(l, self.stmt) == 0 {
 +                    return r;
 +                }
@@ -16119,16 +16223,16 @@ index 0000000000..266ab78fd3
 +                // pragma again each time it is run)
 +                self.conn.showing_timeout(l, |l| {
 +                    l1::reset(l, self.stmt);
-+                    l1::step(l, self.stmt)
++                    self.step_in(l)
 +                })
 +            }),
 +            BusyUse::Checkpoint => {
 +                // a checkpoint that had to wait is not an error: its row's
 +                // first column says so
 +                let mut busy_row = false;
-+                let r = self.conn.retrying(|l| {
++                let r = self.conn.retrying_start(|l| {
 +                    let first = l1::stmt_busy(l, self.stmt) == 0;
-+                    let r = l1::step(l, self.stmt);
++                    let r = self.step_in(l);
 +                    busy_row = first
 +                        && r == l1::ROW
 +                        && self.conn.busy_wanted.load(std::sync::atomic::Ordering::Relaxed)
@@ -16142,7 +16246,7 @@ index 0000000000..266ab78fd3
 +                if busy_row {
 +                    // (no more waiting: the row)
 +                    let mut l = self.conn.lib.borrow_mut();
-+                    return l1::step(&mut l, self.stmt);
++                    return self.step_in(&mut l);
 +                }
 +                r
 +            }
@@ -16169,21 +16273,23 @@ index 0000000000..266ab78fd3
 +        let mut error = None;
 +        let mut own = None;
 +        let mut waited = false;
-+        let end = conn.retrying(|l| {
++        let end = conn.retrying_start(|l| {
 +            if own.is_none() {
++                // (before a transaction of our own holds it)
++                conn.interrupt.give(l, conn.db);
 +                rows.clear();
 +                error = None;
 +                // (one without rows, alone in its instance, is only stepped)
-+                let plain = self.meta.names.is_empty() && !waited && Arc::strong_count(&conn.lib.0) == 1;
++                let plain = self.meta.columns == 0 && !waited && Arc::strong_count(&conn.lib.0) == 1;
 +                let whole = !plain && l1::get_autocommit(l, conn.db) != 0 && l1::stmt_busy(l, self.stmt) == 0;
 +                if whole && conn.commit_may_wait(l, waited) {
 +                    own = conn.begin_own(l, self.stmt);
 +                }
 +                waited = true;
-+                let mut r = l1::step(l, self.stmt);
++                let mut r = self.step_in(l);
 +                while whole && r == l1::ROW {
 +                    rows.push_back((self.row_values_in(l), self.row_types_in(l)));
-+                    r = l1::step(l, self.stmt);
++                    r = self.step_in(l);
 +                }
 +                if r != l1::ROW && r != l1::DONE {
 +                    error = Some(error_of(l, conn.db, r));
@@ -16221,6 +16327,7 @@ index 0000000000..266ab78fd3
 +
 +    fn reset(&self) -> i32 {
 +        *self.written.borrow_mut() = None;
++        self.at_row.set(false);
 +        let mut l = self.conn.lib.borrow_mut();
 +        l1::reset(&mut l, self.stmt)
 +    }
@@ -16230,7 +16337,6 @@ index 0000000000..266ab78fd3
 +        if self.column_count() > 0 && self.readonly() {
 +            return Err(Error::ExecuteReturnedResults);
 +        }
-+        self.conn.clear_idle_interrupt();
 +        let r = self.step_code();
 +        let rr = self.reset();
 +        if r? == l1::ROW {
@@ -16242,44 +16348,40 @@ index 0000000000..266ab78fd3
 +        }
 +    }
 +
-+    /// The values of the current row, copied out of the library (text as
-+    /// its bytes, `row_types` saying it is text).
-+    fn row_values(&self) -> Vec<Value> {
-+        if let Some((values, _)) = self.written.borrow_mut().as_mut().and_then(|w| w.rows.front_mut()) {
-+            return std::mem::take(values);
++    /// The values of the row it was stepped to.
++    fn row_values(&self) -> RowValues {
++        let columns = self.current_meta().columns;
++        self.at_row.set(true);
++        if let Some(row) = self.written.borrow_mut().as_mut().and_then(|w| w.rows.front_mut()) {
++            let (values, types) = std::mem::take(row);
++            return values.into_iter().zip(types).map(OnceCell::from).collect();
 +        }
-+        self.row_values_in(&mut self.conn.lib.borrow_mut())
++        vec![OnceCell::new(); columns]
++    }
++
++    /// Value `i` of the library's current row and its type.
++    fn value_in(&self, l: &mut Lib, i: i32) -> (Value, i32) {
++        let t = l1::column_type(l, self.stmt, i);
++        let v = if t == l1::INTEGER {
++            Value::Integer(l1::column_int64(l, self.stmt, i))
++        } else if t == l1::FLOAT {
++            Value::Real(l1::column_double(l, self.stmt, i))
++        } else if t == l1::TEXT {
++            // the text (converted to UTF-8 by the library), then its
++            // bytes: NULs inside kept
++            let _ = l1::column_text(l, self.stmt, i);
++            Value::Blob(l1::column_blob(l, self.stmt, i).map(<[u8]>::to_vec).unwrap_or_default())
++        } else if t == l1::BLOB {
++            Value::Blob(l1::column_blob(l, self.stmt, i).map(<[u8]>::to_vec).unwrap_or_default())
++        } else {
++            Value::Null
++        };
++        (v, t)
 +    }
 +
 +    fn row_values_in(&self, l: &mut Lib) -> Vec<Value> {
 +        let n = l1::column_count(l, self.stmt).max(0);
-+        let mut out = Vec::with_capacity(n as usize);
-+        for i in 0..n {
-+            let t = l1::column_type(l, self.stmt, i);
-+            out.push(if t == l1::INTEGER {
-+                Value::Integer(l1::column_int64(l, self.stmt, i))
-+            } else if t == l1::FLOAT {
-+                Value::Real(l1::column_double(l, self.stmt, i))
-+            } else if t == l1::TEXT {
-+                // the text (converted to UTF-8 by the library), then its
-+                // bytes: NULs inside kept
-+                let _ = l1::column_text(l, self.stmt, i);
-+                Value::Blob(l1::column_blob(l, self.stmt, i).map(<[u8]>::to_vec).unwrap_or_default())
-+            } else if t == l1::BLOB {
-+                Value::Blob(l1::column_blob(l, self.stmt, i).map(<[u8]>::to_vec).unwrap_or_default())
-+            } else {
-+                Value::Null
-+            });
-+        }
-+        out
-+    }
-+
-+    /// The types of the current row's values.
-+    fn row_types(&self) -> Vec<i32> {
-+        if let Some((_, types)) = self.written.borrow_mut().as_mut().and_then(|w| w.rows.front_mut()) {
-+            return std::mem::take(types);
-+        }
-+        self.row_types_in(&mut self.conn.lib.borrow_mut())
++        (0..n).map(|i| self.value_in(l, i).0).collect()
 +    }
 +
 +    fn row_types_in(&self, l: &mut Lib) -> Vec<i32> {
@@ -16515,7 +16617,6 @@ index 0000000000..266ab78fd3
 +
 +impl<'stmt> Rows<'stmt> {
 +    fn new(stmt: &'stmt Statement<'stmt>) -> Rows<'stmt> {
-+        stmt.conn.clear_idle_interrupt();
 +        Rows { stmt: Some(stmt), row: None }
 +    }
 +
@@ -16589,9 +16690,10 @@ index 0000000000..266ab78fd3
 +            self.row = None;
 +            return Ok(());
 +        };
++        stmt.at_row.set(false);
 +        match stmt.step() {
 +            Ok(true) => {
-+                self.row = Some(Row { stmt, values: stmt.row_values(), types: stmt.row_types() });
++                self.row = Some(Row { stmt, values: stmt.row_values() });
 +                Ok(())
 +            }
 +            Ok(false) => {
@@ -16670,11 +16772,10 @@ index 0000000000..266ab78fd3
 +    }
 +}
 +
-+/// A row of a query: its values, copied out when it was stepped to.
++/// A row of a query.
 +pub struct Row<'stmt> {
 +    stmt: &'stmt Statement<'stmt>,
-+    values: Vec<Value>,
-+    types: Vec<i32>,
++    values: RowValues,
 +}
 +
 +impl fmt::Debug for Row<'_> {
@@ -16733,11 +16834,10 @@ index 0000000000..266ab78fd3
 +    }
 +
 +    fn value_ref(&self, idx: usize) -> ValueRef<'_> {
-+        match (self.values.get(idx), self.types.get(idx)) {
-+            (Some(Value::Blob(b)), Some(&t)) if t == l1::TEXT => ValueRef::Text(b),
-+            (Some(v), _) => ValueRef::from(v),
-+            (None, _) => ValueRef::Null,
-+        }
++        let Some(value) = self.values.get(idx) else { return ValueRef::Null };
++        // (the library stays at this row while it is borrowed)
++        let (v, t) = value.get_or_init(|| self.stmt.value_in(&mut self.stmt.conn.lib.borrow_mut(), idx as i32));
++        value_ref_of(v, *t)
 +    }
 +}
 +
@@ -16852,7 +16952,7 @@ index 0000000000..266ab78fd3
 +        closed: Cell::new(true),
 +        cache: RefCell::new(Default::default()),
 +        cache_capacity: Cell::new(0),
-+        interrupt: RefCell::new(None),
++        interrupt: Default::default(),
 +        progress: RefCell::new(None),
 +    };
 +    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&conn)));
@@ -17136,12 +17236,13 @@ index 0000000000..266ab78fd3
 +    type StepFn = Box<dyn Fn(&mut Lib, Option<l1::Ctx>, &[l1::Val]) + Send + Sync>;
 +    type FinalFn = Box<dyn Fn(&mut Lib, Option<l1::Ctx>) + Send + Sync>;
 +
-+    fn step_fn<A, D, T>(st: Arc<Mutex<Accs<D, A>>>) -> StepFn
++    fn step_fn<A, D, T>(st: Arc<Mutex<Accs<D, A>>>, conn: &Connection) -> StepFn
 +    where
 +        A: RefUnwindSafe + UnwindSafe + Send + 'static,
 +        D: Aggregate<A, T> + Send + 'static,
 +        T: SqlFnOutput,
 +    {
++        let (interrupt, db) = (conn.interrupt.clone(), conn.db);
 +        Box::new(move |l: &mut Lib, ctx: Option<l1::Ctx>, args: &[l1::Val]| {
 +            let Some(ctx) = ctx else { return };
 +            let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
@@ -17161,6 +17262,9 @@ index 0000000000..266ab78fd3
 +                    aggr.step(c, accs.get_mut(&k).expect("an accumulator"))
 +                }))
 +            };
++            if interrupt.stops(l, db) {
++                return l1::result_error_code(l, ctx, l1::INTERRUPT);
++            }
 +            match r {
 +                Err(_) => report_error(l, ctx, &Error::UnwindingPanic),
 +                Ok(Err(e)) => report_error(l, ctx, &e),
@@ -17203,6 +17307,7 @@ index 0000000000..266ab78fd3
 +        {
 +            let name = fn_name.as_cstr()?;
 +            let x_func = std::sync::Mutex::new(x_func);
++            let (interrupt, db) = (self.interrupt.clone(), self.db);
 +            let f = move |l: &mut Lib, ctx: Option<l1::Ctx>, args: &[l1::Val]| {
 +                let Some(ctx) = ctx else { return };
 +                let r = {
@@ -17212,6 +17317,10 @@ index 0000000000..266ab78fd3
 +                        f(&mut c)
 +                    }))
 +                };
++                // (a slow function: the progress handler may be far)
++                if interrupt.stops(l, db) {
++                    return l1::result_error_code(l, ctx, l1::INTERRUPT);
++                }
 +                match r {
 +                    Err(_) => report_error(l, ctx, &Error::UnwindingPanic),
 +                    Ok(r) => sql_result(l, ctx, args, r),
@@ -17236,7 +17345,7 @@ index 0000000000..266ab78fd3
 +            let r = {
 +                let mut l = self.lib.borrow_mut();
 +                l1::create_function(&mut l, self.db, &name, n_arg, flags.bits(), None,
-+                    Some(step_fn::<A, D, T>(st.clone())), Some(final_fn::<A, D, T>(st)))
++                    Some(step_fn::<A, D, T>(st.clone(), self)), Some(final_fn::<A, D, T>(st)))
 +            };
 +            self.decode(r)
 +        }
@@ -17284,7 +17393,7 @@ index 0000000000..266ab78fd3
 +            let r = {
 +                let mut l = self.lib.borrow_mut();
 +                l1::create_window_function(&mut l, self.db, &name, n_arg, flags.bits(),
-+                    Some(step_fn::<A, W, T>(st.clone())), Some(final_fn::<A, W, T>(st)),
++                    Some(step_fn::<A, W, T>(st.clone(), self)), Some(final_fn::<A, W, T>(st)),
 +                    Some(Box::new(value)), Some(Box::new(inverse)))
 +            };
 +            self.decode(r)
@@ -17311,11 +17420,13 @@ index 0000000000..266ab78fd3
 +    {
 +        let name = collation_name.as_cstr()?;
 +        let x_compare = std::sync::Mutex::new(x_compare);
-+        let f = move |_l: &mut Lib, a: &[u8], b: &[u8]| -> i32 {
++        let (interrupt, db) = (self.interrupt.clone(), self.db);
++        let f = move |l: &mut Lib, a: &[u8], b: &[u8]| -> i32 {
 +            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
 +                let cmp = x_compare.lock().unwrap_or_else(|e| e.into_inner());
 +                cmp(&String::from_utf8_lossy(a), &String::from_utf8_lossy(b))
 +            }));
++            interrupt.give(l, db);
 +            match r {
 +                Ok(o) => o as i32,
 +                Err(_) => -1,
@@ -17985,7 +18096,7 @@ index 0000000000..266ab78fd3
 +            *self.progress.borrow_mut() = handler
 +                .filter(|_| num_ops > 0)
 +                .map(|f| (num_ops, Arc::new(std::sync::Mutex::new(Box::new(f) as Box<dyn FnMut() -> bool + Send>))));
-+            self.sync_progress();
++            self.sync_progress(&mut self.lib.borrow_mut(), INTERRUPT_PERIOD);
 +            Ok(())
 +        }
 +
@@ -18087,8 +18198,14 @@ index 0000000000..266ab78fd3
 +
 +    /// A counter of the statement, set back to 0.
 +    pub fn reset_status(&self, status: StatementStatus) -> i32 {
++        // (its columns are known by this counter)
++        let meta = (status == StatementStatus::RePrepare).then(|| self.current_meta());
 +        let mut l = self.conn.lib.borrow_mut();
-+        l1::stmt_status(&mut l, self.stmt, status as i32, 1)
++        let count = l1::stmt_status(&mut l, self.stmt, status as i32, 1);
++        if let Some(meta) = meta {
++            meta.reprepares.set(0);
++        }
++        count
 +    }
 +}
 +
@@ -18399,7 +18516,11 @@ index 0000000000..266ab78fd3
 +                l1::reset(&mut l, stmt.stmt);
 +                l1::clear_bindings(&mut l, stmt.stmt);
 +            }
-+            conn.cache_insert(key, stmt.stmt, stmt.busy_use);
++            let mut meta = std::mem::take(&mut stmt.meta);
++            while let Some(next) = meta.next.take() {
++                meta = *next;
++            }
++            conn.cache_insert(key, KeptStmt { stmt: stmt.stmt, busy_use: stmt.busy_use, writes: stmt.writes, meta });
 +        }
 +    }
 +}
@@ -18419,13 +18540,13 @@ index 0000000000..266ab78fd3
 +        let trimmed = sql.trim();
 +        let kept = {
 +            let mut cache = self.cache.borrow_mut();
-+            cache.iter().position(|(k, _)| k == trimmed).and_then(|i| cache.remove(i)).map(|(_, s)| s)
++            cache.iter().position(|(k, _)| k == trimmed).and_then(|i| cache.remove(i))
 +        };
-+        let mut stmt = match kept {
-+            Some((s, busy_use)) => Statement::new(self, s, busy_use),
-+            None => self.prepare_with_flags(trimmed, PrepFlags::SQLITE_PREPARE_PERSISTENT)?,
++        let (key, mut stmt) = match kept {
++            Some((key, kept)) => (key, Statement::of(self, kept)),
++            None => (trimmed.to_owned(), self.prepare_with_flags(trimmed, PrepFlags::SQLITE_PREPARE_PERSISTENT)?),
 +        };
-+        stmt.cache_key = Some(trimmed.to_owned());
++        stmt.cache_key = Some(key);
 +        Ok(CachedStatement { stmt: Some(stmt) })
 +    }
 +
@@ -18439,13 +18560,13 @@ index 0000000000..266ab78fd3
 +    pub fn flush_prepared_statement_cache(&self) {
 +        let stmts: Vec<_> = self.cache.borrow_mut().drain(..).collect();
 +        let mut l = self.lib.borrow_mut();
-+        for (_, (s, _)) in stmts {
-+            l1::finalize(&mut l, s);
++        for (_, kept) in stmts {
++            l1::finalize(&mut l, kept.stmt);
 +        }
 +    }
 +
-+    fn cache_insert(&self, key: String, stmt: l1::Stmt, busy_use: BusyUse) {
-+        self.cache.borrow_mut().push_back((key, (stmt, busy_use)));
++    fn cache_insert(&self, key: String, kept: KeptStmt) {
++        self.cache.borrow_mut().push_back((key, kept));
 +        self.cache_trim();
 +    }
 +
@@ -18458,9 +18579,9 @@ index 0000000000..266ab78fd3
 +                }
 +                cache.pop_front()
 +            };
-+            if let Some((_, (s, _))) = old {
++            if let Some((_, kept)) = old {
 +                let mut l = self.lib.borrow_mut();
-+                l1::finalize(&mut l, s);
++                l1::finalize(&mut l, kept.stmt);
 +            }
 +        }
 +    }
@@ -18696,7 +18817,7 @@ index 0000000000..266ab78fd3
 +    fn metadata<'s>(&'s self, meta: &'s StmtMeta) -> &'s Vec<[Option<CString>; 3]> {
 +        meta.origin.get_or_init(|| {
 +            let mut l = self.conn.lib.borrow_mut();
-+            (0..meta.names.len() as i32)
++            (0..meta.columns as i32)
 +                .map(|i| {
 +                    [
 +                        l1::column_database_name(&mut l, self.stmt, i).map(CStr::to_owned),
@@ -18712,7 +18833,7 @@ index 0000000000..266ab78fd3
 +    pub fn columns_with_metadata(&self) -> impl DoubleEndedIterator<Item = ColumnMetadata<'_>> + ExactSizeIterator {
 +        let meta = self.current_meta();
 +        let md = self.metadata(meta);
-+        meta.names.iter().zip(md.iter()).map(|(name, m)| ColumnMetadata {
++        self.names(meta).iter().zip(md.iter()).map(|(name, m)| ColumnMetadata {
 +            name,
 +            database_name: m[0].as_deref().map(|s| s.to_str().expect("Invalid UTF-8 sequence in column db name")),
 +            table_name: m[1].as_deref().map(|s| s.to_str().expect("Invalid UTF-8 sequence in column table name")),
@@ -18836,6 +18957,7 @@ index 0000000000..266ab78fd3
 +            let mut blob = None;
 +            let mut r = l1::OK;
 +            self.retrying(|l| {
++                self.interrupt.give(l, self.db);
 +                r = l1::blob_open(l, self.db, &db, &table, &column, row_id, i32::from(!read_only), &mut blob);
 +                // (a lock that keeps it from reading the schema is another
 +                // code here)
@@ -18855,6 +18977,7 @@ index 0000000000..266ab78fd3
 +        pub fn reopen(&mut self, row: i64) -> Result<()> {
 +            let r = {
 +                let mut l = self.conn.lib.borrow_mut();
++                self.conn.interrupt.give(&mut l, self.conn.db);
 +                l1::blob_reopen(&mut l, self.h(), row)
 +            };
 +            self.conn.decode(r)?;
@@ -18894,6 +19017,7 @@ index 0000000000..266ab78fd3
 +            // close cannot wait. So the commit is a statement of its own,
 +            // which can. (A connection alone in its instance has nobody to
 +            // wait for.)
++            conn.interrupt.hold(true);
 +            let commit = if self.write && Arc::strong_count(&conn.lib.0) > 1 && conn.is_autocommit() && conn.active_writes() == 1 {
 +                // (none if the authorizer refuses it)
 +                conn.prepare(l1::COMMIT).ok().filter(|_| conn.execute_batch(l1::BEGIN_DEFERRED).is_ok())
@@ -18912,6 +19036,7 @@ index 0000000000..266ab78fd3
 +                    let _ = conn.execute_batch(l1::ROLLBACK);
 +                }
 +            }
++            conn.interrupt.hold(false);
 +            done
 +        }
 +
@@ -19461,8 +19586,7 @@ index 0000000000..266ab78fd3
 +
 +        /// A step: the library's result.
 +        fn copy(&self, s: &mut State, num_pages: i32) -> i32 {
-+            let start = std::time::Instant::now();
-+            let mut count = 0;
++            let (mut start, mut count) = (None, 0);
 +            loop {
 +                let mut found = None;
 +                let r = self.from.retrying(|l| match self.look(l, s, num_pages) {
@@ -19478,7 +19602,7 @@ index 0000000000..266ab78fd3
 +                drop(reading);
 +                // (the wait for the destination, with the source's lock
 +                // free too: a backup the other way can go on)
-+                if r != l1::backup::BUSY || !self.to.wait_wanted(count, start) {
++                if r != l1::backup::BUSY || !self.to.wait_wanted(count, &mut start) {
 +                    return r;
 +                }
 +                count += 1;
@@ -21236,6 +21360,7 @@ index 0000000000..266ab78fd3
 +            let st_bi = s(&st);
 +            let st_open = s(&st);
 +            let (st_close, st_filter, st_next, st_eof, st_col, st_rowid) = (s(&st), s(&st), s(&st), s(&st), s(&st), s(&st));
++            let (interrupt, db) = (self.interrupt.clone(), self.db);
 +            let connect = constructor(s(&st), T::connect);
 +            let disconnect: TxBox = Arc::new(gone(s(&st), None));
 +            let m = capi::sqlite3_module {
@@ -21315,7 +21440,11 @@ index 0000000000..266ab78fd3
 +                    let Some(cur) = cur else { return l1::MISUSE };
 +                    let mut g = st_next.lock().unwrap_or_else(|e| e.into_inner());
 +                    let Some(c) = g.cursors.get_mut(&cur) else { return l1::MISUSE };
-+                    match catch_unwind(AssertUnwindSafe(|| c.next())) {
++                    let r = catch_unwind(AssertUnwindSafe(|| c.next()));
++                    if interrupt.stops(l, db) {
++                        return l1::INTERRUPT;
++                    }
++                    match r {
 +                        Ok(Ok(())) => l1::OK,
 +                        Ok(Err(e)) => {
 +                            let vt = l.view(cur).pVtab();

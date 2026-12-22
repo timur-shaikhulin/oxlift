@@ -401,7 +401,7 @@ OXLIFT_LIBRARY(sqlite) {
   fact(Rule::ApiLevel2, {"sqlite3_db_readonly"}, "db_readonly", "read-only", rusqlite);
   fact(Rule::ApiLevel2, {"sqlite3_db_name"}, "db_name", "a schema's name", rusqlite);
   fact(Rule::ApiLevel2, {"sqlite3_is_interrupted"}, "is_interrupted", "being interrupted", rusqlite);
-  fact(Rule::ApiLevel2, {"sqlite3_interrupt"}, "interrupt", "interrupts", rusqlite);
+  fact(Rule::ApiLevel2, {"sqlite3_interrupt"}, "interrupt; INTERRUPT=SQLITE_INTERRUPT", "interrupts; its result", rusqlite);
   fact(Rule::ApiLevel2, {"sqlite3_busy_timeout"},
        "busy_timeout; BUSY_TIMEOUT_PRAGMA=\"busy_timeout\"; BUSY_TIMEOUT_GET=\"PRAGMA busy_timeout\"",
        "waits for locks; the pragma that reads and sets the same timeout",
