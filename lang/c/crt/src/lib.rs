@@ -189,15 +189,16 @@ struct Block {
     live: bool,
 }
 
-/// The heap is made of chunks of this many bytes. A chunk holds the slots
-/// (a header and its block's capacity) of one size class (four chunks
-/// together, of a class of large slots: `span`), or is part of one large
-/// block's run of chunks. So the block that holds any address
+/// The heap is made of chunks of this many bytes. Some chunks together
+/// (`span`) hold the slots (a header and its block's capacity) of one size
+/// class, or are one large block's. So the block that holds any address
 /// is found from its chunk alone (`start_of`): what `free`, `realloc` and
-/// the API's test of a handle need, with no table of blocks.
-const CHUNK: u32 = 1 << 14;
+/// the API's test of a handle need, with no table of blocks. (Small, for
+/// what a large block leaves of its last chunk: a page of 16 KiB and its
+/// header are just over 16 KiB.)
+const CHUNK: u32 = 1 << 11;
 /// A block whose slot is larger than this is a run of whole chunks.
-const SLOT_MAX: usize = CHUNK as usize;
+const SLOT_MAX: usize = 1 << 14;
 /// Size classes: 16 bytes apart up to `SMALL`, then eight for each
 /// doubling (at most an eighth unused), up to `SLOT_MAX`.
 const SMALL: usize = 1024;
@@ -211,9 +212,9 @@ const LARGE: u32 = 0x4000_0000;
 const LARGE_REST: u32 = 0x8000_0000;
 const BACK: u32 = 16;
 
-/// How many chunks together hold slots of this many bytes.
+/// How many chunks together hold slots of this many bytes: 16 KiB, or 64.
 fn span(slot: u32) -> u32 {
-    if slot <= CHUNK / 8 { 1 } else { 4 }
+    (if slot <= 1 << 11 { 1 << 14 } else { 1 << 16 }) / CHUNK
 }
 
 /// Where a block of n bytes goes: a slot of a size class, or chunks.
@@ -927,13 +928,46 @@ impl M<'_> {
             self.chunks[(c + back) as usize] = if first & LARGE != 0 { LARGE_REST | back } else { first | back << BACK };
         }
         let start = self.heap_base + c * CHUNK;
-        if start < self.clean {
-            let i = (start - BASE) as usize;
-            let n = zero.min((self.clean - start) as usize);
-            self.mem[i..i + n].fill(0);
-        }
+        self.zero(start, zero);
         self.clean = self.clean.max(self.brk);
         Some(start)
+    }
+
+    /// Makes the n bytes at address `a` zero: those never used are.
+    fn zero(&mut self, a: u32, n: usize) {
+        if a < self.clean {
+            let i = (a - BASE) as usize;
+            let n = n.min((self.clean - a) as usize);
+            self.mem[i..i + n].fill(0);
+        }
+    }
+
+    /// Makes the large block of `k` chunks from chunk `c` one of `new_k`
+    /// where it is: from the free run after it, or at the heap's end. False
+    /// (and nothing changed) when there is no room.
+    fn more_chunks(&mut self, c: u32, k: u32, new_k: u32) -> bool {
+        let (next, more) = (c + k, new_k - k);
+        if next as usize == self.chunks.len() {
+            let end = self.brk as usize + more as usize * CHUNK as usize;
+            if !self.reach(end) {
+                return false;
+            }
+            self.brk = end as u32;
+            self.chunks.resize((next + more) as usize, 0);
+        } else {
+            let Some(&len) = self.runs.get(&next).filter(|&&len| len >= more) else { return false };
+            self.runs.remove(&next);
+            self.runs_by_len.remove(&(len, next));
+            if len > more {
+                self.runs.insert(next + more, len - more);
+                self.runs_by_len.insert((len - more, next + more));
+            }
+        }
+        self.chunks[c as usize] = LARGE | new_k;
+        for back in k..new_k {
+            self.chunks[(c + back) as usize] = LARGE_REST | back;
+        }
+        true
     }
 
     /// The `k` chunks from chunk `c`, a freed large block's: a free run, one
@@ -1126,8 +1160,8 @@ impl M<'_> {
     }
 
     /// C's realloc: in place when the new size has the block's size class
-    /// (the pointer stays), else a new block with the bytes copied and p
-    /// freed. Bytes it adds are zero.
+    /// or a large block finds the chunks after it free (the pointer stays),
+    /// else a new block with the bytes copied and p freed. Bytes it adds are zero.
     pub fn realloc(&mut self, p: Ptr, n: u64) -> Ptr {
         if p.is_null() {
             return self.malloc(n);
@@ -1152,6 +1186,15 @@ impl M<'_> {
             }
             self.heap_bytes = self.heap_bytes + new_len - old;
             return p;
+        }
+        if let (Slot::Large(k), Slot::Large(new_k)) = (slot_of(old), slot_of(new_len)) {
+            if new_k > k && self.more_chunks((p.off() - HDR as u32 - self.heap_base) / CHUNK, k, new_k) {
+                self.set_hdr(p.off(), &Block { len: new_len, ..b });
+                self.zero(p.off() + old as u32, new_len - old);
+                self.clean = self.clean.max(self.brk);
+                self.heap_bytes = self.heap_bytes + new_len - old;
+                return p;
+            }
         }
         let q = self.try_block(new_len, Kind::Heap);
         if q.is_null() {
@@ -1845,6 +1888,80 @@ mod tests {
         }
         // (nothing that lives was harmed)
         assert!(m.is_live(kept) && small.iter().all(|&s| m.is_live(s)));
+    }
+
+    /// A large block grows where it is when what is behind it is free: at the
+    /// heap's end, into all of a free run or a part of it. Its bytes stay,
+    /// the new ones are zero, and nothing else is touched.
+    #[test]
+    fn a_large_block_grows_in_place() {
+        let (mut mem_, mut core_) = Core::new(&[], 64 << 20);
+        let m = &mut M { mem: &mut mem_, core: &mut core_ };
+        const N: u64 = 100_000;
+        fn grown(m: &mut M, p: Ptr, old: u64, n: u64, stays: bool) -> Ptr {
+            let q = m.realloc(p, n);
+            assert_eq!(q == p, stays, "{old} to {n}");
+            assert!(m.is_live(q.add(n as i64 - 1)) && m.size_of(q) == n as usize);
+            assert!(m.bytes(q, old as usize).iter().all(|&b| b == 7), "{old} to {n}: its bytes");
+            assert!(m.bytes(q.add(old as i64), (n - old) as usize).iter().all(|&b| b == 0), "{old} to {n}: zero");
+            m.memset(q, 7, n);
+            q
+        }
+        // at the heap's end, also over what was used and cut off
+        let gone = m.malloc(5 * N);
+        m.memset(gone, 0xff, 5 * N);
+        m.free(gone);
+        let mut p = m.malloc(N);
+        m.memset(p, 7, N);
+        for k in 1..80 {
+            p = grown(m, p, k * N, (k + 1) * N, true);
+        }
+        m.free(p);
+        // into the run after it, up to the next block and no further
+        let [a, b, c, d] = [0; 4].map(|_| m.malloc(N));
+        for (q, v) in [(a, 7), (b, 0xff), (c, 0xff), (d, 9)] {
+            m.memset(q, v, N);
+        }
+        m.free(b);
+        m.free(c);
+        let a = grown(m, a, N, 2 * N, true);
+        let a = grown(m, a, 2 * N, 3 * N, true);
+        assert!(!m.is_live(b) && !m.is_live(c) && m.runs.len() == m.runs_by_len.len());
+        let moved = grown(m, a, 3 * N, 5 * N, false);
+        assert!(!m.is_live(a) && m.is_live(moved));
+        assert!(m.bytes(d, N as usize).iter().all(|&b| b == 9));
+        // no room at all: null, and the block is as it was
+        assert!(m.realloc(moved, 1 << 30).is_null());
+        assert!(m.is_live(moved) && m.size_of(moved) == 5 * N as usize);
+        m.free(d);
+        m.free(moved);
+        assert!(m.runs.is_empty() && m.runs_by_len.is_empty());
+    }
+
+    /// Database pages of every size with what SQLite keeps beside each lose at
+    /// most a seventh of the heap (ox-sqlite issue 49: one of 16 KiB took
+    /// 32), and freed ones are used again.
+    #[test]
+    fn pages_lose_little() {
+        for page in [512u64, 1024, 2048, 4096, 8192, 16384, 32768, 65536] {
+            let (mut mem_, mut core_) = Core::new(&[], 16 << 20);
+            let m = &mut M { mem: &mut mem_, core: &mut core_ };
+            let n = page + 280;
+            let start = m.brk;
+            let mut p: Vec<Ptr> = (0..(4 << 20) / n).map(|_| m.malloc(n)).collect();
+            assert!(p.iter().all(|&q| m.is_live(q.add(8)) && m.is_live(q.add(n as i64 - 1))), "{page}");
+            let (end, used) = (m.brk, p.len() as u64 * n);
+            // (and the unused rest of the last chunks)
+            assert!((end - start) as u64 <= used * 7 / 6 + (1 << 16), "{page}: {} bytes for {used}", end - start);
+            for q in p.iter_mut().step_by(2) {
+                let old = *q;
+                m.memset(old, 0xff, n);
+                m.free(old);
+                *q = m.malloc(n);
+                assert!(!m.is_live(old.add(8)) && m.bytes(*q, n as usize).iter().all(|&b| b == 0), "{page}");
+            }
+            assert_eq!(m.brk, end, "{page}");
+        }
     }
 
     /// A copy of every length to 40, apart and overlapping both ways.

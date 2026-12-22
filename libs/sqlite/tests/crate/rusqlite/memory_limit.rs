@@ -1,5 +1,5 @@
 //! Connections in a process whose memory is limited (ox-sqlite issues 26,
-//! 39, 40): SQLite opens them and runs its statements there. Each test
+//! 39, 40, 49): SQLite opens them and runs its statements there. Each test
 //! runs a part of this program again under `ulimit -v`.
 #![cfg(target_os = "linux")]
 
@@ -120,4 +120,19 @@ fn threads_open_connections_under_a_limit() {
 fn child_opens_in_threads() {
     let all: Vec<_> = (0..8).map(|t| std::thread::spawn(move || (0..25).for_each(|i| drop(open(t * 100 + i).unwrap())))).collect();
     all.into_iter().for_each(|t| t.join().unwrap());
+}
+
+/// A database of 16 KiB pages fills its memory (200 MiB here): each page took
+/// two chunks of the heap, and half of the memory was all it held.
+#[test]
+fn pages_of_16_kib_fill_the_memory() {
+    child("child_fills_pages_of_16_kib", Some(400));
+}
+#[test]
+#[ignore = "run by pages_of_16_kib_fill_the_memory"]
+fn child_fills_pages_of_16_kib() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch("PRAGMA page_size=16384; CREATE TABLE t(x)").unwrap();
+    let n = (0..400).take_while(|_| db.execute("INSERT INTO t VALUES (zeroblob(1000000))", []).is_ok()).count();
+    assert!((150..400).contains(&n), "{n} MB");
 }
