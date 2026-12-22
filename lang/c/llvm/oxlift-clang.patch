@@ -9663,10 +9663,10 @@ index 0000000000..c133f3d7a3
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/EmitLevel2.cpp b/clang/lib/CIR/Rust/EmitLevel2.cpp
 new file mode 100644
-index 0000000000..4d8ce70e8a
+index 0000000000..09eeda9850
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/EmitLevel2.cpp
-@@ -0,0 +1,614 @@
+@@ -0,0 +1,615 @@
 +//===- EmitLevel2.cpp - Level 2: the crate root, rusqlite's shape ---------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -9905,7 +9905,8 @@ index 0000000000..4d8ce70e8a
 +                       "VERSION_NUMBER",     "MEMORY_DB",      "MAIN_DB",         "TEMP_DB",         "BEGIN_DEFERRED",
 +                       "BEGIN_IMMEDIATE",    "BEGIN_EXCLUSIVE", "COMMIT",         "ROLLBACK",        "SAVEPOINT",
 +                       "RELEASE", "ROLLBACK_TO", "UTF8",  "ERROR",           "CONSTRAINT_FUNCTION", "CONSTRAINT",
-+                       "READ_ONLY_PRAGMA", "READ_ONLY_ON", "BUSY"};
++                       "READ_ONLY_PRAGMA", "READ_ONLY_ON", "BUSY",    "BUSY_TIMEOUT_PRAGMA", "BUSY_TIMEOUT_GET",
++                       "CHECKPOINT_PRAGMA"};
 +
 +/// A comma list at depth 0 (types contain `<a, b>`).
 +std::vector<std::string> splitTypes(StringRef s) {
@@ -12430,10 +12431,10 @@ index 0000000000..ed770db01a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..f623160b11
+index 0000000000..827113b8f1
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,8571 @@
+@@ -0,0 +1,8746 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -14228,6 +14229,52 @@ index 0000000000..f623160b11
 +    Handler(Box<dyn FnMut(i32) -> bool + Send>),
 +}
 +
++impl Busy {
++    fn up_to(timeout: std::time::Duration) -> Busy {
++        if timeout.is_zero() { Busy::No } else { Busy::Timeout(timeout) }
++    }
++}
++
++/// Gives the library a busy handler that only records in `wanted` that it
++/// would wait: the connection waits itself, with the instance free
++/// (`Connection::retrying`).
++fn record_busy(l: &mut Lib, db: l1::Db, wanted: &Arc<std::sync::atomic::AtomicBool>) {
++    let w = wanted.clone();
++    l1::busy_handler(l, db, Some(Box::new(move |_l: &mut Lib, _count: i32| -> i32 {
++        w.store(true, std::sync::atomic::Ordering::Relaxed);
++        0
++    })));
++}
++
++/// What a statement has to do with waiting for a lock, by its SQL.
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum BusyUse {
++    /// nothing special
++    Plain,
++    /// it may read or set the busy timeout (the pragma, or its table)
++    Timeout,
++    /// it may be a checkpoint, whose row says that it was busy
++    Checkpoint,
++}
++
++impl BusyUse {
++    fn of(sql: &[u8]) -> BusyUse {
++        let has = |name: &str| {
++            let (name, first) = (name.as_bytes(), name.as_bytes()[0]);
++            sql.windows(name.len()).any(|w| w[0].eq_ignore_ascii_case(&first) && w.eq_ignore_ascii_case(name))
++        };
++        if !has("pragma") {
++            BusyUse::Plain
++        } else if has(l1::BUSY_TIMEOUT_PRAGMA) {
++            BusyUse::Timeout
++        } else if has(l1::CHECKPOINT_PRAGMA) {
++            BusyUse::Checkpoint
++        } else {
++            BusyUse::Plain
++        }
++    }
++}
++
 +/// A connection to a database, with the library instance of its file.
 +pub struct Connection {
 +    lib: LibCell,
@@ -14235,17 +14282,21 @@ index 0000000000..f623160b11
 +    /// library's query-only switch (see `open_c`)
 +    read_only: bool,
 +    /// how the connection waits for a lock another connection holds
-+    /// (`retrying`): the library itself never waits
-+    busy: RefCell<Busy>,
++    /// (`retrying`): the library itself never waits (shared with the
++    /// connection lent to an automatic extension)
++    busy: Arc<std::sync::Mutex<Busy>>,
 +    /// set by the library's busy handler: it would have waited
 +    busy_wanted: Arc<std::sync::atomic::AtomicBool>,
++    /// lent to a closure the library calls (`with_lent_connection`): the
++    /// library's busy handler is the calling connection's
++    lent_to_callback: bool,
 +    db: l1::Db,
 +    path: Option<String>,
 +    transaction_behavior: Cell<TransactionBehavior>,
 +    closed: Cell<bool>,
 +    /// prepared statements kept for `prepare_cached`: by their SQL, the
 +    /// most recently used last
-+    cache: RefCell<std::collections::VecDeque<(String, l1::Stmt)>>,
++    cache: RefCell<std::collections::VecDeque<(String, (l1::Stmt, BusyUse))>>,
 +    cache_capacity: Cell<usize>,
 +    /// the interrupt handles' flag, once one is taken
 +    interrupt: RefCell<Option<Arc<std::sync::atomic::AtomicBool>>>,
@@ -14409,11 +14460,9 @@ index 0000000000..f623160b11
 +        Connection {
 +            lib: LibCell(self.lib.0.clone()),
 +            read_only: self.read_only,
-+            busy: RefCell::new(match &*self.busy.borrow() {
-+                Busy::Timeout(d) => Busy::Timeout(*d),
-+                _ => Busy::No,
-+            }),
++            busy: self.busy.clone(),
 +            busy_wanted: self.busy_wanted.clone(),
++            lent_to_callback: self.lent_to_callback,
 +            db: self.db,
 +            path: self.path.clone(),
 +            transaction_behavior: Cell::new(self.transaction_behavior.get()),
@@ -14512,27 +14561,18 @@ index 0000000000..f623160b11
 +            l1::extended_result_codes(&mut l, db, 1);
 +            l1::db_filename(&mut l, db, l1::MAIN_DB).map(|f| l.filename_text(f).to_string_lossy().into_owned())
 +        };
-+        // The library's busy handler only records that it would wait: the
-+        // connection waits itself, with the instance free (`retrying`).
 +        let busy_wanted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-+        {
-+            let w = busy_wanted.clone();
-+            let mut l = lib.borrow_mut();
-+            l1::busy_handler(&mut l, db, Some(Box::new(move |_l: &mut Lib, _count: i32| -> i32 {
-+                w.store(true, std::sync::atomic::Ordering::Relaxed);
-+                0
-+            })));
-+        }
++        record_busy(&mut lib.borrow_mut(), db, &busy_wanted);
 +        // (rusqlite's default: a busy timeout of 5 seconds)
-+        let busy = RefCell::new(Busy::Timeout(std::time::Duration::from_secs(5)));
-+        Ok(Connection { lib, read_only, busy, busy_wanted, db, path, transaction_behavior: Cell::new(TransactionBehavior::Deferred),
++        let busy = Arc::new(std::sync::Mutex::new(Busy::Timeout(std::time::Duration::from_secs(5))));
++        Ok(Connection { lib, read_only, busy, busy_wanted, lent_to_callback: false, db, path, transaction_behavior: Cell::new(TransactionBehavior::Deferred),
 +            closed: Cell::new(false), cache: RefCell::new(Default::default()), cache_capacity: Cell::new(STATEMENT_CACHE_DEFAULT_CAPACITY),
 +            interrupt: RefCell::new(None),
 +            progress: RefCell::new(None),
 +        })
 +    }
 +
-+    /// Makes `call` (a step or a prepare) in the instance, again while the
++    /// Makes `call` (a step, a prepare, ...) in the instance, again while the
 +    /// library answers that it would wait for a lock (its busy handler
 +    /// records that and answers at once): the wait is here, with the
 +    /// instance free, so the connection of the same file that holds the
@@ -14546,6 +14586,11 @@ index 0000000000..f623160b11
 +            self.busy_wanted.store(false, Ordering::Relaxed);
 +            let r = {
 +                let mut l = self.lib.borrow_mut();
++                if count > 0 && !self.lent_to_callback {
++                    // (the library asks a handler that has said no again
++                    // only in a step or a prepare)
++                    record_busy(&mut l, self.db, &self.busy_wanted);
++                }
 +                call(&mut l)
 +            };
 +            // a shared cache's table another connection holds:
@@ -14560,6 +14605,68 @@ index 0000000000..f623160b11
 +            }
 +            count += 1;
 +        }
++    }
++
++    /// `retrying` for a call that gives a `Result`.
++    fn retrying_result<T>(&self, mut call: impl FnMut(&mut LibraryGuard<'_>) -> Result<T>) -> Result<T> {
++        let mut out = None;
++        self.retrying(|l| {
++            let r = call(l);
++            let code = match &r {
++                Ok(_) => l1::OK,
++                Err(e) => e.sqlite_error().map_or(l1::ERROR, |e| e.extended_code),
++            };
++            out = Some(r);
++            code
++        });
++        out.expect("the call was made")
++    }
++
++    /// Makes `call`, which prepares or steps a statement that names the
++    /// busy timeout's pragma, with the connection's timeout in the library:
++    /// the pragma reads it there. A timeout the pragma sets there becomes
++    /// the connection's, and the library's busy handler records again. The
++    /// library could wait itself during `call`, the instance held: `call`
++    /// is one that has just been made without waiting.
++    fn showing_timeout(&self, l: &mut Lib, mut call: impl FnMut(&mut Lib) -> i32) -> i32 {
++        // a timeout nobody sets: a handler reads as 0, so a pragma that
++        // sets 0 (and so removes the handler) needs another mark
++        const MARK: i32 = i32::MAX - 1;
++        if self.lent_to_callback {
++            return call(l);
++        }
++        let (now, handler) = match &*self.busy() {
++            Busy::No => (0, false),
++            Busy::Timeout(d) => (i32::try_from(d.as_millis()).unwrap_or(i32::MAX), false),
++            Busy::Handler(_) => (0, true),
++        };
++        let mark = if handler { MARK } else { now };
++        l1::busy_timeout(l, self.db, mark);
++        let mut r = call(l);
++        let set = self.library_timeout(l).unwrap_or(mark);
++        if set != mark {
++            *self.busy() = Busy::up_to(std::time::Duration::from_millis(u64::try_from(set).unwrap_or(0)));
++        } else if handler {
++            l1::busy_timeout(l, self.db, now);
++            r = call(l);
++        }
++        record_busy(l, self.db, &self.busy_wanted);
++        r
++    }
++
++    /// The busy timeout the library has, in milliseconds.
++    fn library_timeout(&self, l: &mut Lib) -> Option<i32> {
++        let mut stmt = None;
++        let mut tail: &[u8] = &[];
++        l1::prepare(l, self.db, l1::BUSY_TIMEOUT_GET.as_bytes(), 0, &mut stmt, &mut tail);
++        let stmt = stmt?;
++        let ms = if l1::step(l, stmt) == l1::ROW { i32::try_from(l1::column_int64(l, stmt, 0)).ok() } else { None };
++        l1::finalize(l, stmt);
++        ms
++    }
++
++    fn busy(&self) -> std::sync::MutexGuard<'_, Busy> {
++        self.busy.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 +    }
 +
 +    /// Waits, the instance released, until the connection that holds a
@@ -14597,7 +14704,7 @@ index 0000000000..f623160b11
 +    fn wait(&self, count: i32, start: std::time::Instant) -> bool {
 +        // the delays of the library's own busy timeout, in milliseconds
 +        const DELAYS: [u64; 12] = [1, 2, 5, 10, 15, 20, 25, 25, 25, 50, 50, 100];
-+        match &mut *self.busy.borrow_mut() {
++        match &mut *self.busy() {
 +            Busy::No => false,
 +            Busy::Timeout(limit) => {
 +                let spent = start.elapsed();
@@ -14730,7 +14837,28 @@ index 0000000000..f623160b11
 +        }
 +        let mut stmt = None;
 +        let mut tail: &[u8] = &[];
-+        let r = self.retrying(|l| l1::prepare(l, self.db, sql, flags, &mut stmt, &mut tail));
++        let mut busy_use = BusyUse::Plain;
++        let r = self.retrying(|l| {
++            let r = l1::prepare(l, self.db, sql, flags, &mut stmt, &mut tail);
++            busy_use = BusyUse::of(if r == l1::OK { &sql[..sql.len() - tail.len()] } else { sql });
++            if busy_use != BusyUse::Timeout {
++                return r;
++            }
++            if r != l1::OK {
++                // (the pragma may have set it before the error)
++                if !self.lent_to_callback {
++                    record_busy(l, self.db, &self.busy_wanted);
++                }
++                return r;
++            }
++            // (the pragma sets the timeout when it is prepared)
++            self.showing_timeout(l, |l| {
++                if let Some(s) = stmt.take() {
++                    l1::finalize(l, s);
++                }
++                l1::prepare(l, self.db, sql, flags, &mut stmt, &mut tail)
++            })
++        });
 +        let mut l = self.lib.borrow_mut();
 +        if r != l1::OK {
 +            let error = ffi::Error::new(r);
@@ -14749,7 +14877,7 @@ index 0000000000..f623160b11
 +            return Err(Error::SqliteFailure(error, msg));
 +        }
 +        drop(l);
-+        Ok((stmt.map(|s| Statement::new(self, s)), tail))
++        Ok((stmt.map(|s| Statement::new(self, s, busy_use)), tail))
 +    }
 +
 +    /// Closes the connection; on failure, it is given back with the error.
@@ -14967,7 +15095,7 @@ index 0000000000..f623160b11
 +
 +    /// Waits up to `timeout` for a locked database.
 +    pub fn busy_timeout(&self, timeout: std::time::Duration) -> Result<()> {
-+        *self.busy.borrow_mut() = if timeout.is_zero() { Busy::No } else { Busy::Timeout(timeout) };
++        *self.busy() = Busy::up_to(timeout);
 +        Ok(())
 +    }
 +
@@ -15276,6 +15404,7 @@ index 0000000000..f623160b11
 +pub struct Statement<'conn> {
 +    conn: &'conn Connection,
 +    stmt: l1::Stmt,
++    busy_use: BusyUse,
 +    meta: Box<StmtMeta>,
 +    finalized: bool,
 +    /// its SQL, when it came from the statement cache (and goes back)
@@ -15369,7 +15498,7 @@ index 0000000000..f623160b11
 +        }
 +    }
 +
-+    fn new(conn: &'conn Connection, stmt: l1::Stmt) -> Statement<'conn> {
++    fn new(conn: &'conn Connection, stmt: l1::Stmt, busy_use: BusyUse) -> Statement<'conn> {
 +        let meta = {
 +            let mut l = conn.lib.borrow_mut();
 +            Self::read_meta(&mut l, stmt)
@@ -15377,6 +15506,7 @@ index 0000000000..f623160b11
 +        Statement {
 +            conn,
 +            stmt,
++            busy_use,
 +            meta,
 +            finalized: false,
 +            cache_key: None,
@@ -15562,8 +15692,53 @@ index 0000000000..f623160b11
 +        m.names.iter().zip(&m.decl_types).map(|(n, t)| Column { name: n, decl_type: t.as_deref() })
 +    }
 +
++    /// Steps it, waiting for a lock as the connection waits: the
++    /// library's code.
++    fn step_code(&self) -> i32 {
++        match self.busy_use {
++            BusyUse::Plain => self.conn.retrying(|l| l1::step(l, self.stmt)),
++            BusyUse::Timeout => self.conn.retrying(|l| {
++                let first = l1::stmt_busy(l, self.stmt) == 0;
++                let r = l1::step(l, self.stmt);
++                if !first || r != l1::ROW || l1::stmt_readonly(l, self.stmt) == 0 {
++                    return r;
++                }
++                // again, reading the timeout (the library prepares a
++                // pragma again each time it is run)
++                self.conn.showing_timeout(l, |l| {
++                    l1::reset(l, self.stmt);
++                    l1::step(l, self.stmt)
++                })
++            }),
++            BusyUse::Checkpoint => {
++                // a checkpoint that had to wait is not an error: its row's
++                // first column says so
++                let mut busy_row = false;
++                let r = self.conn.retrying(|l| {
++                    let first = l1::stmt_busy(l, self.stmt) == 0;
++                    let r = l1::step(l, self.stmt);
++                    busy_row = first
++                        && r == l1::ROW
++                        && self.conn.busy_wanted.load(std::sync::atomic::Ordering::Relaxed)
++                        && l1::column_int64(l, self.stmt, 0) != 0;
++                    if busy_row {
++                        l1::reset(l, self.stmt);
++                        return l1::BUSY;
++                    }
++                    r
++                });
++                if busy_row {
++                    // (no more waiting: the row)
++                    let mut l = self.conn.lib.borrow_mut();
++                    return l1::step(&mut l, self.stmt);
++                }
++                r
++            }
++        }
++    }
++
 +    fn step(&self) -> Result<bool> {
-+        let r = self.conn.retrying(|l| l1::step(l, self.stmt));
++        let r = self.step_code();
 +        if r == l1::ROW {
 +            Ok(true)
 +        } else if r == l1::DONE {
@@ -15584,7 +15759,7 @@ index 0000000000..f623160b11
 +            return Err(Error::ExecuteReturnedResults);
 +        }
 +        self.conn.clear_idle_interrupt();
-+        let r = self.conn.retrying(|l| l1::step(l, self.stmt));
++        let r = self.step_code();
 +        let rr = self.reset();
 +        if r == l1::DONE {
 +            if rr == l1::OK { Ok(self.conn.changes() as usize) } else { Err(self.conn.error(rr)) }
@@ -16184,8 +16359,9 @@ index 0000000000..f623160b11
 +    let conn = Connection {
 +        lib: LibCell::new(lib),
 +        read_only: false,
-+        busy: RefCell::new(Busy::No),
++        busy: Arc::new(std::sync::Mutex::new(Busy::No)),
 +        busy_wanted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
++        lent_to_callback: true,
 +        db,
 +        path: None,
 +        transaction_behavior: Cell::new(TransactionBehavior::Deferred),
@@ -16701,7 +16877,7 @@ index 0000000000..f623160b11
 +        F: FnMut(i32) -> bool + Send + 'static,
 +    {
 +        // (the connection waits itself: `retrying`)
-+        *self.busy.borrow_mut() = match callback {
++        *self.busy() = match callback {
 +            Some(f) => Busy::Handler(Box::new(f)),
 +            None => Busy::No,
 +        };
@@ -16741,8 +16917,7 @@ index 0000000000..f623160b11
 +        /// Checkpoints the database `db_name` (`None`: every attached one).
 +        pub fn wal_checkpoint_v2<N: Name>(&self, db_name: Option<N>, mode: CheckpointMode) -> Result<(i32, i32)> {
 +            let cs = db_name.as_ref().map(N::as_cstr).transpose()?;
-+            let mut l = self.lib.borrow_mut();
-+            checkpoint(&mut l, self.db, cs.as_deref(), mode)
++            self.retrying_result(|l| checkpoint(l, self.db, cs.as_deref(), mode))
 +        }
 +    }
 +}
@@ -17747,7 +17922,7 @@ index 0000000000..f623160b11
 +                l1::reset(&mut l, stmt.stmt);
 +                l1::clear_bindings(&mut l, stmt.stmt);
 +            }
-+            conn.cache_insert(key, stmt.stmt);
++            conn.cache_insert(key, stmt.stmt, stmt.busy_use);
 +        }
 +    }
 +}
@@ -17770,7 +17945,7 @@ index 0000000000..f623160b11
 +            cache.iter().position(|(k, _)| k == trimmed).and_then(|i| cache.remove(i)).map(|(_, s)| s)
 +        };
 +        let mut stmt = match kept {
-+            Some(s) => Statement::new(self, s),
++            Some((s, busy_use)) => Statement::new(self, s, busy_use),
 +            None => self.prepare_with_flags(trimmed, PrepFlags::SQLITE_PREPARE_PERSISTENT)?,
 +        };
 +        stmt.cache_key = Some(trimmed.to_owned());
@@ -17787,13 +17962,13 @@ index 0000000000..f623160b11
 +    pub fn flush_prepared_statement_cache(&self) {
 +        let stmts: Vec<_> = self.cache.borrow_mut().drain(..).collect();
 +        let mut l = self.lib.borrow_mut();
-+        for (_, s) in stmts {
++        for (_, (s, _)) in stmts {
 +            l1::finalize(&mut l, s);
 +        }
 +    }
 +
-+    fn cache_insert(&self, key: String, stmt: l1::Stmt) {
-+        self.cache.borrow_mut().push_back((key, stmt));
++    fn cache_insert(&self, key: String, stmt: l1::Stmt, busy_use: BusyUse) {
++        self.cache.borrow_mut().push_back((key, (stmt, busy_use)));
 +        self.cache_trim();
 +    }
 +
@@ -17806,7 +17981,7 @@ index 0000000000..f623160b11
 +                }
 +                cache.pop_front()
 +            };
-+            if let Some((_, s)) = old {
++            if let Some((_, (s, _))) = old {
 +                let mut l = self.lib.borrow_mut();
 +                l1::finalize(&mut l, s);
 +            }
@@ -18112,16 +18287,17 @@ index 0000000000..f623160b11
 +    pub fn column_metadata<N: Name>(&self, db_name: Option<N>, table_name: N, column_name: N) -> Result<(Option<CString>, Option<CString>, bool, bool, bool)> {
 +        let cs = db_name.as_ref().map(N::as_cstr).transpose()?;
 +        let (t, c) = (table_name.as_cstr()?, column_name.as_cstr()?);
-+        let (mut dt, mut cl) = (None, None);
-+        let (mut nn, mut pk, mut ai) = (0, 0, 0);
-+        let mut l = self.lib.borrow_mut();
-+        let r = l1::table_column_metadata(&mut l, self.db, cs.as_deref(), Some(&t), Some(&c), Some(&mut dt), Some(&mut cl),
-+            Some(&mut nn), Some(&mut pk), Some(&mut ai));
-+        let (dt, cl) = (dt.map(CStr::to_owned), cl.map(CStr::to_owned));
-+        if r != l1::OK {
-+            return Err(error_of(&mut l, self.db, r));
-+        }
-+        Ok((dt, cl, nn != 0, pk != 0, ai != 0))
++        self.retrying_result(|l| {
++            let (mut dt, mut cl) = (None, None);
++            let (mut nn, mut pk, mut ai) = (0, 0, 0);
++            let r = l1::table_column_metadata(l, self.db, cs.as_deref(), Some(&t), Some(&c), Some(&mut dt), Some(&mut cl),
++                Some(&mut nn), Some(&mut pk), Some(&mut ai));
++            let (dt, cl) = (dt.map(CStr::to_owned), cl.map(CStr::to_owned));
++            if r != l1::OK {
++                return Err(error_of(l, self.db, r));
++            }
++            Ok((dt, cl, nn != 0, pk != 0, ai != 0))
++        })
 +    }
 +
 +    /// Whether the column exists.
@@ -18138,15 +18314,16 @@ index 0000000000..f623160b11
 +        let cs = db_name.as_ref().map(N::as_cstr).transpose()?;
 +        let t = table_name.as_cstr()?;
 +        let cn = column_name.as_ref().map(N::as_cstr).transpose()?;
-+        let mut l = self.lib.borrow_mut();
-+        let r = l1::table_column_metadata(&mut l, self.db, cs.as_deref(), Some(&t), cn.as_deref(), None, None, None, None, None);
-+        if r == l1::OK {
-+            Ok(true)
-+        } else if r == l1::ERROR {
-+            Ok(false)
-+        } else {
-+            Err(error_of(&mut l, self.db, r))
-+        }
++        self.retrying_result(|l| {
++            let r = l1::table_column_metadata(l, self.db, cs.as_deref(), Some(&t), cn.as_deref(), None, None, None, None, None);
++            if r == l1::OK {
++                Ok(true)
++            } else if r == l1::ERROR {
++                Ok(false)
++            } else {
++                Err(error_of(l, self.db, r))
++            }
++        })
 +    }
 +}
 +
@@ -18179,10 +18356,13 @@ index 0000000000..f623160b11
 +        pub fn blob_open<D: Name, N: Name>(&self, db: D, table: N, column: N, row_id: i64, read_only: bool) -> Result<Blob<'_>> {
 +            let (db, table, column) = (db.as_cstr()?, table.as_cstr()?, column.as_cstr()?);
 +            let mut blob = None;
-+            let r = {
-+                let mut l = self.lib.borrow_mut();
-+                l1::blob_open(&mut l, self.db, &db, &table, &column, row_id, i32::from(!read_only), &mut blob)
-+            };
++            let mut r = l1::OK;
++            self.retrying(|l| {
++                r = l1::blob_open(l, self.db, &db, &table, &column, row_id, i32::from(!read_only), &mut blob);
++                // (a lock that keeps it from reading the schema is another
++                // code here)
++                if r != l1::OK && self.busy_wanted.load(std::sync::atomic::Ordering::Relaxed) { l1::BUSY } else { r }
++            });
 +            self.decode(r)?;
 +            Ok(Blob { conn: self, blob, pos: 0 })
 +        }
@@ -18460,15 +18640,17 @@ index 0000000000..f623160b11
 +        /// The bytes of the database `schema`.
 +        pub fn serialize<N: Name>(&mut self, schema: N) -> Result<Data<'_>> {
 +            let schema = schema.as_cstr()?;
-+            let mut l = self.lib.borrow_mut();
-+            // the library's own memory first (an in-memory database), as
-+            // rusqlite does
-+            let mut size = 0i64;
-+            if let Some(p) = l1::serialize(&mut l, self.db, &schema, Some(&mut size), l1::ser::NOCOPY as u32) {
-+                let bytes = l.alloc_bytes(p, size as usize).to_vec();
-+                return Ok(Data::Shared(SharedData { bytes, phantom: std::marker::PhantomData }));
++            {
++                let mut l = self.lib.borrow_mut();
++                // the library's own memory first (an in-memory database), as
++                // rusqlite does
++                let mut size = 0i64;
++                if let Some(p) = l1::serialize(&mut l, self.db, &schema, Some(&mut size), l1::ser::NOCOPY as u32) {
++                    let bytes = l.alloc_bytes(p, size as usize).to_vec();
++                    return Ok(Data::Shared(SharedData { bytes, phantom: std::marker::PhantomData }));
++                }
 +            }
-+            serialize_of(&mut l, self.db, &schema).map(|v| Data::Owned(OwnedData(v)))
++            self.retrying_result(|l| serialize_of(l, self.db, &schema)).map(|v| Data::Owned(OwnedData(v)))
 +        }
 +
 +        /// Replaces the database `schema` with `sz` bytes read from `reader`.
@@ -18548,10 +18730,7 @@ index 0000000000..f623160b11
 +        /// The database `from_name` of `from` to the database `to_name` of `to`.
 +        pub fn new_with_names<'a, 'b, F: Name, T: Name>(from: &'a Connection, from_name: F, to: &'b mut Connection, to_name: T) -> Result<Backup<'a, 'b>> {
 +            let (from_name, to_name) = (from_name.as_cstr()?, to_name.as_cstr()?);
-+            let mut bytes = {
-+                let mut l = from.lib.borrow_mut();
-+                serialize::serialize_of(&mut l, from.db, &from_name)?
-+            };
++            let mut bytes = from.retrying_result(|l| serialize::serialize_of(l, from.db, &from_name))?;
 +            if bytes.len() >= 20 && &bytes[..16] == b"SQLite format 3\0" && bytes[18] == 2 && bytes[19] == 2 {
 +                bytes[18] = 1;
 +                bytes[19] = 1;
@@ -18590,10 +18769,7 @@ index 0000000000..f623160b11
 +
 +        /// Copies `num_pages` pages (-1: all).
 +        pub fn step(&self, num_pages: i32) -> Result<StepResult> {
-+            let r = {
-+                let mut l = self.to.lib.borrow_mut();
-+                l1::backup_step(&mut l, self.b, num_pages)
-+            };
++            let r = self.to.retrying(|l| l1::backup_step(l, self.b, num_pages));
 +            if r == l1::DONE {
 +                Ok(StepResult::Done)
 +            } else if r == l1::OK {

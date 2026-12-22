@@ -308,3 +308,180 @@ fn a_waiting_connection_lets_the_holder_go_on() -> Result<()> {
     let _ = std::fs::remove_dir_all(&d);
     Ok(())
 }
+
+/// Runs `f` on another thread while `holder` has the transaction that
+/// `begin` starts, which commits after 300 ms: what `f` gives. It must have
+/// waited for the commit, and not for the end of its timeout.
+fn while_held<T: Send + 'static>(holder: &Connection, begin: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+    holder.execute_batch(begin).unwrap();
+    let start = std::time::Instant::now();
+    let other = std::thread::spawn(move || (f(), start.elapsed()));
+    std::thread::sleep(Duration::from_millis(300));
+    holder.execute_batch("COMMIT").unwrap();
+    let (r, waited) = other.join().unwrap();
+    assert!(waited >= Duration::from_millis(250) && waited < Duration::from_secs(10), "waited {waited:?}");
+    r
+}
+
+fn busy_timeout_of(db: &Connection) -> i64 {
+    db.query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap()
+}
+
+#[test]
+fn the_busy_timeout_pragma_is_the_connections_timeout() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    assert_eq!(busy_timeout_of(&db), 5000);
+    db.busy_timeout(Duration::from_millis(1234))?;
+    assert_eq!(busy_timeout_of(&db), 1234);
+    assert_eq!(db.query_row("SELECT timeout FROM pragma_busy_timeout", [], |r| r.get::<_, i64>(0))?, 1234);
+    // set by SQL, in each of its forms: it gives the new value
+    assert_eq!(db.query_row("PRAGMA busy_timeout = 777", [], |r| r.get::<_, i64>(0))?, 777);
+    assert_eq!(busy_timeout_of(&db), 777);
+    db.execute_batch("SELECT 1; /* a */ pragma main.\"BUSY_TIMEOUT\"(888); SELECT 2")?;
+    assert_eq!(busy_timeout_of(&db), 888);
+    db.pragma_update(None, "busy_timeout", 999)?;
+    assert_eq!(busy_timeout_of(&db), 999);
+    db.execute_batch("PRAGMA busy_timeout = -5")?;
+    assert_eq!(busy_timeout_of(&db), 0);
+    // preparing it is enough, as in SQLite
+    drop(db.prepare("PRAGMA busy_timeout = 66")?);
+    assert_eq!(busy_timeout_of(&db), 66);
+    // a statement used again reads, or sets, again
+    {
+        let mut read = db.prepare("PRAGMA busy_timeout")?;
+        let mut set = db.prepare_cached("PRAGMA busy_timeout = 100")?;
+        assert_eq!(read.query_row([], |r| r.get::<_, i64>(0))?, 100);
+        db.busy_timeout(Duration::from_millis(200))?;
+        assert_eq!(read.query_row([], |r| r.get::<_, i64>(0))?, 200);
+        assert_eq!(set.query_row([], |r| r.get::<_, i64>(0))?, 100);
+        assert_eq!(busy_timeout_of(&db), 100);
+    }
+    // a handler reads as 0, and stays when it is read; setting 0 removes it
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
+    let d = dir("pragma-handler");
+    let holder = Connection::open(d.join("h.db"))?;
+    holder.execute_batch("CREATE TABLE t(x); BEGIN IMMEDIATE")?;
+    db = Connection::open(d.join("h.db"))?;
+    let k = calls.clone();
+    db.busy_handler(Some(move |_| {
+        k.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        false
+    }))?;
+    assert_eq!(busy_timeout_of(&db), 0);
+    assert!(db.execute("INSERT INTO t VALUES (1)", []).is_err());
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    db.execute_batch("PRAGMA busy_timeout = 0")?;
+    assert!(db.execute("INSERT INTO t VALUES (1)", []).is_err());
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    // a timeout set by SQL ends
+    db.execute_batch("PRAGMA busy_timeout = 200")?;
+    let start = std::time::Instant::now();
+    let e = db.execute("INSERT INTO t VALUES (1)", []).unwrap_err();
+    assert_eq!(e.sqlite_error_code(), Some(ErrorCode::DatabaseBusy));
+    assert!(start.elapsed() >= Duration::from_millis(200));
+    drop((db, holder));
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+#[test]
+fn a_timeout_set_by_sql_waits_with_the_instance_free() -> Result<()> {
+    let d = dir("pragma-wait");
+    for (n, mode) in ["WAL", "DELETE"].into_iter().enumerate() {
+        let path = d.join(format!("{mode}.db"));
+        let a = Connection::open(&path)?;
+        a.pragma_update_and_check(None, "journal_mode", mode, |r| r.get::<_, String>(0))?;
+        a.execute_batch("CREATE TABLE t(x)")?;
+        let b = Connection::open(&path)?;
+        b.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 30000; PRAGMA synchronous = NORMAL")?;
+        if n == 0 {
+            assert_eq!(busy_timeout_of(&b), 30000);
+        }
+        while_held(&a, "BEGIN IMMEDIATE; INSERT INTO t VALUES (1)", move || b.execute("INSERT INTO t VALUES (2)", []))?;
+        assert_eq!(a.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0))?, 2);
+    }
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+#[test]
+fn every_call_waits_for_a_lock() -> Result<()> {
+    let d = dir("calls");
+    let path = d.join("calls.db");
+    let a = Connection::open(&path)?;
+    a.execute_batch("CREATE TABLE t(k INTEGER PRIMARY KEY, b BLOB); INSERT INTO t VALUES (1, x'0102')")?;
+    let exclusive = "BEGIN EXCLUSIVE";
+    let open = |p: &Path| {
+        let c = Connection::open(p).unwrap();
+        c.busy_timeout(Duration::from_secs(30)).unwrap();
+        c
+    };
+    let b = open(&path);
+    assert_eq!(while_held(&a, exclusive, move || b.blob_open("main", "t", "b", 1, true).map(|b| b.len()))?, 2);
+    let b = open(&path);
+    assert!(while_held(&a, exclusive, move || b.column_exists(None, "t", "b"))?);
+    let b = open(&path);
+    assert!(while_held(&a, exclusive, move || b.column_metadata(None, "t", "k"))?.3);
+    let mut b = open(&path);
+    assert!(while_held(&a, exclusive, move || b.serialize("main").map(|d| d.len()))? > 0);
+    // a backup, its source locked, then its destination
+    let b = open(&path);
+    let to = d.join("copy.db");
+    let copy = to.clone();
+    while_held(&a, exclusive, move || b.backup("main", copy, None::<fn(::ox_rusqlite::backup::Progress)>))?;
+    let copy = Connection::open(&to)?;
+    assert_eq!(copy.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0))?, 1);
+    let b = open(&path);
+    b.execute_batch("INSERT INTO t VALUES (2, NULL)")?;
+    while_held(&copy, exclusive, move || b.backup("main", to, None::<fn(::ox_rusqlite::backup::Progress)>))?;
+    assert_eq!(copy.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0))?, 2);
+    drop((a, copy));
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+#[test]
+fn a_checkpoint_waits_for_a_reader() -> Result<()> {
+    use ::ox_rusqlite::wal::CheckpointMode;
+    let d = dir("checkpoint");
+    let path = d.join("wal.db");
+    let r = Connection::open(&path)?;
+    r.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0))?;
+    r.execute_batch("CREATE TABLE t(x)")?;
+    let reading = "BEGIN; SELECT count(*) FROM t";
+    let writer = |timeout| {
+        let w = Connection::open(&path).unwrap();
+        w.busy_timeout(timeout).unwrap();
+        w
+    };
+    let long = Duration::from_secs(30);
+    let pragma = |w: &Connection, sql: &str| w.query_row(sql, [], |r| r.get::<_, i64>(0));
+    for sql in ["PRAGMA wal_checkpoint(TRUNCATE)", "PRAGMA main.wal_checkpoint = RESTART", "PRAGMA wal_checkpoint(FULL)"] {
+        let w = writer(long);
+        let busy = while_held(&r, reading, move || {
+            w.execute("INSERT INTO t VALUES (1)", [])?;
+            pragma(&w, sql)
+        })?;
+        assert_eq!(busy, 0, "{sql}");
+    }
+    let w = writer(long);
+    while_held(&r, reading, move || {
+        w.execute("INSERT INTO t VALUES (1)", [])?;
+        w.wal_checkpoint_v2(None::<&str>, CheckpointMode::TRUNCATE)
+    })?;
+    // the time up: a row that says so, or an error
+    r.execute_batch(reading)?;
+    let w = writer(Duration::from_millis(100));
+    w.execute("INSERT INTO t VALUES (1)", [])?;
+    let start = std::time::Instant::now();
+    assert_eq!(pragma(&w, "PRAGMA wal_checkpoint(TRUNCATE)")?, 1);
+    assert!(start.elapsed() >= Duration::from_millis(100));
+    let e = w.wal_checkpoint_v2(None::<&str>, CheckpointMode::TRUNCATE).unwrap_err();
+    assert_eq!(e.sqlite_error_code(), Some(ErrorCode::DatabaseBusy));
+    // one that does not wait
+    assert_eq!(pragma(&w, "PRAGMA wal_checkpoint")?, 0);
+    r.execute_batch("COMMIT")?;
+    drop((r, w));
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
