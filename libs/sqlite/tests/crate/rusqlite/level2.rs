@@ -922,20 +922,18 @@ fn wal_backup_to_memory_and_restore_readonly() -> std::result::Result<(), Box<dy
     };
     set_readonly(true)?;
 
-    // A file it cannot write is opened truly read-only, and in WAL mode that
-    // needs the shared memory the safe engine does not have (D50):
-    // an error, not a crash. Once the file leaves WAL mode it is read.
+    // A file it cannot write is read in WAL mode too, and once it has left it.
     // (Where the system lets this user write the file all the same, an
     // administrator's account or a container's root, nothing makes the
     // opener read-only and this step has nothing to show.)
     let enforced = std::fs::OpenOptions::new().write(true).open(&wal_path).is_err();
     let mut restored = Connection::open_in_memory()?;
     if enforced {
-        let e = restored.restore(::ox_rusqlite::MAIN_DB, &wal_path, None::<fn(Progress)>).unwrap_err();
-        assert_eq!(e.sqlite_error().map(|e| e.extended_code), Some(5386), "{e}"); // SQLITE_IOERR_SHMMAP
+        restored.restore(::ox_rusqlite::MAIN_DB, &wal_path, None::<fn(Progress)>)?;
+        assert_eq!(restored.query_row("SELECT v FROM t", [], |r| r.get::<_, String>(0))?, "wal-ok");
     }
     set_readonly(false)?;
-    // (the failed opener left an empty -wal and a -shm, made read-only like
+    // (the reader left an empty -wal and a -shm, made read-only like
     // the file then was, as C SQLite makes them)
     if enforced {
         assert_eq!(std::fs::metadata(dir.join("src.db-wal"))?.len(), 0);

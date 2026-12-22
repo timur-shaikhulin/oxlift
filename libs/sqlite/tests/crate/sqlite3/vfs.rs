@@ -543,3 +543,41 @@ fn safe_vfs_v2_wal_and_ioerr_injection() {
     assert_eq!(l.sqlite3_vfs_unregister(vfs), Ok(()));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_wal_file_opened_read_only_and_by_the_unix_vfs() {
+    // The -shm file cannot be shared with another process, so its memory is
+    // the instance's, which keeps the file from others while it has it (D50).
+    let dir = std::env::temp_dir().join(format!("ox-sqlite-l1-wal-ro-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = CString::new(dir.join("a.db").to_str().unwrap()).unwrap();
+    let rw = OpenFlags(SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
+    let mut l = Library::new();
+    let db = l.sqlite3_open_v2(&path, rw, Some("unix")).unwrap();
+    exec(&mut l, db, c"PRAGMA journal_mode = WAL; CREATE TABLE t(b); INSERT INTO t VALUES ('a'), ('b')");
+    assert_eq!(count(&mut l, db), 2);
+    // another instance, as another process: refused as by a lock
+    let mut other = Library::new();
+    let b = other.sqlite3_open_v2(&path, rw, Some("unix")).unwrap();
+    assert_eq!(other.sqlite3_exec(b, c"SELECT * FROM t", None).unwrap_err().code & 0xff, SQLITE_BUSY);
+    // and not once the file is free
+    assert_eq!(l.sqlite3_close(db), Ok(()));
+    exec(&mut other, b, c"INSERT INTO t VALUES ('c')");
+    assert_eq!(count(&mut other, b), 3);
+    assert_eq!(other.sqlite3_close(b), Ok(()));
+    for vfs in [None, Some("unix")] {
+        let db = l.sqlite3_open_v2(&path, OpenFlags::SQLITE_OPEN_READONLY, vfs).unwrap();
+        assert_eq!(count(&mut l, db), 3, "{vfs:?}");
+        assert_eq!(l.sqlite3_exec(db, c"DELETE FROM t", None).unwrap_err().code & 0xff, SQLITE_READONLY);
+        // a connection of the same instance that writes
+        let w = l.sqlite3_open_v2(&path, rw, vfs).unwrap();
+        exec(&mut l, w, c"BEGIN; INSERT INTO t VALUES ('d')");
+        assert_eq!(count(&mut l, db), 3, "{vfs:?}");
+        exec(&mut l, w, c"ROLLBACK");
+        assert_eq!(l.sqlite3_close(w), Ok(()));
+        assert_eq!(count(&mut l, db), 3, "{vfs:?}");
+        assert_eq!(l.sqlite3_close(db), Ok(()));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
