@@ -17,6 +17,10 @@ fn count(db: Connection) -> Result<()> {
     db.close().map_err(|(_, e)| e)
 }
 
+fn timeout(db: Connection) -> Result<()> {
+    db.execute_batch("PRAGMA busy_timeout = 4321")
+}
+
 fn refuse(_: Connection) -> Result<()> {
     Err(Error::ModuleError("not today".into()))
 }
@@ -34,6 +38,12 @@ fn automatic_extensions() -> Result<()> {
     assert!(!cancel_auto_extension(ax));
     let _db2 = Connection::open_in_memory()?;
     assert_eq!(RUNS.load(Ordering::SeqCst), 1);
+
+    // a busy timeout it sets is the new connection's
+    register_auto_extension(timeout)?;
+    let db = Connection::open_in_memory()?;
+    assert_eq!(db.query_row("PRAGMA busy_timeout", [], |r| r.get::<_, i64>(0))?, 4321);
+    assert!(cancel_auto_extension(timeout));
 
     register_auto_extension(refuse)?;
     let e = Connection::open_in_memory().unwrap_err();

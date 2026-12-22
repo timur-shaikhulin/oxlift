@@ -396,7 +396,10 @@ OXLIFT_LIBRARY(sqlite) {
   fact(Rule::ApiLevel2, {"sqlite3_db_name"}, "db_name", "a schema's name", rusqlite);
   fact(Rule::ApiLevel2, {"sqlite3_is_interrupted"}, "is_interrupted", "being interrupted", rusqlite);
   fact(Rule::ApiLevel2, {"sqlite3_interrupt"}, "interrupt", "interrupts", rusqlite);
-  fact(Rule::ApiLevel2, {"sqlite3_busy_timeout"}, "busy_timeout", "waits for locks", rusqlite);
+  fact(Rule::ApiLevel2, {"sqlite3_busy_timeout"},
+       "busy_timeout; BUSY_TIMEOUT_PRAGMA=\"busy_timeout\"; BUSY_TIMEOUT_GET=\"PRAGMA busy_timeout\"",
+       "waits for locks; the pragma that reads and sets the same timeout",
+       "rusqlite 0.43 (src/busy.rs); https://sqlite.org/pragma.html#pragma_busy_timeout");
   fact(Rule::ApiLevel2, {"sqlite3_next_stmt"}, "next_stmt", "the connection's statements", rusqlite);
   fact(Rule::ApiLevel2, {"sqlite3_stmt_busy"}, "stmt_busy", "a statement being stepped", rusqlite);
   fact(Rule::ApiLevel2, {"sqlite3_stmt_readonly"}, "stmt_readonly", "read-only", rusqlite);
@@ -502,8 +505,9 @@ OXLIFT_LIBRARY(sqlite) {
   fact(Rule::ApiLevel2, {"sqlite3_wal_hook"}, "wal_hook", "called after a commit to the log", rusqliteCb);
   fact(Rule::ApiLevel2, {"sqlite3_wal_checkpoint_v2"},
        "wal_checkpoint_v2; ckpt.PASSIVE=SQLITE_CHECKPOINT_PASSIVE; ckpt.FULL=SQLITE_CHECKPOINT_FULL; "
-       "ckpt.RESTART=SQLITE_CHECKPOINT_RESTART; ckpt.TRUNCATE=SQLITE_CHECKPOINT_TRUNCATE; ckpt.NOOP=SQLITE_CHECKPOINT_NOOP",
-       "checkpoints; rusqlite's CheckpointMode", rusqliteCb);
+       "ckpt.RESTART=SQLITE_CHECKPOINT_RESTART; ckpt.TRUNCATE=SQLITE_CHECKPOINT_TRUNCATE; ckpt.NOOP=SQLITE_CHECKPOINT_NOOP; "
+       "CHECKPOINT_PRAGMA=\"wal_checkpoint\"",
+       "checkpoints; rusqlite's CheckpointMode; the pragma, whose row says that it was busy", rusqliteCb);
   fact(Rule::ApiLevel2, {"sqlite3_trace_v2"},
        "trace_v2; trace.SQLITE_TRACE_STMT=SQLITE_TRACE_STMT; trace.SQLITE_TRACE_PROFILE=SQLITE_TRACE_PROFILE; "
        "trace.SQLITE_TRACE_ROW=SQLITE_TRACE_ROW; trace.SQLITE_TRACE_CLOSE=SQLITE_TRACE_CLOSE",
