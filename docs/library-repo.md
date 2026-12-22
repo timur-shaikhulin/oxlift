@@ -141,9 +141,8 @@ variable `CRATES_IO` is `true`, the crates on crates.io.
 
 ## Its issues
 
-A new issue goes into the owner's project (`triage.yml`). A bug nothing
-has happened to for longer than its period (14 days; 3 with the label
-`likelihood:high`) gets the label `needs-decision` and a comment
-(`issues.yml`); the label goes when a person answers. What is not going
-to be fixed is closed with the label `known-limitation` and listed in the
-README's limits.
+A bug nothing has happened to for longer than its period (14 days; 3
+with the label `likelihood:high`) gets the label `needs-decision` and a
+comment (`issues.yml`); the label goes when a person answers. What is not
+going to be fixed is closed with the label `known-limitation` and listed
+in the README's limits.

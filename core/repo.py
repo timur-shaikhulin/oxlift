@@ -19,6 +19,10 @@ libs/DEFAULT's) gives REPO_URL, SAFE_DEPS and facts().
       workflows read by default and may open pull requests (the factory's,
       the release's); the environment `release`, for the default branch
       only, which waits for the owner's approval.
+  repo.py settings oxlift
+      oxlift's own: squash merges, auto-merge, branches deleted when
+      merged; the ruleset "master: pull requests with green gates" (the
+      checks "Gates passed" and "Nothing confidential", no one bypassing)
   repo.py value NAME
       one of the library module's values (REPO_URL, a fact)."""
 import os
@@ -131,9 +135,15 @@ RULESET = "main: pull requests with green CI"
 REQUIRED = "CI passed"     # (the last job of the library's ci.yml: it waits for all the others)
 
 
-def settings():
+OWN = "timur-shaikhulin/oxlift"
+OWN_RULESET = "master: pull requests with green gates"
+OWN_REQUIRED = ("Gates passed", "Nothing confidential")     # (gates.yml's last job, confidential.yml's)
+
+
+def settings(own=False):
     import json
-    repo = REPO_URL.removeprefix("https://github.com/")
+    repo = OWN if own else REPO_URL.removeprefix("https://github.com/")
+    name, required = (OWN_RULESET, OWN_REQUIRED) if own else (RULESET, (REQUIRED,))
 
     def gh(*args, body=None):
         # (GitHub answered a repository's settings with 500 for a few
@@ -154,7 +164,7 @@ def settings():
         "squash_merge_commit_title": "PR_TITLE", "squash_merge_commit_message": "PR_BODY"})
     actions = 15368     # (GitHub Actions' app: only its checks count)
     ruleset = {
-        "name": RULESET, "target": "branch", "enforcement": "active", "bypass_actors": [],
+        "name": name, "target": "branch", "enforcement": "active", "bypass_actors": [],
         "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
         "rules": [
             {"type": "deletion"},
@@ -167,13 +177,16 @@ def settings():
                 "require_extra_approval_for_unattributed_changes": False}},
             {"type": "required_status_checks", "parameters": {
                 "strict_required_status_checks_policy": False, "do_not_enforce_on_create": False,
-                "required_status_checks": [{"context": REQUIRED, "integration_id": actions}]}},
+                "required_status_checks": [{"context": c, "integration_id": actions} for c in required]}},
         ]}
-    old = [r["id"] for r in gh(f"repos/{repo}/rulesets") or [] if r["name"] == RULESET]
+    old = [r["id"] for r in gh(f"repos/{repo}/rulesets") or [] if r["name"] == name]
     if old:
         gh("-X", "PUT", f"repos/{repo}/rulesets/{old[0]}", body=ruleset)
     else:
         gh("-X", "POST", f"repos/{repo}/rulesets", body=ruleset)
+    if own:
+        print(f"{repo}: squash merges, auto-merge; ruleset {name!r} requires {', '.join(required)}")
+        return
     gh("-X", "PUT", f"repos/{repo}/actions/permissions/workflow",
        body={"default_workflow_permissions": "read", "can_approve_pull_request_reviews": True})
     owner = gh(f"repos/{repo}")["owner"]["id"]
@@ -190,6 +203,8 @@ def settings():
 def main():
     if len(sys.argv) == 2 and sys.argv[1] == "settings":
         settings()
+    elif sys.argv[1:] == ["settings", "oxlift"]:
+        settings(own=True)
     elif len(sys.argv) >= 4 and sys.argv[1] == "fill":
         extra = dict(a.split("=", 1) for a in sys.argv[4:])
         fill(sys.argv[2], sys.argv[3], extra)

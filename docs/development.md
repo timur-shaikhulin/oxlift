@@ -140,6 +140,10 @@ paths it reads (`inputs`) and, for a build, the folder its dependants read
 
 ### On a pull request
 
+`master` changes by pull request only, for everyone: the ruleset requires
+`Gates passed` and `Nothing confidential` (`python3 core/repo.py settings
+oxlift` makes it, with squash merges and auto-merge).
+
 `.github/workflows/gates.yml` builds the image `gates` from the pull
 request and runs every gate in it, a group a machine
 (`images/gates.sh`); the job `Gates passed` is the one to wait for. So a
@@ -207,7 +211,7 @@ how it is laid out and checked. From here it takes:
 | `crates/`, `platform/` | `./oxlift library -o DIR` (core/library.sh), from `DIR/oxlift.toml` |
 | the first lines of every Rust file, each crate's `NOTICE` and `authors` | `core/crate.sh` from the root's `NOTICE` and the library's name and version; `lang/c/translate.py` (`--origin`, `--package-notice`) |
 | `reports/` | `core/reports.py` |
-| its workflows' steps | `.github/workflows/library.yml`, `factory.yml`, `release.yml`, `triage.yml` |
+| its workflows' steps | `.github/workflows/library.yml`, `factory.yml`, `release.yml`, `issues.yml`, `retry.yml` |
 
 Its README, `docs/` and `examples/` are written there by hand. The
 translation is refused when it links to a repository of the owner's that
@@ -226,7 +230,7 @@ A change of the translator reaches ox-sqlite by a new version of oxlift:
    translates, runs the gates and the benchmark, and opens a pull request
    that merges when `CI passed` is green.
 
-`python3 core/repo.py settings` makes the repository's settings on GitHub
+`python3 core/repo.py settings` makes that repository's settings on GitHub
 what they must be: squash merges, auto-merge, the ruleset that requires
 `CI passed`, pull requests by workflows, and the environment `release`
 that waits for the owner.
