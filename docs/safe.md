@@ -82,6 +82,15 @@ double` values (clang is told to make none of the first kind:
   gives it back, and takes it: if another thread takes the room in between,
   the process aborts, as at any allocation. Memory set aside counts as
   promised: a process with several instances may be refused a `fork`.
+* **The memory of an ended instance serves the next.** A new memory is made of
+  zero pages the system gives at the first touch of each, which was most of the
+  time an instance took to make. So when a library instance ends, its memory is
+  kept for the next one: one at most, only when no more than 1 MiB of it was
+  used (that is what stays resident), none of an instance that stopped with a
+  panic, and none where the process has a limit. **Nothing of the last instance
+  is in the next**: what it used is made zero when it ends, and past that the
+  memory is not trusted, since an error of the C program can write anywhere
+  in it: the next instance zeroes what it takes there.
 * **`Runtime`** is the program's state: `Core` (where the stack and the heap
   are in the memory, FILEs, mmaps, the C library's state),
   which it derefs to, and the program's callbacks (`hooks`: qsort's

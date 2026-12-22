@@ -7515,10 +7515,10 @@ index 0000000000..2c503b638a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/EmitCapi.cpp b/clang/lib/CIR/Rust/EmitCapi.cpp
 new file mode 100644
-index 0000000000..5b3c47e6eb
+index 0000000000..0f1790913d
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/EmitCapi.cpp
-@@ -0,0 +1,2334 @@
+@@ -0,0 +1,2338 @@
 +//===- EmitCapi.cpp - Level 1: the C API in safe Rust -------------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -9785,6 +9785,10 @@ index 0000000000..5b3c47e6eb
 +         "    impl<'a> std::ops::Deref for Relent<'a> { type Target = Library<'a>; fn deref(&self) -> &Library<'a> { &self.lib } }\n"
 +         "    impl<'a> std::ops::DerefMut for Relent<'a> { fn deref_mut(&mut self) -> &mut Library<'a> { &mut self.lib } }\n"
 +         "    impl Drop for Relent<'_> { fn drop(&mut self) { std::mem::swap(self.home, &mut self.lib.m); } }\n\n"
++         "    impl Drop for Library<'_> {\n"
++         "        /// Its own memory serves the next library (`Runtime::retire`).\n"
++         "        fn drop(&mut self) { if let Buf::Own(v) = &mut self.buf { let v = std::mem::take(v); self.m.retire(v); } }\n"
++         "    }\n\n"
 +         "    impl Default for Library<'static> { fn default() -> Self { Library::try_new().unwrap_or_else(|| panic!(\"{}\", crt::NO_MEMORY)) } }\n\n"
 +         "    impl Library<'static> {\n"
 +         "        /// A new library: its own memory and state, one instance of the library.\n"
@@ -9818,7 +9822,7 @@ index 0000000000..5b3c47e6eb
 +         "        /// The library over the memory and state a closure of it is called with\n"
 +         "        /// (the state is taken, and given back by `given_back`).\n"
 +         "        pub(crate) fn lent(mem: &'m mut [u8], m: &mut Runtime) -> Library<'m> { Library { buf: Buf::Lent(mem), m: std::mem::replace(m, Runtime::empty()) } }\n\n"
-+         "        pub(crate) fn given_back(self, m: &mut Runtime) { *m = self.m; }\n\n"
++         "        pub(crate) fn given_back(mut self, m: &mut Runtime) { std::mem::swap(m, &mut self.m); }\n\n"
 +         "        /// A library of its own with this one's memory copied and its state taken:\n"
 +         "        /// what stands for this one where a library that owns its memory is\n"
 +         "        /// needed while this one is lent. Its memory does not grow; `rejoin`\n"
@@ -9829,9 +9833,9 @@ index 0000000000..5b3c47e6eb
 +         "            Library { buf: Buf::Fixed(v), m: std::mem::replace(&mut self.m, Runtime::empty()) }\n"
 +         "        }\n\n"
 +         "        /// The memory and the state of `d`, which `detach` gave, back in this library.\n"
-+         "        pub fn rejoin(&mut self, d: Library<'static>) {\n"
-+         "            let Library { buf, m } = d;\n"
-+         "            let v = match buf { Buf::Own(v) | Buf::Fixed(v) => v, Buf::Lent(_) => unreachable!() };\n"
++         "        pub fn rejoin(&mut self, mut d: Library<'static>) {\n"
++         "            let m = std::mem::replace(&mut d.m, Runtime::empty());\n"
++         "            let v = match &d.buf { Buf::Own(v) | Buf::Fixed(v) => v, Buf::Lent(_) => unreachable!() };\n"
 +         "            let mem: &mut [u8] = match &mut self.buf { Buf::Own(o) | Buf::Fixed(o) => &mut o[..], Buf::Lent(s) => &mut **s };\n"
 +         "            assert!(v.len() <= mem.len(), \"rejoin: not the library detach gave\");\n"
 +         "            let n = m.in_use();\n"
