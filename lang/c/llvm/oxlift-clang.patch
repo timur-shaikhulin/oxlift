@@ -1,12 +1,12 @@
 diff --git a/README.md b/README.md
-index 55425f05c9..734d70d004 100644
+index 55425f05c9..c2eaf69385 100644
 --- a/README.md
 +++ b/README.md
 @@ -1,3 +1,17 @@
 +<picture>
-+  <source media="(prefers-color-scheme: dark)" srcset="clang/lib/CIR/Rust/assets/oxlift-llvm-lockup-dark.svg">
-+  <source media="(prefers-color-scheme: light)" srcset="clang/lib/CIR/Rust/assets/oxlift-llvm-lockup-light.svg">
-+  <img alt="oxlift-llvm" src="clang/lib/CIR/Rust/assets/oxlift-llvm-lockup-light.svg" width="270">
++  <source media="(prefers-color-scheme: dark)" srcset="clang/lib/CIR/Rust/assets/oxlift-lockup-dark.svg">
++  <source media="(prefers-color-scheme: light)" srcset="clang/lib/CIR/Rust/assets/oxlift-lockup-light.svg">
++  <img alt="oxlift" src="clang/lib/CIR/Rust/assets/oxlift-lockup-light.svg" width="190">
 +</picture>
 +
 +> **This is oxlift's fork of LLVM.** The branch `oxlift-rust` adds a
@@ -23810,48 +23810,48 @@ index 0000000000..60f86da8ef
 +
 +} // namespace rust
 +} // namespace cir
-diff --git a/clang/lib/CIR/Rust/assets/oxlift-llvm-icon-dark.svg b/clang/lib/CIR/Rust/assets/oxlift-llvm-icon-dark.svg
+diff --git a/clang/lib/CIR/Rust/assets/oxlift-icon-dark.svg b/clang/lib/CIR/Rust/assets/oxlift-icon-dark.svg
 new file mode 100644
-index 0000000000..24a9ef399b
+index 0000000000..444944661b
 --- /dev/null
-+++ b/clang/lib/CIR/Rust/assets/oxlift-llvm-icon-dark.svg
++++ b/clang/lib/CIR/Rust/assets/oxlift-icon-dark.svg
 @@ -0,0 +1,8 @@
-+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="oxlift-llvm icon (dark)">
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="oxlift Shift — congruent byte-lift icon (dark)">
 +  <rect x="18" y="45" width="40" height="14" rx="1.5" fill="#F4F4F5" />
 +  <rect x="18" y="69" width="40" height="14" rx="1.5" fill="#F4F4F5" />
 +  <rect x="18" y="93" width="40" height="14" rx="1.5" fill="#F4F4F5" />
-+  <rect x="70" y="21" width="40" height="14" rx="1.5" fill="#F05A37" />
-+  <rect x="70" y="45" width="40" height="14" rx="1.5" fill="#F05A37" />
-+  <rect x="70" y="69" width="40" height="14" rx="1.5" fill="#F05A37" />
++  <rect x="70" y="21" width="40" height="14" rx="1.5" fill="#DEA584" />
++  <rect x="70" y="45" width="40" height="14" rx="1.5" fill="#DEA584" />
++  <rect x="70" y="69" width="40" height="14" rx="1.5" fill="#DEA584" />
 +</svg>
-diff --git a/clang/lib/CIR/Rust/assets/oxlift-llvm-icon-light.svg b/clang/lib/CIR/Rust/assets/oxlift-llvm-icon-light.svg
+diff --git a/clang/lib/CIR/Rust/assets/oxlift-icon-light.svg b/clang/lib/CIR/Rust/assets/oxlift-icon-light.svg
 new file mode 100644
-index 0000000000..284fdda24a
+index 0000000000..f2cc18ad4e
 --- /dev/null
-+++ b/clang/lib/CIR/Rust/assets/oxlift-llvm-icon-light.svg
++++ b/clang/lib/CIR/Rust/assets/oxlift-icon-light.svg
 @@ -0,0 +1,8 @@
-+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="oxlift-llvm icon (light)">
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="oxlift Shift — congruent byte-lift icon (light)">
 +  <rect x="18" y="45" width="40" height="14" rx="1.5" fill="#111113" />
 +  <rect x="18" y="69" width="40" height="14" rx="1.5" fill="#111113" />
 +  <rect x="18" y="93" width="40" height="14" rx="1.5" fill="#111113" />
-+  <rect x="70" y="21" width="40" height="14" rx="1.5" fill="#DC4A23" />
-+  <rect x="70" y="45" width="40" height="14" rx="1.5" fill="#DC4A23" />
-+  <rect x="70" y="69" width="40" height="14" rx="1.5" fill="#DC4A23" />
++  <rect x="70" y="21" width="40" height="14" rx="1.5" fill="#DEA584" />
++  <rect x="70" y="45" width="40" height="14" rx="1.5" fill="#DEA584" />
++  <rect x="70" y="69" width="40" height="14" rx="1.5" fill="#DEA584" />
 +</svg>
-diff --git a/clang/lib/CIR/Rust/assets/oxlift-llvm-lockup-dark.svg b/clang/lib/CIR/Rust/assets/oxlift-llvm-lockup-dark.svg
+diff --git a/clang/lib/CIR/Rust/assets/oxlift-lockup-dark.svg b/clang/lib/CIR/Rust/assets/oxlift-lockup-dark.svg
 new file mode 100644
-index 0000000000..03af33b758
+index 0000000000..2ef890f75b
 --- /dev/null
-+++ b/clang/lib/CIR/Rust/assets/oxlift-llvm-lockup-dark.svg
-@@ -0,0 +1,22 @@
-+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 598 128" width="598" height="128" role="img" aria-label="oxlift-llvm logo (dark)">
++++ b/clang/lib/CIR/Rust/assets/oxlift-lockup-dark.svg
+@@ -0,0 +1,17 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 382 128" width="382" height="128" role="img" aria-label="oxlift shift logo lockup (dark)">
 +  <g transform="translate(6.80, 12.50) scale(0.8442)">
 +    <rect x="18" y="45" width="40" height="14" rx="1.5" fill="#F4F4F5" />
 +    <rect x="18" y="69" width="40" height="14" rx="1.5" fill="#F4F4F5" />
 +    <rect x="18" y="93" width="40" height="14" rx="1.5" fill="#F4F4F5" />
-+    <rect x="70" y="21" width="40" height="14" rx="1.5" fill="#F05A37" />
-+    <rect x="70" y="45" width="40" height="14" rx="1.5" fill="#F05A37" />
-+    <rect x="70" y="69" width="40" height="14" rx="1.5" fill="#F05A37" />
++    <rect x="70" y="21" width="40" height="14" rx="1.5" fill="#DEA584" />
++    <rect x="70" y="45" width="40" height="14" rx="1.5" fill="#DEA584" />
++    <rect x="70" y="69" width="40" height="14" rx="1.5" fill="#DEA584" />
 +  </g>
 +  <path d="M152.70 96.12 Q145.47 96.12 140.09 92.91 Q134.71 89.70 131.76 83.92 Q128.82 78.13 128.82 70.23 Q128.82 62.33 131.76 56.55 Q134.71 50.76 140.09 47.55 Q145.47 44.35 152.70 44.35 Q159.89 44.35 165.27 47.55 Q170.66 50.76 173.60 56.55 Q176.55 62.33 176.55 70.23 Q176.55 78.13 173.60 83.92 Q170.66 89.70 165.27 92.91 Q159.89 96.12 152.70 96.12 Z M152.70 87.06 Q158.73 87.06 162.04 82.63 Q165.36 78.20 165.36 70.23 Q165.36 62.31 162.04 57.86 Q158.73 53.40 152.70 53.40 Q146.68 53.40 143.34 57.86 Q140.00 62.31 140.00 70.23 Q140.00 78.20 143.34 82.63 Q146.68 87.06 152.70 87.06 Z" fill="#F4F4F5" />
 +  <path d="M182.42 95.00 L200.32 69.72 L183.12 45.46 L194.97 45.46 L206.77 62.84 L218.28 45.46 L230.37 45.46 L213.32 69.86 L231.07 95.00 L219.22 95.00 L206.91 76.59 L194.50 95.00 Z" fill="#F4F4F5" />
@@ -23860,26 +23860,21 @@ index 0000000000..03af33b758
 +  <rect x="266.58" y="29.00" width="10.77" height="10.77" fill="#F4F4F5" />
 +  <path d="M295.42 95.00 L295.42 54.05 L288.46 54.05 L288.46 45.46 L295.42 45.46 L295.42 42.85 Q295.42 36.46 298.99 32.73 Q302.55 29.00 310.05 29.00 L319.26 29.00 L319.26 37.59 L311.82 37.59 Q306.19 37.59 306.19 43.45 L306.19 45.46 L318.56 45.46 L318.56 54.05 L306.19 54.05 L306.19 95.00 Z" fill="#F4F4F5" />
 +  <path d="M348.48 95.00 Q341.25 95.00 337.84 91.71 Q334.43 88.42 334.43 81.24 L334.43 54.05 L326.77 54.05 L326.77 45.46 L334.43 45.46 L334.43 33.84 L345.20 33.84 L345.20 45.46 L358.31 45.46 L358.31 54.05 L345.20 54.05 L345.20 80.33 Q345.20 83.81 346.71 85.11 Q348.22 86.41 351.29 86.41 L358.31 86.41 L358.31 95.00 Z" fill="#F4F4F5" />
-+  <path d="M363.27 72.52 L363.27 63.25 L394.62 63.25 L394.62 72.52 Z" fill="#F4F4F5" />
-+  <path d="M414.35 95.00 Q409.17 95.00 406.11 92.36 Q403.06 89.73 403.06 83.95 L403.06 29.00 L413.83 29.00 L413.83 82.90 Q413.83 86.41 417.40 86.41 L421.18 86.41 L421.18 95.00 Z" fill="#F4F4F5" />
-+  <path d="M440.63 95.00 Q435.45 95.00 432.40 92.36 Q429.34 89.73 429.34 83.95 L429.34 29.00 L440.12 29.00 L440.12 82.90 Q440.12 86.41 443.68 86.41 L447.46 86.41 L447.46 95.00 Z" fill="#F4F4F5" />
-+  <path d="M466.90 95.00 L448.82 45.46 L460.25 45.46 L473.35 84.08 L486.45 45.46 L497.93 45.46 L479.80 95.00 Z" fill="#F4F4F5" />
-+  <path d="M505.16 95.00 L505.16 45.46 L514.97 45.46 L515.20 53.84 Q517.05 49.38 520.66 46.86 Q524.26 44.35 528.91 44.35 Q534.40 44.35 538.12 47.04 Q541.84 49.74 543.42 54.57 Q545.10 49.60 548.77 46.98 Q552.44 44.35 557.70 44.35 Q565.46 44.35 569.80 49.21 Q574.14 54.07 574.14 63.17 L574.14 95.00 L563.37 95.00 L563.37 65.88 Q563.37 53.25 554.40 53.25 Q549.92 53.25 547.29 56.68 Q544.67 60.10 544.67 66.25 L544.67 95.00 L534.53 95.00 L534.53 66.25 Q534.53 60.10 532.54 56.68 Q530.56 53.25 525.75 53.25 Q521.21 53.25 518.57 56.70 Q515.93 60.15 515.93 66.25 L515.93 95.00 Z" fill="#F4F4F5" />
 +</svg>
-diff --git a/clang/lib/CIR/Rust/assets/oxlift-llvm-lockup-light.svg b/clang/lib/CIR/Rust/assets/oxlift-llvm-lockup-light.svg
+diff --git a/clang/lib/CIR/Rust/assets/oxlift-lockup-light.svg b/clang/lib/CIR/Rust/assets/oxlift-lockup-light.svg
 new file mode 100644
-index 0000000000..3f2574ac84
+index 0000000000..dd7991549c
 --- /dev/null
-+++ b/clang/lib/CIR/Rust/assets/oxlift-llvm-lockup-light.svg
-@@ -0,0 +1,22 @@
-+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 594 128" width="594" height="128" role="img" aria-label="oxlift-llvm logo (light)">
++++ b/clang/lib/CIR/Rust/assets/oxlift-lockup-light.svg
+@@ -0,0 +1,17 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 380 128" width="380" height="128" role="img" aria-label="oxlift shift logo lockup (light)">
 +  <g transform="translate(6.80, 12.47) scale(0.8442)">
 +    <rect x="18" y="45" width="40" height="14" rx="1.5" fill="#111113" />
 +    <rect x="18" y="69" width="40" height="14" rx="1.5" fill="#111113" />
 +    <rect x="18" y="93" width="40" height="14" rx="1.5" fill="#111113" />
-+    <rect x="70" y="21" width="40" height="14" rx="1.5" fill="#DC4A23" />
-+    <rect x="70" y="45" width="40" height="14" rx="1.5" fill="#DC4A23" />
-+    <rect x="70" y="69" width="40" height="14" rx="1.5" fill="#DC4A23" />
++    <rect x="70" y="21" width="40" height="14" rx="1.5" fill="#DEA584" />
++    <rect x="70" y="45" width="40" height="14" rx="1.5" fill="#DEA584" />
++    <rect x="70" y="69" width="40" height="14" rx="1.5" fill="#DEA584" />
 +  </g>
 +  <path d="M153.26 96.12 Q145.83 96.12 140.34 92.91 Q134.86 89.70 131.84 83.89 Q128.82 78.08 128.82 70.18 Q128.82 62.28 131.84 56.47 Q134.86 50.66 140.34 47.45 Q145.83 44.25 153.26 44.25 Q160.61 44.25 166.09 47.45 Q171.58 50.66 174.60 56.47 Q177.62 62.28 177.62 70.18 Q177.62 78.08 174.60 83.89 Q171.58 89.70 166.09 92.91 Q160.61 96.12 153.26 96.12 Z M153.26 86.45 Q158.93 86.45 162.10 82.17 Q165.26 77.90 165.26 70.18 Q165.26 62.46 162.10 58.19 Q158.93 53.91 153.26 53.91 Q147.50 53.91 144.34 58.19 Q141.18 62.46 141.18 70.18 Q141.18 77.90 144.34 82.17 Q147.50 86.45 153.26 86.45 Z" fill="#111113" />
 +  <path d="M182.08 95.00 L199.93 69.72 L182.73 45.36 L195.65 45.36 L206.99 62.28 L218.15 45.36 L231.26 45.36 L214.15 69.81 L231.91 95.00 L218.99 95.00 L207.18 77.15 L195.28 95.00 Z" fill="#111113" />
@@ -23888,11 +23883,6 @@ index 0000000000..3f2574ac84
 +  <rect x="265.46" y="29.00" width="11.90" height="11.90" fill="#111113" />
 +  <path d="M293.91 95.00 L293.91 54.56 L286.84 54.56 L286.84 45.36 L293.91 45.36 L293.91 43.41 Q293.91 36.72 297.63 32.86 Q301.35 29.00 309.15 29.00 L318.82 29.00 L318.82 38.20 L311.39 38.20 Q305.81 38.20 305.81 44.06 L305.81 45.36 L318.17 45.36 L318.17 54.56 L305.81 54.56 L305.81 95.00 Z" fill="#111113" />
 +  <path d="M346.99 95.00 Q339.55 95.00 336.07 91.61 Q332.58 88.21 332.58 80.78 L332.58 54.56 L324.77 54.56 L324.77 45.36 L332.58 45.36 L332.58 33.74 L344.48 33.74 L344.48 45.36 L357.59 45.36 L357.59 54.56 L344.48 54.56 L344.48 79.66 Q344.48 83.19 346.01 84.50 Q347.55 85.80 350.61 85.80 L357.59 85.80 L357.59 95.00 Z" fill="#111113" />
-+  <path d="M361.03 72.88 L361.03 62.84 L392.63 62.84 L392.63 72.88 Z" fill="#111113" />
-+  <path d="M411.41 95.00 Q405.92 95.00 402.72 92.21 Q399.51 89.42 399.51 83.29 L399.51 29.00 L411.41 29.00 L411.41 82.08 Q411.41 85.80 415.13 85.80 L418.75 85.80 L418.75 95.00 Z" fill="#111113" />
-+  <path d="M437.25 95.00 Q431.77 95.00 428.56 92.21 Q425.35 89.42 425.35 83.29 L425.35 29.00 L437.25 29.00 L437.25 82.08 Q437.25 85.80 440.97 85.80 L444.59 85.80 L444.59 95.00 Z" fill="#111113" />
-+  <path d="M462.72 95.00 L444.59 45.36 L457.14 45.36 L469.79 83.01 L482.43 45.36 L494.98 45.36 L476.85 95.00 Z" fill="#111113" />
-+  <path d="M500.74 95.00 L500.74 45.36 L511.52 45.36 L511.80 53.63 Q513.66 49.17 517.24 46.71 Q520.82 44.25 525.47 44.25 Q530.95 44.25 534.62 46.94 Q538.30 49.64 539.88 54.47 Q541.55 49.45 545.22 46.85 Q548.89 44.25 554.10 44.25 Q561.81 44.25 566.23 49.08 Q570.64 53.91 570.64 63.12 L570.64 95.00 L558.75 95.00 L558.75 66.18 Q558.75 53.91 550.29 53.91 Q546.01 53.91 543.59 57.21 Q541.18 60.51 541.18 66.55 L541.18 95.00 L530.12 95.00 L530.12 66.55 Q530.12 60.51 528.26 57.21 Q526.40 53.91 521.84 53.91 Q517.57 53.91 515.10 57.26 Q512.64 60.61 512.64 66.55 L512.64 95.00 Z" fill="#111113" />
 +</svg>
 diff --git a/clang/tools/CMakeLists.txt b/clang/tools/CMakeLists.txt
 index 81a1e5ced7..5f34f62a30 100644
