@@ -199,6 +199,15 @@ pub struct State {
     win_unlink_seq: u64,
 }
 
+impl State {
+    /// Lets go of every file, as the end of a process does: nothing is
+    /// written, the locks go with the descriptors. (The one place that does.)
+    pub(super) fn abandon(&mut self) {
+        let env = std::mem::take(&mut self.env);
+        *self = State { env, ..State::default() };
+    }
+}
+
 /// An emulated memory map: a block with a file region's bytes. Writes the
 /// program makes through the file (pwrite, write) are copied into it; its
 /// own changes stay its own, as POSIX has them for `MAP_PRIVATE`. A
@@ -2134,6 +2143,9 @@ fn file_id(m: &Core, fd: i32) -> Option<(u64, u64)> {
 
 pub fn open64(mem: &mut [u8], m: &mut Core, p: Ptr, flags: i32, va: Ptr) -> i32 {
     let m = &mut M { mem, core: m };
+    if m.is_dead() {
+        return fail(m, abi::EIO);
+    }
     let fd = plat::open64(m, p, flags, va);
     if fd >= 0 && m.cstr(p).ends_with(SCRATCH) {
         m.posix.scratch_fds.insert(fd);
@@ -2341,6 +2353,9 @@ fn own_file(m: &mut M, fd: i32, key: (u64, u64)) -> SharedMap {
 
 pub fn unlink(mem: &mut [u8], m: &mut Core, p: Ptr) -> i32 {
     let m = &mut M { mem, core: m };
+    if m.is_dead() {
+        return fail(m, abi::EIO);
+    }
     plat::unlink(m, p)
 }
 pub fn access(mem: &mut [u8], m: &mut Core, p: Ptr, mode: i32) -> i32 {

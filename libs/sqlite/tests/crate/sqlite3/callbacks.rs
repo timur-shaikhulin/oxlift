@@ -645,7 +645,8 @@ fn reentrant_callbacks_and_self_unregister() {
     assert_eq!(drops.load(Ordering::SeqCst), 1);
     assert_eq!(l.sqlite3_close(db), Ok(()));
 
-    // Unwind across recursive calls cleans up active count so function drop is not leaked.
+    // A panic across recursive calls: the library refuses what follows (the engine
+    // was in the middle of it), and lets the closure go with itself, not leaked.
     let db2 = open(&mut l);
     let boom_drops = Arc::new(AtomicUsize::new(0));
     let bd = Dropped(boom_drops.clone());
@@ -670,8 +671,8 @@ fn reentrant_callbacks_and_self_unregister() {
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| one(&mut l, db2, c"SELECT 1")));
     assert!(r.is_err());
     assert_eq!(boom_drops.load(Ordering::SeqCst), 0);
-    // Clearing immediately frees the closure (proves active count was restored to 0 on unwind).
-    assert_eq!(l.sqlite3_trace_v2(db2, TraceFlags(0), None), Ok(()));
-    assert_eq!(boom_drops.load(Ordering::SeqCst), 1);
+    assert_eq!(l.sqlite3_trace_v2(db2, TraceFlags(0), None).unwrap_err().code, SQLITE_INTERNAL);
     assert_eq!(l.sqlite3_libversion(), Some(SQLITE_VERSION));
+    drop(l);
+    assert_eq!(boom_drops.load(Ordering::SeqCst), 1);
 }

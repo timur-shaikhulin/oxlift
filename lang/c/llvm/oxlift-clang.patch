@@ -319,7 +319,7 @@ index 0000000000..21253ffc9c
 +#endif // CLANG_CIR_OXLIFT_POLICY_H
 diff --git a/clang/include/clang/CIR/Oxlift/Rules.def b/clang/include/clang/CIR/Oxlift/Rules.def
 new file mode 100644
-index 0000000000..459f97989a
+index 0000000000..d1ac772658
 --- /dev/null
 +++ b/clang/include/clang/CIR/Oxlift/Rules.def
 @@ -0,0 +1,91 @@
@@ -396,7 +396,7 @@ index 0000000000..459f97989a
 +RULE(ApiLevel2, "api.level2", 1, true, Force, Emit,
 +     "a function's role in Level 2, the pattern of rusqlite's shape: value \"ROLE; KEY=VALUE; ...\" (the constants, SQL and flags the pattern names)")
 +RULE(ApiResult, "api.result", 1, false, Force, Emit,
-+     "what an int result is: value \"code\" (a result code: Level 1 returns Result), \"code ok=CODE[:Name],... [enum=E] [errmsg=PARAM] [db=PARAM] [close=FN] [some=PARAM,...] [early] [longest=LIMIT] [parts[=OFFSET,FN]]\" (other codes of success, typed by the enum E; an out-parameter that is the message; the handle the message is read from, closed by FN on failure; handles set on success; the statement's connection read before the call, which frees the statement; the limit of its text's length; a buffer that does not fit in memory is given by parts, at parameter OFFSET, within the size FN gives), \"parts\" and \"cut=FN\" (no result code: the same; a text too long for memory is FN's, cut to the buffer), \"value\" (a number, not a code); for the error's text: \"message\" (sqlite3_errmsg), \"extended\" (sqlite3_extended_errcode), \"text [nomem=CODE] [toobig=CODE]\" (sqlite3_errstr; the codes of no memory and of a value too big, the answers when a parameter cannot be copied in), \"limit longest=LIMIT\" (sqlite3_limit; the limit of a value's length), \"code sets\" (sqlite3_set_errmsg), \"fails db_of=FN\" (sqlite3_result_error_code: fails a function's call; its connection), \"db_of\" (sqlite3_db_handle)")
++     "what an int result is: value \"code\" (a result code: Level 1 returns Result), \"code ok=CODE[:Name],... [enum=E] [errmsg=PARAM] [db=PARAM] [close=FN] [some=PARAM,...] [early] [longest=LIMIT] [parts[=OFFSET,FN]]\" (other codes of success, typed by the enum E; an out-parameter that is the message; the handle the message is read from, closed by FN on failure; handles set on success; the statement's connection read before the call, which frees the statement; the limit of its text's length; a buffer that does not fit in memory is given by parts, at parameter OFFSET, within the size FN gives), \"parts\" and \"cut=FN\" (no result code: the same; a text too long for memory is FN's, cut to the buffer), \"value\" (a number, not a code); for the error's text: \"message\" (sqlite3_errmsg), \"extended\" (sqlite3_extended_errcode), \"text [nomem=CODE] [toobig=CODE] [stopped=CODE]\" (sqlite3_errstr; the codes of no memory and of a value too big, the answers when a parameter cannot be copied in, and of a library whose engine stopped with a panic, its answer from then on), \"limit longest=LIMIT\" (sqlite3_limit; the limit of a value's length), \"code sets\" (sqlite3_set_errmsg), \"fails db_of=FN\" (sqlite3_result_error_code: fails a function's call; its connection), \"db_of\" (sqlite3_db_handle)")
 +RULE(ApiNullable, "api.nullable", 1, false, Force, Emit,
 +     "the handle and text parameters whose NULL means something the header documents: value \"PARAM,...\"; other handles and text are not Option")
 +RULE(ApiConstants, "api.constants", 1, false, Force, Emit,
@@ -7515,10 +7515,10 @@ index 0000000000..2c503b638a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/EmitCapi.cpp b/clang/lib/CIR/Rust/EmitCapi.cpp
 new file mode 100644
-index 0000000000..15eec705a0
+index 0000000000..5b3c47e6eb
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/EmitCapi.cpp
-@@ -0,0 +1,2313 @@
+@@ -0,0 +1,2334 @@
 +//===- EmitCapi.cpp - Level 1: the C API in safe Rust -------------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -8218,7 +8218,9 @@ index 0000000000..15eec705a0
 +    return a.forced() ? a.value : "";
 +  };
 +  std::string errMsgFn, errExtFn, errTextFn, dbOfFn, dbType, stmtType, errOffsetFn, errTextCn;
-+  std::string noMemory, tooBig;   // the codes of no memory and of a value too big ("text nomem=CODE toobig=CODE")
++  // the codes of no memory, of a value too big and of a library whose
++  // engine stopped ("text nomem=CODE toobig=CODE stopped=CODE")
++  std::string noMemory, tooBig, stopped;
 +  // what a value that cannot be copied in is refused through (below): the
 +  // connection's limits and the one of a value's length, what sets the
 +  // connection's error, what fails a function's call and whose handle it
@@ -8248,6 +8250,7 @@ index 0000000000..15eec705a0
 +      errTextFn = d;
 +      errTextCn = cn;
 +      noMemory = ruleWord(r, "nomem");
++      stopped = ruleWord(r, "stopped");
 +      tooBig = ruleWord(r, "toobig");
 +    } else if (StringRef(r).starts_with("limit ")) {
 +      limitFn = d;
@@ -9228,6 +9231,9 @@ index 0000000000..15eec705a0
 +    if (!errmsgVar.empty())
 +      notes.push_back("`" + errmsgName + "` is the error's message.");
 +    std::string body = "        let (mem, m) = self.parts();\n";
++    // (the others only read the library's memory: its files are closed)
++    if (!stopped.empty() && StringRef(ret).starts_with(" -> Result<"))
++      body += "        if m.is_dead() { return Err(stopped(\"" + cn + "\")); }\n";
 +    std::string call = "engine::" + name + "(" + join(args, ", ") + ")";
 +    if (name.empty()) {
 +      // through the table's field, or the pointer given: the
@@ -9343,7 +9349,7 @@ index 0000000000..15eec705a0
 +      live += "m.live_handle(mem, " + h + "); ";
 +    if (!live.empty())
 +      call = "{ " + live + call + " }";
-+    body += "        let r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| " + call + ")) { Ok(r) => r, Err(e) => engine_fault(\"" +
++    body += "        let r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| " + call + ")) { Ok(r) => r, Err(e) => engine_fault(m, \"" +
 +            cn + "\", e) };\n";
 +    if (!early.empty())
 +      body += "        " + early + "\n";
@@ -9453,6 +9459,14 @@ index 0000000000..15eec705a0
 +        "        };\n"
 +        "        let message = message.or(from_db).or_else(|| { let p = engine::" + errTextFn + "(mem, m, code); text(mem, p) });\n"
 +        "        Error { code, extended_code, message, offset }\n    }\n\n";
++    if (!stopped.empty())
++      errDefs += "    /// The answer of `f` once the engine has stopped with a panic: nothing of the\n"
++                 "    /// library runs again, and its files are closed (`Runtime::stopped`).\n"
++                 "    #[cold]\n"
++                 "    fn stopped(f: &str) -> Error {\n"
++                 "        let message = format!(\"{f}: the library stopped with a panic in an earlier call and is not used again: \\\n"
++                 "                               open the database anew in another one\");\n"
++                 "        Error { code: " + stopped + ", extended_code: " + stopped + ", message: Some(message), offset: None }\n    }\n\n";
 +    for (auto &[en, codes] : capiEnums) {
 +      errDefs += "    /// The codes of success of a function, as its result.\n"
 +                 "    #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n    pub enum " + en + " {\n";
@@ -9490,8 +9504,11 @@ index 0000000000..15eec705a0
 +      "    struct CallerPanic(Box<dyn std::any::Any + Send>);\n\n"
 +      "    /// The engine stopped on a checked access in function `f`: a\n"
 +      "    /// panic that says so, or the caller's own panic, given back unchanged.\n"
++      "    /// Either way it went through the engine in the middle of what that did:\n"
++      "    /// the library is not used again (`Runtime::stopped`).\n"
 +      "    #[cold]\n"
-+      "    fn engine_fault(f: &str, e: Box<dyn std::any::Any + Send>) -> ! {\n"
++      "    fn engine_fault(m: &mut Runtime, f: &str, e: Box<dyn std::any::Any + Send>) -> ! {\n"
++      "        m.stopped();\n"
 +      "        let e = match e.downcast::<CallerPanic>() {\n"
 +      "            Ok(c) => std::panic::resume_unwind(c.0),\n"
 +      "            Err(e) => e,\n"
@@ -9791,6 +9808,10 @@ index 0000000000..15eec705a0
 +         "                Buf::Fixed(v) => (&mut v[..], &mut self.m),\n"
 +         "                Buf::Lent(s) => (&mut **s, &mut self.m),\n"
 +         "            }\n        }\n\n"
++         "        /// Whether the engine stopped with a panic: nothing of it runs again, its\n"
++         "        /// files are closed, and what can fail fails.\n"
++         "        #[doc(hidden)]\n"
++         "        pub fn is_dead(&self) -> bool { self.m.is_dead() }\n\n"
 +         "        /// The memory, to read.\n"
 +         "        #[inline]\n"
 +         "        pub(crate) fn mem(&self) -> &[u8] { match &self.buf { Buf::Own(v) | Buf::Fixed(v) => v, Buf::Lent(s) => s } }\n\n"
@@ -12602,10 +12623,10 @@ index 0000000000..ed770db01a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..3c4d9bfbf3
+index 0000000000..f3ea32c869
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,9437 @@
+@@ -0,0 +1,9450 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -14296,6 +14317,9 @@ index 0000000000..3c4d9bfbf3
 +    /// the thread whose call holds `lib` (0: none), to refuse a call that
 +    /// would wait for itself
 +    holder: std::sync::atomic::AtomicU64,
++    /// the engine stopped with a panic in it (`Library::is_dead`): its
++    /// connections give errors, a new one gets another instance
++    dead: std::sync::atomic::AtomicBool,
 +}
 +
 +/// The instance a connection uses.
@@ -14305,7 +14329,7 @@ index 0000000000..3c4d9bfbf3
 +/// (`Connection::capi`).
 +pub struct LibraryGuard<'a> {
 +    g: std::sync::MutexGuard<'a, capi::Library<'static>>,
-+    holder: &'a std::sync::atomic::AtomicU64,
++    of: &'a Instance,
 +}
 +
 +impl std::ops::Deref for LibraryGuard<'_> {
@@ -14323,7 +14347,10 @@ index 0000000000..3c4d9bfbf3
 +
 +impl Drop for LibraryGuard<'_> {
 +    fn drop(&mut self) {
-+        self.holder.store(0, std::sync::atomic::Ordering::Release);
++        if self.g.is_dead() {
++            self.of.dead.store(true, std::sync::atomic::Ordering::Release);
++        }
++        self.of.holder.store(0, std::sync::atomic::Ordering::Release);
 +    }
 +}
 +
@@ -14340,6 +14367,7 @@ index 0000000000..3c4d9bfbf3
 +            lib: std::sync::Mutex::new(lib),
 +            dbs: Default::default(),
 +            holder: std::sync::atomic::AtomicU64::new(0),
++            dead: std::sync::atomic::AtomicBool::new(false),
 +        }))
 +    }
 +
@@ -14352,7 +14380,9 @@ index 0000000000..3c4d9bfbf3
 +    /// holds the instance (a callback calling another connection of the
 +    /// same database file) would wait for itself: it panics instead, as a
 +    /// `RefCell` borrowed twice does. A panic in an earlier call does not
-+    /// make the instance unusable (as a `RefCell`).
++    /// matter here: one of the program's own, in a callback, was an error of
++    /// that call; after one of the engine the library refuses every call and
++    /// has let its files go.
 +    fn borrow_mut(&self) -> LibraryGuard<'_> {
 +        use std::sync::atomic::Ordering;
 +        use std::sync::TryLockError;
@@ -14371,7 +14401,7 @@ index 0000000000..3c4d9bfbf3
 +            }
 +        };
 +        self.0.holder.store(me, Ordering::Release);
-+        LibraryGuard { g, holder: &self.0.holder }
++        LibraryGuard { g, of: &self.0 }
 +    }
 +
 +    /// Puts `lib` in the instance's place, giving back what was there.
@@ -14826,7 +14856,8 @@ index 0000000000..3c4d9bfbf3
 +        let cell = {
 +            let mut all = instances().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
 +            all.retain(|_, w| w.strong_count() > 0);
-+            match all.get(&key).and_then(std::sync::Weak::upgrade) {
++            let there = all.get(&key).and_then(std::sync::Weak::upgrade);
++            match there.filter(|i| !i.dead.load(std::sync::atomic::Ordering::Acquire)) {
 +                Some(i) => LibCell(i),
 +                None => {
 +                    let c = LibCell::new(mine.take().expect("the library"));
@@ -15604,6 +15635,9 @@ index 0000000000..3c4d9bfbf3
 +/// The library's message for `code` on `db` (its errstr when the last
 +/// error is another).
 +fn error_message(l: &mut capi::Library, db: l1::Db, code: i32) -> Option<String> {
++    if l.is_dead() {
++        return Some("the engine stopped with a panic in an earlier call: open the database anew".to_owned());
++    }
 +    if l1::errcode(l, db) != code {
 +        l1::errstr(l, code).map(|s| s.to_string_lossy().into_owned())
 +    } else {

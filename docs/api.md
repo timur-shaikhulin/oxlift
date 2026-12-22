@@ -71,6 +71,19 @@ freed is the caller's error and anything else a fault of the translation,
 and asks for a report at the repository; a panic of a closure the caller
 gave goes through unchanged.
 
+**After a panic that went through the engine nothing of it runs again.** It
+came in the middle of what the engine was doing, so its memory and its files
+are half changed, and going on would write that into the database. The library
+closes its files at once, as the end of the process would; every call that
+can fail then fails (Level 1: `SQLITE_INTERNAL`; Level 2: `SqliteFailure`,
+`InternalMalfunction`), closing included, which writes nothing. The database is
+as after a crash: opened anew, at once if the program likes, it has every
+committed row and nothing of what was not. This is so for a panic of the
+engine and, at Level 1, for one of a closure too. Level 2 catches the panics of
+the closures it is given before they reach the engine, so there they are errors
+of the call and the connection goes on. A handle that is refused because its
+object was freed stops nothing: the engine had not run.
+
 What a call is given is copied into the library's memory. Where a copy does
 not fit, the answer is the one the engine has for a value it cannot take
 (rule `api.result`): the code of no memory, or of a value longer than the
