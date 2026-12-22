@@ -1204,3 +1204,157 @@ fn a_value_too_big_is_an_error() {
         assert_eq!(code(e), (18, "string or blob too big".to_string()));
     }
 }
+
+/// A panic in a hook is caught and the statement goes on, as in rusqlite
+/// (ox-sqlite issue 60): it neither rolls the commit back nor interrupts.
+#[test]
+fn a_panic_in_a_hook_changes_nothing() -> Result<()> {
+    let count = |db: &Connection| db.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0));
+    let mut db = conn();
+    db.execute_batch("CREATE TABLE t(a)")?;
+    db.commit_hook(Some(|| -> bool { panic!("commit") }))?;
+    assert_eq!(db.execute("INSERT INTO t VALUES (1)", [])?, 1);
+    db.execute_batch("BEGIN; INSERT INTO t VALUES (2); COMMIT")?;
+    assert_eq!(count(&db)?, 2);
+    db.commit_hook(None::<fn() -> bool>)?;
+
+    db.progress_handler(1, Some(|| -> bool { panic!("progress") }))?;
+    assert_eq!(count(&db)?, 2);
+    // (beside an interrupt handle's flag)
+    let handle = db.get_interrupt_handle();
+    db.progress_handler(1, Some(|| -> bool { panic!("progress") }))?;
+    assert_eq!(count(&db)?, 2);
+    drop(handle);
+
+    let path = std::env::temp_dir().join(format!("ox-wal-hook-{}.db", std::process::id()));
+    let mut db = Connection::open(&path)?;
+    db.query_row("PRAGMA journal_mode=wal", [], |_| Ok(()))?;
+    db.execute_batch("CREATE TABLE t(a)")?;
+    db.wal_hook(Some(|_: &mut ::ox_rusqlite::hooks::Wal<'_>, _: i32| -> Result<()> { panic!("wal") }))?;
+    let r = db.execute("INSERT INTO t VALUES (1)", []);
+    let n = count(&db);
+    drop(db);
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!((r?, n?), (1, 1));
+    Ok(())
+}
+
+/// A panic in a virtual table's method is the statement's error, with its
+/// message as in rusqlite, and the table can be used after it.
+#[test]
+fn a_panic_in_a_virtual_table_is_an_error() -> Result<()> {
+    use ::ox_rusqlite::vtab::{
+        Context, CreateVTab, Filters, IndexInfo, Inserts, Module, TransactionVTab, UpdateVTab, Updates, VTab, VTabConnection, VTabCursor, VTabKind,
+    };
+    use std::borrow::Cow;
+    use std::ffi::{CStr, c_int};
+    use std::sync::Mutex;
+
+    // the method that panics
+    static AT: Mutex<&str> = Mutex::new("");
+    fn at(method: &str) {
+        let hit = *AT.lock().unwrap() == method;
+        assert!(!hit, "{method}");
+    }
+    struct Tab;
+    struct Cur(i64);
+    impl VTab for Tab {
+        type Aux = ();
+        type Cursor = Cur;
+        fn connect(_: &mut VTabConnection<'_>, _: Option<&()>, _: &[u8], _: &[u8], _: &[u8], _: &[&[u8]]) -> Result<(Cow<'static, CStr>, Self)> {
+            at("connect");
+            Ok((Cow::Borrowed(c"CREATE TABLE x(a)"), Tab))
+        }
+        fn best_index(&self, _: &mut IndexInfo) -> Result<bool> {
+            at("best_index");
+            Ok(true)
+        }
+        fn open(&mut self) -> Result<Cur> {
+            at("open");
+            Ok(Cur(1))
+        }
+    }
+    impl VTabCursor for Cur {
+        fn filter(&mut self, _: c_int, _: Option<&str>, _: &Filters<'_>) -> Result<()> {
+            at("filter");
+            Ok(())
+        }
+        fn next(&mut self) -> Result<()> {
+            at("next");
+            self.0 += 1;
+            Ok(())
+        }
+        fn eof(&self) -> bool {
+            self.0 > 2
+        }
+        fn column(&self, ctx: &mut Context<'_>, _: c_int) -> Result<()> {
+            at("column");
+            ctx.set_result(self.0)
+        }
+        fn rowid(&self) -> Result<i64> {
+            at("rowid");
+            Ok(self.0)
+        }
+    }
+    impl CreateVTab for Tab {
+        const KIND: VTabKind = VTabKind::Default;
+        fn destroy(&self) -> Result<()> {
+            at("destroy");
+            Ok(())
+        }
+    }
+    impl UpdateVTab for Tab {
+        fn delete(&mut self, _: ValueRef<'_>) -> Result<()> {
+            at("delete");
+            Ok(())
+        }
+        fn insert(&mut self, _: &Inserts<'_>) -> Result<i64> {
+            at("insert");
+            Ok(3)
+        }
+        fn update(&mut self, _: &Updates<'_>) -> Result<()> {
+            at("update");
+            Ok(())
+        }
+    }
+    impl TransactionVTab for Tab {
+        fn begin(&mut self) -> Result<()> {
+            at("begin");
+            Ok(())
+        }
+        fn sync(&mut self) -> Result<()> {
+            at("sync");
+            Ok(())
+        }
+    }
+
+    const MODULE: Module<Tab> = Module::update_module_with_tx();
+    let db = conn();
+    db.create_module("tab", &MODULE, None)?;
+    db.execute_batch("CREATE VIRTUAL TABLE v USING tab()")?;
+    let sum = || db.query_row("SELECT sum(a + rowid) FROM v", [], |r| r.get::<_, i64>(0));
+    for (method, sql) in [
+        ("connect", "CREATE VIRTUAL TABLE w USING tab()"),
+        ("best_index", "SELECT a FROM v"),
+        ("open", "SELECT a FROM v"),
+        ("filter", "SELECT a FROM v"),
+        ("next", "SELECT a FROM v"),
+        ("column", "SELECT a FROM v"),
+        ("rowid", "SELECT rowid FROM v"),
+        ("insert", "INSERT INTO v VALUES (1)"),
+        ("update", "UPDATE v SET a = 1"),
+        ("delete", "DELETE FROM v"),
+        ("begin", "INSERT INTO v VALUES (1)"),
+        ("sync", "INSERT INTO v VALUES (1)"),
+        ("destroy", "DROP TABLE v"),
+    ] {
+        *AT.lock().unwrap() = method;
+        let e = db.execute_batch(sql).expect_err(method);
+        *AT.lock().unwrap() = "";
+        // (SQLite does not take the message of a table it could not drop)
+        let message = if method == "destroy" { "SQL logic error" } else { "unwinding panic" };
+        assert_eq!(e.to_string(), message, "{method}");
+        assert_eq!(sum()?, 6, "{method}");
+    }
+    db.execute_batch("DROP TABLE v")
+}
