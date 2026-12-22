@@ -38,8 +38,20 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
           sudo docker image prune -af > /dev/null
           df -h /
-      - name: The first stage's context
+      - name: The long stages' contexts
         run: images/context.sh
+      - name: sccache's store, GitHub's cache
+        # (its address and the job's token, for LLVM's stage as a build
+        # secret: in no layer of an image and in no log)
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const e = process.env
+            if (!e.ACTIONS_RESULTS_URL || !e.ACTIONS_RUNTIME_TOKEN) core.warning('no GitHub cache here: LLVM is compiled without a store')
+            else core.setSecret(e.ACTIONS_RUNTIME_TOKEN)
+            require('fs').writeFileSync(e.RUNNER_TEMP + '/sccache.env', e.ACTIONS_RUNTIME_TOKEN ? [
+              'SCCACHE_GHA_ENABLED=on', 'ACTIONS_CACHE_SERVICE_V2=on',
+              'ACTIONS_RESULTS_URL=' + e.ACTIONS_RESULTS_URL, 'ACTIONS_RUNTIME_TOKEN=' + e.ACTIONS_RUNTIME_TOKEN, ''].join('\n') : '', { mode: 0o600 })
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
@@ -62,7 +74,8 @@ jobs:
           file: images/Dockerfile
           target: oxlift
           push: ${{ github.event_name == 'push' || inputs.push }}
-          # (the first stage, LLVM's build, kept: made again only when its context changes)
+          # (the stages kept: each made again only when its context changes)
+          secret-files: sccache=${{ runner.temp }}/sccache.env
           cache-from: type=registry,ref=ghcr.io/${{ steps.v.outputs.owner }}/oxlift-build-cache:llvm
           cache-to: ${{ (github.event_name == 'push' || inputs.push) && format('type=registry,ref=ghcr.io/{0}/oxlift-build-cache:llvm,mode=max', steps.v.outputs.owner) || '' }}
           build-args: |
@@ -79,6 +92,7 @@ jobs:
           file: images/Dockerfile
           target: gates
           push: ${{ github.event_name == 'push' || inputs.push }}
+          secret-files: sccache=${{ runner.temp }}/sccache.env
           cache-from: type=registry,ref=ghcr.io/${{ steps.v.outputs.owner }}/oxlift-build-cache:llvm
           build-args: |
             VERSION=${{ steps.v.outputs.version }}

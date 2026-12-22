@@ -6,9 +6,26 @@
 # parent dir: sources llvm-latest, build build-latest; core/env.sh)
 # An existing checkout that already holds the patch (a development
 # checkout of the branch) is left as it is and only built.
+# Reads toolchain.lock (LLVM_*, CMAKE_VERSION), lang/c/llvm/ and the
+# *.rules.cpp files, and nothing else of oxlift: images/context.sh gives an
+# image's build only these. OXLIFT_COMPILER_LAUNCHER: a compiler cache
+# (sccache) a new build's compilations go through.
 set -euo pipefail
 here=$(cd "$(dirname "$0")/../../.." && pwd)
-. "$here/core/env.sh"
+. "$here/toolchain.lock"
+WORK=${OXLIFT_WORK:-$(dirname "$here")}
+. "$here/lang/c/llvm/env.sh"
+echo "== CMake $CMAKE_VERSION"
+if [ ! -x "$CMAKE_DIR/cmake" ]; then
+  tmp=$(mktemp -d)
+  base=https://github.com/Kitware/CMake/releases/download/v$CMAKE_VERSION
+  curl -sSfL -o "$tmp/cmake.tar.gz" "$base/cmake-$CMAKE_VERSION-linux-x86_64.tar.gz"
+  curl -sSfL -o "$tmp/sums.txt" "$base/cmake-$CMAKE_VERSION-SHA-256.txt"
+  (cd "$tmp" && grep "linux-x86_64.tar.gz" sums.txt | sed "s/cmake-$CMAKE_VERSION-linux-x86_64.tar.gz/cmake.tar.gz/" | sha256sum -c -)
+  mkdir -p "$LLVM_ROOT/tools" && tar -xzf "$tmp/cmake.tar.gz" -C "$LLVM_ROOT/tools" && rm -rf "$tmp"
+  . "$here/lang/c/llvm/env.sh"
+fi
+cmake --version | head -1
 src=$LLVM_SRC
 if [ ! -e "$src/.git" ]; then      # (a worktree's .git is a file)
   mkdir -p "$src" && git -C "$src" init -q && git -C "$src" remote add origin https://github.com/llvm/llvm-project
@@ -32,6 +49,7 @@ cd "$LLVM_BUILD"
   -DLLVM_PARALLEL_LINK_JOBS=1 -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF \
   -DLLVM_INCLUDE_EXAMPLES=OFF -DMLIR_INCLUDE_TESTS=OFF -DCLANG_INCLUDE_TESTS=OFF \
   -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_LIBXML2=OFF \
+  ${OXLIFT_COMPILER_LAUNCHER:+-DCMAKE_C_COMPILER_LAUNCHER="$OXLIFT_COMPILER_LAUNCHER" -DCMAKE_CXX_COMPILER_LAUNCHER="$OXLIFT_COMPILER_LAUNCHER"} \
   -DOXLIFT_RULES_DIR="$here/libs;$here/lang/c/rules"     # the libraries' rules and the rules' tests' demos, compiled into clang and cir-rust
 # (an existing build, made from another checkout of this repository: its
 # rules folders made this checkout's)

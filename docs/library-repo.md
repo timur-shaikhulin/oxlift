@@ -73,6 +73,13 @@ version (`VERSION`, `oxlift --version`):
 | `ghcr.io/timur-shaikhulin/oxlift` | the translator: clang with oxlift's patch, `ir-rust`, `cir-rust`, the rules compiled in, bindgen, the driver, the pinned Rust; LLVM's licence and oxlift's NOTICE in `/opt/oxlift` |
 | `ghcr.io/timur-shaikhulin/oxlift-gates` | `FROM` the first: what the gates need besides |
 
+The long stage, LLVM with the translators, is built from the folder
+`images/context.sh` makes (the pinned versions, the patch, the rules, its
+script) and is kept as a layer in the registry: a version that changes
+none of them does not compile LLVM. When one changes, the compilations go
+through sccache, whose store is GitHub's cache, so only what changed is
+compiled.
+
 Tags are the version and the commit (`sha-...`); the workflow stops
 rather than move a version's tag. The datasets are not in the images: the
 gates fetch them and check their sums.

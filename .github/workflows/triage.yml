@@ -19,6 +19,10 @@ on:
       owner:
         type: string
         default: timur-shaikhulin
+      url:
+        description: "an issue already there, to add by hand (default: the event's)"
+        type: string
+        default: ""
     secrets:
       PROJECT_TOKEN:
         required: false
@@ -29,7 +33,7 @@ jobs:
     steps:
       - env:
           GH_TOKEN: ${{ secrets.PROJECT_TOKEN }}
-          URL: ${{ github.event.issue.html_url }}
+          URL: ${{ inputs.url || github.event.issue.html_url }}
         run: |
           [ -n "$GH_TOKEN" ] || { echo "no PROJECT_TOKEN: the issue is not added to the project"; exit 0; }
           [ -n "$URL" ] || { echo "not an issue's event"; exit 0; }

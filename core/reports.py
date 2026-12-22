@@ -141,9 +141,11 @@ def page(s):
     if s["speed"]:
         o += ["| Workload | C at `-O2` | the translation | Time | Instructions |", "| --- | --- | --- | --- | --- |"]
         for e in s["speed"]:
-            ins = f"{g(e['rust_instructions'])} against {g(e['c_instructions'])}: {e['instructions_ratio']}×" if "rust_instructions" in e else ""
+            ins = f"{g(e['rust_instructions'])} against {g(e['c_instructions'])}: {e['instructions_ratio']}×" if "rust_instructions" in e else "not counted"
             o.append(f"| {e['suite']} | {e['c_seconds']} s | {e['rust_seconds']} s | {e['ratio']}× | {ins} |")
-        o += ["", "A run's times move with the machine by a tenth and more; the instructions move by less than 1%."]
+        counted = any("rust_instructions" in e for e in s["speed"])
+        o += ["", "A run's times move with the machine by a tenth and more; the instructions move by less than 1%." if counted else
+              "A run's times move with the machine by a tenth and more. This machine does not count instructions."]
         if "previous" in s:
             p = s["previous"]
             o += ["", f"Against the report this one replaces ({title} {p['source']}, crates {p['crates']}): "
