@@ -21,9 +21,23 @@ on:
   workflow_call:
     inputs:
       platforms:
-        description: "the platform checks' runners, as JSON"
+        description: "the platform checks' runners, as JSON: each a runner and what it runs, one after another (macOS: two runners, which GitHub is often short of)"
         type: string
-        default: '[{"name":"Linux ARM64","os":"ubuntu-24.04-arm"},{"name":"macOS ARM64","os":"macos-15"},{"name":"Windows x86-64","os":"windows-2025"}]'
+        default: >-
+          [{"name": "Linux ARM64", "os": "ubuntu-24.04-arm", "checks": "crate"},
+          {"name": "Linux ARM64", "os": "ubuntu-24.04-arm", "checks": "msrv"},
+          {"name": "Linux ARM64", "os": "ubuntu-24.04-arm", "checks": "rusqlite-api"},
+          {"name": "Linux ARM64", "os": "ubuntu-24.04-arm", "checks": "safe-ext"},
+          {"name": "Linux ARM64", "os": "ubuntu-24.04-arm", "checks": "slt --shard 0 --total 2"},
+          {"name": "Linux ARM64", "os": "ubuntu-24.04-arm", "checks": "slt --shard 1 --total 2"},
+          {"name": "Windows x86-64", "os": "windows-2025", "checks": "crate"},
+          {"name": "Windows x86-64", "os": "windows-2025", "checks": "msrv"},
+          {"name": "Windows x86-64", "os": "windows-2025", "checks": "rusqlite-api"},
+          {"name": "Windows x86-64", "os": "windows-2025", "checks": "safe-ext"},
+          {"name": "Windows x86-64", "os": "windows-2025", "checks": "slt --shard 0 --total 2"},
+          {"name": "Windows x86-64", "os": "windows-2025", "checks": "slt --shard 1 --total 2"},
+          {"name": "macOS ARM64", "os": "macos-15", "checks": "crate; rusqlite-api"},
+          {"name": "macOS ARM64", "os": "macos-15", "checks": "msrv; safe-ext; slt --shard 0 --total 2; slt --shard 1 --total 2"}]
       qa:
         description: "the repository whose workflow qa.yml checks this one's main (none: empty)"
         type: string
@@ -132,7 +146,7 @@ jobs:
           retention-days: 7
 
   platform:
-    name: ${{ matrix.check }} (${{ matrix.p.name }})
+    name: ${{ matrix.p.checks }} (${{ matrix.p.name }})
     needs: plan
     if: needs.plan.outputs.heavy == 'true'
     runs-on: ${{ matrix.p.os }}
@@ -141,20 +155,28 @@ jobs:
       fail-fast: false
       matrix:
         p: ${{ fromJSON(inputs.platforms) }}
-        check: [crate, msrv, rusqlite-api, safe-ext, "slt --shard 0 --total 2", "slt --shard 1 --total 2"]
     steps:
       - uses: actions/checkout@v5
-      - name: Rust
+      - name: The checks
         shell: bash
-        run: |
-          v=${{ needs.plan.outputs.rust }}; [ "${{ matrix.check }}" = msrv ] && v=${{ needs.plan.outputs.rust_min }}
-          rustup toolchain install "$v" --profile minimal && rustup default "$v"
-          [ "${{ matrix.check }}" = crate ] && rustup target add i686-unknown-linux-gnu --toolchain "$v" || true
-      - name: The check
-        shell: bash
+        env:
+          CHECKS: ${{ matrix.p.checks }}
+          RUST: ${{ needs.plan.outputs.rust }}
+          RUST_MIN: ${{ needs.plan.outputs.rust_min }}
         run: |
           PY=python3; "$PY" -c 'import sys' > /dev/null 2>&1 || PY=python
-          "$PY" platform/platform_gates.py ${{ matrix.check }}
+          bad=0
+          IFS=';' read -ra checks <<< "$CHECKS"
+          for c in "${checks[@]}"; do
+            read -ra args <<< "$c"
+            v=$RUST; [ "${args[0]}" = msrv ] && v=$RUST_MIN
+            echo "::group::${args[*]} (Rust $v)"
+            rustup toolchain install "$v" --profile minimal && rustup default "$v"
+            [ "${args[0]}" = crate ] && { rustup target add i686-unknown-linux-gnu --toolchain "$v" || true; }
+            if "$PY" platform/platform_gates.py "${args[@]}"; then echo "::endgroup::"; echo "PASS ${args[*]}"
+            else echo "::endgroup::"; echo "::error::FAIL ${args[*]}"; bad=1; fi
+          done
+          exit $bad
 
   written:
     name: The hand-written zone

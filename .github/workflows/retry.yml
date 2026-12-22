@@ -1,0 +1,42 @@
+# A CI run that failed because GitHub had no machine for a job ("The job was
+# not acquired by Runner", macOS above all) is started again, its failed
+# jobs only, up to `attempts` times. A job that ran and failed is a
+# failure: nothing is started again for it alone. Called by the
+# repository's own workflow:
+#
+#   on: { workflow_run: { workflows: [CI], types: [completed] } }
+#   jobs:
+#     retry:
+#       uses: timur-shaikhulin/oxlift/.github/workflows/retry.yml@<commit>
+#       permissions: { actions: write, checks: read }
+name: retry
+on:
+  workflow_call:
+    inputs:
+      attempts:
+        type: number
+        default: 5
+permissions:
+  actions: write
+  checks: read
+jobs:
+  retry:
+    name: No machine
+    if: github.event.workflow_run.conclusion != 'success' && github.event.workflow_run.run_attempt < inputs.attempts
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        shell: bash
+        run: |
+          jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/attempts/$ATTEMPT/jobs?per_page=100" --paginate --jq '.jobs[] | select(.conclusion == "cancelled" and (.steps | length) == 0) | "\(.id) \(.name)"')
+          n=0
+          while read -r id name; do
+            [ -n "$id" ] || continue
+            if gh api "repos/$GITHUB_REPOSITORY/check-runs/$id/annotations" --jq '.[].message' | grep -q "not acquired by Runner"; then echo "no machine: $name"; n=$((n + 1)); fi
+          done <<< "$jobs"
+          if [ "$n" = 0 ]; then echo "every job had a machine: a failure is a failure"; exit 0; fi
+          gh run rerun "$RUN" -R "$GITHUB_REPOSITORY" --failed
+          echo "started again (attempt $((ATTEMPT + 1)))"

@@ -106,7 +106,9 @@ and the hand-written zone's checks. Where the CI is started by hand or by
 another workflow (the factory's and the release's pull requests: GitHub
 starts none for a pull request a workflow opens), the library's `ci.yml`
 writes its result on the commit as the status `CI passed`, which the
-ruleset counts. A pull request that touches only that
+ruleset counts. A job GitHub found no machine for (macOS, at times)
+is started again by itself (`retry.yml`); a job that ran and failed is
+not. A pull request that touches only that
 zone skips 1 to 5. The last job, `CI passed`, is the one a ruleset
 requires.
 
