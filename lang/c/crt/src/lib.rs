@@ -2343,6 +2343,11 @@ mod tests {
             let fa = open(a);
             assert_eq!(set_lock(a, fa, F_WRLCK, 121, 1), EAGAIN);
         }
+        // (Windows lets nobody read a file that is locked)
+        #[cfg(windows)]
+        for (m, fd) in [(a, fa), (b, fb)] {
+            assert_eq!(posix::close(m.mem, m.core, fd), 0);
+        }
         assert_eq!(std::fs::read(&path).unwrap(), [0u8; 8192]);
         let _ = std::fs::remove_file(&path);
     }

@@ -2524,8 +2524,16 @@ fn env_var(m: &Core, key: &str) -> Option<Vec<u8>> {
 /// directory TZDIR.
 fn zone_file(m: &Core, name: &[u8]) -> Option<jiff::tz::TimeZone> {
     let dir = env_var(m, "TZDIR").filter(|d| !d.is_empty()).unwrap_or_else(|| b"/usr/share/zoneinfo".to_vec());
+    #[cfg(unix)]
+    let host = |b: &[u8]| Some(std::path::PathBuf::from(bytes_to_os_string(b)));
+    // (Windows' own form of a path, or this runtime's, `/C:/...`)
+    #[cfg(windows)]
+    let host = |b: &[u8]| match to_host_path(b) {
+        WinPath::Host(p) => Some(p),
+        WinPath::Urandom | WinPath::VirtualRoot => None,
+    };
     // (an absolute name replaces the directory)
-    let path = std::path::PathBuf::from(bytes_to_os_string(&dir)).join(bytes_to_os_string(name));
+    let path = host(&dir)?.join(host(name)?);
     let mut data = Vec::new();
     // (zone files have some kB: no more is read of what is none, as /dev/zero)
     File::open(path).ok()?.take(1 << 20).read_to_end(&mut data).ok()?;
