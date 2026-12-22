@@ -34,7 +34,9 @@ things to bring from outside:
 
 A change is done when the full gates pass (`./oxlift test --tier full`),
 the translation is byte-identical on two runs, and the documents say what
-is true after it ([docs/development.md](docs/development.md)).
+is true after it ([docs/development.md](docs/development.md)). A pull
+request runs them all on GitHub's machines: you do not need one that can
+build LLVM.
 
 ## What is not public
 
