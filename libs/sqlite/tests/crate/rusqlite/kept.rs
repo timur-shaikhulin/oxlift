@@ -127,6 +127,60 @@ fn parameters_of_a_cached_statement() -> Result<()> {
     Ok(())
 }
 
+/// A name's index is the library's own, however often it is asked for.
+#[test]
+fn names_of_parameters() -> Result<()> {
+    let db = table();
+    let mut st = db.prepare("SELECT :id, @id, $id, ?7, :id, ?, :idx, $a::b(c)")?;
+    for _ in 0..5 {
+        for (name, i) in [(":id", 1), ("@id", 2), ("$id", 3), ("?7", 7), (":idx", 9), ("$a::b(c)", 10)] {
+            assert_eq!(st.parameter_index(name)?, Some(i), "{name}");
+        }
+        // (one without a name, and what only looks like one of them)
+        for name in ["", ":", "id", ":i", ":ID", ":idxx", "?", "?1", "?8", "$a::b(d)"] {
+            assert_eq!(st.parameter_index(name)?, None, "{name}");
+        }
+        for name in [":id\0", "\0", ":id\0x"] {
+            assert!(matches!(st.parameter_index(name), Err(Error::NulError(_))), "{name:?}");
+        }
+        assert_eq!(
+            st.query_row(&[(":id", &1), (":nope", &2)], |_| Ok(())).unwrap_err(),
+            Error::InvalidParameterName(":nope".to_owned())
+        );
+        let r = st.query_row(&[(":idx", &9), (":id", &1), ("@id", &2), (":id", &3)], |r| Ok((r.get(0)?, r.get(1)?, r.get(4)?, r.get(6)?)))?;
+        assert_eq!(r, (3, 2, 3, 9));
+        // (as a `CStr`, too)
+        st.raw_bind_parameter(c"$id", 5)?;
+        assert_eq!(st.raw_query().next()?.unwrap().get::<_, i64>(2)?, 5);
+        st.clear_bindings();
+        assert_eq!(st.query_row(&[("$id", &4)], |r| Ok((r.get::<_, Value>(0)?, r.get::<_, i64>(2)?)))?, (Value::Null, 4));
+    }
+    Ok(())
+}
+
+/// The names stay when the library prepares the statement anew, and each
+/// statement has its own.
+#[test]
+fn names_of_parameters_after_the_schema_changed() -> Result<()> {
+    let db = table();
+    let run = |x: i64| -> Result<()> {
+        for (sql, n) in [("SELECT *, :x, :a FROM t WHERE a = :a", 0), ("SELECT *, :a, :x FROM t WHERE a = :a", 1)] {
+            let mut st = db.prepare_cached(sql)?;
+            for _ in 0..4 {
+                assert_eq!(st.parameter_index(":x")?, Some(n + 1));
+                let row = st.query_row(&[(":a", &2), (":x", &x)], |r| {
+                    let k = r.as_ref().column_count() - 2;
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(k + n)?, r.get::<_, i64>(k + 1 - n)?, k))
+                })?;
+                assert_eq!((row.0, row.1, row.2), (2, x, 2));
+                db.execute_batch(&format!("ALTER TABLE t ADD COLUMN c{}_{n}_{x}", row.3))?;
+            }
+        }
+        Ok(())
+    };
+    (10..13).try_for_each(run)
+}
+
 #[test]
 fn values_of_a_row_in_any_order() -> Result<()> {
     let db = Connection::open_in_memory()?;

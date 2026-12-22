@@ -74,6 +74,12 @@ fn a_panic_in_the_middle_of_a_write() -> Result<()> {
             let c = database(path, mode)?;
             let beside = Connection::open(path)?;
             let mut select = c.prepare("SELECT count(*) FROM t")?;
+            // (one whose names were asked for before, and one's never)
+            let sum = |st: &mut ::ox_rusqlite::Statement<'_>| st.query_row(&[(":a", &1), (":b", &2)], |r| r.get::<_, i64>(0));
+            let (mut named, mut fresh) = (c.prepare("SELECT :a + :b")?, c.prepare("SELECT :a + :b")?);
+            for _ in 0..3 {
+                assert_eq!(sum(&mut named)?, 3);
+            }
             if transaction {
                 c.execute_batch("BEGIN")?;
             }
@@ -85,6 +91,8 @@ fn a_panic_in_the_middle_of_a_write() -> Result<()> {
             stopped(c.execute_batch("COMMIT"));
             stopped(c.prepare("SELECT 1"));
             stopped(select.query_row([], |r| r.get::<_, i64>(0)));
+            stopped(sum(&mut named));
+            stopped(sum(&mut fresh));
             stopped(count(&beside));
 
             // the file has every committed row and is free at once
@@ -94,7 +102,7 @@ fn a_panic_in_the_middle_of_a_write() -> Result<()> {
             new.execute("INSERT INTO t VALUES (-1, 'after')", [])?;
 
             // and closing what stopped changes nothing
-            drop(select);
+            drop((select, named, fresh));
             drop((c, beside));
             assert_eq!(count(&new)?, COMMITTED + 1);
             drop(new);

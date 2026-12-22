@@ -666,7 +666,7 @@ pub fn strnlen(mem: &mut [u8], m: &mut Core, s: Ptr, n: u64) -> u64 {
 
 pub fn strcmp(mem: &mut [u8], m: &mut Core, a: Ptr, b: Ptr) -> i32 {
     let m = &mut M { mem, core: m };
-    compare(m, a, b, usize::MAX, |c| c)
+    compare_words(m, a, b, usize::MAX)
 }
 
 pub fn strncmp(mem: &mut [u8], m: &mut Core, a: Ptr, b: Ptr, n: u64) -> i32 {
@@ -674,7 +674,29 @@ pub fn strncmp(mem: &mut [u8], m: &mut Core, a: Ptr, b: Ptr, n: u64) -> i32 {
     if n == 0 {
         return 0;
     }
-    compare(m, a, b, n as usize, |c| c)
+    compare_words(m, a, b, n as usize)
+}
+
+/// `compare` of the bytes as they are, eight at a time as `memcmp` does,
+/// while the memory has eight of both.
+fn compare_words(m: &M, a: Ptr, b: Ptr, n: usize) -> i32 {
+    let (x, y) = (m.rest(a), m.rest(b));
+    for (i, (p, q)) in x.chunks_exact(8).zip(y.chunks_exact(8)).enumerate() {
+        let (p, q) = (u64::from_le_bytes(p.try_into().unwrap()), u64::from_le_bytes(q.try_into().unwrap()));
+        // the first byte that differs or is p's NUL (a byte after a NUL may
+        // be marked too, none before)
+        let nul = p.wrapping_sub(super::ONES) & !p & super::HIGHS;
+        let stop = (p ^ q) | nul;
+        if stop != 0 {
+            let k = stop.trailing_zeros() & !7;
+            let within = i * 8 + ((k / 8) as usize) < n;
+            return if within { (p >> k) as u8 as i32 - (q >> k) as u8 as i32 } else { 0 };
+        }
+        if i * 8 + 8 >= n {
+            return 0;
+        }
+    }
+    compare(m, a, b, n, |c| c)
 }
 
 /// strncmp's comparison of each byte's `of`: reads no more of the strings
