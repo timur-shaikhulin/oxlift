@@ -157,7 +157,9 @@ jobs:
     # What library.yml runs in the library's repository, before the change is
     # there (sqllogictest's shards and the minimum Rust are left to it). The
     # first change that only this would have seen: ox-sqlite's pull request 68.
-    name: ${{ matrix.p.name }}, ${{ matrix.checks }}
+    # (macOS on one runner: GitHub is often short of them; a job it had no
+    # machine for is started again by retry-gates.yml)
+    name: ${{ matrix.p.name }}, ${{ matrix.p.checks }}
     needs: crates
     runs-on: ${{ matrix.p.os }}
     timeout-minutes: 60
@@ -165,10 +167,11 @@ jobs:
       fail-fast: false
       matrix:
         p:
-          - { name: Windows x86-64, os: windows-2025 }
-          - { name: macOS ARM64, os: macos-15 }
-          - { name: Linux ARM64, os: ubuntu-24.04-arm }
-        checks: ["crate", "rusqlite-api safe-ext"]
+          - { name: Windows x86-64, os: windows-2025, checks: "crate" }
+          - { name: Windows x86-64, os: windows-2025, checks: "rusqlite-api safe-ext" }
+          - { name: Linux ARM64, os: ubuntu-24.04-arm, checks: "crate" }
+          - { name: Linux ARM64, os: ubuntu-24.04-arm, checks: "rusqlite-api safe-ext" }
+          - { name: macOS ARM64, os: macos-15, checks: "crate rusqlite-api safe-ext" }
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -176,7 +179,7 @@ jobs:
       - name: The checks
         shell: bash
         env:
-          CHECKS: ${{ matrix.checks }}
+          CHECKS: ${{ matrix.p.checks }}
         run: |
           PY=python3; "$PY" -c 'import sys' > /dev/null 2>&1 || PY=python
           mkdir lib && tar -C lib -xzf crates.tar.gz && cd lib

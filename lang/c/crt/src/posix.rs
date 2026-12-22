@@ -2272,6 +2272,26 @@ fn locks(m: &mut M, fd: i32, cmd: i32, va: Ptr) -> i32 {
         Some(h) if set && read_only && h.ranges.iter().any(|&(s, e, write)| write && s < end && e > start) => return 0,
         _ => plat::fcntl64(m, fd, cmd, va),
     };
+    // Where a file is only locked whole, an instance that has a scratch file for
+    // itself (`own_file`) is not seen to say by a read lock that it uses it.
+    // So it is said here as Linux has it: the file is in use, not being made
+    // (SQLite waits ten seconds for the one, and is busy at once for the
+    // other), and another one may say so too. It gets nothing by that: every
+    // lock it asks for then is refused until it has the file for itself.
+    let r = if !cfg!(target_os = "linux") && m.posix.scratch_fds.contains(&fd) {
+        let e = m.errno();
+        if !set && r != -1 && m.ld::<i16>(p) as i32 == abi::F_WRLCK {
+            m.st(p, abi::F_RDLCK as i16);
+            r
+        } else if set && r == -1 && ty == abi::F_RDLCK && m.ld::<i32>(e) == abi::EAGAIN {
+            m.posix.holds.entry(key).or_default().shared_map = SharedMap::Refused;
+            0
+        } else {
+            r
+        }
+    } else {
+        r
+    };
     if r != -1 && set {
         let h = m.posix.holds.entry(key).or_default();
         let old = std::mem::take(&mut h.ranges);

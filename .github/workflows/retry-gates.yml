@@ -1,0 +1,14 @@
+# A run of the gates that failed because GitHub had no machine for a job
+# (macOS above all) is started again, its failed jobs only (retry.yml).
+name: retry-gates
+on:
+  workflow_run:
+    workflows: [gates]
+    types: [completed]
+permissions:
+  actions: write
+  checks: read
+  issues: write
+jobs:
+  retry:
+    uses: ./.github/workflows/retry.yml

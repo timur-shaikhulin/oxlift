@@ -262,7 +262,7 @@ def cmd_crate(_args):
     # 1. cargo test --release + examples
     for pkg in ("ox-sqlite", "ox-rusqlite"):
         d = CRATES_ROOT / pkg
-        run(["cargo", "test", "--release"], cwd=d)
+        run(["cargo", "test", "--release", "--no-fail-fast"], cwd=d)
         examples_dir = d / "examples"
         if examples_dir.is_dir():
             for ex in sorted(examples_dir.glob("*.rs")):
@@ -350,7 +350,7 @@ def cmd_msrv(_args):
         rv = manifest["package"].get("rust-version")
         if rv != EXPECTED_MSRV:
             raise AssertionError(f"{pkg}: rust-version={rv!r}, expected {EXPECTED_MSRV!r}")
-        run(["cargo", "test", "--release"], cwd=d)
+        run(["cargo", "test", "--release", "--no-fail-fast"], cwd=d)
         print(f"pass {pkg}: MSRV {rv} tests", flush=True)
 
 
