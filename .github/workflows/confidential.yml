@@ -1,0 +1,21 @@
+# Nothing marked confidential is in this public repository: every push, and
+# every pull request, its text included (so also when only that changes).
+name: confidential
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+permissions:
+  contents: read
+  pull-requests: read
+jobs:
+  confidential:
+    name: Nothing confidential
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/confidential

@@ -1,0 +1,16 @@
+# Nothing confidential in a public repository (core/confidential.py): its
+# files, the messages and changes of the event's commits, the pull
+# request's title and body. For every public repository of the project:
+#
+#   - uses: actions/checkout@v5
+#     with: { fetch-depth: 0 }
+#   - uses: timur-shaikhulin/oxlift/.github/actions/confidential@<commit>
+name: Nothing confidential
+description: Fails when the marker of the project's private files appears in the tree, the commits or the pull request's text
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: python3 "$GITHUB_ACTION_PATH/../../../core/confidential.py" github

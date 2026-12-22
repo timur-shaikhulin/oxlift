@@ -29,7 +29,7 @@ after a change to documents only takes seconds.
 
 ## Jobs
 
-The registry is data: `core/gates.py`'s own job (`gates_test`), the C
+The registry is data: `core/gates.py`'s own jobs (`gates_test`, `confidential`), the C
 module's (`lang/c/module.py`: `jobs()`) and each library's
 (`libs/LIB/gates.py`: `jobs()`; a library without one gets a crate job,
 `LIB_crate`), gathered by `registry()`. Each job has a

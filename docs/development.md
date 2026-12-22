@@ -99,7 +99,7 @@ machine.
 
 | Tier | What | Time (8 cores) |
 | --- | --- | --- |
-| `smoke` (work in progress) | lit, crt, the C tests, the driver's own tests (`core/gates_test.py`); the programs and the crates translated and checked by the compiler's front end; the friendliness report | about 3 minutes |
+| `smoke` (work in progress) | lit, crt, the C tests, the driver's own tests (`core/gates_test.py`), nothing confidential; the programs and the crates translated and checked by the compiler's front end; the friendliness report | about 3 minutes |
 | `full` (the default; an item is done) | every gate below | about 20 minutes |
 
 The gates run on a snapshot of the two translators and crt taken at the start, so you
@@ -135,6 +135,7 @@ paths it reads (`inputs`) and, for a build, the folder its dependants read
 | `lit` | the rule files, the rules engine and the record views pass their lit tests |
 | `det` | the shell and the crates translated twice are byte-identical |
 | `gates_test` | the gate driver's own tests |
+| `confidential` | nothing in the repository, nor in its commits not pushed yet, carries the marker of the project's private files (`core/confidential.py`, which also runs in CI on every push and pull request) |
 | `tinyhash_crate` | the second library's crate, made from its directory of data alone, passes the crate checks and its tests |
 
 The gates that compare against a committed list fail on any change, good
@@ -199,7 +200,8 @@ how it is laid out and checked. From here it takes:
 Its README, `docs/` and `examples/` are written there by hand. The
 translation is refused when it links to a repository of the owner's that
 is not public or names a path of the machine that made it (`core/repo.py
-check-public`).
+check-public`), or carries the marker of the project's private files
+(`core/confidential.py`).
 
 A change of the translator reaches ox-sqlite by a new version of oxlift:
 

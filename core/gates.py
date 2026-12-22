@@ -13,7 +13,7 @@ owns the machine and runs every gate's job from one queue.
 
 The groups (docs/ci-gates.md) are the library's gates as its repository's
 CI runs them, one group a runner. The gates that test the translator
-itself are in none (TRANSLATOR_GATES: lit, det, examples).
+itself are in none (TRANSLATOR_GATES: lit, det, examples, confidential).
 
 Each job reserves cores and memory, and starts when both fit; it is told
 how many cores to use (JOBS and the scripts' own knobs), which may be more
@@ -74,8 +74,8 @@ BENCH = os.path.join(ROOT, "build", "benches")
 # the benchmark against C -O2, the median of the runs: reported (no bar
 # is set: the aim is D65's)
 BENCH_MAX = None
-# the gates of the translator itself: in no CI group of a library
-TRANSLATOR_GATES = ("lit", "det", "examples")
+# the gates of oxlift itself: in no CI group of a library
+TRANSLATOR_GATES = ("lit", "det", "examples", "confidential")
 
 
 def libraries():
@@ -116,7 +116,8 @@ def file_name(name):
 
 class Job:
     def __init__(self, name, cmd, cores=1, mem=1.0, secs=60, deps=(), tiers=("full",),
-                 env=None, after=(), check=None, jobs=None, verdict=None, timeout=None, inputs=(), out=None, keep=None):
+                 env=None, after=(), check=None, jobs=None, verdict=None, timeout=None, inputs=(), out=None, keep=None,
+                 cache=True):
         self.name, self.cmd, self.cores, self.mem, self.secs = name, cmd, cores, mem, secs
         self.inputs = tuple(inputs)    # what it reads beyond every job's inputs (CACHE_BASE): repository paths
         self.out = out                 # a build's folder under the run, kept in the cache for its dependants
@@ -124,6 +125,7 @@ class Job:
         self.key = None                # the hash of its inputs (cache_keys)
         self.file = file_name(name)    # its files' name (a shard's `suite:k/N` as `suite.k-of-N`)
         self.cached = False
+        self.cache = cache             # False: run every time (it reads what no key names)
         self.timeout = timeout         # seconds (else 4 times the expected, at least 30 minutes)
         self.jobs = jobs or cores      # the cores it is told to use (JOBS)
         self.verdict = verdict         # the regex of its log's verdict line (else the common one)
@@ -144,7 +146,10 @@ def registry(tier, own=False):
     SMOKE = ("smoke", "full")     # in both tiers
     S = ("smoke",)                # smoke's own short forms of full's gates
     END = r"^== "                 # the checks' own last line
-    jobs = [J("gates_test", "python3 core/gates_test.py", 1, 0.5, 10, tiers=SMOKE, verdict=r"^(Ran|OK|FAILED)")]
+    jobs = [J("gates_test", "python3 core/gates_test.py", 1, 0.5, 10, tiers=SMOKE, verdict=r"^(Ran|OK|FAILED)"),
+            # (the whole repository and its commits not pushed yet)
+            J("confidential", "python3 core/confidential_test.py && python3 core/confidential.py tree .", 1, 0.5, 2,
+              tiers=SMOKE, verdict=END, cache=False)]
     # the language module's own gates (lang/LANG/module.py: its translator's tests)
     for m in langs.modules():
         jobs += m.jobs(J, SMOKE, S, END)
@@ -380,7 +385,7 @@ def cache_keys(jobs, G, env):
             done[j.name] = h.hexdigest()
         return done[j.name]
     for j in jobs:
-        j.key = key(j)
+        j.key = key(j) if j.cache else None
 
 
 def cache_get(j):

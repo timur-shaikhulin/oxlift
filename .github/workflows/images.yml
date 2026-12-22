@@ -25,6 +25,9 @@ jobs:
     timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
+      # (an image holds this tree and is public)
+      - name: Nothing confidential
+        run: python3 core/confidential.py tree .
       - name: Version
         id: v
         run: |

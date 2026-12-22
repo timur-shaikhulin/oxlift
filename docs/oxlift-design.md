@@ -40,6 +40,7 @@ core/                 the shared part: names neither the C module nor a library
   langs.py            reads the C module (lang/c/module.py)
   gates.py            the gate driver: core's jobs, the C module's, each library's
   gates_test.py, rustc_mem.py
+  confidential.py     nothing of the project's private files in a public repository (and its tests)
   crate.sh            a library's crates from its lib.sh
   library.sh, libtoml.py   a library's repository's zones, from its oxlift.toml
   reports.py, written.py, factory.py, repo.py   its reports, hand-written zone's checks, updates, settings
