@@ -1,0 +1,261 @@
+//! Backups of a database in use: each step sees the source as it is then,
+//! as SQLite's own backup does.
+#![forbid(unsafe_code)]
+
+use ::ox_rusqlite::backup::{Backup, Progress, StepResult};
+use ::ox_rusqlite::{Connection, OpenFlags, Result, MAIN_DB};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use StepResult::{Busy, Done, More};
+
+fn dir(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("ox-sqlite-backup-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// A connection that does not wait long.
+fn open(path: &Path) -> Connection {
+    let c = Connection::open(path).unwrap();
+    c.busy_timeout(Duration::from_millis(20)).unwrap();
+    c
+}
+
+/// Each kind of database: the files in rollback and in write-ahead mode.
+fn kinds(d: &Path, name: &str) -> Vec<(Connection, Option<PathBuf>)> {
+    let (file, wal) = (d.join(format!("{name}.db")), d.join(format!("{name}-wal.db")));
+    let w = open(&wal);
+    assert_eq!(w.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0)).unwrap(), "wal");
+    vec![(open(&file), Some(file)), (w, Some(wal)), (Connection::open_in_memory().unwrap(), None)]
+}
+
+fn rows(c: &Connection) -> i64 {
+    assert_eq!(c.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)).unwrap(), "ok");
+    c.query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap()
+}
+
+/// 17 pages.
+const FILL: &str = "CREATE TABLE t(x); INSERT INTO t VALUES (zeroblob(20000)), (zeroblob(20000)), (zeroblob(20000))";
+
+/// A step, and the progress after it.
+fn step(b: &Backup<'_, '_>, pages: i32) -> (StepResult, i32, i32) {
+    let r = b.step(pages).unwrap();
+    let Progress { remaining, pagecount, .. } = b.progress();
+    (r, remaining, pagecount)
+}
+
+#[test]
+fn a_transaction_not_committed_is_not_copied() -> Result<()> {
+    let d = dir("uncommitted");
+    for (i, (src, path)) in kinds(&d, "s").into_iter().enumerate() {
+        src.execute_batch(FILL)?;
+        for (mut dst, _) in kinds(&d, &format!("d{i}")) {
+            // its own: busy at once, and nothing is copied
+            src.execute_batch("BEGIN; INSERT INTO t VALUES (1)")?;
+            {
+                let b = Backup::new(&src, &mut dst)?;
+                assert_eq!(step(&b, -1), (Busy, 0, 0));
+                src.execute_batch("ROLLBACK")?;
+                assert_eq!(step(&b, 2), (More, 15, 17));
+                src.execute_batch("BEGIN; INSERT INTO t VALUES (1)")?;
+                assert_eq!(step(&b, -1), (Busy, 15, 17));
+                src.execute_batch("ROLLBACK")?;
+                assert_eq!(step(&b, -1), (Done, 0, 17));
+            }
+            assert_eq!(rows(&dst), 3);
+            // another connection's: what was committed before is copied
+            if let Some(path) = &path {
+                let other = open(path);
+                other.execute_batch("BEGIN; INSERT INTO t VALUES (1)")?;
+                assert_eq!(Backup::new(&src, &mut dst)?.step(-1)?, Done);
+                other.execute_batch("ROLLBACK")?;
+                assert_eq!(rows(&dst), 3);
+            }
+        }
+        src.execute_batch("BEGIN; INSERT INTO t VALUES (1)")?;
+        let e = src.backup(MAIN_DB, d.join("copy.db"), None::<fn(Progress)>).unwrap_err();
+        assert_eq!(e.sqlite_error_code(), Some(::ox_rusqlite::ErrorCode::DatabaseBusy));
+    }
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+#[test]
+fn what_is_committed_between_steps_is_copied() -> Result<()> {
+    let d = dir("between");
+    for (i, (src, path)) in kinds(&d, "s").into_iter().enumerate() {
+        for (mut dst, _) in kinds(&d, &format!("d{i}")) {
+            src.execute_batch("DROP TABLE IF EXISTS t; VACUUM")?;
+            src.execute_batch(FILL)?;
+            {
+                // by the source connection itself: a file's backup goes on,
+                // a memory database's starts again
+                let b = Backup::new(&src, &mut dst)?;
+                assert_eq!(step(&b, 4), (More, 13, 17));
+                src.execute_batch("INSERT INTO t VALUES (zeroblob(30000))")?;
+                let left = if path.is_some() { 19 } else { 23 };
+                assert_eq!(step(&b, 2), (More, left, 25));
+                assert_eq!(step(&b, 2), (More, left - 2, 25));
+                src.execute_batch("UPDATE t SET x = 5 WHERE rowid = 1")?;
+                assert_eq!(b.step(-1)?, Done);
+                assert_eq!(b.progress().remaining, 0);
+                // it is over: what follows is not copied
+                src.execute_batch("INSERT INTO t VALUES (6)")?;
+                assert_eq!(b.step(-1)?, Done);
+            }
+            assert_eq!(rows(&dst), 4);
+            assert_eq!(dst.query_row("SELECT x FROM t WHERE rowid = 1", [], |r| r.get::<_, i64>(0))?, 5);
+            let Some(path) = &path else { continue };
+            {
+                // by another connection: it starts again
+                let other = open(path);
+                let b = Backup::new(&src, &mut dst)?;
+                let (_, _, n) = step(&b, 4);
+                other.execute_batch("INSERT INTO t VALUES (zeroblob(30000))")?;
+                let (r, left, now) = step(&b, 2);
+                assert_eq!((r, left), (More, now - 2));
+                assert!(now > n);
+                other.execute_batch("INSERT INTO t VALUES (7)")?;
+                assert_eq!(b.step(1000)?, Done);
+            }
+            assert_eq!(rows(&dst), 7);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+#[test]
+fn the_copy_of_a_wal_database_is_one() -> Result<()> {
+    let d = dir("wal");
+    let src = open(&d.join("s.db"));
+    src.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()))?;
+    src.execute_batch(FILL)?;
+    let to = d.join("copy.db");
+    src.backup(MAIN_DB, &to, None::<fn(Progress)>)?;
+    assert_eq!(std::fs::read(&to).unwrap()[18..20], [2, 2]);
+    let copy = open(&to);
+    assert_eq!(copy.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))?, "wal");
+    assert_eq!(rows(&copy), 3);
+    // restored over a file in rollback mode, then written
+    let mut dst = open(&d.join("d.db"));
+    dst.restore(MAIN_DB, &to, None::<fn(Progress)>)?;
+    assert_eq!(dst.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))?, "wal");
+    dst.execute_batch("INSERT INTO t VALUES (1)")?;
+    assert_eq!(rows(&dst), 4);
+    // a memory database stays one
+    let mut mem = Connection::open_in_memory()?;
+    mem.restore(MAIN_DB, &to, None::<fn(Progress)>)?;
+    assert_eq!(mem.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))?, "memory");
+    mem.execute_batch("INSERT INTO t VALUES (1)")?;
+    assert_eq!(rows(&mem), 4);
+    drop((src, copy, dst));
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+#[test]
+fn a_backup_holds_its_destination_and_leaves_its_source_alone() -> Result<()> {
+    let d = dir("locks");
+    let (sp, dp) = (d.join("s.db"), d.join("d.db"));
+    let (src, mut dst) = (open(&sp), open(&dp));
+    // an empty file is not written to
+    dst.execute_batch("CREATE TABLE z(x)")?;
+    assert_eq!(Backup::new(&src, &mut dst)?.step(-1)?, Done);
+    assert_eq!(std::fs::metadata(&sp).unwrap().len(), 0);
+    assert_eq!(dst.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get::<_, i64>(0))?, 0);
+
+    src.execute_batch(FILL)?;
+    dst.execute_batch("CREATE TABLE z(x)")?;
+    let other = open(&dp);
+    other.execute_batch("BEGIN IMMEDIATE")?;
+    {
+        let b = Backup::new(&src, &mut dst)?;
+        assert_eq!(b.step(1)?, Busy);
+        other.execute_batch("COMMIT")?;
+        src.execute_batch("INSERT INTO t VALUES (1)")?;
+        assert_eq!(b.step(1)?, More);
+        assert!(other.execute_batch("INSERT INTO z VALUES (1)").is_err());
+        // also in the steps that only count
+        src.execute_batch("INSERT INTO t VALUES (2)")?;
+        assert_eq!(b.step(1)?, More);
+        assert!(other.execute_batch("INSERT INTO z VALUES (1)").is_err());
+        // given up: the destination is as it was
+    }
+    other.execute_batch("INSERT INTO z VALUES (1)")?;
+    assert_eq!(Backup::new(&src, &mut dst)?.step(-1)?, Done);
+    assert_eq!(rows(&other), 5);
+    // names
+    assert!(Backup::new_with_names(&src, c"nope", &mut dst, MAIN_DB).is_err());
+    assert!(Backup::new_with_names(&src, MAIN_DB, &mut dst, c"nope").is_err());
+    src.execute_batch("ATTACH ':memory:' AS \"a\"\"b\"; CREATE TABLE \"a\"\"b\".t(x)")?;
+    assert_eq!(Backup::new_with_names(&src, c"a\"b", &mut dst, MAIN_DB)?.step(-1)?, Done);
+    assert_eq!(rows(&dst), 0);
+    // the temporary database, before anything is in it
+    assert_eq!(Backup::new_with_names(&src, c"temp", &mut dst, MAIN_DB)?.step(-1)?, Done);
+    drop((src, dst, other));
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+#[test]
+fn a_shared_cache_that_is_being_written_is_busy() -> Result<()> {
+    let open = || Connection::open_with_flags("file:ox-backup-shared?mode=memory&cache=shared", OpenFlags::default());
+    let (a, b) = (open()?, open()?);
+    a.execute_batch(FILL)?;
+    a.execute_batch("BEGIN; INSERT INTO t VALUES (1)")?;
+    let mut dst = Connection::open_in_memory()?;
+    {
+        let backup = Backup::new(&b, &mut dst)?;
+        assert_eq!(backup.step(-1)?, Busy);
+        a.execute_batch("ROLLBACK")?;
+        assert_eq!(backup.step(-1)?, Done);
+    }
+    assert_eq!(rows(&dst), 3);
+    Ok(())
+}
+
+/// Backups each way between two databases, both written meanwhile: every
+/// copy is one state of its source, and no one waits for ever.
+#[test]
+fn backups_both_ways_while_writing() -> Result<()> {
+    let d = dir("both");
+    let paths = [d.join("a.db"), d.join("b.db")];
+    for p in &paths {
+        let c = Connection::open(p)?;
+        c.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()))?;
+        c.execute_batch("CREATE TABLE t(x); CREATE TABLE u(x); INSERT INTO t VALUES (zeroblob(50000))")?;
+    }
+    std::thread::scope(|s| {
+        for (from, to) in [(0, 1), (1, 0)] {
+            let paths = &paths;
+            s.spawn(move || {
+                let src = Connection::open(&paths[from]).unwrap();
+                let mut dst = Connection::open(&paths[to]).unwrap();
+                for i in 0..20 {
+                    {
+                        let b = Backup::new(&src, &mut dst).unwrap();
+                        for _ in 0..i % 5 {
+                            b.step(3).unwrap();
+                        }
+                        // (the other thread may hold this one's destination)
+                        while b.step(-1).unwrap() != Done {
+                            std::thread::yield_now();
+                        }
+                    }
+                    let same = "SELECT (SELECT count(*) FROM t) = 1 + (SELECT count(*) FROM u)";
+                    assert!(dst.query_row(same, [], |r| r.get::<_, bool>(0)).unwrap());
+                }
+            });
+            s.spawn(move || {
+                let w = Connection::open(&paths[from]).unwrap();
+                for _ in 0..40 {
+                    w.execute_batch("BEGIN IMMEDIATE; INSERT INTO t VALUES (zeroblob(3000)); INSERT INTO u VALUES (1); COMMIT").unwrap();
+                }
+            });
+        }
+    });
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
