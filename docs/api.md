@@ -71,6 +71,17 @@ freed is the caller's error and anything else a fault of the translation,
 and asks for a report at the repository; a panic of a closure the caller
 gave goes through unchanged.
 
+What a call is given is copied into the library's memory. Where a copy does
+not fit, the answer is the one the engine has for a value it cannot take
+(rule `api.result`): the code of no memory, or of a value longer than the
+connection takes, is the function's error and the connection's; a bound
+parameter becomes NULL, after the engine's own checks of the statement and the
+index; a function's result fails the statement. `sqlite3_blob_read`,
+`sqlite3_blob_write` and `sqlite3_str_append` are then called for parts of the
+buffer (a preupdate hook sees each part of a blob written so), and
+`sqlite3_snprintf`'s text is made in a block of its own and cut. A function
+that can say so in no way (`sqlite3_strglob`) panics with its name.
+
 A pointer whose facts are missing is a handle of what its C type points
 to (`Option<Handle<Void>>` for `void *`) and counts as not typed in the
 report; nothing is guessed. `Library::m` (the engine's memory) is not

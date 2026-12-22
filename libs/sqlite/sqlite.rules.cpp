@@ -831,8 +831,8 @@ OXLIFT_LIBRARY(sqlite) {
        "sqlite3_bind_blob64", "sqlite3_bind_double", "sqlite3_bind_int", "sqlite3_bind_int64", "sqlite3_bind_null",
        "sqlite3_bind_pointer", "sqlite3_bind_text", "sqlite3_bind_text16", "sqlite3_bind_text64",
        "sqlite3_bind_value", "sqlite3_bind_zeroblob", "sqlite3_bind_zeroblob64", "sqlite3_carray_bind",
-       "sqlite3_carray_bind_v2", "sqlite3_blob_close", "sqlite3_blob_read", "sqlite3_blob_reopen",
-       "sqlite3_blob_write", "sqlite3_busy_handler", "sqlite3_busy_timeout", "sqlite3_clear_bindings",
+       "sqlite3_carray_bind_v2", "sqlite3_blob_close", "sqlite3_blob_reopen",
+       "sqlite3_busy_handler", "sqlite3_busy_timeout", "sqlite3_clear_bindings",
        "sqlite3_close", "sqlite3_close_v2", "sqlite3_collation_needed", "sqlite3_collation_needed16",
        "sqlite3_config", "sqlite3_create_collation", "sqlite3_create_collation16", "sqlite3_create_collation_v2",
        "sqlite3_create_function", "sqlite3_create_function16", "sqlite3_create_function_v2", "sqlite3_create_module",
@@ -840,17 +840,36 @@ OXLIFT_LIBRARY(sqlite) {
        "sqlite3_db_release_memory", "sqlite3_db_status", "sqlite3_db_status64", "sqlite3_declare_vtab",
        "sqlite3_deserialize", "sqlite3_drop_modules", "sqlite3_enable_load_extension", "sqlite3_enable_shared_cache",
        "sqlite3_extended_result_codes", "sqlite3_file_control", "sqlite3_initialize",
-       "sqlite3_mutex_try", "sqlite3_os_end", "sqlite3_os_init", "sqlite3_overload_function", "sqlite3_prepare",
-       "sqlite3_prepare16", "sqlite3_prepare16_v2", "sqlite3_prepare16_v3", "sqlite3_prepare_v2",
-       "sqlite3_prepare_v3", "sqlite3_preupdate_new", "sqlite3_preupdate_old",
+       "sqlite3_mutex_try", "sqlite3_os_end", "sqlite3_os_init", "sqlite3_overload_function",
+       "sqlite3_prepare16", "sqlite3_prepare16_v2", "sqlite3_prepare16_v3",
+       "sqlite3_preupdate_new", "sqlite3_preupdate_old",
        "sqlite3_reset", "sqlite3_result_zeroblob64", "sqlite3_set_authorizer", "sqlite3_set_clientdata",
-       "sqlite3_set_errmsg", "sqlite3_setlk_timeout", "sqlite3_shutdown", "sqlite3_snapshot_open",
+       "sqlite3_setlk_timeout", "sqlite3_shutdown", "sqlite3_snapshot_open",
        "sqlite3_snapshot_recover", "sqlite3_status", "sqlite3_status64", "sqlite3_stmt_explain",
        "sqlite3_table_column_metadata", "sqlite3_trace_v2", "sqlite3_unlock_notify", "sqlite3_vfs_register",
        "sqlite3_vfs_unregister", "sqlite3_vtab_config", "sqlite3_wal_autocheckpoint", "sqlite3_wal_checkpoint",
        "sqlite3_wal_checkpoint_v2", "sqlite3_keyword_name", "sqlite3_rtree_geometry_callback",
        "sqlite3_rtree_query_callback", "sqlite3_transfer_bindings", "sqlite3_global_recover", "sqlite3_memory_alarm"},
        "code", "returns a result code", resultEv);
+  fact(Rule::ApiResult, {"sqlite3_prepare", "sqlite3_prepare_v2", "sqlite3_prepare_v3"},
+       "code longest=SQLITE_LIMIT_SQL_LENGTH", "a result code; the limit of the SQL's length",
+       "sqlite3.h SQLITE_LIMIT_SQL_LENGTH: \"The maximum length of an SQL statement, in bytes\"");
+  // a buffer that does not fit in the library's memory
+  fact(Rule::ApiResult, {"sqlite3_blob_read", "sqlite3_blob_write"}, "code parts=iOffset,sqlite3_blob_bytes",
+       "a result code; two calls for the halves of the buffer do what one for all of it does",
+       "sqlite3.h sqlite3_blob_read: \"N bytes of data are copied into buffer Z from the open BLOB, starting at offset iOffset\"");
+  fact(Rule::ApiResult, {"sqlite3_str_append"}, "parts", "two calls for the halves of the text do what one for all of it does",
+       "sqlite3.h sqlite3_str_append: \"appends exactly N bytes from string S onto the end of the sqlite3_str object\"");
+  fact(Rule::ApiResult, {"sqlite3_snprintf"}, "cut=sqlite3_mprintf", "the text sqlite3_mprintf makes, cut to the buffer",
+       "sqlite3.h sqlite3_mprintf: \"work-alikes of the printf() family\"");
+  fact(Rule::ApiResult, {"sqlite3_vsnprintf"}, "cut=sqlite3_vmprintf", "the text sqlite3_vmprintf makes, cut to the buffer",
+       "sqlite3.h sqlite3_vsnprintf: \"a varargs version of sqlite3_snprintf()\"");
+  // what refuses a value there is no memory for, as the engine does
+  fact(Rule::ApiResult, {"sqlite3_set_errmsg"}, "code sets", "sets the connection's error", "sqlite3.h sqlite3_set_errmsg");
+  fact(Rule::ApiResult, {"sqlite3_limit"}, "limit longest=SQLITE_LIMIT_LENGTH", "a connection's limits, a value's length",
+       "sqlite3.h SQLITE_LIMIT_LENGTH: \"The maximum size of any string or BLOB or table row, in bytes\"");
+  fact(Rule::ApiResult, {"sqlite3_result_error_code"}, "fails db_of=sqlite3_context_db_handle", "fails a function's call",
+       "sqlite3.h sqlite3_result_error_code: \"changes the error code returned by SQLite as a result of an error in a function\"");
   fact(Rule::ApiResult, {"sqlite3changegroup_add", "sqlite3changegroup_add_change", "sqlite3changegroup_add_strm",
        "sqlite3changegroup_change_blob", "sqlite3changegroup_change_double", "sqlite3changegroup_change_int64",
        "sqlite3changegroup_change_null", "sqlite3changegroup_change_text", "sqlite3changegroup_config",
@@ -898,7 +917,8 @@ OXLIFT_LIBRARY(sqlite) {
        "SQLITE_NOTFOUND: the right side is not known (no value is returned)", "sqlite3.h sqlite3_vtab_rhs_value");
   fact(Rule::ApiResult, {"sqlite3_errmsg"}, "message", "an error's message", "sqlite3.h sqlite3_errmsg");
   fact(Rule::ApiResult, {"sqlite3_extended_errcode"}, "extended", "an error's extended code", "sqlite3.h sqlite3_extended_errcode");
-  fact(Rule::ApiResult, {"sqlite3_errstr"}, "text nomem=SQLITE_NOMEM", "a code's text, and the code of no memory", "sqlite3.h sqlite3_errstr");
+  fact(Rule::ApiResult, {"sqlite3_errstr"}, "text nomem=SQLITE_NOMEM toobig=SQLITE_TOOBIG",
+       "a code's text, and the codes of no memory and of a value too big", "sqlite3.h sqlite3_errstr");
   fact(Rule::ApiResult, {"sqlite3_db_handle"}, "db_of", "a statement's connection", "sqlite3.h sqlite3_db_handle");
   // the handles NULL means something for; the others are not Option
   fact(Rule::ApiNullable, {"sqlite3_next_stmt"}, "pStmt", "NULL: the first statement",
