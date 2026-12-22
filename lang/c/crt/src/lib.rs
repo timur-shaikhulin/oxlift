@@ -190,23 +190,31 @@ struct Block {
 }
 
 /// The heap is made of chunks of this many bytes. A chunk holds the slots
-/// (a header and its block's capacity) of one size class, or is part of
-/// one large block's run of chunks. So the block that holds any address
+/// (a header and its block's capacity) of one size class (four chunks
+/// together, of a class of large slots: `span`), or is part of one large
+/// block's run of chunks. So the block that holds any address
 /// is found from its chunk alone (`start_of`): what `free`, `realloc` and
 /// the API's test of a handle need, with no table of blocks.
-const CHUNK: u32 = 1 << 16;
+const CHUNK: u32 = 1 << 14;
 /// A block whose slot is larger than this is a run of whole chunks.
-const SLOT_MAX: usize = (CHUNK / 4) as usize;
+const SLOT_MAX: usize = CHUNK as usize;
 /// Size classes: 16 bytes apart up to `SMALL`, then eight for each
 /// doubling (at most an eighth unused), up to `SLOT_MAX`.
 const SMALL: usize = 1024;
 const BINS: usize = SMALL / 16 + 1 + 4 * 8;
 
 /// What a chunk holds (`Core::chunks`): nothing yet (0), slots of this
-/// many bytes, the first chunk of a large block of so many chunks
+/// many bytes (and in the bits from `BACK`, how many chunks after the first
+/// of its span it is), the first chunk of a large block of so many chunks
 /// (`LARGE`), or a later one, so many chunks after its first (`LARGE_REST`).
 const LARGE: u32 = 0x4000_0000;
 const LARGE_REST: u32 = 0x8000_0000;
+const BACK: u32 = 16;
+
+/// How many chunks together hold slots of this many bytes.
+fn span(slot: u32) -> u32 {
+    if slot <= CHUNK / 8 { 1 } else { 4 }
+}
 
 /// Where a block of n bytes goes: a slot of a size class, or chunks.
 enum Slot {
@@ -234,18 +242,59 @@ fn slot_of(n: usize) -> Slot {
     }
 }
 
-/// The stack of locals: this many bytes of the memory, after the globals.
+/// The stack of locals: its first part, this many bytes of the memory after
+/// the globals, is what nearly every program uses; one that needs more goes
+/// on in a second part, this many bytes of the heap, made when it is needed
+/// (`Core::more_stack`). So a small memory can hold an instance.
+const STACK_FIRST: u32 = 256 << 10;
 const STACK_SIZE: u32 = 8 << 20;
-/// The heap's first bytes when a memory is made, and how many bytes past
+/// The heap's first bytes when a memory is made (at least: a new connection
+/// with a small table needs a good third of them, and more than half of the
+/// memory in use makes it larger), and how many bytes past
 /// the heap's end the memory always has (so a record's view at any block
 /// is inside the memory, however short the block: C allocates a record
 /// shorter than its type, SQLite's reduced Expr).
-const HEAP_FIRST: usize = 1 << 20;
+const HEAP_FIRST: usize = 7 << 18;
 const SLACK: usize = 1 << 16;
 /// The memory's end at most: addresses have 32 bits. (With `SLACK` past
 /// it the memory still ends 64 KiB below 4 GiB: an index made from a null
 /// pointer, or from one a few bytes below it, is past any memory.)
 const MEM_MAX: usize = 0xfffe_0000;
+/// The same as a length of the memory.
+const LEN_MAX: usize = MEM_MAX - BASE as usize + SLACK;
+
+/// n zero bytes, or None where the system refuses them (`vec!` aborts the
+/// process then). std gives zero pages nobody has touched only where refusal
+/// is an abort, so they are asked for twice: first with `SPARE` more, given
+/// back at once, then for good. Where there is less, a small block is
+/// written with zeros, which can only be refused but is all resident.
+fn zeroed(n: usize, _one: &OneAtATime) -> Option<Vec<u8>> {
+    if gives(n + SPARE) {
+        return Some(vec![0; n]);
+    }
+    let mut v = Vec::new();
+    if n >= FRESH || v.try_reserve_exact(n).is_err() {
+        return None;
+    }
+    v.resize(n, 0);
+    Some(v)
+}
+
+/// Held while an instance finds and takes its memory: what one thread found
+/// is still there when it takes it.
+type OneAtATime = std::sync::MutexGuard<'static, ()>;
+fn one_at_a_time() -> OneAtATime {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether the system would give n bytes now.
+fn gives(n: usize) -> bool {
+    let mut v: Vec<u8> = Vec::new();
+    let ok = v.try_reserve_exact(n).is_ok();
+    std::hint::black_box(&v);
+    ok
+}
 
 const ONES: u64 = 0x0101_0101_0101_0101;
 const HIGHS: u64 = 0x8080_8080_8080_8080;
@@ -438,23 +487,37 @@ pub enum Va {
 /// the heap are in it, and the C library's state.
 pub struct Core {
     id: u64,
-    /// the stack of locals: its top, and its end (the heap's start)
+    /// the stack of locals: its top; the part it is in, as its start and its
+    /// length; and its two parts, as start and end (the second is made when
+    /// it is first needed)
     sp: u32,
-    stack_end: u32,
+    stack_start: u32,
+    stack_len: u32,
+    stack_parts: [(u32, u32); 2],
     /// the heap: its first address and its end (whole chunks from the first)
     heap_base: u32,
     brk: u32,
     /// what each chunk of the heap holds (`CHUNK`)
     chunks: Vec<u32>,
+    /// the memory is made larger once more than this much of it is in use
+    /// (`grown`)
+    grow_at: usize,
+    /// that there is this memory (none of an empty state)
+    _live: Option<Live>,
     /// by size class: its freed blocks (their addresses), reused last freed
     /// first; and the unused rest of its newest chunk (next slot, end)
     bins: Vec<Vec<u32>>,
     fresh: Vec<(u32, u32)>,
-    /// freed large blocks by their number of chunks
-    large_free: std::collections::BTreeMap<u32, Vec<u32>>,
+    /// the runs of chunks no block has (freed large blocks, neighbours made
+    /// one): their lengths by their first chunk, and the same by length; none
+    /// ends at the heap's end, which moves down instead
+    runs: std::collections::BTreeMap<u32, u32>,
+    runs_by_len: std::collections::BTreeSet<(u32, u32)>,
+    /// from this address the memory was never written: it is zero
+    clean: u32,
     /// the next heap block's serial number
     serial: u32,
-    globals: Vec<Ptr>,
+    globals: std::borrow::Cow<'static, [Ptr]>,
     pub(crate) errno: Ptr,
     pub(crate) files: c::Files,
     /// bytes allocated by malloc/realloc and not freed (for statistics)
@@ -463,6 +526,41 @@ pub struct Core {
 }
 
 static NEXT_CORE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A program's globals as every memory of it starts with them: made once for
+/// a library, whose instances are many (ox-sqlite issue 37).
+struct Image {
+    /// the table it is of (its address)
+    table: usize,
+    /// their bytes, from `G_BASE`
+    bytes: Vec<u8>,
+    ptrs: Vec<Ptr>,
+}
+
+impl Image {
+    fn new(globals: &[Global]) -> Image {
+        let mut end = G_BASE;
+        for g in globals {
+            assert!(g.addr >= end && g.addr % 16 == 0, "a global at {:#x}: not after the one before, or not aligned", g.addr);
+            end = g.addr.checked_add(g.size.max(1)).and_then(|e| e.checked_next_multiple_of(16)).expect("the globals fit the memory");
+        }
+        let mut bytes = vec![0; (end - G_BASE) as usize];
+        for g in globals {
+            let at = (g.addr - G_BASE) as usize;
+            let n = g.init.len().min(g.size as usize);
+            bytes[at..at + n].copy_from_slice(&g.init[..n]);
+            for r in g.relocs {
+                let to = match r.to {
+                    Target::Global(a) => Ptr::global(a),
+                    Target::Func(f) => Ptr::func(f),
+                }
+                .add(r.add);
+                to.write(&mut bytes[at + r.off as usize..]);
+            }
+        }
+        Image { table: globals.as_ptr() as usize, bytes, ptrs: globals.iter().map(|g| Ptr::global(g.addr)).collect() }
+    }
+}
 
 /// Calls into the translated program through a function pointer.
 pub struct Hooks {
@@ -798,20 +896,70 @@ impl M<'_> {
         }
     }
 
-    /// `k` new chunks at the heap's end, the first marked `first` (the
-    /// memory grown to hold them); None when the memory cannot.
-    fn new_chunks(&mut self, k: u32, first: u32) -> Option<u32> {
-        let start = self.brk;
-        let end = start as usize + k as usize * CHUNK as usize;
-        if !self.reach(end) {
-            return None;
-        }
-        self.chunks.push(first);
+    /// `k` chunks in a row for a new block, the first marked `first`: from
+    /// the shortest free run that has them, else at the heap's end; None when
+    /// the memory cannot. The first `zero` bytes of them are zero.
+    fn new_chunks(&mut self, k: u32, first: u32, zero: usize) -> Option<u32> {
+        let run = self.runs_by_len.range((k, 0)..).next().copied();
+        let c = match run {
+            Some((len, c)) => {
+                self.runs_by_len.remove(&(len, c));
+                self.runs.remove(&c);
+                if len > k {
+                    self.runs.insert(c + k, len - k);
+                    self.runs_by_len.insert((len - k, c + k));
+                }
+                c
+            }
+            None => {
+                let end = self.brk as usize + k as usize * CHUNK as usize;
+                if !self.reach(end) {
+                    return None;
+                }
+                self.brk = end as u32;
+                let c = self.chunks.len();
+                self.chunks.resize(c + k as usize, 0);
+                c as u32
+            }
+        };
+        self.chunks[c as usize] = first;
         for back in 1..k {
-            self.chunks.push(LARGE_REST | back);
+            self.chunks[(c + back) as usize] = if first & LARGE != 0 { LARGE_REST | back } else { first | back << BACK };
         }
-        self.brk = end as u32;
+        let start = self.heap_base + c * CHUNK;
+        if start < self.clean {
+            let i = (start - BASE) as usize;
+            let n = zero.min((self.clean - start) as usize);
+            self.mem[i..i + n].fill(0);
+        }
+        self.clean = self.clean.max(self.brk);
         Some(start)
+    }
+
+    /// The `k` chunks from chunk `c`, a freed large block's: a free run, one
+    /// with the free runs beside it, or the heap's end moved down.
+    fn free_chunks(&mut self, mut c: u32, mut k: u32) {
+        // (its first keeps its mark: a pointer to the block finds its header,
+        // which says it was freed)
+        self.chunks[c as usize + 1..(c + k) as usize].fill(0);
+        if let Some((&b, &len)) = self.runs.range(..c).next_back() {
+            if b + len == c {
+                self.runs.remove(&b);
+                self.runs_by_len.remove(&(len, b));
+                (c, k) = (b, len + k);
+            }
+        }
+        if let Some(len) = self.runs.remove(&(c + k)) {
+            self.runs_by_len.remove(&(len, c + k));
+            k += len;
+        }
+        if (c + k) as usize == self.chunks.len() {
+            self.chunks.truncate(c as usize);
+            self.brk = self.heap_base + c * CHUNK;
+        } else {
+            self.runs.insert(c, k);
+            self.runs_by_len.insert((k, c));
+        }
     }
 
     /// The header before address `a`, if one is there.
@@ -850,31 +998,37 @@ impl M<'_> {
     /// The memory does not grow while it is lent as a slice; its owner
     /// grows it between calls (`Core::grown`).
     fn reach(&mut self, end: usize) -> bool {
-        end - BASE as usize + SLACK <= self.mem.len()
+        let fits = end - BASE as usize + SLACK <= self.mem.len();
+        if !fits {
+            // (the next call finds more, if the system has it)
+            self.grow_at = 0;
+        }
+        fits
     }
 
     /// A new block of n zero bytes, or null when the memory cannot hold it:
     /// the last freed block of its size class, or the next unused slot of
-    /// the class's newest chunk, or a new chunk; a large one, a freed run
-    /// of as many chunks or new chunks.
+    /// the class's newest chunk, or a new chunk; a large one, chunks of its
+    /// own (`new_chunks`).
     #[inline]
     pub(crate) fn try_block(&mut self, n: usize, kind: Kind) -> Ptr {
         if n as u64 > MAX_OBJECT || self.heap_base == 0 {
             return Ptr::NULL;
         }
-        let reused = match slot_of(n) {
-            Slot::Small(bin, _) => self.bins[bin].pop(),
-            Slot::Large(k) => self.large_free.get_mut(&k).and_then(Vec::pop),
-        };
-        let a = match reused {
-            Some(a) => {
-                let i = (a - BASE) as usize;
-                self.mem[i..i + n].fill(0);
-                a
-            }
-            // (a slot never used, and new chunks, are zero)
-            None => match self.unused_slot(n) {
-                Some(a) => a,
+        let a = match slot_of(n) {
+            Slot::Small(bin, cap) => match self.bins[bin].pop() {
+                Some(a) => {
+                    let i = (a - BASE) as usize;
+                    self.mem[i..i + n].fill(0);
+                    a
+                }
+                None => match self.unused_slot(bin, cap) {
+                    Some(a) => a,
+                    None => return Ptr::NULL,
+                },
+            },
+            Slot::Large(k) => match self.new_chunks(k, LARGE | k, HDR + n) {
+                Some(a) => a + HDR as u32,
                 None => return Ptr::NULL,
             },
         };
@@ -884,24 +1038,20 @@ impl M<'_> {
         Ptr(((serial as u64) << 32) | a as u64)
     }
 
-    /// A slot never used for a block of n bytes (its block's address).
-    fn unused_slot(&mut self, n: usize) -> Option<u32> {
-        match slot_of(n) {
-            Slot::Small(bin, cap) => {
-                let slot = (HDR + cap) as u32;
-                let (next, end) = self.fresh[bin];
-                let at = if next + slot <= end {
-                    next
-                } else {
-                    let c = self.new_chunks(1, slot)?;
-                    self.fresh[bin].1 = c + CHUNK;
-                    c
-                };
-                self.fresh[bin].0 = at + slot;
-                Some(at + HDR as u32)
-            }
-            Slot::Large(k) => Some(self.new_chunks(k, LARGE | k)? + HDR as u32),
-        }
+    /// A slot never used of a size class (its block's address): zero.
+    fn unused_slot(&mut self, bin: usize, cap: usize) -> Option<u32> {
+        let slot = (HDR + cap) as u32;
+        let (next, end) = self.fresh[bin];
+        let at = if next + slot <= end {
+            next
+        } else {
+            let bytes = span(slot) * CHUNK;
+            let c = self.new_chunks(span(slot), slot, bytes as usize)?;
+            self.fresh[bin].1 = c + bytes;
+            c
+        };
+        self.fresh[bin].0 = at + slot;
+        Some(at + HDR as u32)
     }
 
     #[inline]
@@ -913,15 +1063,15 @@ impl M<'_> {
         p
     }
 
-    /// Frees the live block that starts at p (checked: `live`), for the
-    /// next block of its size class.
+    /// Frees the live block that starts at p (checked: `live`): a slot for
+    /// the next block of its size class, chunks for any large block.
     #[inline]
     pub(crate) fn release(&mut self, p: Ptr) {
         let b = self.live(p, "free");
         self.set_hdr(p.off(), &Block { live: false, ..b });
         match slot_of(b.len) {
             Slot::Small(bin, _) => self.bins[bin].push(p.off()),
-            Slot::Large(k) => self.large_free.entry(k).or_default().push(p.off()),
+            Slot::Large(k) => self.free_chunks((p.off() - HDR as u32 - self.heap_base) / CHUNK, k),
         }
     }
 
@@ -1020,15 +1170,44 @@ impl M<'_> {
     /// a constant size).
     #[inline(always)]
     pub fn alloca(&mut self, n: u64) -> Ptr {
-        let a = self.sp;
-        let end = a as u64 + n.max(1).next_multiple_of(16);
-        if end > self.stack_end as u64 {
-            self.stack_overflow(n);
+        let mut a = self.sp;
+        let size = n.max(1).next_multiple_of(16);
+        // (also not in the part the top was in last: below its start)
+        if a.wrapping_sub(self.stack_start) as u64 + size > self.stack_len as u64 {
+            a = self.more_stack(n);
         }
-        self.sp = end as u32;
+        self.sp = a + size as u32;
         let i = (a - BASE) as usize;
         self.mem[i..i + n as usize].fill(0);
         Ptr(a as u64)
+    }
+
+    /// Where a local of n bytes goes that does not fit the part of the stack
+    /// that was used last: the first part when the top is in it again, else
+    /// the second.
+    #[cold]
+    #[inline(never)]
+    fn more_stack(&mut self, n: u64) -> u32 {
+        let (a, size) = (self.sp, n.max(1).next_multiple_of(16));
+        let [first, mut second] = self.stack_parts;
+        let in_first = first.0 <= a && a <= first.1;
+        if in_first && a as u64 + size <= first.1 as u64 {
+            (self.stack_start, self.stack_len) = (first.0, first.1 - first.0);
+            return a;
+        }
+        if in_first && second.1 == 0 {
+            // (a small memory may have less than all of it)
+            let p = [STACK_SIZE, STACK_SIZE / 4, STACK_SIZE / 16].into_iter().map(|k| (self.try_block(k as usize, Kind::Map), k)).find(|p| !p.0.is_null());
+            if let Some((p, k)) = p {
+                second = (p.off(), p.off() + k);
+                self.stack_parts[1] = second;
+            }
+        }
+        if !in_first || size > (second.1 - second.0) as u64 {
+            self.stack_overflow(n);
+        }
+        (self.stack_start, self.stack_len) = (second.0, second.1 - second.0);
+        second.0
     }
 
     /// The variadic arguments of a call, in a stack block: 8 bytes each (a
@@ -1071,15 +1250,21 @@ impl Core {
         Core {
             id: 0,
             sp: 0,
-            stack_end: 0,
+            stack_start: 0,
+            stack_len: 0,
+            stack_parts: [(0, 0); 2],
             heap_base: 0,
             brk: 0,
             chunks: Vec::new(),
+            grow_at: 0,
+            _live: None,
             bins: Vec::new(),
             fresh: Vec::new(),
-            large_free: Default::default(),
+            runs: Default::default(),
+            runs_by_len: Default::default(),
+            clean: 0,
             serial: 1,
-            globals: Vec::new(),
+            globals: Default::default(),
             errno: Ptr::NULL,
             files: c::Files::default(),
             heap_bytes: 0,
@@ -1112,9 +1297,10 @@ impl Core {
             0 => return None,
             k if k & LARGE_REST != 0 => base - (k & !LARGE_REST) * CHUNK,
             k if k & LARGE != 0 => base,
-            slot => {
+            k => {
+                let (base, slot) = (base - (k >> BACK) * CHUNK, k & ((1 << BACK) - 1));
                 let s = base + (a - base) / slot * slot;
-                if s + slot > base + CHUNK {
+                if s + slot > base + span(slot) * CHUNK {
                     return None;
                 }
                 s
@@ -1143,17 +1329,17 @@ impl Core {
     /// The locals above `mark` end (a frame's end).
     #[inline(always)]
     fn pop_to(&mut self, mark: u32) {
-        debug_assert!(mark <= self.sp);
         self.sp = mark;
     }
 
     /// Memory statistics (CRT_STATS=1 prints them at exit).
     pub fn stats(&self) -> String {
         format!(
-            "crt: heap {} chunks, {} bytes in live blocks, {} blocks free",
+            "crt: heap {} chunks, {} of them free, {} bytes in live blocks, {} blocks free",
             self.chunks.len(),
+            self.runs.values().sum::<u32>(),
             self.heap_bytes,
-            self.bins.iter().map(Vec::len).sum::<usize>() + self.large_free.values().map(Vec::len).sum::<usize>()
+            self.bins.iter().map(Vec::len).sum::<usize>()
         )
     }
 
@@ -1170,63 +1356,84 @@ impl Core {
     }
 
 
-/// A memory of `size` bytes at least and its state, with the program's
-    /// globals at their addresses (global i of the table is `g(i)`), the
-    /// stack after them and the heap after it.
+    /// A memory of `size` bytes at least and its state (`Core::made`).
     pub fn new(globals: &[Global], size: usize) -> (Vec<u8>, Core) {
-        let mut core = Core { id: NEXT_CORE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), ..Core::empty() };
-        let mut end = G_BASE;
-        for g in globals {
-            assert!(g.addr >= end && g.addr % 16 == 0, "a global at {:#x}: not after the one before, or not aligned", g.addr);
-            end = g.addr.checked_add(g.size.max(1)).and_then(|e| e.checked_next_multiple_of(16)).expect("the globals fit the memory");
-        }
-        core.sp = end.next_multiple_of(4096);
-        core.stack_end = core.sp + STACK_SIZE;
-        core.heap_base = core.stack_end.next_multiple_of(CHUNK);
+        let image = Image::new(globals);
+        Core::made(&image, image.ptrs.clone().into(), |least| zeroed(size.clamp(least, LEN_MAX), &one_at_a_time()).or_else(|| library_memory(least)))
+            .unwrap_or_else(|| panic!("{NO_MEMORY}"))
+    }
+
+    /// The memory `memory` gives, which is told the least it can be, and its
+    /// state, with the program's globals (`image`; global i of their table is
+    /// `g(i)`), the stack after them and the heap after it.
+    fn made(image: &Image, globals: std::borrow::Cow<'static, [Ptr]>, memory: impl FnOnce(usize) -> Option<Vec<u8>>) -> Option<(Vec<u8>, Core)> {
+        let mut core = Core { id: NEXT_CORE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), globals, ..Core::empty() };
+        core.sp = (G_BASE + image.bytes.len() as u32).next_multiple_of(4096);
+        core.heap_base = (core.sp + STACK_FIRST).next_multiple_of(CHUNK);
+        core.stack_parts[0] = (core.sp, core.heap_base);
+        (core.stack_start, core.stack_len) = (core.sp, core.heap_base - core.sp);
         core.brk = core.heap_base;
+        core.clean = core.brk;
         core.bins = vec![Vec::new(); BINS];
         core.fresh = vec![(0, 0); BINS];
-        let least = (core.brk - BASE) as usize + HEAP_FIRST + SLACK;
-        let mut mem = vec![0u8; size.clamp(least, MEM_MAX - BASE as usize + SLACK)];
-        for g in globals {
-            let p = Ptr::global(g.addr);
-            let n = g.init.len().min(g.size as usize);
-            mem.bytes_mut(p, n).copy_from_slice(&g.init[..n]);
-            core.globals.push(p);
-        }
-        for g in globals {
-            for r in g.relocs {
-                let to = match r.to {
-                    Target::Global(a) => Ptr::global(a),
-                    Target::Func(f) => Ptr::func(f),
-                }
-                .add(r.add);
-                mem.st(Ptr::global(g.addr).add(r.off as i64), to);
-            }
-        }
+        let mut mem = memory((core.brk - BASE) as usize + HEAP_FIRST + SLACK)?;
+        core.grow_at = mem.len() / 2;
+        core._live = Some(Live::new());
+        mem.bytes_mut(Ptr::global(G_BASE), image.bytes.len()).copy_from_slice(&image.bytes);
         let mut m = M { mem: &mut mem, core: &mut core };
         m.core.errno = m.block(4, Kind::Global);
         c::init(m.mem, m.core);
-        (mem, core)
+        Some((mem, core))
     }
 
     /// The memory grown for the next call when more than half of it is
-    /// in use (doubled, to at most 4 GiB), so a call can use at least as
-    /// much again as is in use. Only its owner can, between calls: a
-    /// memory lent as a slice does not grow.
-    pub fn grown(&self, mem: &mut Vec<u8>) {
-        let used = (self.brk - BASE) as usize + SLACK;
-        let most = MEM_MAX - BASE as usize + SLACK;
-        if used > mem.len() / 2 && mem.len() < most {
-            let to = (mem.len() * 2).min(most);
-            if mem.try_reserve_exact(to - mem.len()).is_ok() {
-                mem.resize(to, 0);
-            }
+    /// in use (doubled, to at most 4 GiB; less where the system has less), so
+    /// a call can use at least as much again as is in use. Only its owner can,
+    /// between calls: a memory lent as a slice does not grow.
+    #[inline]
+    pub fn grown(&mut self, mem: &mut Vec<u8>) {
+        if self.in_use() > self.grow_at {
+            self.grow(mem);
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, mem: &mut Vec<u8>) {
+        let (used, len) = (self.in_use(), mem.len());
+        // (the old memory is there until the new one has its bytes)
+        let one = one_at_a_time();
+        let r = room(2 * len + 2 * KEEP, 2 << 20);
+        let most = if r > 2 * KEEP { r - KEEP } else if r >= 2 * SPARE { r / 2 } else { (r / 2).min(FRESH - 1) };
+        let to = (2 * len).max(if most >= 2 * FRESH { FRESH } else { 0 }).min(LEN_MAX).min(most);
+        if to > len + len / 8 {
+            if let Some(mut m) = zeroed(to, &one) {
+                m[..used].copy_from_slice(&mem[..used]);
+                *mem = m;
+                // (what is past the bytes in use was not copied: zero)
+                self.clean = self.brk;
+                self.grow_at = to / 2;
+                return;
+            }
+        }
+        // not now: again when half of what is left is used
+        self.grow_at = if len < LEN_MAX { used + (len - used) / 2 } else { usize::MAX };
+    }
+
+    /// A copy of the memory for a while (`Library::detach`): of its length,
+    /// or where the system refuses that, of what is in use and a part of
+    /// what the system has.
+    pub fn copied(&self, mem: &[u8]) -> Vec<u8> {
+        let (used, one) = (self.in_use(), one_at_a_time());
+        let mut m = zeroed(mem.len(), &one)
+            .or_else(|| zeroed((room(mem.len(), used) / 2).clamp(used + SLACK, mem.len()), &one))
+            .unwrap_or_else(|| panic!("out of memory: the system has no {used} bytes for a copy of the instance's memory"));
+        m[..used].copy_from_slice(&mem[..used]);
+        m
+    }
+
     /// The bytes of the memory in use, from its start: the globals, the
-    /// stack and the heap so far. Past them it was never written.
+    /// stack and the heap. What is past them is nobody's.
     pub fn in_use(&self) -> usize {
         (self.brk - BASE) as usize
     }
@@ -1274,28 +1481,112 @@ pub fn utf16_nul(s: &[u16]) -> Vec<u8> {
 /// until used. A program runs as one call, so its memory is not grown.
 const PROGRAM_MEMORY: usize = 1 << 31;
 
-/// The least memory a library's instance starts with (`library_memory`).
+/// How many memories there are (`library_memory` asks), each with a `Live`.
+static LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+struct Live;
+impl Live {
+    fn new() -> Live {
+        LIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Live
+    }
+}
+impl Drop for Live {
+    fn drop(&mut self) {
+        LIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The memory a library's instance starts with on Windows.
 const LIBRARY_MEMORY: usize = 64 << 20;
+
+/// Where the system has a limit, this much of it is left alone: for the
+/// program's own use, and so that many instances fit, small ones.
+const KEEP: usize = 96 << 20;
+/// What there must be beside a memory when it is asked for (`zeroed`): more
+/// than another thread takes in that moment, even where glibc reserves
+/// 64 MiB for the thread's first allocation.
+const SPARE: usize = 66 << 20;
+/// A block of this size is always fresh zero pages. A smaller one glibc
+/// takes from its own heap once one like it was freed, and writes the zeros
+/// (32 MiB is its `DEFAULT_MMAP_THRESHOLD_MAX`): all of it is resident then.
+const FRESH: usize = 33 << 20;
+
+/// How many bytes the system would give now, at most `most`; 0 when that is
+/// less than `least`. A limit is read, not tried: trying takes the room from
+/// the program's other threads for a moment, and their next allocation
+/// would fail.
+fn room(most: usize, least: usize) -> usize {
+    let left = limits().unwrap_or(u64::MAX);
+    let mut n = most;
+    if left < most as u64 {
+        n = left as usize;
+    } else {
+        while n >= least && !gives(n) {
+            n -= n / 16;
+        }
+    }
+    if n < least { 0 } else { n }
+}
+
+/// How many bytes of address space the limits of the process (`ulimit -v`,
+/// `ulimit -d`) and of a system that promises no more than it has
+/// (`vm.overcommit_memory` 2) leave now: on Linux, where they say so.
+fn limits() -> Option<u64> {
+    if !cfg!(any(target_os = "linux", target_os = "android")) {
+        return None;
+    }
+    let read = |p: &str| std::fs::read_to_string(p).ok();
+    // the number after a name at the start of a line
+    let number = |text: &str, name: &str| -> Option<u64> { text.lines().find_map(|l| l.strip_prefix(name))?.split_whitespace().next()?.parse().ok() };
+    let (limits, used) = (read("/proc/self/limits")?, read("/proc/self/status")?);
+    let mut left = u64::MAX;
+    for (limit, use_of) in [("Max address space", "VmSize:"), ("Max data size", "VmData:")] {
+        // ("unlimited" is no number)
+        if let Some(n) = number(&limits, limit) {
+            left = left.min(n.saturating_sub(number(&used, use_of)? << 10));
+        }
+    }
+    if read("/proc/sys/vm/overcommit_memory").is_some_and(|v| v.trim() == "2") {
+        let all = read("/proc/meminfo")?;
+        left = left.min(number(&all, "CommitLimit:")?.saturating_sub(number(&all, "Committed_AS:")?) << 10);
+    }
+    Some(left)
+}
 
 /// The memory a library's instance starts with. It cannot grow during a
 /// call, so it is all the 4 GiB an address can name, of zero pages the
 /// system gives when they are first touched: 64 MiB or 4 GiB cost the same
-/// until used. Less where the system would refuse twice that (a limit on
-/// the process's address space, a small machine: the rest is the host
-/// program's), and the least on Windows, which sets memory aside when it is
-/// asked for; there `Core::grown` makes it larger between calls.
-fn library_memory() -> usize {
-    let gives = |n: usize| {
-        let mut v: Vec<u8> = Vec::new();
-        let ok = v.try_reserve_exact(n).is_ok();
-        std::hint::black_box(&v);
-        ok
+/// until used. Where the system would refuse twice that (a limit on the
+/// process's address space, a small machine), it is a good third of what there
+/// is beyond `KEEP` (where that is little, half of all while there is no
+/// other instance): enough for one large call, and there is still
+/// room for others and for the host program; the least it can be (`least`) when there is no
+/// more. `Core::grown` makes it larger between calls. On Windows, which sets
+/// memory aside when it is asked for, it starts small. None when the system
+/// has not even the least.
+fn library_memory(least: usize) -> Option<Vec<u8>> {
+    let one = one_at_a_time();
+    let n = if cfg!(windows) {
+        LIBRARY_MEMORY
+    } else if gives(2 * LEN_MAX) {
+        LEN_MAX
+    } else {
+        let r = room(2 * LEN_MAX, KEEP);
+        let more = r.saturating_sub(KEEP);
+        if r < 1200 << 20 && LIVE.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            (r / 2).min(r.saturating_sub(SPARE + (1 << 20)))
+        } else if more / 8 * 3 < FRESH && more >= FRESH {
+            FRESH
+        } else {
+            more / 8 * 3
+        }
     };
-    if cfg!(windows) {
-        return LIBRARY_MEMORY;
-    }
-    [MEM_MAX, 1 << 31, 1 << 30, 1 << 28].into_iter().find(|&n| gives(2 * n)).unwrap_or(LIBRARY_MEMORY)
+    zeroed(n.clamp(least, LEN_MAX), &one).or_else(|| zeroed(least, &one))
 }
+
+/// What a panic says where there is no memory for an instance and no result
+/// to say it in.
+pub const NO_MEMORY: &str = "out of memory: the system has none for an instance of the library";
 
 impl Runtime {
     /// A program's memory and state, with its globals at their addresses.
@@ -1305,8 +1596,17 @@ impl Runtime {
 
     /// A library instance's memory and state: `library_memory` to start
     /// with, grown by its owner between calls (`Core::grown`).
-    pub fn for_library(globals: &[Global]) -> (Vec<u8>, Self) {
-        Runtime::with_memory(globals, library_memory())
+    pub fn for_library(globals: &'static [Global]) -> Option<(Vec<u8>, Self)> {
+        static IMAGE: std::sync::OnceLock<Image> = std::sync::OnceLock::new();
+        let image = IMAGE.get_or_init(|| Image::new(globals));
+        // (a process has one library over this runtime, but for tests)
+        let (mem, core) = if image.table == globals.as_ptr() as usize {
+            Core::made(image, image.ptrs[..].into(), library_memory)?
+        } else {
+            let own = Image::new(globals);
+            Core::made(&own, own.ptrs.clone().into(), library_memory)?
+        };
+        Some((mem, Runtime { core, hooks: Hooks::default(), objects: Default::default() }))
     }
 
     /// A memory of `size` bytes at least, and its state.
@@ -1407,7 +1707,7 @@ mod tests {
 
     #[test]
     fn heap_blocks() {
-        let (mut mem_, mut core_) = Core::new(&[], 0);
+        let (mut mem_, mut core_) = Core::new(&[], 8 << 20);
         let m = &mut M { mem: &mut mem_, core: &mut core_ };
         let p = m.malloc(8);
         m.st(p.add(4), 7i32);
@@ -1426,13 +1726,125 @@ mod tests {
         let r = m.malloc(100);
         assert_eq!(r.off(), q.off());
         assert_eq!(m.ld::<i32>(r.add(4)), 0);
-        // the heap grows the memory; a block's address and bytes stay
         m.st(r, 9u64);
         let big = m.malloc(3 << 20);
+        assert!(!big.is_null());
         m.st(big.add((3 << 20) - 8), 1u64);
         assert_eq!(m.ld::<u64>(r), 9);
         m.free(big);
         m.free(r);
+    }
+
+    /// Large blocks of ever new sizes, two at a time, use the memory of those
+    /// freed (ox-sqlite issue 26): 64 MiB hold any number of them. Before,
+    /// a freed large block was only for one of its own number of chunks.
+    #[test]
+    fn large_blocks_of_many_sizes() {
+        let (mut mem_, mut core_) = Core::new(&[], 64 << 20);
+        let m = &mut M { mem: &mut mem_, core: &mut core_ };
+        let small = m.malloc(100);
+        for i in 0..200 {
+            let n = (8 << 20) + i * 100_000;
+            let p = m.malloc(n);
+            let q = m.malloc(n + 1);
+            assert!(!p.is_null() && !q.is_null(), "{n}");
+            m.st(p.add(n as i64 - 8), !0u64);
+            m.st(q, !0u64);
+            // (the order they are freed in: both)
+            for b in if i % 2 == 0 { [p, q] } else { [q, p] } {
+                m.free(b);
+                assert!(!m.is_live(b));
+            }
+        }
+        // all of it is one again, and its bytes are zero for the next
+        let all = m.malloc(48 << 20);
+        assert!(m.bytes(all, 48 << 20).iter().all(|&b| b == 0));
+        assert!(m.is_live(small));
+    }
+
+    /// Runs of chunks freed in any order become one, also between blocks that
+    /// stay; a small block's chunk may come from one, zero.
+    #[test]
+    fn freed_runs_of_chunks_join() {
+        let (mut mem_, mut core_) = Core::new(&[], 64 << 20);
+        let m = &mut M { mem: &mut mem_, core: &mut core_ };
+        const N: u64 = 200_000;
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let p = [0; 3].map(|_| m.malloc(N));
+            let kept = m.malloc(N);
+            for q in p {
+                m.memset(q, 0xff, N);
+            }
+            for i in order {
+                m.free(p[i]);
+            }
+            let end = m.brk;
+            let one = m.malloc(3 * N);
+            assert_eq!((one.off(), m.brk), (p[0].off(), end));
+            assert!(m.bytes(one, 3 * N as usize).iter().all(|&b| b == 0));
+            assert!(p.iter().all(|&q| !m.is_live(q)) && m.is_live(kept));
+            m.memset(one, 0xff, 3 * N);
+            m.free(one);
+            // slots of a class no other test block has
+            let s = m.malloc(1500);
+            assert!(s.off() < kept.off() && m.bytes(s, 1500).iter().all(|&b| b == 0));
+            assert!(panics(|| m.free(one)).contains("pointer"));
+            m.free(kept);
+        }
+        assert!(m.runs.len() == m.runs_by_len.len());
+    }
+
+    /// A pointer to a freed large block stays dead whatever becomes of its
+    /// chunks: a second free, a realloc and the API's test of a handle stop.
+    #[test]
+    fn a_freed_large_block_stays_dead() {
+        let (mut mem_, mut core_) = Core::new(&[], 64 << 20);
+        let m = &mut M { mem: &mut mem_, core: &mut core_ };
+        const N: u64 = 200_000;
+        fn dead(m: &mut M, old: &[Ptr], when: &str) {
+            for &p in old {
+                assert!(!m.is_live(p), "{when}: {p:?} is live");
+                assert!(panics(|| m.free(p)).contains("pointer"), "{when}: {p:?} freed twice");
+                assert!(panics(|| { m.realloc(p, 10); }).contains("pointer"), "{when}: {p:?} made larger");
+                assert!(panics(|| m.live_handle(p)).contains("dangling"), "{when}: {p:?} as a handle");
+            }
+        }
+        let old = [0; 3].map(|_| m.malloc(N));
+        let kept = m.malloc(N);
+        // joined with the one before it, the one after it, and both
+        m.free(old[0]);
+        m.free(old[2]);
+        dead(m, &[old[0], old[2]], "alone");
+        m.free(old[1]);
+        dead(m, &old, "joined");
+        // given to another block: all of them to one, a part to a smaller
+        // one and the rest free, or to small blocks
+        for n in [3 * N, N, N / 2, N + N / 2] {
+            let new = m.malloc(n);
+            assert_eq!(new.off(), old[0].off());
+            m.memset(new, 0xff, n);
+            dead(m, &old, "in another block");
+            m.free(new);
+            dead(m, &old, "in another freed block");
+        }
+        let small: Vec<Ptr> = (0..2000).map(|_| m.malloc(300)).collect();
+        assert!(small.iter().any(|s| s.off() > old[2].off() && s.off() < kept.off()));
+        dead(m, &old, "in small blocks");
+        // cut off at the heap's end, and when the heap has grown over it again
+        let last = [0; 2].map(|_| m.malloc(N));
+        m.free(last[0]);
+        m.free(last[1]);
+        assert!(m.brk <= last[0].off());
+        dead(m, &last, "cut off");
+        for n in [N, 3 * N] {
+            let new = m.malloc(n);
+            assert_eq!(new.off(), last[0].off());
+            m.memset(new, 0xff, n);
+            dead(m, &last, "below the heap's end again");
+            m.free(new);
+        }
+        // (nothing that lives was harmed)
+        assert!(m.is_live(kept) && small.iter().all(|&s| m.is_live(s)));
     }
 
     /// A copy of every length to 40, apart and overlapping both ways.
@@ -1568,6 +1980,25 @@ mod tests {
             a
         });
         assert_eq!(again, kept);
+        // a stack that needs more than its first part goes on in the second,
+        // and back
+        for _ in 0..3 {
+            m.framed(|m| {
+                let a = m.alloca(mem, STACK_FIRST as u64 - 1024);
+                let b = m.framed(|m| {
+                    let b = m.alloca(mem, 4096);
+                    let c = m.alloca(mem, STACK_SIZE as u64 / 2);
+                    assert!(b.off() > a.off() + STACK_FIRST && c.off() == b.off() + 4096);
+                    mem.memset(b, 0xff, 4096);
+                    b
+                });
+                // (what fits the first part is in it again)
+                let d = m.alloca(mem, 512);
+                assert_eq!(d.off(), a.off() + STACK_FIRST - 1024);
+                assert_eq!(m.framed(|m| m.alloca(mem, 4096)), b);
+                assert!(mem.bytes(b, 4096).iter().all(|&x| x == 0));
+            });
+        }
         // the stack is bounded
         assert!(panics(|| {
             m.framed(|m| {
@@ -1949,7 +2380,7 @@ mod tests {
     /// null, not a write through null.
     #[test]
     fn a_library_has_room_in_one_call() {
-        let (mut mem, mut rt) = Runtime::for_library(&[]);
+        let (mut mem, mut rt) = Runtime::for_library(&[]).unwrap();
         if cfg!(all(target_os = "linux", target_pointer_width = "64")) {
             let p = rt.malloc(&mut mem, 200 << 20);
             assert!(!p.is_null());

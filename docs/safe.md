@@ -29,8 +29,9 @@ double` values (clang is told to make none of the first kind:
 * **One linear memory** (D65). An
   instance's C objects are all in one `Vec<u8>`: the globals at the
   addresses the translation gives them (`g::NAME`, from 0x10000), then
-  the stack of locals (8 MiB), then the heap, which grows the memory (at
-  most 4 GiB). A pointer, `Ptr(u64)`, is an address in it in its low 32
+  the stack of locals (256 KiB; a program that needs more goes on in a
+  second part of 8 MiB, a block of the heap), then the heap, which grows
+  the memory (at most 4 GiB). A pointer, `Ptr(u64)`, is an address in it in its low 32
   bits; an access takes the bytes at that address after one compare:
   the address is not below the memory's first (4096: null and offsets
   from it) and the bytes end inside the memory. The memory ends at least
@@ -68,10 +69,18 @@ double` values (clang is told to make none of the first kind:
   `crt::c::malloc(mem, rt, n)`). A slice cannot grow while it is lent: a
   program's memory is made once (2 GiB of zero pages, used as touched);
   a library instance's is made once too, all the 4 GiB an address can name
-  (less where the system refuses it; on Windows, which sets memory aside
-  when it is asked for, it starts at 64 MiB) and its owner doubles it between
+  (on Windows, which sets memory aside when it is asked for, it starts at
+  64 MiB) and its owner doubles it between
   calls when more than half is in use (`Core::grown`), so one call can
-  use at least as much again as is in use.
+  use at least as much again as is in use. Where the process has a limit
+  (`ulimit -v`, `ulimit -d`), the first instance takes about half of what
+  is left and later ones a share of the rest, down to 2.3 MiB, so one call
+  can use a part of the limit, not all of it. When there is not even that,
+  Level 2 gives `SQLITE_NOMEM` and Level 1's `Library::new` panics. Safe
+  Rust has no zero pages that can be refused, so crt asks for the memory,
+  gives it back, and takes it: if another thread takes the room in between,
+  the process aborts, as at any allocation. Memory set aside counts as
+  promised: a process with several instances may be refused a `fork`.
 * **`Runtime`** is the program's state: `Core` (where the stack and the heap
   are in the memory, FILEs, mmaps, the C library's state),
   which it derefs to, and the program's callbacks (`hooks`: qsort's
