@@ -44,7 +44,8 @@ double` values (clang is told to make none of the first kind:
   `realloc` or the API given what is not a live block's start (a pointer
   freed already, a pointer into a block, a stale pointer whose address
   another block has now, a block whose header the program overwrote);
-  the stack or the memory exhausted. Not caught: an access to another
+  the stack or the memory exhausted. After one the instance is not used again:
+  its files are closed and its calls fail ([api.md](api.md)). Not caught: an access to another
   object inside the memory (past an object's end, after `free`, a dead
   local). It does there what it does in C; it cannot leave the instance.
 * **The heap.** A block has a 16-byte header before its bytes (its

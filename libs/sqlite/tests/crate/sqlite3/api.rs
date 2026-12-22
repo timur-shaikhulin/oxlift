@@ -1003,3 +1003,53 @@ fn a_closures_own_panic_goes_through_unchanged() {
     .unwrap_err();
     assert_eq!(p.downcast_ref::<&str>(), Some(&"mine"));
 }
+
+#[test]
+fn a_panic_through_the_engine_stops_the_library() {
+    // the panic comes in the middle of an INSERT (ox-sqlite issue 66): none of
+    // its rows is in the file, which another library can open at once
+    let path = std::env::temp_dir().join(format!("ox-sqlite-stopped-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let path = path.to_str().unwrap();
+    let mut l = Library::new();
+    let db = l.sqlite3_open(path).unwrap();
+    let s = "CREATE TABLE t(x PRIMARY KEY); INSERT INTO t VALUES (0)";
+    assert_eq!(l.sqlite3_exec(db, s, None), Ok(()));
+    let boom = |l: &mut Library, ctx: Option<Handle<sqlite3_context>>, args: &[Handle<sqlite3_value>]| {
+        let i = l.sqlite3_value_int64(args[0]);
+        assert!(i < 500, "mine");
+        l.sqlite3_result_int64(ctx.unwrap(), i);
+    };
+    assert_eq!(l.sqlite3_create_function(db, "boom", 1, FunctionFlags::SQLITE_UTF8, Some(Box::new(boom)), None, None), Ok(()));
+    let insert = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 900) INSERT INTO t SELECT boom(i) FROM n";
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| l.sqlite3_exec(db, insert, None))).is_err());
+
+    let e = l.sqlite3_exec(db, "INSERT INTO t VALUES (-1)", None).unwrap_err();
+    assert_eq!(e.code, SQLITE_INTERNAL);
+    assert!(e.to_string().contains("stopped with a panic in an earlier call"), "{e}");
+    assert_eq!(l.sqlite3_open(path).unwrap_err().code, SQLITE_INTERNAL);
+    assert_eq!(l.sqlite3_close(db).unwrap_err().code, SQLITE_INTERNAL);
+
+    let mut other = Library::new();
+    let db = other.sqlite3_open(path).unwrap();
+    let count = prepare(&mut other, db, "SELECT count(*) FROM t");
+    assert_eq!(other.sqlite3_step(count), Ok(Step::Row));
+    assert_eq!(other.sqlite3_column_int64(count, 0), 1);
+    assert_eq!(other.sqlite3_finalize(count), Ok(()));
+    drop(l);
+    assert_eq!(other.sqlite3_exec(db, "INSERT INTO t VALUES (1)", None), Ok(()));
+    assert_eq!(other.sqlite3_close(db), Ok(()));
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn a_refused_handle_does_not_stop_the_library() {
+    // nothing of the engine ran: the caller's error alone
+    let mut l = Library::new();
+    let db = open(&mut l);
+    let s = prepare(&mut l, db, "SELECT 1");
+    assert_eq!(l.sqlite3_finalize(s), Ok(()));
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| l.sqlite3_step(s))).is_err());
+    assert_eq!(l.sqlite3_exec(db, "CREATE TABLE t(x)", None), Ok(()));
+    assert_eq!(l.sqlite3_close(db), Ok(()));
+}

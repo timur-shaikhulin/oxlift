@@ -525,6 +525,10 @@ pub struct Core {
     /// bytes allocated by malloc/realloc and not freed (for statistics)
     pub heap_bytes: usize,
     pub(crate) posix: posix::State,
+    /// the program stopped in the middle of something (`stopped`)
+    dead: bool,
+    /// `live_handle` refused a handle: the program itself did not stop
+    refused: bool,
 }
 
 static NEXT_CORE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -1313,6 +1317,8 @@ impl Core {
             files: c::Files::default(),
             heap_bytes: 0,
             posix: posix::State::default(),
+            dead: false,
+            refused: false,
         }
     }
 
@@ -1526,7 +1532,27 @@ impl Core {
         M { mem, core: self }.is_live(p)
     }
     pub fn live_handle(&mut self, mem: &mut [u8], p: Ptr) {
-        M { mem, core: self }.live_handle(p)
+        self.refused = true;
+        M { mem, core: self }.live_handle(p);
+        self.refused = false;
+    }
+
+    /// The program panicked: what it was changing is half changed, in its
+    /// memory and in its files, and nothing of it may go on. Its files are
+    /// closed at once, as when a process is killed, so its locks are gone and
+    /// what it left in them is as after a crash, and none is opened again. (Not
+    /// when a handle was refused: nothing of the program had run.)
+    #[cold]
+    pub fn stopped(&mut self) {
+        if !std::mem::take(&mut self.refused) {
+            self.dead = true;
+            self.posix.abandon();
+        }
+    }
+    /// Whether the program stopped so: it is not to be called again.
+    #[inline]
+    pub fn is_dead(&self) -> bool {
+        self.dead
     }
 }
 
