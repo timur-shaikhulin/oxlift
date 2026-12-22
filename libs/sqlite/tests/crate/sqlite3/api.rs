@@ -386,6 +386,224 @@ fn no_memory_for_a_parameter_is_an_error() {
     assert_eq!(l.sqlite3_finalize(stmt), Ok(()));
 }
 
+/// The instance's memory taken but for less than 8 MiB (addresses only: the
+/// blocks are not touched): a value of 8 MiB cannot be copied in.
+fn fill(l: &mut Library) -> Vec<Handle<Alloc>> {
+    let (mut n, mut held) = (1u64 << 30, Vec::new());
+    while n >= 8 << 20 {
+        match l.sqlite3_malloc64(n) {
+            Some(p) => held.push(p),
+            None => n /= 2,
+        }
+    }
+    held
+}
+
+fn free(l: &mut Library, held: Vec<Handle<Alloc>>) {
+    for p in held {
+        l.sqlite3_free(p);
+    }
+}
+
+/// The connection's error: code and message.
+fn error(l: &mut Library, db: Handle<sqlite3>) -> (i32, String) {
+    (l.sqlite3_errcode(db).0, l.sqlite3_errmsg(db).expect("a message").to_string_lossy().into_owned())
+}
+
+const TOO_BIG: (i32, &str) = (SQLITE_TOOBIG, "string or blob too big");
+const NO_MEMORY: (i32, &str) = (SQLITE_NOMEM, "out of memory");
+
+fn is(got: (i32, String), expected: (i32, &str), what: &str) {
+    assert_eq!((got.0, got.1.as_str()), expected, "{what}");
+}
+
+/// A value that cannot be copied in is refused as the engine refuses one:
+/// a misuse and a bad index first, then too big, then no memory; the
+/// connection has the error, the parameter is NULL (ox-sqlite issue 35).
+#[test]
+fn a_parameter_that_does_not_fit_is_refused_as_by_the_engine() {
+    type Bind = fn(&mut Library, Handle<sqlite3_stmt>, i32, &[u8]) -> Result<()>;
+    let binds: [(&str, Bind); 6] = [
+        ("blob", |l, s, i, v| l.sqlite3_bind_blob(s, i, Some(v))),
+        ("text", |l, s, i, v| l.sqlite3_bind_text(s, i, Some(v))),
+        ("text16", |l, s, i, v| l.sqlite3_bind_text16(s, i, Some(v))),
+        ("blob64", |l, s, i, v| l.sqlite3_bind_blob64(s, i, Some(v))),
+        ("text64", |l, s, i, v| l.sqlite3_bind_text64(s, i, Some(v), TextEncoding::SQLITE_UTF8)),
+        ("text64, UTF-16", |l, s, i, v| l.sqlite3_bind_text64(s, i, Some(v), TextEncoding::SQLITE_UTF16)),
+    ];
+    let big = vec![0u8; (1 << 31) + 16];   // (zero pages, never read)
+    for (name, bind) in binds {
+        // past what C's int holds; past SQLite's limit; past the memory
+        for (n, code) in [(big.len(), TOO_BIG), (1_000_000_010, TOO_BIG), (8 << 20, NO_MEMORY)] {
+            let what = format!("{name} of {n} bytes");
+            let mut l = Library::new();
+            let db = open(&mut l);
+            let stmt = prepare(&mut l, db, "SELECT typeof(?1)");
+            assert_eq!(l.sqlite3_bind_text(stmt, 1, Some(b"old")), Ok(()));
+            let held = fill(&mut l);
+            let e = bind(&mut l, stmt, 7, &big[..n]).unwrap_err();
+            assert_eq!(e.code, SQLITE_RANGE, "{what}");
+            is(error(&mut l, db), (SQLITE_RANGE, "column index out of range"), &what);
+            assert_eq!(l.sqlite3_step(stmt), Ok(Step::Row));
+            assert_eq!(l.sqlite3_column_text(stmt, 0), Some(c"text"), "{what}");
+            let e = bind(&mut l, stmt, 1, &big[..n]).unwrap_err();
+            assert_eq!(e.code, SQLITE_MISUSE, "{what}");
+            is(error(&mut l, db), (SQLITE_MISUSE, "bad parameter or other API misuse"), &what);
+            assert_eq!(l.sqlite3_reset(stmt), Ok(()));
+            let e = bind(&mut l, stmt, 1, &big[..n]).unwrap_err();
+            is((e.code, e.message.expect("a message")), code, &what);
+            is(error(&mut l, db), code, &what);
+            free(&mut l, held);
+            assert_eq!(l.sqlite3_step(stmt), Ok(Step::Row));
+            assert_eq!(l.sqlite3_column_text(stmt, 0), Some(c"null"), "{what}");
+        }
+    }
+}
+
+/// SQL, a changeset, a serialized database that cannot be copied in: the
+/// connection has the error too (ox-sqlite issue 35).
+#[test]
+fn a_connection_knows_what_did_not_fit() {
+    let mut l = Library::new();
+    let db = open(&mut l);
+    let held = fill(&mut l);
+    let mut sql = vec![b' '; 8 << 20];
+    sql[..8].copy_from_slice(b"SELECT 1");
+    let fine = |l: &mut Library| {
+        assert_eq!(l.sqlite3_exec(db, "SELECT 1", None), Ok(()));
+        assert_eq!(l.sqlite3_errcode(db).0, OK);
+    };
+    assert_eq!(l.sqlite3_prepare_v2(db, Some(&sql)).unwrap_err().code, SQLITE_NOMEM);
+    is(error(&mut l, db), NO_MEMORY, "prepare_v2");
+    fine(&mut l);
+    let e = l.sqlite3_exec(db, &sql, None).unwrap_err();
+    is((e.code, e.message.expect("a message")), NO_MEMORY, "exec");
+    is(error(&mut l, db), NO_MEMORY, "exec");
+    fine(&mut l);
+    assert_eq!(l.sqlite3changeset_apply(db, &mut sql, None, None).unwrap_err().code, SQLITE_NOMEM);
+    is(error(&mut l, db), NO_MEMORY, "changeset_apply");
+    fine(&mut l);
+    assert_eq!(l.sqlite3_deserialize(db, None, Some(&mut sql), 4096, DeserializeFlags(0)).unwrap_err().code, SQLITE_NOMEM);
+    is(error(&mut l, db), NO_MEMORY, "deserialize");
+    fine(&mut l);
+    // SQL longer than the connection takes, and than C's int counts
+    let big = vec![0u8; (1 << 31) + 16];
+    for n in [big.len(), 1_000_000_010] {
+        assert_eq!(l.sqlite3_prepare_v2(db, Some(&big[..n])).unwrap_err().code, SQLITE_TOOBIG);
+        assert_eq!(l.sqlite3_errcode(db).0, SQLITE_TOOBIG);
+    }
+    // no memory for an argument of a format: NULL, not the text without it
+    let big = std::ffi::CString::new(vec![b'x'; 8 << 20]).unwrap();
+    assert_eq!(l.sqlite3_mprintf("%s", &mut [Arg::Text(&big)]), None);
+    // not a byte: the small blocks a call writes its results to
+    let mut all = Vec::new();
+    let mut n = 1u64 << 20;
+    while n > 0 {
+        match l.sqlite3_malloc64(n) {
+            Some(p) => all.push(p),
+            None => n /= 2,
+        }
+    }
+    assert_eq!(l.sqlite3_prepare_v2(db, Some(b"SELECT 1")).unwrap_err().code, SQLITE_NOMEM);
+    is(error(&mut l, db), NO_MEMORY, "prepare_v2, no memory at all");
+    assert_eq!(l.sqlite3_mprintf("%d", &mut [Arg::Int(1)]), None);
+    free(&mut l, all);
+    free(&mut l, held);
+    fine(&mut l);
+}
+
+/// A function's result that cannot be copied in fails the statement, as
+/// one the engine refuses does (ox-sqlite issue 34).
+#[test]
+fn a_result_that_does_not_fit_fails_the_statement() {
+    type Give = fn(&mut Library, Handle<sqlite3_context>, &[u8]);
+    type Function = Box<dyn Fn(&mut Library, Option<Handle<sqlite3_context>>, &[Handle<sqlite3_value>]) + Send + Sync>;
+    let gives: [(&str, Give); 9] = [
+        ("blob", |l, c, v| l.sqlite3_result_blob(c, Some(v))),
+        ("text", |l, c, v| l.sqlite3_result_text(c, Some(v))),
+        ("text16", |l, c, v| l.sqlite3_result_text16(c, Some(v))),
+        ("text16le", |l, c, v| l.sqlite3_result_text16le(c, Some(v))),
+        ("text16be", |l, c, v| l.sqlite3_result_text16be(c, Some(v))),
+        ("blob64", |l, c, v| l.sqlite3_result_blob64(c, Some(v))),
+        ("text64", |l, c, v| l.sqlite3_result_text64(c, Some(v), TextEncoding::SQLITE_UTF8)),
+        ("error", |l, c, v| l.sqlite3_result_error(c, Some(v))),
+        ("error16", |l, c, v| l.sqlite3_result_error16(c, Some(v))),
+    ];
+    let big = std::sync::Arc::new(vec![0u8; (1 << 31) + 16]);
+    for (name, give) in gives {
+        for (n, code) in [(big.len(), TOO_BIG), (1_000_000_010, TOO_BIG), (8 << 20, NO_MEMORY)] {
+            // (SQLite drops an error's message that is too big: an error without one)
+            let code = if name.starts_with("error") && code == TOO_BIG { (SQLITE_ERROR, "") } else { code };
+            let what = format!("{name} of {n} bytes");
+            let mut l = Library::new();
+            let db = open(&mut l);
+            let big = big.clone();
+            // (a result set before is not the error's message)
+            let f: Function = Box::new(move |l, c, _| {
+                let c = c.expect("a context");
+                l.sqlite3_result_text(c, Some(b"before"));
+                give(l, c, &big[..n])
+            });
+            assert_eq!(l.sqlite3_create_function_v2(db, "big", 0, FunctionFlags::SQLITE_UTF8, Some(f), None, None), Ok(()));
+            let stmt = prepare(&mut l, db, "SELECT big()");
+            let held = fill(&mut l);
+            let e = l.sqlite3_step(stmt).unwrap_err();
+            is((e.code, e.message.expect("a message")), code, &what);
+            is(error(&mut l, db), code, &what);
+            free(&mut l, held);
+            assert_eq!(l.sqlite3_finalize(stmt).unwrap_err().code, code.0, "{what}");
+            exec(&mut l, db, "SELECT 1");
+        }
+    }
+}
+
+/// A buffer that does not fit: a blob is read and written by parts, a text
+/// written elsewhere first; nothing is copied back from nowhere (ox-sqlite
+/// issue 36).
+#[test]
+fn a_buffer_that_does_not_fit() {
+    const N: usize = 8 << 20;
+    let mut l = Library::new();
+    let db = open(&mut l);
+    exec(&mut l, db, "CREATE TABLE t(id INTEGER PRIMARY KEY, b); INSERT INTO t VALUES (1, zeroblob(8388618))");
+    let blob = l.sqlite3_blob_open(db, "main", "t", "b", 1, 1).unwrap();
+    // (the pages are changed once, so in memory: what is read back is ours)
+    let mut buf: Vec<u8> = (0..N).map(|i| (i % 251) as u8).collect();
+    assert_eq!(l.sqlite3_blob_write(blob, &buf, 5), Ok(()));
+    let held = fill(&mut l);
+    let mut back = vec![1u8; N];
+    assert_eq!(l.sqlite3_blob_read(blob, &mut back, 5), Ok(()));
+    assert!(back == buf);
+    // the range is the whole buffer's, tested before any of it is read or written
+    for at in [-1, 11, i32::MAX] {
+        assert_eq!(l.sqlite3_blob_read(blob, &mut back, at).unwrap_err().code, SQLITE_ERROR, "{at}");
+        is(error(&mut l, db), (SQLITE_ERROR, "SQL logic error"), "blob_read");
+        assert_eq!(l.sqlite3_blob_write(blob, &vec![9u8; N], at).unwrap_err().code, SQLITE_ERROR, "{at}");
+        is(error(&mut l, db), (SQLITE_ERROR, "SQL logic error"), "blob_write");
+    }
+    assert!(back == buf);
+    assert_eq!(l.sqlite3_blob_read(blob, &mut back, 5), Ok(()));
+    assert!(back == buf);
+    exec(&mut l, db, "UPDATE t SET b = 1");
+    assert_eq!(l.sqlite3_blob_read(blob, &mut back, 5).unwrap_err().code, SQLITE_ABORT);
+    is(error(&mut l, db), (SQLITE_ABORT, "query aborted"), "blob_read");
+    let _ = l.sqlite3_blob_close(blob);
+    // texts
+    buf.fill(b'z');
+    l.sqlite3_snprintf(Some(&mut buf), "hi %d", &mut [Arg::Int(42)]);
+    assert_eq!(&buf[..8], b"hi 42\0zz");
+    buf.fill(b'z');
+    l.sqlite3_vsnprintf(Some(&mut buf), "hi %s", &mut [Arg::Text(c"you")]);
+    assert_eq!(&buf[..9], b"hi you\0zz");
+    // a string grows by parts; one that cannot is empty, and says why
+    let s = l.sqlite3_str_new(Some(db)).expect("a string");
+    l.sqlite3_str_append(s, b"hello");
+    l.sqlite3_str_append(s, &buf);
+    assert_eq!((l.sqlite3_str_errcode(s), l.sqlite3_str_length(s)), (SQLITE_NOMEM, 0));
+    assert_eq!(l.sqlite3_str_finish(s), None);
+    free(&mut l, held);
+}
+
 #[test]
 fn dynamic_strings() {
     let mut l = Library::new();

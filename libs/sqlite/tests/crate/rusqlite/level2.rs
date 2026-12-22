@@ -1171,3 +1171,36 @@ fn offset_datetime_non_ascii_byte_boundary() -> Result<()> {
     assert!(matches!(res, Err(Error::FromSqlConversionFailure(_, _, _))));
     Ok(())
 }
+
+/// A value longer than SQLite takes (and than C's int counts) is SQLite's
+/// error, bound or a function's result: not a panic, and the parameter is
+/// NULL (ox-sqlite issues 34 and 35).
+#[test]
+fn a_value_too_big_is_an_error() {
+    use ox_rusqlite::functions::FunctionFlags;
+    use ox_rusqlite::types::{ToSql, ToSqlOutput};
+    struct Big(Vec<u8>, bool);
+    impl ToSql for Big {
+        fn to_sql(&self) -> ox_rusqlite::Result<ToSqlOutput<'_>> {
+            Ok(ToSqlOutput::Borrowed(if self.1 { ValueRef::Text(&self.0) } else { ValueRef::Blob(&self.0) }))
+        }
+    }
+    let code = |e: ox_rusqlite::Error| (e.sqlite_error().expect("SQLite's error").extended_code, e.to_string());
+    let db = Connection::open_in_memory().unwrap();
+    for text in [false, true] {
+        // (zero pages, never read)
+        let big = Big(vec![0; (1 << 31) + 16], text);
+        let mut st = db.prepare("SELECT typeof(?1)").unwrap();
+        st.raw_bind_parameter(1, "old").unwrap();
+        assert_eq!(code(st.raw_bind_parameter(2, &big).unwrap_err()).0, 25);
+        assert_eq!(code(st.raw_bind_parameter(1, &big).unwrap_err()), (18, "string or blob too big".to_string()));
+        assert_eq!(st.raw_query().next().unwrap().unwrap().get::<_, String>(0).unwrap(), "null");
+        db.create_scalar_function("big", 0, FunctionFlags::SQLITE_UTF8, move |_| {
+            let v = vec![0; (1 << 31) + 16];
+            Ok(if text { Value::Text(String::from_utf8(v).unwrap()) } else { Value::Blob(v) })
+        })
+        .unwrap();
+        let e = db.query_row("SELECT length(big())", [], |r| r.get::<_, i64>(0)).unwrap_err();
+        assert_eq!(code(e), (18, "string or blob too big".to_string()));
+    }
+}
