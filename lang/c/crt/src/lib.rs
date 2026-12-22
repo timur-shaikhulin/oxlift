@@ -522,8 +522,14 @@ pub struct Core {
     /// ends at the heap's end, which moves down instead
     runs: std::collections::BTreeMap<u32, u32>,
     runs_by_len: std::collections::BTreeSet<(u32, u32)>,
-    /// from this address the memory was never written: it is zero
+    /// from this address the memory was never written: it is zero, up to
+    /// `cleared`
     clean: u32,
+    /// from this address an idle memory taken again is not known to be zero
+    /// (`IDLE`); a new one is to its end
+    cleared: u32,
+    /// the highest the heap's end was: what this instance used is below
+    top: u32,
     /// the next heap block's serial number
     serial: u32,
     globals: std::borrow::Cow<'static, [Ptr]>,
@@ -942,15 +948,23 @@ impl M<'_> {
         let start = self.heap_base + c * CHUNK;
         self.zero(start, zero);
         self.clean = self.clean.max(self.brk);
+        self.top = self.top.max(self.brk);
         Some(start)
     }
 
     /// Makes the n bytes at address `a` zero: those never used are.
     fn zero(&mut self, a: u32, n: usize) {
+        let i = (a - BASE) as usize;
         if a < self.clean {
-            let i = (a - BASE) as usize;
             let n = n.min((self.clean - a) as usize);
             self.mem[i..i + n].fill(0);
+        }
+        let end = a as usize + n;
+        if end > self.cleared as usize {
+            let from = a.max(self.clean).max(self.cleared) as usize;
+            if from < end {
+                self.mem[i + (from - a as usize)..i + n].fill(0);
+            }
         }
     }
 
@@ -1204,6 +1218,7 @@ impl M<'_> {
                 self.set_hdr(p.off(), &Block { len: new_len, ..b });
                 self.zero(p.off() + old as u32, new_len - old);
                 self.clean = self.clean.max(self.brk);
+                self.top = self.top.max(self.brk);
                 self.heap_bytes = self.heap_bytes + new_len - old;
                 return p;
             }
@@ -1318,6 +1333,8 @@ impl Core {
             runs: Default::default(),
             runs_by_len: Default::default(),
             clean: 0,
+            cleared: u32::MAX,
+            top: 0,
             serial: 1,
             globals: Default::default(),
             errno: Ptr::NULL,
@@ -1432,24 +1449,24 @@ impl Core {
     /// A memory of `size` bytes at least and its state (`Core::made`).
     pub fn new(globals: &[Global], size: usize) -> (Vec<u8>, Core) {
         let image = Image::new(globals);
-        Core::made(&image, image.ptrs.clone().into(), |least| zeroed(size.clamp(least, LEN_MAX), &one_at_a_time()).or_else(|| library_memory(least)))
+        Core::made(&image, image.ptrs.clone().into(), |least, _| zeroed(size.clamp(least, LEN_MAX), &one_at_a_time()).or_else(|| library_memory(least)))
             .unwrap_or_else(|| panic!("{NO_MEMORY}"))
     }
 
     /// The memory `memory` gives, which is told the least it can be, and its
     /// state, with the program's globals (`image`; global i of their table is
     /// `g(i)`), the stack after them and the heap after it.
-    fn made(image: &Image, globals: std::borrow::Cow<'static, [Ptr]>, memory: impl FnOnce(usize) -> Option<Vec<u8>>) -> Option<(Vec<u8>, Core)> {
+    fn made(image: &Image, globals: std::borrow::Cow<'static, [Ptr]>, memory: impl FnOnce(usize, &mut Core) -> Option<Vec<u8>>) -> Option<(Vec<u8>, Core)> {
         let mut core = Core { id: NEXT_CORE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), globals, ..Core::empty() };
         core.sp = (G_BASE + image.bytes.len() as u32).next_multiple_of(4096);
         core.heap_base = (core.sp + STACK_FIRST).next_multiple_of(CHUNK);
         core.stack_parts[0] = (core.sp, core.heap_base);
         (core.stack_start, core.stack_len) = (core.sp, core.heap_base - core.sp);
         core.brk = core.heap_base;
-        core.clean = core.brk;
+        (core.clean, core.top) = (core.brk, core.brk);
         core.bins = vec![Vec::new(); BINS];
         core.fresh = vec![(0, 0); BINS];
-        let mut mem = memory((core.brk - BASE) as usize + HEAP_FIRST + SLACK)?;
+        let mut mem = memory((core.brk - BASE) as usize + HEAP_FIRST + SLACK, &mut core)?;
         core.grow_at = mem.len() / 2;
         core._live = Some(Live::new());
         mem.bytes_mut(Ptr::global(G_BASE), image.bytes.len()).copy_from_slice(&image.bytes);
@@ -1484,7 +1501,7 @@ impl Core {
                 m[..used].copy_from_slice(&mem[..used]);
                 *mem = m;
                 // (what is past the bytes in use was not copied: zero)
-                self.clean = self.brk;
+                (self.clean, self.cleared) = (self.brk, u32::MAX);
                 self.grow_at = to / 2;
                 return;
             }
@@ -1555,6 +1572,20 @@ impl Core {
             self.dead = true;
             self.posix.abandon();
         }
+    }
+
+    /// The end of a library's instance, whose memory is `mem`: it is left for the
+    /// next one (`IDLE`), or freed.
+    pub fn retire(&mut self, mut mem: Vec<u8>) {
+        let full = if cfg!(windows) { LIBRARY_MEMORY } else { LEN_MAX };
+        let used = self.top.saturating_sub(BASE) as usize;
+        // (an empty state, the memory being another's, says nothing of `mem`)
+        if self._live.is_none() || self.dead || used > IDLE_MAX || mem.len() < full {
+            return;
+        }
+        mem[..used].fill(0);
+        let before = IDLE.lock().unwrap_or_else(|e| e.into_inner()).replace((mem, self.top));
+        drop(before);   // (after the lock)
     }
     /// Whether the program stopped so: it is not to be called again.
     #[inline]
@@ -1677,6 +1708,28 @@ fn library_memory(least: usize) -> Option<Vec<u8>> {
     zeroed(n.clamp(least, LEN_MAX), &one).or_else(|| zeroed(least, &one))
 }
 
+/// The memory of an instance that ended, kept for the next one. A new memory
+/// is zero pages the system gives one by one, at the first touch of each: most of
+/// the time an instance took to make (ox-sqlite issue 37). What the last one
+/// used is zero again, up to the address kept with it. That nothing was
+/// written past that is not assumed (a fault of the C program can write anywhere
+/// in its memory): what the next one uses of it, it zeroes first. One at most, small, none of an
+/// instance that stopped with a panic, and none where the system has less
+/// than a whole memory to give (`library_memory`).
+static IDLE: std::sync::Mutex<Option<(Vec<u8>, u32)>> = std::sync::Mutex::new(None);
+/// An instance that used more than this does not leave its memory.
+const IDLE_MAX: usize = 1 << 20;
+
+/// An idle memory, else a new one.
+fn idle_or_new(least: usize, core: &mut Core) -> Option<Vec<u8>> {
+    let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some((mem, cleared)) = idle {
+        core.cleared = cleared;
+        return Some(mem);
+    }
+    library_memory(least)
+}
+
 /// What a panic says where there is no memory for an instance and no result
 /// to say it in.
 pub const NO_MEMORY: &str = "out of memory: the system has none for an instance of the library";
@@ -1694,10 +1747,10 @@ impl Runtime {
         let image = IMAGE.get_or_init(|| Image::new(globals));
         // (a process has one library over this runtime, but for tests)
         let (mem, core) = if image.table == globals.as_ptr() as usize {
-            Core::made(image, image.ptrs[..].into(), library_memory)?
+            Core::made(image, image.ptrs[..].into(), idle_or_new)?
         } else {
             let own = Image::new(globals);
-            Core::made(&own, own.ptrs.clone().into(), library_memory)?
+            Core::made(&own, own.ptrs.clone().into(), idle_or_new)?
         };
         Some((mem, Runtime { core, hooks: Hooks::default(), objects: Default::default() }))
     }
@@ -2298,6 +2351,49 @@ mod tests {
         m.st(p.add(8), start);
         m.st(p.add(16), len);
         if posix::fcntl(m.mem, m.core, fd, linux_abi::F_SETLK, va) == 0 { 0 } else { m.ld::<i32>(m.errno()) }
+    }
+
+    #[test]
+    fn the_memory_of_an_ended_instance_serves_the_next() {
+        static NONE: [Global; 0] = [];
+        // (tests beside this one may take the idle memory: until it is ours)
+        for _ in 0..200 {
+            let (fresh, _state) = Runtime::for_library(&NONE).unwrap();
+            let (mut mem, mut a) = Runtime::for_library(&NONE).unwrap();
+            let start = a.in_use();
+            let p = a.new_bytes(&mut mem, &[0xaa; 100_000]);
+            a.free(&mut mem, p);
+            a.new_bytes(&mut mem, &[0xbb; 300]);
+            let (used, at) = ((a.top - BASE) as usize, mem.as_ptr());
+            assert!(used > start);
+            // what the C program's own fault may have written past its heap
+            mem[used..used + 200_000].fill(0xcc);
+            a.retire(mem);
+            let (mut mem, mut b) = Runtime::for_library(&NONE).unwrap();
+            if mem.as_ptr() != at {
+                continue;
+            }
+            assert!(mem[..used] == fresh[..used], "something of the last instance is left");
+            // (the last two past what was cleared, and across its end)
+            for n in [24u64, 3000, 150_000, 40_000] {
+                let p = c::calloc(&mut mem, &mut b, 1, n);
+                assert!(mem.bytes(p, n as usize).iter().all(|x| *x == 0), "calloc({n})");
+            }
+            // not from an instance that stopped, used much, or has no memory of its own
+            b.stopped();
+            let at = mem.as_ptr();
+            b.retire(mem);
+            assert!(IDLE.lock().unwrap().as_ref().is_none_or(|m| m.0.as_ptr() != at));
+            let (mut mem, mut c) = Runtime::for_library(&NONE).unwrap();
+            let p = c.malloc(&mut mem, IDLE_MAX as u64);
+            c.free(&mut mem, p);
+            let at = mem.as_ptr();
+            Runtime::empty().retire(vec![1; 64]);
+            c.retire(mem);
+            assert!(IDLE.lock().unwrap().as_ref().is_none_or(|m| m.0.as_ptr() != at && m.0[0] == 0));
+            return;
+        }
+        panic!("the memory never came back");
     }
 
     #[test]

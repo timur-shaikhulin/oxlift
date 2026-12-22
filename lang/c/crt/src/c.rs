@@ -62,11 +62,13 @@ fn blksize_of(fd: u32) -> usize {
 
 pub(super) fn init(mem: &mut [u8], m: &mut Core) {
     let m = &mut M { mem, core: m };
-    let out_tty = std::io::stdout().is_terminal();
+    // (asked for once: a library has many instances)
+    static OUT: std::sync::OnceLock<(bool, usize)> = std::sync::OnceLock::new();
+    let (out_tty, out_blksize) = *OUT.get_or_init(|| (std::io::stdout().is_terminal(), blksize_of(1)));
     for (i, h) in [Handle::Stdin, Handle::Stdout, Handle::Stderr].into_iter().enumerate() {
         let (mode, cap) = match i {
             1 if out_tty => (1, 1024),
-            1 => (2, blksize_of(1)),
+            1 => (2, out_blksize),
             2 => (0, 0),
             _ => (2, 4096),
         };
