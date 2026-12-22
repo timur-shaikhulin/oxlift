@@ -12431,10 +12431,10 @@ index 0000000000..ed770db01a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..eea7b779ef
+index 0000000000..dee9e6a88f
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,8850 @@
+@@ -0,0 +1,8849 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -14946,7 +14946,6 @@ index 0000000000..eea7b779ef
 +
 +    /// How many statements that write are being stepped (an open blob that
 +    /// can be written is one).
-+    #[cfg(feature = "blob")]
 +    fn active_writes(&self) -> usize {
 +        let mut l = self.lib.borrow_mut();
 +        let mut n = 0;
