@@ -36,6 +36,17 @@ jobs:
           # (texts only: no gate reads them, but README.md, which shows an example)
           if [ -n "$BASE" ] && ! git diff --name-only "$BASE"...HEAD | grep -qvE '^(docs/|CONTRIBUTING\.md$|CITATION\.cff$|VERSION$)'; then code=false; fi
           echo "code=$code" >> "$GITHUB_OUTPUT"; echo "the gates run: $code"
+      - name: No more unsafe under the crates than before
+        # (libs/*/unsafe.txt, core/no_unsafe.py: the lists only get shorter)
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          [ -n "$BASE" ] || exit 0
+          for f in $(git ls-tree -r --name-only "$BASE" -- libs | grep '/unsafe\.txt$'); do
+            [ -f "$f" ] || { echo "$f is gone"; exit 1; }
+            git show "$BASE:$f" > "$RUNNER_TEMP/before.txt"
+            echo "$f"; python3 core/no_unsafe.py shorter "$RUNNER_TEMP/before.txt" "$f"
+          done
       - name: The groups
         id: groups
         run: echo "groups=$(./oxlift test --groups | python3 -c 'import json,sys; print(json.dumps(["oxlift"] + sys.stdin.read().split()))')" >> "$GITHUB_OUTPUT"

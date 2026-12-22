@@ -32,6 +32,9 @@ things to bring from outside:
 - **a reproduction**: a smaller input for a bug already reported, or the
   same bug on another platform.
 
+No change may add `unsafe`, in the crates or in what they depend on: the gate
+`no_unsafe` refuses it ([docs/safe.md](docs/safe.md)).
+
 A change is done when the full gates pass (`./oxlift test --tier full`),
 the translation is byte-identical on two runs, and the documents say what
 is true after it ([docs/development.md](docs/development.md)). A pull

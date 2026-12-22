@@ -4,6 +4,7 @@ LLVM_COMMIT=a3139c6e269bfa03c89f6ab1091c5dc83313984a   # llvm/llvm-project main,
 LLVM_PATCHES="oxlift-clang.patch"   # ClangIR fixes, CIRGen source info, the cir-rust translator
 RUSTC_VERSION=1.100.0
 OTHER_TARGET=i686-unknown-linux-gnu   # gate crate: the crates must refuse to build for it (its std installed)
+CRATE_TARGETS="x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin x86_64-pc-windows-msvc aarch64-pc-windows-msvc"   # what the crates build for: gate no_unsafe looks at each (their std installed)
 RUST_MIN_VERSION=1.93.0         # the crates' rust-version (D17: ox-rusqlite's MaybeUninit::write_copy_of_slice), tested by gate crate
 PYTHON_MIN=3.12                 # the driver and the gates (oxlift, core/gates.py); standard library only
 CMAKE_VERSION=4.5.1             # LLVM main needs >= 3.31; Ubuntu 24.04 has 3.28 (core/bootstrap.sh fetches it)

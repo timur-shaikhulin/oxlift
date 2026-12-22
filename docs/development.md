@@ -135,6 +135,7 @@ paths it reads (`inputs`) and, for a build, the folder its dependants read
 | `lit` | the rule files, the rules engine and the record views pass their lit tests |
 | `det` | the shell and the crates translated twice are byte-identical |
 | `gates_test` | the gate driver's own tests |
+| `no_unsafe` | no `unsafe` in the crates or under them but what `libs/sqlite/unsafe.txt` names, after macro expansion, on every target; first the check tries itself on planted faults (`core/no_unsafe.sh`; [safe.md](safe.md)) |
 | `confidential` | nothing in the repository, nor in its commits not pushed yet, carries the marker of the project's private files (`core/confidential.py`, which also runs in CI on every push and pull request) |
 | `tinyhash_crate` | the second library's crate, made from its directory of data alone, passes the crate checks and its tests |
 

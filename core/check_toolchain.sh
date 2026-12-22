@@ -9,6 +9,10 @@ check() { if [ "$2" != "$3" ]; then echo "toolchain: $1 is '$2', lock says '$3'"
 check rustc "$(rustc --version | cut -d' ' -f2)" "$RUSTC_VERSION"
 rustup target list --installed --toolchain "$RUSTC_VERSION" 2>/dev/null | grep -qx "$OTHER_TARGET" ||
   { echo "toolchain: no std for $OTHER_TARGET (rustup target add $OTHER_TARGET)"; bad=1; }
+for t in $CRATE_TARGETS; do
+  rustup target list --installed --toolchain "$RUSTC_VERSION" 2>/dev/null | grep -x "$t" > /dev/null ||
+    { echo "toolchain: no std for $t (rustup target add $t)"; bad=1; }
+done
 check "the crates' minimum rustc" "$(rustup run "$RUST_MIN_VERSION" rustc --version 2>/dev/null | cut -d' ' -f2)" "$RUST_MIN_VERSION"
 python3 -c "import sys; sys.exit(sys.version_info[:2] < tuple(map(int, '$PYTHON_MIN'.split('.'))))" ||
   { echo "toolchain: python3 is older than $PYTHON_MIN"; bad=1; }

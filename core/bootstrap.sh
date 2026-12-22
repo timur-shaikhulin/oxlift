@@ -34,6 +34,7 @@ rustup toolchain install "$RUSTC_VERSION" --profile minimal --component rustfmt 
 rustup default "$RUSTC_VERSION"
 rustup toolchain install "$RUST_MIN_VERSION" --profile minimal   # the crates' minimum (gate crate)
 rustup target add "$OTHER_TARGET" --toolchain "$RUSTC_VERSION"     # a target the crates refuse (gate crate)
+rustup target add $CRATE_TARGETS --toolchain "$RUSTC_VERSION"      # the targets they build for (gate no_unsafe)
 
 echo "== 3. the translator's toolchain"
 for s in "$here"/lang/*/setup.sh; do
