@@ -316,21 +316,22 @@ pub(crate) fn find_nul(r: &[u8]) -> Option<usize> {
     r[i..].iter().position(|&c| c == 0).map(|k| i + k)
 }
 
-/// Where r's first NUL or byte `c` is (strcspn of one byte, strchr).
+/// Where r's first NUL or byte `c` or `d` is (strcspn of one byte or two,
+/// strchr: `d` as `c`).
 #[inline]
-pub(crate) fn find_nul_or(r: &[u8], c: u8) -> Option<usize> {
-    let pat = ONES * c as u64;
+pub(crate) fn find_nul_or(r: &[u8], c: u8, d: u8) -> Option<usize> {
+    let (pat, pad) = (ONES * c as u64, ONES * d as u64);
     let mut i = 0;
     while let Some(w) = r.get(i..i + 8) {
         let v = u64::from_le_bytes(w.try_into().unwrap());
-        let x = v ^ pat;
-        let z = (v.wrapping_sub(ONES) & !v | x.wrapping_sub(ONES) & !x) & HIGHS;
+        let (x, y) = (v ^ pat, v ^ pad);
+        let z = (v.wrapping_sub(ONES) & !v | x.wrapping_sub(ONES) & !x | y.wrapping_sub(ONES) & !y) & HIGHS;
         if z != 0 {
             return Some(i + (z.trailing_zeros() / 8) as usize);
         }
         i += 8;
     }
-    r[i..].iter().position(|&b| b == 0 || b == c).map(|k| i + k)
+    r[i..].iter().position(|&b| b == 0 || b == c || b == d).map(|k| i + k)
 }
 
 /// A value that lives in memory as little-endian bytes.
@@ -1329,7 +1330,23 @@ impl Core {
 
     /// The start of the heap block (or freed slot) that holds p's address,
     /// from its chunk.
+    #[inline]
     fn start_of(&self, p: Ptr) -> Option<u32> {
+        // (inline for what nearly every pointer here is, a small block's start)
+        let at = p.off().wrapping_sub(self.heap_base);
+        if let Some(&k) = self.chunks.get((at / CHUNK) as usize).filter(|&&k| k != 0 && k < LARGE) {
+            let (slot, i) = (k & ((1 << BACK) - 1), at % CHUNK + (k >> BACK) * CHUNK);
+            if i % slot == HDR as u32 && i - HDR as u32 + slot <= span(slot) * CHUNK {
+                return Some(p.off());
+            }
+        }
+        self.start_of_any(p)
+    }
+
+    /// `start_of` for any address.
+    #[cold]
+    #[inline(never)]
+    fn start_of_any(&self, p: Ptr) -> Option<u32> {
         let a = p.off();
         if a < self.heap_base || a >= self.brk {
             return None;
@@ -1746,6 +1763,67 @@ mod tests {
     fn panics(f: impl FnOnce()) -> String {
         let e = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).expect_err("a panic");
         e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default()
+    }
+
+    /// The short way to a block's start gives what the long one does, for
+    /// every address in and around the heap.
+    #[test]
+    fn starts_of_blocks() {
+        let (mut mem_, mut core_) = Core::new(&[], 8 << 20);
+        let m = &mut M { mem: &mut mem_, core: &mut core_ };
+        let p: Vec<Ptr> = [1, 100, 1000, 1500, 3000, 9000, 16000, 16384, 70_000].iter().flat_map(|&n| [m.malloc(n), m.malloc(n)]).collect();
+        m.free(p[4]);
+        m.free(p[17]);
+        assert!(p[..17].iter().all(|&q| m.start_of(q) == Some(q.off()) && m.start_of(q.add(1)) == Some(q.off())));
+        for a in (BASE..m.heap_base + 100).chain(m.heap_base..m.brk + 100).chain(u32::MAX - 100..=u32::MAX) {
+            let q = Ptr::from_addr(a as u64);
+            assert_eq!(m.start_of(q), m.start_of_any(q), "{a:#x}");
+        }
+    }
+
+    /// Blocks made, resized and freed at random keep their bytes, and those a
+    /// realloc adds are zero.
+    #[test]
+    fn blocks_resized_at_random() {
+        let (mut mem_, mut core_) = Core::new(&[], 64 << 20);
+        let m = &mut M { mem: &mut mem_, core: &mut core_ };
+        let mut x = 1u64;
+        let mut r = |n: u64| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 33) % n
+        };
+        let mut blocks: Vec<(Ptr, Vec<u8>)> = Vec::new();
+        for round in 0..3000 {
+            let n = [r(100), r(20_000), r(300_000), 16368 * r(8) + r(3)][r(4) as usize];
+            let i = r(12) as usize;
+            if i >= blocks.len() {
+                blocks.push((m.malloc(n), vec![0; n as usize]));
+            } else if r(3) == 0 {
+                let (p, _) = blocks.swap_remove(i);
+                m.free(p);
+                assert!(!m.is_live(p));
+                continue;
+            } else {
+                let (p, b) = &mut blocks[i];
+                *p = m.realloc(*p, n);
+                b.resize(n as usize, 0);
+            }
+            let i = i.min(blocks.len() - 1);
+            let (p, b) = &mut blocks[i];
+            assert_eq!(m.size_of(*p), b.len());
+            assert!(m.bytes(*p, b.len()) == &b[..], "round {round}");
+            b.fill(round as u8 | 1);
+            m.memset(*p, round | 1, b.len() as u64);
+            // (every block, now and then: none has another's bytes)
+            if round % 50 == 0 {
+                assert!(blocks.iter().all(|(p, b)| m.is_live(*p) && m.bytes(*p, b.len()) == &b[..]), "round {round}");
+                assert!(m.runs.len() == m.runs_by_len.len() && m.runs.iter().all(|(&c, &k)| m.runs_by_len.contains(&(k, c))));
+            }
+        }
+        for (p, _) in blocks {
+            m.free(p);
+        }
+        assert!(m.runs.iter().all(|(&c, &k)| (c + k) as usize <= m.chunks.len()));
     }
 
     #[test]

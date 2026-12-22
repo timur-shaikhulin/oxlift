@@ -664,7 +664,7 @@ pub fn strnlen(mem: &mut [u8], m: &mut Core, s: Ptr, n: u64) -> u64 {
 
 pub fn strcmp(mem: &mut [u8], m: &mut Core, a: Ptr, b: Ptr) -> i32 {
     let m = &mut M { mem, core: m };
-    cmp_bytes(m.cstr(a), m.cstr(b), usize::MAX)
+    compare(m, a, b, usize::MAX, |c| c)
 }
 
 pub fn strncmp(mem: &mut [u8], m: &mut Core, a: Ptr, b: Ptr, n: u64) -> i32 {
@@ -672,9 +672,27 @@ pub fn strncmp(mem: &mut [u8], m: &mut Core, a: Ptr, b: Ptr, n: u64) -> i32 {
     if n == 0 {
         return 0;
     }
-    let x = bounded(m.mem, m.core, a, n as usize);
-    let y = bounded(m.mem, m.core, b, n as usize);
-    cmp_bytes(&x, &y, n as usize)
+    compare(m, a, b, n as usize, |c| c)
+}
+
+/// strncmp's comparison of each byte's `of`: reads no more of the strings
+/// than up to the first bytes that differ, their NUL, or n bytes.
+#[inline]
+fn compare(m: &M, a: Ptr, b: Ptr, n: usize, of: impl Fn(u8) -> u8) -> i32 {
+    let (x, y) = (m.rest(a), m.rest(b));
+    for (&p, &q) in x.iter().zip(y).take(n) {
+        let (p, q) = (of(p), of(q));
+        if p != q {
+            return p as i32 - q as i32;
+        }
+        if p == 0 {
+            return 0;
+        }
+    }
+    if n > x.len().min(y.len()) {
+        panic!("C string at {:?} has no NUL in the memory", if x.len() < y.len() { a } else { b });
+    }
+    0
 }
 
 /// The bytes of the string at p up to its NUL or n bytes.
@@ -698,9 +716,7 @@ fn bounded(mem: &mut [u8], m: &mut Core, p: Ptr, n: usize) -> Vec<u8> {
 /// (the C locale's tolower, as glibc's in it).
 pub fn strcasecmp(mem: &mut [u8], m: &mut Core, a: Ptr, b: Ptr) -> i32 {
     let m = &mut M { mem, core: m };
-    let x: Vec<u8> = m.cstr(a).to_ascii_lowercase();
-    let y: Vec<u8> = m.cstr(b).to_ascii_lowercase();
-    cmp_bytes(&x, &y, usize::MAX)
+    compare(m, a, b, usize::MAX, |c| c.to_ascii_lowercase())
 }
 
 /// strncasecmp (POSIX): strcasecmp of at most n bytes.
@@ -709,27 +725,7 @@ pub fn strncasecmp(mem: &mut [u8], m: &mut Core, a: Ptr, b: Ptr, n: u64) -> i32 
     if n == 0 {
         return 0;
     }
-    let x = bounded(m.mem, m.core, a, n as usize).to_ascii_lowercase();
-    let y = bounded(m.mem, m.core, b, n as usize).to_ascii_lowercase();
-    cmp_bytes(&x, &y, n as usize)
-}
-
-fn cmp_bytes(a: &[u8], b: &[u8], n: usize) -> i32 {
-    let mut i = 0;
-    loop {
-        if i == n {
-            return 0;
-        }
-        let x = a.get(i).copied().unwrap_or(0);
-        let y = b.get(i).copied().unwrap_or(0);
-        if x != y {
-            return x as i32 - y as i32;
-        }
-        if x == 0 {
-            return 0;
-        }
-        i += 1;
-    }
+    compare(m, a, b, n as usize, |c| c.to_ascii_lowercase())
 }
 
 pub fn strcpy(mem: &mut [u8], m: &mut Core, d: Ptr, s: Ptr) -> Ptr {
@@ -781,7 +777,7 @@ pub fn strchr(mem: &mut [u8], m: &mut Core, s: Ptr, c: i32) -> Ptr {
     // (a word at a time, to the byte or the string's end)
     let c = c as u8;
     let r = m.rest(s);
-    match super::find_nul_or(r, c) {
+    match super::find_nul_or(r, c, c) {
         Some(i) if r[i] == c => s.add(i as i64),
         Some(_) => Ptr::NULL,
         None => panic!("C string at {s:?} has no NUL in the memory"),
@@ -803,13 +799,12 @@ pub fn strrchr(mem: &mut [u8], m: &mut Core, s: Ptr, c: i32) -> Ptr {
 
 pub fn strstr(mem: &mut [u8], m: &mut Core, h: Ptr, n: Ptr) -> Ptr {
     let m = &mut M { mem, core: m };
-    let (hb, nb) = (m.cstr(h), m.cstr(n));
-    if nb.is_empty() {
-        return h;
-    }
-    match hb.windows(nb.len()).position(|w| w == nb) {
-        Some(i) => h.add(i as i64),
-        None => Ptr::NULL,
+    let (r, nb) = (m.rest(h), m.cstr(n));
+    // (n's bytes are not NUL: they are found before h's end or not at all)
+    match (0..r.len()).find(|&i| r[i] == 0 || r[i..].starts_with(nb)) {
+        Some(i) if r[i..].starts_with(nb) => h.add(i as i64),
+        Some(_) => Ptr::NULL,
+        None => panic!("C string at {h:?} has no NUL in the memory"),
     }
 }
 
@@ -833,26 +828,33 @@ impl ByteSet {
 pub fn strspn(mem: &mut [u8], m: &mut Core, s: Ptr, a: Ptr) -> u64 {
     let m = &mut M { mem, core: m };
     let acc = ByteSet::of(m.cstr(a));
-    m.cstr(s).iter().take_while(|&&c| acc.has(c)).count() as u64
+    // (the NUL is not in the set: the span ends there at the latest)
+    match m.rest(s).iter().position(|&c| !acc.has(c)) {
+        Some(i) => i as u64,
+        None => panic!("C string at {s:?} has no NUL in the memory"),
+    }
 }
 
 pub fn strcspn(mem: &mut [u8], m: &mut Core, s: Ptr, r: Ptr) -> u64 {
     let m = &mut M { mem, core: m };
     let rej = m.cstr(r);
-    if let [c] = *rej {
-        // one byte to stop at (SQLite's formats: "%"): a word at a time
-        return super::find_nul_or(m.rest(s), c).expect("a NUL in the memory") as u64;
+    if let [c] | [c, _] = *rej {
+        // one byte to stop at (SQLite's formats: "%") or two (its LIKE: a
+        // letter's two cases): a word at a time
+        return super::find_nul_or(m.rest(s), c, rej[rej.len() - 1]).expect("a NUL in the memory") as u64;
     }
     let rej = ByteSet::of(rej);
-    m.rest(s).iter().take_while(|&&c| c != 0 && !rej.has(c)).count() as u64
+    m.rest(s).iter().position(|&c| c == 0 || rej.has(c)).expect("a NUL in the memory") as u64
 }
 
 pub fn strpbrk(mem: &mut [u8], m: &mut Core, s: Ptr, a: Ptr) -> Ptr {
     let m = &mut M { mem, core: m };
     let acc = ByteSet::of(m.cstr(a));
-    match m.cstr(s).iter().position(|&c| acc.has(c)) {
-        Some(i) => s.add(i as i64),
-        None => Ptr::NULL,
+    let r = m.rest(s);
+    match r.iter().position(|&c| c == 0 || acc.has(c)) {
+        Some(i) if r[i] != 0 => s.add(i as i64),
+        Some(_) => Ptr::NULL,
+        None => panic!("C string at {s:?} has no NUL in the memory"),
     }
 }
 
@@ -979,10 +981,20 @@ fn parse_int(b: &[u8], base: i32, signed: bool) -> (i128, usize, bool) {
     (if neg { -v } else { v }, i, over)
 }
 
+/// The bytes from s, for strtol and strtod, which read no further than the
+/// number (and so not past the string's NUL, if there is one: it is looked
+/// for only where the memory does not end with one).
+fn number<'a>(m: &'a M, s: Ptr) -> &'a [u8] {
+    let r = m.rest(s);
+    if r.last() != Some(&0) {
+        m.cstr(s);
+    }
+    r
+}
+
 fn strto(mem: &mut [u8], m: &mut Core, s: Ptr, end: Ptr, base: i32, lo: i128, hi: i128, unsigned: bool) -> i128 {
     let m = &mut M { mem, core: m };
-    let b = m.cstr(s).to_vec();
-    let (v, used, over) = parse_int(&b, base, !unsigned);
+    let (v, used, over) = parse_int(number(m, s), base, !unsigned);
     if !end.is_null() {
         m.st(end, s.add(used as i64));
     }
@@ -1040,8 +1052,7 @@ pub fn atoll(mem: &mut [u8], m: &mut Core, s: Ptr) -> i64 {
 
 pub fn strtod(mem: &mut [u8], m: &mut Core, s: Ptr, end: Ptr) -> f64 {
     let m = &mut M { mem, core: m };
-    let b = m.cstr(s).to_vec();
-    let (v, used) = super::fmt::parse_double(&b);
+    let (v, used) = super::fmt::parse_double(number(m, s));
     if !end.is_null() {
         m.st(end, s.add(used as i64));
     }
@@ -1305,7 +1316,8 @@ mod tests {
                             v[at] = c;
                         }
                         assert_eq!(super::super::find_nul(&v), v.iter().position(|&b| b == 0), "len {len} fill {fill}");
-                        assert_eq!(super::super::find_nul_or(&v, c), v.iter().position(|&b| b == 0 || b == c), "len {len} fill {fill} at {at} c {c}");
+                        assert_eq!(super::super::find_nul_or(&v, c, c), v.iter().position(|&b| b == 0 || b == c), "len {len} fill {fill} at {at} c {c}");
+                        assert_eq!(super::super::find_nul_or(&v, 0x81, c), v.iter().position(|&b| b == 0 || b == 0x81 || b == c), "len {len} fill {fill} at {at} c {c}");
                     }
                 }
             }
@@ -1320,5 +1332,147 @@ mod tests {
         assert_eq!(strchr(m.mem, m.core, s, b'%' as i32), s.add(27));
         assert_eq!(strchr(m.mem, m.core, s, 0), s.add(45));
         assert!(strchr(m.mem, m.core, s, b'Z' as i32).is_null());
+    }
+
+    /// Random numbers below what it is called with.
+    fn random() -> impl FnMut(usize) -> usize {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        move |n| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 20) as usize % n
+        }
+    }
+
+    /// `len` random bytes of `of` as the memory's last: where they start.
+    fn at_the_end(m: &mut M, len: usize, of: &[u8], r: &mut impl FnMut(usize) -> usize) -> usize {
+        let at = m.mem.len() - len;
+        m.mem[at..].fill_with(|| of[r(of.len())]);
+        at
+    }
+
+    fn ptr(at: usize) -> Ptr {
+        Ptr::from_addr(at as u64 + super::super::BASE as u64)
+    }
+
+    /// What f gives, or None where it panics.
+    fn result<T>(f: impl FnOnce() -> T) -> Option<T> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok()
+    }
+
+    /// The span functions and strstr read no byte past the one they stop at
+    /// (ox-sqlite issue 47): here the memory ends with no NUL after it.
+    #[test]
+    fn spans_stop_at_their_end() {
+        let (mut mem_, mut core_) = Core::new(&[], 0);
+        let m = &mut M { mem: &mut mem_, core: &mut core_ };
+        let (sp, b) = (cs(m, " \n"), cs(m, "ab"));
+        let s = m.mem.len() - 8;
+        m.mem[s..].copy_from_slice(b" \n ab123");
+        assert_eq!(strspn(m.mem, m.core, ptr(s), sp), 3);
+        assert_eq!(strpbrk(m.mem, m.core, ptr(s), b), ptr(s + 3));
+        assert_eq!(strstr(m.mem, m.core, ptr(s), b), ptr(s + 3));
+        assert_eq!(result(|| strspn(m.mem, m.core, Ptr::NULL, sp)), None);
+        assert_eq!(result(|| strspn(m.mem, m.core, sp, Ptr::NULL)), None);
+        assert_eq!(result(|| strpbrk(m.mem, m.core, Ptr::NULL, sp)), None);
+        assert_eq!(result(|| strstr(m.mem, m.core, Ptr::NULL, sp)), None);
+    }
+
+    /// They, strtol and strtod give what a byte at a time gives, at every
+    /// alignment, up to the memory's last byte (None: they read past it).
+    #[test]
+    fn spans_and_numbers_as_byte_by_byte() {
+        let (mut mem_, mut core_) = Core::new(&[], 0);
+        let m = &mut M { mem: &mut mem_, core: &mut core_ };
+        let (mut r, set, end) = (random(), m.malloc(8), m.malloc(8));
+        for round in 0..20_000 {
+            let len = r(40);
+            let at = at_the_end(m, len, if round % 2 == 0 { b"  \tab\xff\x80\0" } else { b"  \t+-0011x9.eEpinfa\0" }, &mut r);
+            let of: Vec<u8> = (0..r(5)).map(|_| b" \tab\xff\x80"[r(6)]).collect();
+            m.bytes_mut(set, 8).fill(0);
+            m.bytes_mut(set, of.len()).copy_from_slice(&of);
+            let s = m.mem[at..].to_vec();
+            let text = s.iter().position(|&c| c == 0).map(|n| &s[..n]);
+            let span = |stop: &dyn Fn(u8) -> bool| s.iter().position(|&c| c == 0 || stop(c));
+            let (p, what) = (ptr(at), format!("{s:?} {of:?}"));
+            assert_eq!(result(|| strspn(m.mem, m.core, p, set)), span(&|c| !of.contains(&c)).map(|n| n as u64), "{what}");
+            let brk = span(&|c| of.contains(&c));
+            assert_eq!(result(|| strcspn(m.mem, m.core, p, set)), brk.map(|n| n as u64), "{what}");
+            assert_eq!(result(|| strpbrk(m.mem, m.core, p, set)), brk.map(|n| if s[n] == 0 { Ptr::NULL } else { ptr(at + n) }), "{what}");
+            let found = (0..len).find(|&i| s[i] == 0 || (0..of.len()).all(|k| s.get(i + k) == Some(&of[k])));
+            let found = found.map(|i| if s[i] == 0 && !of.is_empty() { Ptr::NULL } else { ptr(at + i) });
+            assert_eq!(result(|| strstr(m.mem, m.core, p, set)), found, "{what}");
+            // (a number's string has its NUL, or this panics)
+            let base = [0, 8, 10, 16, 36][r(5)];
+            let want = text.map(|t| {
+                let (v, used, _) = parse_int(t, base, true);
+                (v.clamp(i64::MIN as i128, i64::MAX as i128) as i64, ptr(at + used))
+            });
+            assert_eq!(result(|| strtol(m.mem, m.core, p, end, base)).map(|v| (v, m.ld(end))), want, "{what} {base}");
+            let want = text.map(|t| {
+                let (v, used) = super::super::fmt::parse_double(t);
+                (v.to_bits(), ptr(at + used))
+            });
+            assert_eq!(result(|| strtod(m.mem, m.core, p, end)).map(|v| (v.to_bits(), m.ld(end))), want, "{what}");
+        }
+    }
+
+    /// The comparisons read no byte past the first that differ (ox-sqlite
+    /// issue 50): here the memory ends with no NUL after them.
+    #[test]
+    fn compares_stop_at_the_first_difference() {
+        let (mut mem_, mut core_) = Core::new(&[], 0);
+        let m = &mut M { mem: &mut mem_, core: &mut core_ };
+        let b = cs(m, "trap");
+        let a = m.mem.len() - 5;
+        m.mem[a..].copy_from_slice(b"truex");
+        let a = ptr(a);
+        let d = b'u' as i32 - b'a' as i32;
+        assert_eq!(strcmp(m.mem, m.core, a, b), d);
+        assert_eq!(strncmp(m.mem, m.core, a, b, u64::MAX), d);
+        assert_eq!(strcasecmp(m.mem, m.core, b, a), -d);
+        assert_eq!(strncasecmp(m.mem, m.core, b, a, 100), -d);
+        assert_eq!(strncmp(m.mem, m.core, Ptr::NULL, Ptr::NULL, 0), 0);
+        for (a, b) in [(Ptr::NULL, b), (b, Ptr::NULL), (Ptr::func(1), b)] {
+            assert_eq!(result(|| strcmp(m.mem, m.core, a, b)), None);
+            assert_eq!(result(|| strncmp(m.mem, m.core, a, b, 1)), None);
+            assert_eq!(result(|| strcasecmp(m.mem, m.core, a, b)), None);
+            assert_eq!(result(|| strncasecmp(m.mem, m.core, a, b, 1)), None);
+        }
+    }
+
+    /// They give what a byte at a time gives, at every alignment of both, up
+    /// to the memory's last byte (None: they read past it).
+    #[test]
+    fn compares_as_byte_by_byte() {
+        fn want(a: &[u8], b: &[u8], n: usize, lower: bool) -> Option<i32> {
+            for i in 0..n {
+                let (mut x, mut y) = (*a.get(i)?, *b.get(i)?);
+                if lower {
+                    (x, y) = (x.to_ascii_lowercase(), y.to_ascii_lowercase());
+                }
+                if x != y || x == 0 {
+                    return Some(x as i32 - y as i32);
+                }
+            }
+            Some(0)
+        }
+        let (mut mem_, mut core_) = Core::new(&[], 0);
+        let m = &mut M { mem: &mut mem_, core: &mut core_ };
+        let mut r = random();
+        for round in 0..20_000 {
+            let len = 1 + r(50);
+            let at = at_the_end(m, len, [&b"aaaaaaaaA\0"[..], b"aaaaaaaaaaaaaaaaaaaaaa\xff", b"@AZ[`az{\x80\xff\0"][round % 3], &mut r);
+            let (i, j) = (r(len + 1), r(len + 1));
+            let (a, b) = (m.mem[at + i..].to_vec(), m.mem[at + j..].to_vec());
+            let (p, q) = (ptr(at + i), ptr(at + j));
+            let n = [r(60) as u64, u64::MAX, i64::MAX as u64, (len - i) as u64][r(4)];
+            let what = format!("{a:?} {b:?} {n}");
+            assert_eq!(result(|| strcmp(m.mem, m.core, p, q)), want(&a, &b, usize::MAX, false), "{what}");
+            assert_eq!(result(|| strncmp(m.mem, m.core, p, q, n)), want(&a, &b, n as usize, false), "{what}");
+            assert_eq!(result(|| strcasecmp(m.mem, m.core, p, q)), want(&a, &b, usize::MAX, true), "{what}");
+            assert_eq!(result(|| strncasecmp(m.mem, m.core, p, q, n)), want(&a, &b, n as usize, true), "{what}");
+        }
     }
 }
