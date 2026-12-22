@@ -123,7 +123,8 @@ the input, translates, runs the gates and the benchmark, writes
 `reports/`, adds a line to the changelog and opens a pull request that
 merges by itself when `CI passed` is green. A run that fails opens an
 issue labelled `factory` (or adds to the open one) with a link to its
-logs.
+logs, and so does a CI that fails on the factory's pull request
+(`retry.yml`).
 
 ## A release
 

@@ -260,8 +260,7 @@ fails. Then the release needs a change here:
 The translator is built from clang's libraries, so it lives in a branch of
 LLVM. Its whole source is here, as `lang/c/llvm/oxlift-clang.patch`: one
 diff against the LLVM commit `toolchain.lock` names, which `./oxlift setup`
-applies. The branch itself is kept in the repository `oxlift-llvm`, which
-is not public:
+applies. The branch itself is not public:
 
 - `main` holds snapshots of upstream LLVM, one commit per version taken
   ("LLVM main at COMMIT"), without upstream's history;
