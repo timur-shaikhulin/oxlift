@@ -214,6 +214,18 @@ leaves different from the original:
   run twice;
 - `VACUUM` and `PRAGMA journal_mode` are run again as they wait.
 
+The timeout is counted from the first wait.
+
+An interrupt from a handle is given to the library where the library would
+look for one: before a step, a prepare and a blob's opening, after the
+caller's functions, and every `INTERRUPT_PERIOD` steps in the progress
+handler. So SQLite's own rules hold: it stops what runs, and is dropped when
+nothing does. It never ends a transaction of our own half way. Left
+different: rows of a `RETURNING` write outside a transaction are given after
+its commit, so an interrupt between them stops nothing; and a query whose
+single steps are heavy (a function that makes 500 KB for each row) notices a
+cancel later than the original, by up to some tenths of a second.
+
 Not covered: SQL run on
 the `&Connection` a callback is given neither waits nor changes the timeout
 of the connection that called it.
