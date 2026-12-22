@@ -175,7 +175,11 @@ table's metadata. Two pragmas need more. `PRAGMA busy_timeout` reads and sets
 the timeout inside the library, so a statement that names it runs with the
 connection's timeout put there, and what it sets becomes the connection's. A
 `PRAGMA wal_checkpoint` that could not finish says so in its row, not by a
-result code, so it is run again until the time is up. Not covered: SQL run on
+result code, so it is run again until the time is up. A commit made by a
+reset or a close cannot be made again, because the library has rolled back
+by then: so a write that gives rows (`RETURNING`) outside a transaction is
+run to its end at its first step, its rows kept, and a written blob is closed
+in a transaction that `COMMIT` ends. Not covered: SQL run on
 the `&Connection` a callback is given neither waits nor changes the timeout
 of the connection that called it.
 
