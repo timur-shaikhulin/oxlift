@@ -25,15 +25,11 @@ on:
         description: "translate and propose even if nothing is newer (the reports are measured again)"
         type: boolean
         default: false
-    secrets:
-      PROJECT_TOKEN:
-        required: false
 permissions:
   contents: write
   pull-requests: write
   actions: write
   issues: write
-# (the caller says `secrets: inherit` for PROJECT_TOKEN to be seen here)
 jobs:
   look:
     name: What is newer
@@ -197,16 +193,10 @@ jobs:
     steps:
       - name: The issue
         env:
-          # (the owner's token when the repository has it: an issue opened
-          # with the workflow's own token starts no workflow, so it would
-          # not reach the project)
-          GH_TOKEN: ${{ secrets.PROJECT_TOKEN || github.token }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           gh label create factory -R "$GITHUB_REPOSITORY" --color 5319e7 --description "The factory could not make or merge a version" 2> /dev/null || true
           t="The factory could not make a version (oxlift ${{ needs.look.outputs.version }})"
           n=$(gh issue list -R "$GITHUB_REPOSITORY" --label factory --state open --search "$t in:title" --json number --jq '.[0].number // empty')
           body="Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID (its logs are the run's artifacts). The fix is made in oxlift, not here."
           if [ -n "$n" ]; then gh issue comment "$n" -R "$GITHUB_REPOSITORY" --body "$body"; else gh issue create -R "$GITHUB_REPOSITORY" --title "$t" --label factory --body "$body"; fi
-          # (a new issue reaches the owner's project through the repository's
-          # own triage workflow, which runs on `issues: opened` only when the
-          # issue is opened with the owner's token)
