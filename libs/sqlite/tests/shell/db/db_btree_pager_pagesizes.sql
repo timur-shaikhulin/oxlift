@@ -1,0 +1,32 @@
+PRAGMA page_size = 512;
+PRAGMA auto_vacuum = FULL;
+CREATE TABLE big(id INTEGER PRIMARY KEY, pad BLOB, tag TEXT);
+WITH RECURSIVE cnt(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM cnt WHERE n < 120)
+INSERT INTO big(id, pad, tag) SELECT n, zeroblob(CASE WHEN n % 10 = 0 THEN 4096 ELSE 600 END), printf('k-%05d', n) FROM cnt;
+CREATE INDEX idx_big_tag ON big(tag);
+SELECT count(*), sum(length(pad)) FROM big;
+DELETE FROM big WHERE id % 2 = 0;
+SELECT count(*) FROM big;
+INSERT INTO big(id, pad, tag) VALUES (1000, zeroblob(20000), 'huge');
+CREATE TABLE wr(a TEXT, b INTEGER, c BLOB, PRIMARY KEY(a, b)) WITHOUT ROWID;
+WITH RECURSIVE cnt(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM cnt WHERE n < 80)
+INSERT INTO wr SELECT printf('r-%04d', n % 17), n, zeroblob(150) FROM cnt;
+SELECT count(*) FROM wr;
+DELETE FROM wr WHERE b <= 40;
+PRAGMA integrity_check;
+PRAGMA quick_check;
+PRAGMA page_size = 1024;
+VACUUM;
+PRAGMA integrity_check;
+PRAGMA page_size = 4096;
+PRAGMA auto_vacuum = INCREMENTAL;
+VACUUM;
+DELETE FROM big WHERE id < 60;
+PRAGMA incremental_vacuum(10);
+PRAGMA integrity_check;
+PRAGMA page_size = 65536;
+VACUUM;
+PRAGMA page_size;
+PRAGMA integrity_check;
+SELECT count(*) FROM big;
+SELECT count(*) FROM wr;

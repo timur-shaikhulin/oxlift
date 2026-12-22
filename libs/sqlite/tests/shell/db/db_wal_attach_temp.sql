@@ -1,0 +1,28 @@
+PRAGMA cache_size = -16;
+PRAGMA temp_store = FILE;
+CREATE TABLE main_t(id INTEGER PRIMARY KEY, k TEXT, v INTEGER);
+WITH RECURSIVE cnt(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM cnt WHERE n < 300)
+INSERT INTO main_t SELECT n, printf('val-%06d', (n * 73) % 300), n * 11 FROM cnt;
+CREATE INDEX idx_main_k ON main_t(k);
+SELECT count(*), min(k), max(k) FROM main_t;
+SELECT k, v FROM main_t ORDER BY k DESC, v ASC LIMIT 5;
+CREATE TEMP TABLE tmp_t(a INTEGER PRIMARY KEY, b TEXT);
+INSERT INTO tmp_t SELECT id, k FROM main_t WHERE id <= 50;
+SELECT count(*) FROM tmp_t JOIN main_t ON tmp_t.a = main_t.id;
+ATTACH ':memory:' AS aux;
+CREATE TABLE aux.at(id INTEGER PRIMARY KEY, label TEXT);
+BEGIN;
+INSERT INTO main_t VALUES (999, 'tx-row', 999);
+INSERT INTO aux.at VALUES (1, 'aux-1');
+SAVEPOINT sp1;
+INSERT INTO main_t VALUES (1000, 'sp-row', 1000);
+INSERT INTO aux.at VALUES (2, 'aux-2');
+ROLLBACK TO sp1;
+RELEASE sp1;
+COMMIT;
+SELECT id, k FROM main_t WHERE id >= 999 ORDER BY id;
+SELECT id, label FROM aux.at ORDER BY id;
+DETACH aux;
+PRAGMA integrity_check;
+VACUUM INTO 'copy.db';
+PRAGMA integrity_check;

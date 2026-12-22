@@ -4,7 +4,10 @@
 # libs/sqlite/suites/progs.sh), on the same SQL scripts: SQLite's own shell test
 # scripts (test/*.sql of the source tree) and libs/sqlite/tests/shell/*.sql. Each
 # script runs in a fresh empty directory (scripts create files) with stdin
-# from the script; output and exit code must be the same.
+# from the script; output and exit code must be the same. The scripts in
+# libs/sqlite/tests/shell/db (the stable scenarios of ox-sqlite-qa: its
+# corpus/kept, and its reproductions of fixed bugs) run on a database file,
+# and every file they leave must have the same bytes too.
 # Usage: libs/sqlite/suites/shell.sh [script.sql ...]
 cd "$(dirname "$0")/../../.."
 . core/env.sh
@@ -12,11 +15,14 @@ out=${SQLITE_OUT:-build/progs/shell}    # the build to test (libs/sqlite/suites/
 src=$WORK/sqlite/sqlite-src-$SQLITE_VERSION
 [ -x $out/sqlite3 ] && [ -x $out/sqlite3.c ] || { echo "build first: libs/sqlite/suites/progs.sh"; exit 2; }
 scripts=("$@")
-[ ${#scripts[@]} -gt 0 ] || scripts=($src/test/*.sql libs/sqlite/tests/shell/*.sql)
+[ ${#scripts[@]} -gt 0 ] || scripts=($src/test/*.sql libs/sqlite/tests/shell/*.sql libs/sqlite/tests/shell/db/*.sql)
 run() {   # binary script outfile
   local d first; d=$(mktemp -d)
   first=$(head -n 1 "$2")
-  if [[ "$first" == "#!sqlite3"* ]]; then
+  if [[ "$2" == */tests/shell/db/* ]]; then
+    (cd "$d" && ulimit -t 120 && exec "$1" -batch test.db < "$2" > "$3" 2>&1); local rc=$?
+    (cd "$d" && find . -type f -print0 | sort -z | xargs -0 -r sha256sum) >> "$3"
+  elif [[ "$first" == "#!sqlite3"* ]]; then
     (cd "$d" && ulimit -t 120 && exec "$1" -batch "$2" < /dev/null > "$3" 2>&1); local rc=$?
   else
     (cd "$d" && ulimit -t 120 && exec "$1" -batch < "$2" > "$3" 2>&1); local rc=$?

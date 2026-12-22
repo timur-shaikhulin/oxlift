@@ -1,0 +1,18 @@
+SELECT date('2024-02-29'), date('2023-02-29'), date('1900-02-29'), date('2000-02-29'), date('2100-02-29');
+SELECT datetime('0000-01-01 00:00:00'), datetime('9999-12-31 23:59:59');
+SELECT datetime('1969-12-31 23:59:59'), datetime('1970-01-01 00:00:00');
+SELECT datetime('2038-01-19 03:14:07'), datetime('2038-01-19 03:14:08');
+SELECT unixepoch('1970-01-01 00:00:00'), unixepoch('1969-12-31 23:59:59'), unixepoch('2038-01-19 03:14:08'), unixepoch('0000-01-01 00:00:00');
+SELECT datetime(0, 'unixepoch'), datetime(-1, 'unixepoch'), datetime(2147483647, 'unixepoch'), datetime(2147483648, 'unixepoch'), datetime(4102444800, 'unixepoch');
+SELECT datetime(2440587.5, 'auto'), datetime(1700000000, 'auto'), datetime(-1000, 'auto');
+SELECT julianday('2000-01-01 12:00:00'), julianday('1970-01-01 00:00:00'), julianday('2024-02-29 23:59:59.500');
+SELECT date('2024-01-31', '+1 month'), date('2024-03-31', '-1 month'), date('2024-02-29', '+1 year'), date('2024-02-29', '+4 years');
+SELECT date('2024-01-31', '+1 month', 'subsec'), date('2024-06-15', 'start of month'), date('2024-06-15', 'start of year'), datetime('2024-06-15 13:45:59', 'start of day');
+SELECT date('2024-06-15', 'weekday 0'), date('2024-06-15', 'weekday 1'), date('2024-06-15', 'weekday 6');
+SELECT strftime('%d|%e|%f|%F|%G|%g|%H|%I|%j|%k|%l|%m|%M|%p|%P|%R|%s|%S|%T|%u|%U|%V|%w|%W|%Y', '2024-12-30 09:05:07.123');
+SELECT strftime('%Y-%m-%d %H:%M:%S', '2024-01-01 00:00:00', '-1 second'), strftime('%G-W%V-%u', '2021-01-01'), strftime('%G-W%V-%u', '2020-12-31');
+SELECT strftime('%Y-%m-%d %H:%M:%S', '2024-06-15T12:30:45+05:30'), strftime('%Y-%m-%d %H:%M:%S', '2024-06-15T12:30:45-07:00', 'utc');
+SELECT time('23:59:59.999', '+0.001 seconds', 'subsec'), unixepoch('2024-06-15 12:00:00.500', 'subsec');
+SELECT timediff('2024-03-01 00:00:00', '2024-02-01 00:00:00'), timediff('2023-03-01', '2023-02-01'), timediff('1969-12-31', '1970-01-02');
+SELECT date(''), date('not-a-date'), date('2024-13-01'), date('2024-00-10'), time('25:00:00'), unixepoch('9999999999999999999');
+SELECT datetime(0, 'unixepoch', 'ceiling'), datetime('2024-02-29', '+1 year', 'floor');
