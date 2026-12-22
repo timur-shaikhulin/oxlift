@@ -1,7 +1,8 @@
 # The gates of oxlift for a pull request: its image is built (LLVM only when
 # the patch, a rule or a pin changed, through sccache), and every gate runs
-# in it, a group a machine (images/gates.sh). The last job, "Gates passed",
-# is the one to wait for before a merge.
+# in it, a group a machine (images/gates.sh). The crates it makes are then
+# checked on Windows, macOS and Linux ARM64 (images/crates.sh). The last job,
+# "Gates passed", is the one to wait for before a merge.
 #
 # When a gate fails, the run's artifact gates-GROUP has its logs and, where
 # a gate compares with a committed file, expected.diff: that file with this
@@ -129,14 +130,80 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  crates:
+    name: The crates, for the other platforms
+    needs: image
+    if: needs.image.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: image
+          path: ${{ runner.temp }}
+      - run: |
+          zstd -dc "$RUNNER_TEMP/image.tar.zst" | docker load && rm "$RUNNER_TEMP/image.tar.zst"
+          mkdir -p out
+          docker run --rm -v "$PWD/out:/out" --entrypoint /opt/oxlift/src/images/crates.sh oxlift-gates:here /out
+          sudo chown -R "$USER" out && tar -C out -czf crates.tar.gz .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crates
+          path: crates.tar.gz
+          compression-level: 0
+          retention-days: 1
+
+  platform:
+    # What library.yml runs in the library's repository, before the change is
+    # there (sqllogictest's shards and the minimum Rust are left to it). The
+    # first change that only this would have seen: ox-sqlite's pull request 68.
+    # (macOS on one runner: GitHub is often short of them; a job it had no
+    # machine for is started again by retry-gates.yml)
+    name: ${{ matrix.p.name }}, ${{ matrix.p.checks }}
+    needs: crates
+    runs-on: ${{ matrix.p.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        p:
+          - { name: Windows x86-64, os: windows-2025, checks: "crate" }
+          - { name: Windows x86-64, os: windows-2025, checks: "rusqlite-api safe-ext" }
+          - { name: Linux ARM64, os: ubuntu-24.04-arm, checks: "crate" }
+          - { name: Linux ARM64, os: ubuntu-24.04-arm, checks: "rusqlite-api safe-ext" }
+          - { name: macOS ARM64, os: macos-15, checks: "crate rusqlite-api safe-ext" }
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: crates
+      - name: The checks
+        shell: bash
+        env:
+          CHECKS: ${{ matrix.p.checks }}
+        run: |
+          PY=python3; "$PY" -c 'import sys' > /dev/null 2>&1 || PY=python
+          mkdir lib && tar -C lib -xzf crates.tar.gz && cd lib
+          v=$(sed -nE 's/^RUSTC_VERSION=([^ #]+).*/\1/p' platform/toolchain.lock)
+          rustup toolchain install "$v" --profile minimal && rustup default "$v"
+          rustup target add i686-unknown-linux-gnu --toolchain "$v" || true
+          bad=0
+          for c in $CHECKS; do
+            echo "::group::$c"
+            if "$PY" platform/platform_gates.py "$c"; then echo "::endgroup::"; echo "PASS $c"
+            else echo "::endgroup::"; echo "::error::FAIL $c"; bad=1; fi
+          done
+          exit $bad
+
   passed:
     name: Gates passed
     if: always()
-    needs: [image, gates]
+    needs: [image, gates, crates, platform]
     runs-on: ubuntu-24.04
     steps:
       - run: |
           [ "${{ needs.image.result }}" = success ] || { echo "the image: ${{ needs.image.result }}"; exit 1; }
           [ "${{ needs.image.outputs.code }}" = false ] && { echo "texts only: no gate to run"; exit 0; }
           [ "${{ needs.gates.result }}" = success ] || { echo "the gates: ${{ needs.gates.result }}"; exit 1; }
+          [ "${{ needs.crates.result }} ${{ needs.platform.result }}" = "success success" ] ||
+            { echo "the other platforms: ${{ needs.crates.result }}, ${{ needs.platform.result }}"; exit 1; }
           echo "every gate passed"

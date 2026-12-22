@@ -141,6 +141,11 @@ paths it reads (`inputs`) and, for a build, the folder its dependants read
 
 ### On a pull request
 
+The gates run on Linux x86-64. The crates a pull request makes are also checked
+on Windows, macOS and Linux ARM64 (`core/platform_gates.py`: `crate`,
+`rusqlite-api`, `safe-ext`), so a change that only one of them refuses is
+seen before the merge.
+
 `master` changes by pull request only, for everyone: the ruleset requires
 `Gates passed` and `Nothing confidential` (`python3 core/repo.py settings
 oxlift` makes it, with squash merges and auto-merge).
