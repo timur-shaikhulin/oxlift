@@ -82,9 +82,12 @@ double` values (clang is told to make none of the first kind:
   layout.
 * **The C library** (`crt::c`, `crt::posix`): stdio with glibc's buffering,
   strings, printf/scanf, time, files, locks, private mmaps (a copy of the
-  file's bytes; `MAP_SHARED` is refused with `ENODEV`: no memory is shared
-  with another process, so atomic and volatile accesses are plain checked
-  ones, D50), qsort (through
+  file's bytes; no memory is shared with another process, so atomic and
+  volatile accesses are plain checked ones, D50: `MAP_SHARED` is refused with
+  `ENODEV`, but for a locked `*-shm` file mapped to be written, SQLite's
+  scratch file, whose map is the instance's own memory while the instance
+  keeps the file locked from others; its bytes in the file become zero),
+  qsort (through
   the program's dispatch), what SQLite's shell and fuzzcheck call. File
   locks are an instance's own, as a process's (open file description
   locks through one description per file and `Core`, `F_OFD_*`): two

@@ -9663,7 +9663,7 @@ index 0000000000..c133f3d7a3
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/EmitLevel2.cpp b/clang/lib/CIR/Rust/EmitLevel2.cpp
 new file mode 100644
-index 0000000000..9f3cec19f9
+index 0000000000..fd260006fb
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/EmitLevel2.cpp
 @@ -0,0 +1,615 @@
@@ -9905,7 +9905,7 @@ index 0000000000..9f3cec19f9
 +                       "VERSION_NUMBER",     "MEMORY_DB",      "MAIN_DB",         "TEMP_DB",         "BEGIN_DEFERRED",
 +                       "BEGIN_IMMEDIATE",    "BEGIN_EXCLUSIVE", "COMMIT",         "ROLLBACK",        "SAVEPOINT",
 +                       "RELEASE", "ROLLBACK_TO", "UTF8",  "ERROR",           "CONSTRAINT_FUNCTION", "CONSTRAINT",
-+                       "READ_ONLY_PRAGMA", "READ_ONLY_ON", "BUSY",    "BUSY_TIMEOUT_PRAGMA", "BUSY_TIMEOUT_GET",
++                       "BUSY",    "BUSY_TIMEOUT_PRAGMA", "BUSY_TIMEOUT_GET",
 +                       "CHECKPOINT_PRAGMA", "DATA_VERSION_PRAGMA", "PAGE_COUNT_PRAGMA", "LOCK_EXCLUSIVE"};
 +
 +/// A comma list at depth 0 (types contain `<a, b>`).
@@ -12431,10 +12431,10 @@ index 0000000000..ed770db01a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..8f42a79669
+index 0000000000..ea3fc96102
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,9091 @@
+@@ -0,0 +1,9036 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -14286,9 +14286,6 @@ index 0000000000..8f42a79669
 +/// A connection to a database, with the library instance of its file.
 +pub struct Connection {
 +    lib: LibCell,
-+    /// opened read-only on a file: read-write, kept from writing by the
-+    /// library's query-only switch (see `open_c`)
-+    read_only: bool,
 +    /// how the connection waits for a lock another connection holds
 +    /// (`retrying`): the library itself never waits (shared with the
 +    /// connection lent to an automatic extension)
@@ -14467,7 +14464,6 @@ index 0000000000..8f42a79669
 +    fn lent(&self) -> Connection {
 +        Connection {
 +            lib: LibCell(self.lib.0.clone()),
-+            read_only: self.read_only,
 +            busy: self.busy.clone(),
 +            busy_wanted: self.busy_wanted.clone(),
 +            lent_to_callback: self.lent_to_callback,
@@ -14503,7 +14499,7 @@ index 0000000000..8f42a79669
 +        } else if p.starts_with(b"file:") && p.windows(12).any(|w| w == b"cache=shared") {
 +            format!("memory:{}", path.to_string_lossy())
 +        } else {
-+            return Connection::with(LibCell::new(lib), first, false);
++            return Connection::with(LibCell::new(lib), first);
 +        };
 +        let mut mine = Some(lib);
 +        let cell = {
@@ -14518,52 +14514,18 @@ index 0000000000..8f42a79669
 +                }
 +            }
 +        };
-+        // the connection opened first, if it is in the instance
-+        let mut first = match mine {
++        let db = match mine {
++            None => first,
 +            Some(mut l) => {
 +                l1::close(&mut l, first);
-+                None
-+            }
-+            None => Some(first),
-+        };
-+        // A read-only connection to a file is opened read-write and kept
-+        // from writing by the library's query-only switch, which it cannot
-+        // turn off (its authorizer refuses): read-only, the library would
-+        // take its own locks on the file, which release the instance's
-+        // hold on it while another connection of the instance counts on it
-+        // (unix-excl, D50). A file it cannot write is opened read-only.
-+        let ro = flags.contains(OpenFlags::SQLITE_OPEN_READ_ONLY) && !flags.contains(OpenFlags::SQLITE_OPEN_READ_WRITE);
-+        let (db, read_only) = {
-+            let mut l = cell.borrow_mut();
-+            let rw = if ro {
-+                let mut f = flags;
-+                f.remove(OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_CREATE);
-+                f.insert(OpenFlags::SQLITE_OPEN_READ_WRITE);
-+                open_in(&mut l, path, f.bits(), vfs).ok()
-+            } else {
-+                None
-+            };
-+            match (rw, first.take()) {
-+                (Some(d), f) => {
-+                    if let Some(f) = f {
-+                        l1::close(&mut l, f);
-+                    }
-+                    (d, true)
-+                }
-+                (None, Some(f)) => (f, false),
-+                (None, None) => (open_in(&mut l, path, flags.bits(), vfs)?, false),
++                open_in(&mut cell.borrow_mut(), path, flags.bits(), vfs)?
 +            }
 +        };
-+        let mut conn = Connection::with(cell, db, read_only)?;
-+        if read_only {
-+            conn.execute_batch(l1::READ_ONLY_ON)?;
-+            conn.authorizer(None::<fn(hooks::AuthContext<'_>) -> hooks::Authorization>)?;
-+        }
-+        Ok(conn)
++        Connection::with(cell, db)
 +    }
 +
 +    /// The connection `db` in `lib`'s instance.
-+    fn with(lib: LibCell, db: l1::Db, read_only: bool) -> Result<Connection> {
++    fn with(lib: LibCell, db: l1::Db) -> Result<Connection> {
 +        let path = {
 +            let mut l = lib.borrow_mut();
 +            l1::extended_result_codes(&mut l, db, 1);
@@ -14573,7 +14535,7 @@ index 0000000000..8f42a79669
 +        record_busy(&mut lib.borrow_mut(), db, &busy_wanted);
 +        // (rusqlite's default: a busy timeout of 5 seconds)
 +        let busy = Arc::new(std::sync::Mutex::new(Busy::Timeout(std::time::Duration::from_secs(5))));
-+        Ok(Connection { lib, read_only, busy, busy_wanted, lent_to_callback: false, db, path, transaction_behavior: Cell::new(TransactionBehavior::Deferred),
++        Ok(Connection { lib, busy, busy_wanted, lent_to_callback: false, db, path, transaction_behavior: Cell::new(TransactionBehavior::Deferred),
 +            closed: Cell::new(false), cache: RefCell::new(Default::default()), cache_capacity: Cell::new(STATEMENT_CACHE_DEFAULT_CAPACITY),
 +            interrupt: RefCell::new(None),
 +            progress: RefCell::new(None),
@@ -14983,8 +14945,7 @@ index 0000000000..8f42a79669
 +            l1::db_readonly(&mut l, self.db, &name)
 +        };
 +        match r {
-+            0 => Ok(self.read_only),
-+            1 => Ok(true),
++            0 | 1 => Ok(r == 1),
 +            -1 => Err(error_from_code(l1::MISUSE, Some(format!("{db_name:?} is not the name of a database", db_name = name)))),
 +            _ => Err(error_from_code(r, Some("Unexpected result".to_owned()))),
 +        }
@@ -16449,7 +16410,6 @@ index 0000000000..8f42a79669
 +    let lib = l.detach();
 +    let conn = Connection {
 +        lib: LibCell::new(lib),
-+        read_only: false,
 +        busy: Arc::new(std::sync::Mutex::new(Busy::No)),
 +        busy_wanted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
 +        lent_to_callback: true,
@@ -17602,25 +17562,10 @@ index 0000000000..8f42a79669
 +            F: for<'r> FnMut(AuthContext<'r>) -> Authorization + Send + 'static,
 +        {
 +            type A = Box<dyn Fn(&mut Lib, i32, Option<&CStr>, Option<&CStr>, Option<&CStr>, Option<&CStr>) -> i32 + Send + Sync>;
-+            // A connection opened read-only on a file keeps the query-only
-+            // switch on (`Connection::open_c`): setting it is refused.
-+            let guard = self.read_only;
-+            let cb = if hook.is_none() && !guard {
-+                None
-+            } else {
-+                let f = hook.map(std::sync::Mutex::new);
-+                Some(Box::new(
++            let cb = hook.map(|f| {
++                let f = std::sync::Mutex::new(f);
++                Box::new(
 +                    move |_l: &mut Lib, code: i32, a1: Option<&CStr>, a2: Option<&CStr>, db: Option<&CStr>, acc: Option<&CStr>| -> i32 {
-+                        if guard
-+                            && code == l1::auth::Pragma
-+                            && a2.is_some()
-+                            && a1.is_some_and(|n| n.to_bytes().eq_ignore_ascii_case(l1::READ_ONLY_PRAGMA.as_bytes()))
-+                        {
-+                            return l1::auth::DENY;
-+                        }
-+                        let Some(f) = &f else {
-+                            return l1::OK;
-+                        };
 +                        let s = |x: Option<&CStr>| x.map(|c| c.to_string_lossy().into_owned());
 +                        let (a1, a2, db, acc) = (s(a1), s(a2), s(db), s(acc));
 +                        let mut g = f.lock().unwrap_or_else(|e| e.into_inner());
@@ -17636,8 +17581,8 @@ index 0000000000..8f42a79669
 +                            Err(_) => l1::ERROR,
 +                        }
 +                    },
-+                ) as A)
-+            };
++                ) as A
++            });
 +            let r = {
 +                let mut l = self.lib.borrow_mut();
 +                l1::set_authorizer(&mut l, self.db, cb)

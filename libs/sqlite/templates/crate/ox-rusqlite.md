@@ -90,7 +90,8 @@ Each runs with `cargo run --example NAME` in the crate's folder.
 
 - **One process per database file.** While a connection has a file open,
   another process (the `sqlite3` tool included) is refused it. WAL works
-  inside the process.
+  inside the process. A read-only connection alone lets others use a file
+  that is not in WAL mode, as SQLite does.
 - **Connections take turns.** The connections of one database file share
   one instance of SQLite, and each call holds it for the call: a pool and
   threads work, one at a time. Other files and in-memory databases have

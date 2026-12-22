@@ -104,7 +104,9 @@ when you are porting C code, or need what rusqlite's API does not offer.
 
 One process uses a database file at a time: while a `Library` has a file
 open, another process (the `sqlite3` tool included) is refused it. WAL
-works inside the process.
+works inside the process. A file that is not in WAL mode is shared with
+others, by SQLite's own locks, where it is opened read-only or with the
+`unix` VFS.
 
 ## Tested
 

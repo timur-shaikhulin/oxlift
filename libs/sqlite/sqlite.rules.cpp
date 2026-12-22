@@ -350,11 +350,9 @@ OXLIFT_LIBRARY(sqlite) {
        "open.SQLITE_OPEN_FULL_MUTEX=SQLITE_OPEN_FULLMUTEX; open.SQLITE_OPEN_SHARED_CACHE=SQLITE_OPEN_SHAREDCACHE; "
        "open.SQLITE_OPEN_PRIVATE_CACHE=SQLITE_OPEN_PRIVATECACHE; open.SQLITE_OPEN_NOFOLLOW=SQLITE_OPEN_NOFOLLOW; "
        "open.SQLITE_OPEN_EXRESCODE=SQLITE_OPEN_EXRESCODE; "
-       "open_default=SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE|SQLITE_OPEN_URI|SQLITE_OPEN_NOMUTEX; "
-       "READ_ONLY_PRAGMA=\"query_only\"; READ_ONLY_ON=\"PRAGMA query_only=1\"",
-       "opens a connection; the flags and their default; a read-only connection on a file is opened read-write "
-       "with the query-only switch on, which it may not turn off (oxlift D50: unix-excl)",
-       "rusqlite src/lib.rs OpenFlags, InnerConnection::open_with_flags; https://sqlite.org/pragma.html#pragma_query_only");
+       "open_default=SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE|SQLITE_OPEN_URI|SQLITE_OPEN_NOMUTEX",
+       "opens a connection; the flags and their default",
+       "rusqlite src/lib.rs OpenFlags, InnerConnection::open_with_flags");
   fact(Rule::ApiLevel2, {"sqlite3_close"}, "close", "closes it", rusqlite);
   fact(Rule::ApiLevel2, {"sqlite3_extended_result_codes"}, "extended_result_codes", "extended codes on open", rusqlite);
   fact(Rule::ApiLevel2, {"sqlite3_db_filename"}, "db_filename; MAIN_DB=c\"main\"; TEMP_DB=c\"temp\"",

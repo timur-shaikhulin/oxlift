@@ -1629,6 +1629,94 @@ mod tests {
         assert!(m.va_arg::<Ptr>(ap).is_null());
     }
 
+    /// fcntl(fd, F_SETLK, ty on [start, start + len)) in `m`: 0, or its errno.
+    fn set_lock(m: &mut M, fd: i32, ty: i32, start: i64, len: i64) -> i32 {
+        let va = m.block(8 + posix::FLOCK_SIZE, Kind::Heap);
+        let p = va.add(8);
+        m.st(va, p);
+        m.st(p, ty as i16);
+        m.st(p.add(2), linux_abi::SEEK_SET as i16);
+        m.st(p.add(8), start);
+        m.st(p.add(16), len);
+        if posix::fcntl(m.mem, m.core, fd, linux_abi::F_SETLK, va) == 0 { 0 } else { m.ld::<i32>(m.errno()) }
+    }
+
+    #[test]
+    fn a_shared_map_keeps_the_file() {
+        use linux_abi::{EAGAIN, F_RDLCK, F_UNLCK, F_WRLCK, MAP_SHARED, O_RDWR, PROT_READ, PROT_WRITE};
+        let path = std::env::temp_dir().join(format!("crt-shared-map-{}-shm", std::process::id()));
+        std::fs::write(&path, [0u8; 8192]).unwrap();
+        let (mut mem_a, mut a) = Runtime::new(&[]);
+        let (mut mem_b, mut b) = Runtime::new(&[]);
+        let a = &mut M { mem: &mut mem_a, core: &mut a.core };
+        let b = &mut M { mem: &mut mem_b, core: &mut b.core };
+        let map = |m: &mut M, fd| {
+            let p = posix::mmap64(m.mem, m.core, Ptr::NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            assert_ne!(p.addr(), u64::MAX);
+            p
+        };
+        let open = |m: &mut M| {
+            let name = m.new_cstr(&posix::from_host_path(&path));
+            posix::open(m.mem, m.core, name, O_RDWR, Ptr::NULL)
+        };
+        // one instance has a lock that says it uses the file, and maps it
+        let fa = open(a);
+        assert_eq!(set_lock(a, fa, F_RDLCK, 128, 1), 0);
+        let pa = map(a, fa);
+        a.st(pa, 7u32);
+        assert_eq!(set_lock(a, fa, F_WRLCK, 120, 1), 0);
+        assert_eq!(set_lock(a, fa, F_UNLCK, 120, 1), 0);
+        // another gets a map too, and no lock while the first has the file,
+        // whose bytes say nothing
+        let fb = open(b);
+        #[cfg(target_os = "linux")]
+        assert_eq!(set_lock(b, fb, F_RDLCK, 128, 1), 0);
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(set_lock(b, fb, F_RDLCK, 128, 1), EAGAIN);
+        #[cfg(target_os = "linux")]
+        {
+            let pb = map(b, fb);
+            assert_eq!(b.ld::<u32>(pb), 0);
+            assert_eq!(set_lock(b, fb, F_WRLCK, 120, 1), EAGAIN);
+            assert_eq!(set_lock(b, fb, F_RDLCK, 121, 1), EAGAIN);
+            assert_eq!(posix::close(a.mem, a.core, fa), 0);
+            assert_eq!(set_lock(b, fb, F_WRLCK, 120, 1), 0);
+            let fa = open(a);
+            assert_eq!(set_lock(a, fa, F_WRLCK, 121, 1), EAGAIN);
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), [0u8; 8192]);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_read_only_descriptor_releases_no_write_lock() {
+        use linux_abi::{EAGAIN, EBADF, F_RDLCK, F_UNLCK, F_WRLCK, O_RDONLY, O_RDWR};
+        let path = std::env::temp_dir().join(format!("crt-ro-lock-{}", std::process::id()));
+        std::fs::write(&path, [7u8; 100]).unwrap();
+        let (mut mem_a, mut a) = Runtime::new(&[]);
+        let (mut mem_b, mut b) = Runtime::new(&[]);
+        let a = &mut M { mem: &mut mem_a, core: &mut a.core };
+        let b = &mut M { mem: &mut mem_b, core: &mut b.core };
+        let open = |m: &mut M, flags| {
+            let name = m.new_cstr(&posix::from_host_path(&path));
+            posix::open(m.mem, m.core, name, flags, Ptr::NULL)
+        };
+        let (ro, rw, other) = (open(a, O_RDONLY), open(a, O_RDWR), open(b, O_RDWR));
+        assert_eq!(set_lock(a, ro, F_WRLCK, 10, 5), EBADF);
+        assert_eq!(set_lock(a, rw, F_WRLCK, 10, 5), 0);
+        for ty in [F_RDLCK, F_UNLCK] {
+            assert_eq!(set_lock(a, ro, ty, 0, 0), 0);
+            assert_eq!(set_lock(b, other, F_RDLCK, 12, 1), EAGAIN);
+        }
+        assert_eq!(set_lock(a, rw, F_UNLCK, 0, 0), 0);
+        // its own locks are its own
+        assert_eq!(set_lock(a, ro, F_RDLCK, 10, 5), 0);
+        assert_eq!(set_lock(b, other, F_WRLCK, 12, 1), EAGAIN);
+        assert_eq!(set_lock(a, ro, F_UNLCK, 0, 0), 0);
+        assert_eq!(set_lock(b, other, F_WRLCK, 12, 1), 0);
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn maps_are_private_and_shared_ones_are_refused() {
         let path = std::env::temp_dir().join(format!("crt-map-{}", std::process::id()));
@@ -1640,11 +1728,14 @@ mod tests {
         assert!(fd >= 0);
         let rw = libc::PROT_READ | libc::PROT_WRITE;
         // MAP_SHARED: refused (D50), as a system without shared memory would
+        // (but for a scratch file: `a_shared_map_keeps_the_file`), locked too
+        assert_eq!(set_lock(m, fd, libc::F_WRLCK, 0, 0), 0);
         for prot in [libc::PROT_READ, rw] {
             let p = posix::mmap64(m.mem, m.core, Ptr::NULL, 4096, prot, libc::MAP_SHARED, fd, 0);
             assert_eq!(p.addr(), u64::MAX);
             assert_eq!(m.ld::<i32>(m.errno()), libc::ENODEV);
         }
+        assert_eq!(set_lock(m, fd, libc::F_UNLCK, 0, 0), 0);
         // MAP_PRIVATE: a copy of the file's bytes, which sees the program's writes to the file
         let p = posix::mmap64(m.mem, m.core, Ptr::NULL, 8192, rw, libc::MAP_PRIVATE, fd, 0);
         assert_ne!(p.addr(), u64::MAX);

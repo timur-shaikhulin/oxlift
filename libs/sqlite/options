@@ -46,8 +46,10 @@
 # read by core/env.sh as SQLITE_SAFE_OPTIONS and always part of
 # SQLITE_CRATE_OPTIONS. One process per database file (D40): SQLite's
 # unix-excl VFS keeps the WAL index in heap memory and holds the file
-# until it is closed. (No file is mapped: the runtime refuses MAP_SHARED
-# and SQLite reads through the file instead.)
+# until it is closed. (No database is mapped: the runtime refuses MAP_SHARED
+# and SQLite reads through the file instead. The -shm file of a connection
+# that does not use unix-excl's lock, a read-only one or the unix VFS's, is
+# mapped to the instance's own memory while it keeps the file from others.)
 -DSQLITE_DEFAULT_UNIX_VFS="unix-excl"
 # No lookaside: SQLite's pool of small objects is one block to
 # crt, so a freed statement's or blob's slot kept its generation and an

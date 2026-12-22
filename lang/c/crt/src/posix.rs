@@ -155,6 +155,8 @@ pub struct State {
     dlerr_alloc: Ptr,
     dirs: Vec<Option<(std::fs::ReadDir, Ptr)>>,
     maps: Vec<MapEntry>,
+    /// The instance's hold on its open files, by `plat::lock_key`.
+    holds: std::collections::HashMap<(u64, u64), Hold>,
     /// Per-instance environment overrides (avoids process-global `setenv`/`unsetenv` UB).
     pub(super) env: std::collections::HashMap<Vec<u8>, Option<Vec<u8>>>,
     pub(super) env_ptrs: std::collections::HashMap<Vec<u8>, (Vec<u8>, Ptr)>,
@@ -171,6 +173,11 @@ pub struct State {
     /// open descriptors: their file
     #[cfg(unix)]
     fd_files: std::collections::HashMap<i32, (u64, u64)>,
+    /// the open descriptors opened with O_RDONLY
+    #[cfg(unix)]
+    read_only_fds: std::collections::HashSet<i32>,
+    /// the open descriptors of files that may have a shared map (`SCRATCH`)
+    scratch_fds: std::collections::HashSet<i32>,
     /// The instance's open files by their OS descriptor number (unique in
     /// the process, as C's); a number it did not open is EBADF here.
     #[cfg(unix)]
@@ -191,16 +198,43 @@ pub struct State {
     win_unlink_seq: u64,
 }
 
-/// An emulated private memory map (`MAP_PRIVATE`): a block with a file
-/// region's bytes. Writes the program makes through the file (pwrite,
-/// write) are copied into it; its own changes stay its own, as POSIX has
-/// them. A `MAP_SHARED` map is refused: no memory is shared with another
-/// process (D50).
+/// An emulated memory map: a block with a file region's bytes. Writes the
+/// program makes through the file (pwrite, write) are copied into it; its
+/// own changes stay its own, as POSIX has them for `MAP_PRIVATE`. A
+/// `MAP_SHARED` one is this instance's alone (`own_file`).
 struct MapEntry {
     at: Ptr,
     len: usize,
     id: (u64, u64),
     off: i64,
+    shared: bool,
+}
+
+/// What an instance holds of an open file, until its last descriptor of it
+/// is closed.
+#[derive(Default)]
+struct Hold {
+    /// the ranges it has locked: start, end, for writing
+    ranges: Vec<(i64, i64, bool)>,
+    shared_map: SharedMap,
+}
+
+/// How the name of a file ends that may have a shared map: SQLite's memory of
+/// its write-ahead log, made again from the log when it says nothing. What
+/// such a map has in the file is lost (`own_file`), so no other file gets one.
+const SCRATCH: &[u8] = b"-shm";
+
+/// Whether the instance has the file for itself, for a shared map of it
+/// (`own_file`).
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum SharedMap {
+    /// it has no shared map
+    #[default]
+    None,
+    /// it does: every lock it asks for is granted
+    Owned,
+    /// another one uses the file: every lock is refused until that ends
+    Refused,
 }
 
 /// Platform-neutral byte <-> `OsStr` conversions.
@@ -456,6 +490,15 @@ mod plat {
         with_file(m, fd, |f| f.metadata()).ok().map(|md| (md.dev(), md.ino()))
     }
 
+    /// The file whose locks fd takes, if it can take any.
+    pub fn lock_key(m: &Core, fd: i32) -> Option<(u64, u64)> {
+        m.posix.fd_files.get(&fd).copied()
+    }
+
+    pub fn is_read_only(m: &Core, fd: i32) -> bool {
+        m.posix.read_only_fds.contains(&fd)
+    }
+
     pub fn open64(m: &mut M, p: Ptr, flags: i32, va: Ptr) -> i32 {
         use std::os::fd::AsRawFd;
         use std::os::unix::fs::OpenOptionsExt;
@@ -526,6 +569,9 @@ mod plat {
             Ok(f) => {
                 let fd = f.as_raw_fd();
                 m.posix.files.insert(fd, f);
+                if flags & abi::O_ACCMODE == abi::O_RDONLY {
+                    m.posix.read_only_fds.insert(fd);
+                }
                 opened(m, fd, &host_path);
                 fd
             }
@@ -535,6 +581,7 @@ mod plat {
 
     pub fn close(m: &mut M, fd: i32) -> i32 {
         closed(m, fd);
+        m.posix.read_only_fds.remove(&fd);
         match m.posix.files.remove(&fd) {
             Some(f) => {
                 drop(f);
@@ -601,6 +648,7 @@ mod plat {
             e.1 -= 1;
             if e.1 == 0 {
                 st.locks.remove(&id);
+                st.holds.remove(&id);
             }
         }
     }
@@ -613,6 +661,7 @@ mod plat {
             e.refs -= 1;
             if e.refs == 0 {
                 st.locks.remove(&id);
+                st.holds.remove(&id);
             }
         }
     }
@@ -1240,6 +1289,18 @@ mod plat {
         }
     }
 
+    /// The file whose locks fd takes, if it can take any.
+    pub fn lock_key(m: &Core, fd: i32) -> Option<(u64, u64)> {
+        match m.posix.win_fds.get(&fd)? {
+            WinFd::File { .. } => file_id(m, fd),
+            _ => None,
+        }
+    }
+
+    pub fn is_read_only(m: &Core, fd: i32) -> bool {
+        matches!(m.posix.win_fds.get(&fd), Some(WinFd::File { writable: false, .. }))
+    }
+
     pub fn open64(m: &mut M, p: Ptr, flags: i32, _va: Ptr) -> i32 {
         if (flags & abi::O_TMPFILE) == abi::O_TMPFILE {
             return fail(m, abi::EOPNOTSUPP);
@@ -1324,6 +1385,15 @@ mod plat {
             return alloc_fd(m, WinFd::File { idx, pos: 0, writable: want_write, append });
         }
 
+        // The shared handle is writable where it can be, also for a read-only
+        // logical fd (which refuses writes itself): a later read-write one
+        // could not replace it while it holds locks.
+        let both = if want_write || is_creat || is_trunc {
+            None
+        } else {
+            std::fs::OpenOptions::new().read(true).write(true).share_mode(FILE_SHARE_ALL).open(&host).ok()
+        };
+        let handle_writable = want_write || both.is_some();
         let mut o = std::fs::OpenOptions::new();
         // Always open with read permission when writing so shared handles can serve
         // later read-only logical fds on the same file inside this Core.
@@ -1336,7 +1406,7 @@ mod plat {
         if is_trunc && !is_excl {
             o.truncate(true);
         }
-        match o.open(&host) {
+        match both.map_or_else(|| o.open(&host), Ok) {
             Ok(f) => {
                 let ino = alloc_inode(m, &key);
                 let idx = push_open_file(
@@ -1347,7 +1417,7 @@ mod plat {
                         key,
                         dev: 1,
                         ino,
-                        writable: want_write,
+                        writable: handle_writable,
                         refs: 1,
                         guards: Vec::new(),
                         pending_unlink: Vec::new(),
@@ -1360,6 +1430,7 @@ mod plat {
     }
 
     pub fn close(m: &mut M, fd: i32) -> i32 {
+        let id = lock_key(m, fd);
         let Some(entry) = m.posix.win_fds.remove(&fd) else {
             return if (0..=2).contains(&fd) { 0 } else { fail(m, abi::EBADF) };
         };
@@ -1374,6 +1445,9 @@ mod plat {
                 // Dropping WinOpenFile closes the OS handle (releasing LockFileEx) and
                 // removes any pending_unlink renamed files.
                 m.posix.win_files[idx] = None;
+                if let Some(id) = id {
+                    m.posix.holds.remove(&id);
+                }
             }
         }
         0
@@ -2059,13 +2133,17 @@ fn file_id(m: &Core, fd: i32) -> Option<(u64, u64)> {
 
 pub fn open64(mem: &mut [u8], m: &mut Core, p: Ptr, flags: i32, va: Ptr) -> i32 {
     let m = &mut M { mem, core: m };
-    plat::open64(m, p, flags, va)
+    let fd = plat::open64(m, p, flags, va);
+    if fd >= 0 && m.cstr(p).ends_with(SCRATCH) {
+        m.posix.scratch_fds.insert(fd);
+    }
+    fd
 }
 pub fn open(mem: &mut [u8], m: &mut Core, p: Ptr, flags: i32, va: Ptr) -> i32 {
-    let m = &mut M { mem, core: m };
-    plat::open64(m, p, flags, va)
+    open64(mem, m, p, flags, va)
 }
 pub fn close(mem: &mut [u8], m: &mut Core, fd: i32) -> i32 {
+    m.posix.scratch_fds.remove(&fd);
     let m = &mut M { mem, core: m };
     plat::close(m, fd)
 }
@@ -2135,12 +2213,131 @@ pub fn fchown(mem: &mut [u8], m: &mut Core, fd: i32, u: u32, g: u32) -> i32 {
 }
 pub fn fcntl64(mem: &mut [u8], m: &mut Core, fd: i32, cmd: i32, va: Ptr) -> i32 {
     let m = &mut M { mem, core: m };
-    plat::fcntl64(m, fd, cmd, va)
+    locks(m, fd, cmd, va)
 }
 pub fn fcntl(mem: &mut [u8], m: &mut Core, fd: i32, cmd: i32, va: Ptr) -> i32 {
     let m = &mut M { mem, core: m };
-    plat::fcntl64(m, fd, cmd, va)
+    locks(m, fd, cmd, va)
 }
+/// fcntl. An instance's descriptors of a file share its locks, as a
+/// process's do, with two rules of its own:
+///
+/// - A lock asked for through a read-only descriptor never takes away what
+///   the instance has locked for writing through another one: a program
+///   that keeps a file for itself (SQLite's unix-excl) keeps it while it
+///   also reads the file through a read-only descriptor, which has locks of
+///   its own there (D50).
+/// - The locks of a file with a shared map are `own_file`'s.
+fn locks(m: &mut M, fd: i32, cmd: i32, va: Ptr) -> i32 {
+    if !matches!(cmd, abi::F_GETLK | abi::F_SETLK | abi::F_SETLKW) {
+        return plat::fcntl64(m, fd, cmd, va);
+    }
+    let p: Ptr = m.ld(va);
+    let (ty, whence) = (m.ld::<i16>(p) as i32, m.ld::<i16>(p.add(2)) as i32);
+    let (start, len): (i64, i64) = (m.ld(p.add(8)), m.ld(p.add(16)));
+    let key = plat::lock_key(m, fd).filter(|_| whence == abi::SEEK_SET && start >= 0 && len >= 0);
+    let Some(key) = key else { return plat::fcntl64(m, fd, cmd, va) };
+    let end = if len == 0 { i64::MAX } else { start.saturating_add(len) };
+    let set = cmd != abi::F_GETLK;
+    let read_only = plat::is_read_only(m, fd);
+    if set && read_only && ty == abi::F_WRLCK {
+        return fail(m, abi::EBADF);
+    }
+    let r = match m.posix.holds.get(&key) {
+        Some(h) if h.shared_map == SharedMap::Owned => {
+            if !set {
+                m.st(p, abi::F_UNLCK as i16);
+            }
+            return 0;
+        }
+        Some(h) if h.shared_map == SharedMap::Refused && set && ty != abi::F_UNLCK => {
+            if own_file(m, fd, key) != SharedMap::Owned {
+                return fail(m, abi::EAGAIN);
+            }
+            0
+        }
+        Some(h) if set && read_only && h.ranges.iter().any(|&(s, e, write)| write && s < end && e > start) => return 0,
+        _ => plat::fcntl64(m, fd, cmd, va),
+    };
+    if r != -1 && set {
+        let h = m.posix.holds.entry(key).or_default();
+        let old = std::mem::take(&mut h.ranges);
+        let rest = |(s, e, w): (i64, i64, bool)| [(s, e.min(start), w), (s.max(end), e, w)];
+        h.ranges.extend(old.into_iter().flat_map(rest).filter(|(s, e, _)| s < e));
+        if ty != abi::F_UNLCK {
+            h.ranges.push((start, end, ty == abi::F_WRLCK));
+        }
+    }
+    r
+}
+
+/// Takes fd's file for the instance, which has a shared map of it: no memory
+/// is shared with another process (D50), so the map is right only while
+/// nobody else uses the file. All of it is locked for writing until it is
+/// closed, except what the program has locked for reading, which stays a
+/// read lock, to tell others that the file is in use. Where another one has
+/// a lock on the file, the instance gives up its read locks (two instances
+/// that wait for each other would never end) and each lock it asks for tries
+/// again: a program that takes a lock before it uses the memory waits as for
+/// any lock.
+///
+/// The memory is not written to the file, whose mapped bytes become zero
+/// here, as in the map: they would grow stale. So only a scratch file is
+/// mapped this way (`SCRATCH`), and only one the program has a lock on.
+fn own_file(m: &mut M, fd: i32, key: (u64, u64)) -> SharedMap {
+    let hold = m.posix.holds.entry(key).or_default();
+    let (was, ranges) = (hold.shared_map, hold.ranges.clone());
+    if was == SharedMap::Owned || plat::is_read_only(m, fd) || was == SharedMap::None && ranges.is_empty() {
+        return was;
+    }
+    // (fcntl's argument, in the program's memory: a pointer to a struct flock)
+    let va = m.try_block(8 + FLOCK_SIZE, Kind::Map);
+    if va.is_null() {
+        return was;
+    }
+    let p = va.add(8);
+    let mut set = |m: &mut M, ty: i32, start: i64, len: i64| {
+        m.bytes_mut(p, FLOCK_SIZE).fill(0);
+        m.st(va, p);
+        m.st(p, ty as i16);
+        m.st(p.add(2), abi::SEEK_SET as i16);
+        m.st(p.add(8), start);
+        m.st(p.add(16), len);
+        plat::fcntl64(m, fd, abi::F_SETLK, va)
+    };
+    let read = ranges.into_iter().filter(|r| !r.2).map(|(start, end, _)| (start, if end == i64::MAX { 0 } else { end - start }));
+    let now = if set(m, abi::F_WRLCK, 0, 0) != -1 {
+        // (elsewhere a part of a lock cannot become a read lock at once, and
+        // a read lock is not told from a write lock)
+        #[cfg(target_os = "linux")]
+        for (start, len) in read {
+            set(m, abi::F_RDLCK, start, len);
+        }
+        SharedMap::Owned
+    } else {
+        let e = m.errno();
+        if matches!(m.ld::<i32>(e), abi::EAGAIN | abi::EACCES) {
+            for (start, len) in read {
+                set(m, abi::F_UNLCK, start, len);
+            }
+            SharedMap::Refused
+        } else {
+            was
+        }
+    };
+    m.release(va);
+    m.posix.holds.entry(key).or_default().shared_map = now;
+    if now == SharedMap::Owned {
+        let maps: Vec<(Ptr, usize, i64)> =
+            m.posix.maps.iter().filter(|e| e.shared && e.id == key).map(|e| (e.at, e.len, e.off)).collect();
+        for (at, len, off) in maps {
+            m.bytes_mut(at, len).fill(0);
+            plat::pwrite64(m, fd, at, len as u64, off);
+        }
+    }
+    now
+}
+
 pub fn unlink(mem: &mut [u8], m: &mut Core, p: Ptr) -> i32 {
     let m = &mut M { mem, core: m };
     plat::unlink(m, p)
@@ -2487,12 +2684,14 @@ pub fn dlclose(_mem: &mut [u8], _m: &mut Core, _h: Ptr) -> i32 {
     0
 }
 
-// ---- memory maps: private copies (MapEntry); MAP_SHARED is refused (D50)
+// ---- memory maps: copies (MapEntry); a MAP_SHARED one is a writable one of
+// a scratch file kept from everyone else (`own_file`), or it is refused (D50)
 
-pub fn mmap64(mem: &mut [u8], m: &mut Core, _a: Ptr, n: u64, _prot: i32, flags: i32, fd: i32, off: i64) -> Ptr {
+pub fn mmap64(mem: &mut [u8], m: &mut Core, _a: Ptr, n: u64, prot: i32, flags: i32, fd: i32, off: i64) -> Ptr {
     let m = &mut M { mem, core: m };
     let failed = Ptr::from_addr(u64::MAX);
-    if fd < 0 || n == 0 || n > u32::MAX as u64 || flags & abi::MAP_SHARED != 0 {
+    let shared = flags & abi::MAP_SHARED != 0;
+    if fd < 0 || n == 0 || n > u32::MAX as u64 || shared && (prot & abi::PROT_WRITE == 0 || !m.posix.scratch_fds.contains(&fd)) {
         m.set_errno(abi::ENODEV);
         return failed;
     }
@@ -2501,6 +2700,14 @@ pub fn mmap64(mem: &mut [u8], m: &mut Core, _a: Ptr, n: u64, _prot: i32, flags: 
         return failed;
     };
     let len = n as usize;
+    if shared {
+        // (two maps of the same bytes would each have their own)
+        let overlaps = |e: &MapEntry| e.shared && e.id == id && e.off < off + len as i64 && off < e.off + e.len as i64;
+        if m.posix.maps.iter().any(overlaps) || own_file(m, fd, id) == SharedMap::None {
+            m.set_errno(abi::ENODEV);
+            return failed;
+        }
+    }
     let at = m.try_block(len, super::Kind::Map);
     if at.is_null() {
         m.set_errno(abi::ENOMEM);
@@ -2513,10 +2720,15 @@ pub fn mmap64(mem: &mut [u8], m: &mut Core, _a: Ptr, n: u64, _prot: i32, flags: 
         return failed;
     }
     v.resize(len, 0);
-    if let Ok(got) = plat::pread_raw(m, fd, &mut v, off.max(0) as u64) {
+    if shared {
+        m.bytes_mut(at, len).fill(0);
+        if m.posix.holds.get(&id).is_some_and(|h| h.shared_map == SharedMap::Owned) {
+            plat::pwrite64(m, fd, at, n, off);
+        }
+    } else if let Ok(got) = plat::pread_raw(m, fd, &mut v, off.max(0) as u64) {
         m.bytes_mut(at, got).copy_from_slice(&v[..got]);
     }
-    m.posix.maps.push(MapEntry { at, len, id, off });
+    m.posix.maps.push(MapEntry { at, len, id, off, shared });
     at
 }
 pub fn mmap(mem: &mut [u8], m: &mut Core, a: Ptr, n: u64, p: i32, f: i32, fd: i32, o: i64) -> Ptr {
@@ -2533,7 +2745,7 @@ pub fn munmap(mem: &mut [u8], m: &mut Core, a: Ptr, _n: u64) -> i32 {
     m.release(e.at);
     0
 }
-/// msync: a private map has nothing to write back.
+/// msync: nothing to write back (`mmap64`).
 pub fn msync(_mem: &mut [u8], _m: &mut Core, _a: Ptr, _n: u64, _f: i32) -> i32 {
     0
 }

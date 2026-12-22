@@ -2,8 +2,8 @@
 //! file in a process (D46): another process is refused while a file is
 //! open here; the connections of one file share its instance and take
 //! turns; a memory database has an instance of its own; a read-only
-//! connection on a file the process can write is read-write under the
-//! query-only switch, so it never gives up the process's hold on the file.
+//! connection is SQLite's own, which cannot write the file and never gives
+//! up the process's hold on it.
 //! Safe code only.
 #![forbid(unsafe_code)]
 
@@ -78,25 +78,77 @@ fn another_process_is_refused_while_the_file_is_open() -> Result<()> {
 
 #[test]
 fn a_read_only_connection_keeps_the_hold() -> Result<()> {
-    // Read-only at the library's level, its own lock on the file would
-    // release the process's (unix-excl) in rollback mode.
+    // It takes and releases locks of its own on the file, which must not
+    // release the process's (unix-excl).
     let d = dir("ro-hold");
-    let path = d.join("rollback.db");
-    let rw = Connection::open(&path)?;
-    rw.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1)")?;
-    let ro = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    assert_eq!(ro.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0))?, 1);
-    assert_eq!(rw.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0))?, 1);
-    assert_eq!(probe(&path), "err Some(DatabaseBusy)");
-    drop((ro, rw));
+    for mode in ["WAL", "DELETE"] {
+        let path = d.join(format!("{mode}.db"));
+        let rw = Connection::open(&path)?;
+        rw.pragma_update_and_check(None, "journal_mode", mode, |r| r.get::<_, String>(0))?;
+        rw.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1)")?;
+        let ro = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        assert_eq!(count(&ro)?, 1);
+        assert_eq!(probe(&path), "err Some(DatabaseBusy)", "{mode}");
+        assert_eq!(count(&rw)?, 1);
+        assert_eq!(probe(&path), "err Some(DatabaseBusy)", "{mode}");
+        drop(ro);
+        assert_eq!(probe(&path), "err Some(DatabaseBusy)", "{mode}");
+        rw.execute("INSERT INTO t VALUES (2)", [])?;
+        drop(rw);
+        assert_eq!(probe_released(&path), "ok 2", "{mode}");
+        // the read-only one first, in a transaction when the other writes
+        let ro = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        assert_eq!(count(&ro)?, 2);
+        let rw = Connection::open(&path)?;
+        rw.execute("INSERT INTO t VALUES (3)", [])?;
+        assert_eq!(count(&ro)?, 3);
+        assert_eq!(probe(&path), "err Some(DatabaseBusy)", "{mode}");
+        drop(ro);
+        assert_eq!(probe(&path), "err Some(DatabaseBusy)", "{mode}");
+        drop(rw);
+        assert_eq!(probe_released(&path), "ok 3", "{mode}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+#[test]
+fn a_read_only_uri_keeps_the_hold() -> Result<()> {
+    // `mode=ro`, a connection's or an attached database's: its unlock after
+    // a read must not let another process in (ox-sqlite issue 59).
+    let d = dir("ro-uri-hold");
+    for mode in ["DELETE", "WAL"] {
+        let path = d.join(format!("{mode}.db"));
+        let p = path.display().to_string().replace('\\', "/");
+        let uri = format!("file:{}{p}?mode=ro", if p.starts_with('/') { "" } else { "/" });
+        let db = Connection::open(&path)?;
+        db.pragma_update_and_check(None, "journal_mode", mode, |r| r.get::<_, String>(0))?;
+        db.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1)")?;
+        for attached in [true, false] {
+            let ro = Connection::open(if attached { ":memory:" } else { &uri })?;
+            if attached {
+                db.execute("ATTACH ?1 AS r", [&uri])?;
+                assert_eq!(db.query_row("SELECT count(*) FROM r.t", [], |r| r.get::<_, i64>(0))?, 1);
+                db.execute_batch("DETACH r")?;
+            } else {
+                assert_eq!(count(&ro)?, 1);
+            }
+            assert_eq!(probe(&path), "err Some(DatabaseBusy)", "{mode} {attached}");
+            db.execute_batch("BEGIN IMMEDIATE; INSERT INTO t VALUES (2)")?;
+            assert_eq!(probe(&path), "err Some(DatabaseBusy)", "{mode} {attached}, writing");
+            db.execute_batch("COMMIT; DELETE FROM t WHERE x = 2")?;
+        }
+        drop(db);
+        assert_eq!(probe_released(&path), "ok 1", "{mode}");
+    }
     let _ = std::fs::remove_dir_all(&d);
     Ok(())
 }
 
 #[test]
 fn a_read_only_connection_first_on_a_wal_file() -> Result<()> {
-    // Read-only at the library's level and first, it would map the -shm
-    // file, which the safe engine cannot.
+    // It is the one that makes the -shm file, which the safe engine has in
+    // its own memory: another process is refused while it is open.
     let d = dir("ro-first");
     let path = d.join("wal.db");
     {
@@ -106,6 +158,7 @@ fn a_read_only_connection_first_on_a_wal_file() -> Result<()> {
     }
     let ro = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     assert_eq!(ro.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0))?, 1);
+    assert_eq!(probe(&path), "err Some(DatabaseBusy)");
     let rw = Connection::open(&path)?;
     rw.execute("INSERT INTO t VALUES (2)", [])?;
     assert_eq!(ro.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0))?, 2);
@@ -125,14 +178,9 @@ fn a_read_only_connection_cannot_write() -> Result<()> {
     assert!(ro.is_readonly("main")?);
     let e = ro.execute("INSERT INTO t VALUES (1)", []).unwrap_err();
     assert_eq!(e.sqlite_error_code(), Some(ErrorCode::ReadOnly), "{e}");
-    // the switch that keeps it from writing stays on
-    assert!(ro.execute_batch("PRAGMA query_only = 0").is_err());
-    assert!(ro.execute_batch("PRAGMA main.QUERY_ONLY(false)").is_err());
-    assert!(ro.execute("INSERT INTO t VALUES (1)", []).is_err());
-    // with an authorizer of the user's too
-    let mut ro = ro;
-    ro.authorizer(Some(|_: ::ox_rusqlite::hooks::AuthContext<'_>| ::ox_rusqlite::hooks::Authorization::Allow))?;
-    assert!(ro.execute_batch("PRAGMA query_only = 0").is_err());
+    // whatever the query-only switch says, which is the user's
+    assert_eq!(ro.query_row("PRAGMA query_only", [], |r| r.get::<_, i64>(0))?, 0);
+    ro.execute_batch("PRAGMA query_only = 1; PRAGMA query_only = 0")?;
     assert!(ro.execute("INSERT INTO t VALUES (1)", []).is_err());
     assert_eq!(ro.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0))?, 0);
     // a read-write connection writes
@@ -140,6 +188,163 @@ fn a_read_only_connection_cannot_write() -> Result<()> {
     assert!(!rw.is_readonly("main")?);
     rw.execute("INSERT INTO t VALUES (1)", [])?;
     drop((ro, rw));
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+/// The rows of the table `t`.
+fn count(db: &Connection) -> Result<i64> {
+    db.query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+}
+
+/// `path` with one of SQLite's suffixes.
+fn beside(path: &Path, suffix: &str) -> PathBuf {
+    PathBuf::from(format!("{}{suffix}", path.display()))
+}
+
+/// The library's result code of an error (0: none).
+fn code<T>(r: Result<T>) -> i32 {
+    r.err().map_or(0, |e| e.sqlite_error().map_or(-1, |e| e.extended_code))
+}
+
+#[test]
+fn a_read_only_connection_never_changes_the_file() -> Result<()> {
+    let d = dir("ro-unchanged");
+    for mode in ["wal", "delete"] {
+        let path = d.join(format!("{mode}.db"));
+        let db = Connection::open(&path)?;
+        db.pragma_update_and_check(None, "journal_mode", mode, |r| r.get::<_, String>(0))?;
+        db.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1), (2)")?;
+        drop(db);
+        let before = std::fs::read(&path).unwrap();
+        for sql in ["PRAGMA user_version = 7", "PRAGMA application_id = 7", "CREATE TABLE u(x)", "VACUUM", "DELETE FROM t"] {
+            let ro = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            assert_eq!(code(ro.execute_batch(sql)), 8, "{mode} {sql}");
+        }
+        for to in ["wal", "delete", "truncate", "memory", "off"] {
+            // (the original's answers: READONLY into WAL, IOERR_LOCK out of it)
+            let want = if to == "wal" { 8 } else { 3850 };
+            let ro = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let r = ro.query_row(&format!("PRAGMA journal_mode = {to}"), [], |r| r.get::<_, String>(0));
+            if (mode == "wal") != (to == "wal") {
+                assert_eq!(code(r), want, "{mode} to {to}");
+            }
+            assert_eq!(count(&ro)?, 2);
+        }
+        // a backup into it
+        let from = Connection::open_in_memory()?;
+        from.execute_batch("CREATE TABLE other(y)")?;
+        let mut ro = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        assert_eq!(code(::ox_rusqlite::backup::Backup::new(&from, &mut ro).and_then(|b| b.step(-1))), 8, "{mode}");
+        drop(ro);
+        assert!(before == std::fs::read(&path).unwrap(), "{mode}: the file has changed");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+#[test]
+fn a_read_only_connection_leaves_a_crashed_file_as_it_is() -> Result<()> {
+    let d = dir("ro-crashed");
+    let (live, hot) = (d.join("live.db"), d.join("hot.db"));
+    let w = Connection::open(&live)?;
+    w.execute_batch(
+        "PRAGMA page_size = 1024; CREATE TABLE t(b);
+         WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n < 500)
+         INSERT INTO t SELECT CAST(printf('%0500d', n) AS BLOB) FROM c;
+         PRAGMA cache_size = 10; BEGIN; UPDATE t SET b = zeroblob(500);",
+    )?;
+    std::fs::copy(&live, &hot).unwrap();
+    std::fs::copy(beside(&live, "-journal"), beside(&hot, "-journal")).unwrap();
+    drop(w);
+    let before = std::fs::read(&hot).unwrap();
+    let ro = Connection::open_with_flags(&hot, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    assert_eq!(code(count(&ro)), 776); // SQLITE_READONLY_ROLLBACK
+    drop(ro);
+    assert!(before == std::fs::read(&hot).unwrap() && beside(&hot, "-journal").exists());
+
+    // a log not yet in the file: read, and not put there
+    let (live, left) = (d.join("wal.db"), d.join("left.db"));
+    let w = Connection::open(&live)?;
+    w.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0))?;
+    w.execute_batch("PRAGMA wal_autocheckpoint = 0; CREATE TABLE t(x); INSERT INTO t VALUES (1), (2)")?;
+    std::fs::copy(&live, &left).unwrap();
+    std::fs::copy(beside(&live, "-wal"), beside(&left, "-wal")).unwrap();
+    drop(w);
+    let before = (std::fs::read(&left).unwrap(), std::fs::read(beside(&left, "-wal")).unwrap());
+    let ro = Connection::open_with_flags(&left, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    assert_eq!(count(&ro)?, 2);
+    drop(ro);
+    assert!(before == (std::fs::read(&left).unwrap(), std::fs::read(beside(&left, "-wal")).unwrap()));
+    assert_eq!(count(&Connection::open(&left)?)?, 2);
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+#[test]
+fn a_read_only_connection_does_what_changes_no_file() -> Result<()> {
+    let d = dir("ro-may");
+    for mode in ["wal", "delete"] {
+        let path = d.join(format!("{mode}.db"));
+        let db = Connection::open(&path)?;
+        db.pragma_update_and_check(None, "journal_mode", mode, |r| r.get::<_, String>(0))?;
+        db.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1), (2)")?;
+        drop(db);
+        let ro = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        ro.execute_batch("CREATE TEMP TABLE tt(x); INSERT INTO tt SELECT x FROM t; INSERT INTO tt VALUES (3)")?;
+        assert_eq!(ro.query_row("SELECT count(*) FROM tt", [], |r| r.get::<_, i64>(0))?, 3);
+        let copy = d.join(format!("{mode}-copy.db"));
+        ro.execute("VACUUM INTO ?1", [copy.to_str().unwrap()])?;
+        assert_eq!(count(&Connection::open(&copy)?)?, 2);
+        ro.execute_batch("BEGIN IMMEDIATE; SELECT * FROM t; COMMIT")?;
+    }
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+#[test]
+fn a_wal_file_is_read_however_it_is_opened() -> Result<()> {
+    let d = dir("ro-wal-ways");
+    let uri = |p: &Path, how: &str| {
+        let p = p.display().to_string().replace('\\', "/");
+        format!("file:{}{p}?{how}", if p.starts_with('/') { "" } else { "/" })
+    };
+    for how in ["mode=ro", "vfs=unix", "vfs=unix&mode=ro", "immutable=1"] {
+        // written out in full, then with a log and no -shm
+        for log in [false, true] {
+            let path = d.join(format!("{}{log}.db", how.replace(['=', '&'], "-")));
+            let live = d.join("live.db");
+            let w = Connection::open(&live)?;
+            w.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0))?;
+            w.execute_batch("PRAGMA wal_autocheckpoint = 0; DROP TABLE IF EXISTS t; CREATE TABLE t(x); INSERT INTO t VALUES (1), (2)")?;
+            w.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+            if log {
+                w.execute("INSERT INTO t VALUES (3)", [])?;
+                std::fs::copy(beside(&live, "-wal"), beside(&path, "-wal")).unwrap();
+            }
+            std::fs::copy(&live, &path).unwrap();
+            drop(w);
+            // (immutable: the log is not looked at)
+            let rows = if log && how != "immutable=1" { 3 } else { 2 };
+            let db = Connection::open(uri(&path, how))?;
+            assert_eq!(count(&db)?, rows, "{how} {log}");
+            if how == "vfs=unix" {
+                db.execute("INSERT INTO t VALUES (4)", [])?;
+                assert_eq!(count(&Connection::open(uri(&path, how))?)?, rows + 1);
+                assert_eq!(probe(&path), "err Some(DatabaseBusy)");
+                drop(db);
+                assert_eq!(probe_released(&path), format!("ok {}", rows + 1));
+            } else {
+                assert_eq!(code(db.execute("INSERT INTO t VALUES (4)", [])), 8, "{how}");
+                // attached to a database one can write (of another instance:
+                // the file must be free)
+                drop(db);
+                let other = Connection::open_in_memory()?;
+                other.execute("ATTACH ?1 AS r", [uri(&path, how)])?;
+                assert_eq!(other.query_row("SELECT count(*) FROM r.t", [], |r| r.get::<_, i64>(0))?, rows, "{how} {log}");
+            }
+        }
+    }
     let _ = std::fs::remove_dir_all(&d);
     Ok(())
 }
@@ -157,6 +362,10 @@ fn a_file_it_cannot_write_is_opened_read_only() -> Result<()> {
         let ro = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         assert!(ro.is_readonly("main")?);
         assert_eq!(ro.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0))?, 1);
+        // and opened to be written
+        let rw = Connection::open(&path)?;
+        assert!(rw.is_readonly("main")?);
+        assert_eq!(count(&rw)?, 1);
     }
     #[allow(clippy::permissions_set_readonly_false)]
     perm.set_readonly(false);
