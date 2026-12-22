@@ -184,6 +184,42 @@ a callback of a type the library calls), and what it does with its
 pointer parameters (the API's pointer facts). It writes no body and has
 no code for one.
 
+## No `unsafe`, in the crates or under them
+
+This is a commitment to the crates' users: with the default features, no
+`unsafe` in the crates **and none in any crate they depend on**. It is kept for
+the crates' own source, which forbids it. It is **not yet kept for what they
+depend on**: the operating system's calls and local time still come through
+crates that use `unsafe` (`nix` with `libc`, `jiff`, `file-guard` with
+`winapi`), and `ox-rusqlite` has two places that `std`'s `thread_local!`
+expands to. They are being replaced.
+
+Where it stands is a list, not a promise:
+[libs/sqlite/unsafe.txt](../libs/sqlite/unsafe.txt) names every crate of the
+tree, for each target the crates build for, with its version and how many
+times `unsafe` is in it. The gate `no_unsafe` (`core/no_unsafe.sh`) holds it:
+
+- It counts **after macro expansion**. `#![forbid(unsafe_code)]` does not see
+  `unsafe` that another crate's macro puts into a crate, and says nothing of
+  dependencies. Counted too: foreign blocks, `#[no_mangle]` and its like, and
+  assembly beside the functions; and what runs while a crate is built.
+- What it finds must be the list **to the letter**. A crate that is not in it,
+  another version, another count and a line that is out of date all fail.
+- **The list only gets shorter.** A pull request with more `unsafe` in any
+  package than before cannot be merged. There is no switch for an exception.
+- The library's own crates are also checked with every feature.
+
+What it does not say:
+
+- Rust's standard library has `unsafe` inside, and the crates stand on it and on
+  the compiler. Safe Rust can still panic, and a thread whose stack is full
+  ends the process.
+- The optional features (`chrono`, `time`, `uuid`, ...) bring crates with
+  `unsafe`. They are off unless a program asks for them.
+- A program's own `Cargo.lock` may hold other versions than the list. To look at
+  them: `core/no_unsafe.sh check CRATES --newest`.
+- A count is no judgement: it says where `unsafe` is, not that it is wrong.
+
 ## Speed
 
 speedtest1 runs at about 1.5 times C at `-O2` (2026-12-20: 1.49x at

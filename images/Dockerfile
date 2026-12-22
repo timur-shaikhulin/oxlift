@@ -94,7 +94,7 @@ LABEL org.opencontainers.image.title="oxlift-gates" \
       org.opencontainers.image.description="oxlift's gates: the translator's image with what its tests need (the crates' minimum Rust, the suites' tools)"
 RUN . /opt/oxlift/src/toolchain.lock && \
     rustup toolchain install "$RUST_MIN_VERSION" --profile minimal && \
-    rustup target add "$OTHER_TARGET" --toolchain "$RUSTC_VERSION" && \
+    rustup target add "$OTHER_TARGET" $CRATE_TARGETS --toolchain "$RUSTC_VERSION" && \
     cd /opt/oxlift/src && \
     pkgs=$(for l in libs/*/lib.sh; do OXLIFT_LIB=$(basename "$(dirname "$l")") bash -c '. core/env.sh > /dev/null 2>&1; echo "${LIB_PACKAGES:-}"'; done) && \
     apt-get update -q && apt-get install -y -q --no-install-recommends gdb openssl rsync file time bc cpio jq xz-utils $pkgs && rm -rf /var/lib/apt/lists/*
