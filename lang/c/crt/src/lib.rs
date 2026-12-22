@@ -1524,8 +1524,8 @@ impl Core {
         self.errno
     }
 
-    /// Memory barrier (an instance's memory is its own: no other process
-    /// maps it, D50).
+    /// Memory barrier (an instance's memory is its own: what it shares goes
+    /// over by `posix`'s lock calls).
     #[inline]
     pub fn fence(&mut self, ord: std::sync::atomic::Ordering) {
         std::sync::atomic::fence(ord);
@@ -1864,6 +1864,23 @@ impl Runtime {
     /// while a closure the library calls has it.
     pub fn empty() -> Self {
         Runtime { core: Core::empty(), hooks: Hooks::default(), objects: Default::default() }
+    }
+
+    /// Runs `open`, which opens files and asks what they are (`fstat`):
+    /// this process keeps them from others from when an instance has one (it
+    /// gives a lock back through such a descriptor and has another), if the
+    /// descriptor can write, until the last one is closed. (Its instances
+    /// share them.)
+    pub fn keeping<R>(&mut self, open: impl FnOnce(&mut Self) -> R) -> R {
+        struct Guard<'a>(&'a mut Runtime, bool);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.core.posix.keeping = self.1;
+            }
+        }
+        let before = std::mem::replace(&mut self.core.posix.keeping, true);
+        let g = Guard(self, before);
+        open(g.0)
     }
 
     /// Runs a function body whose locals live in memory: they are freed on
@@ -2559,6 +2576,153 @@ mod tests {
         assert!(m.va_arg::<Ptr>(ap).is_null());
     }
 
+    /// A library's instance with `path` open, to be kept to the process.
+    fn instance(path: &std::path::Path, flags: i32) -> (Vec<u8>, Runtime, i32) {
+        opened(path, flags, true)
+    }
+
+    fn opened(path: &std::path::Path, flags: i32, kept: bool) -> (Vec<u8>, Runtime, i32) {
+        let (mut mem, mut state) = Runtime::for_library(&[]).unwrap();
+        let name = state.core.new_cstr(&mut mem, &posix::from_host_path(path));
+        let mut open = |state: &mut Runtime| {
+            let va = state.core.malloc(&mut mem, 8);
+            mem.st(va, 0o600i32);
+            let fd = posix::open(&mut mem, &mut state.core, name, flags, va);
+            assert!(fd >= 0);
+            let st = state.core.malloc(&mut mem, posix::STAT_SIZE as u64);
+            assert_eq!(posix::fstat(&mut mem, &mut state.core, fd, st), 0);
+            state.core.free(&mut mem, st);
+            fd
+        };
+        let fd = if kept { state.keeping(open) } else { open(&mut state) };
+        assert!(!state.core.posix.keeping);
+        (mem, state, fd)
+    }
+
+    /// `fcntl` with a lock: Ok (F_GETLK: the type it gives), or errno.
+    fn lock(i: &mut (Vec<u8>, Runtime, i32), cmd: i32, ty: i32, start: i64, len: i64) -> Result<i32, i32> {
+        let m = &mut M { mem: &mut i.0, core: &mut i.1.core };
+        let p = m.malloc(posix::FLOCK_SIZE as u64);
+        m.st(p, ty as i16);
+        m.st(p.add(2), libc::SEEK_SET as i16);
+        m.st(p.add(8), start);
+        m.st(p.add(16), len);
+        let va = m.malloc(8);
+        m.st(va, p);
+        let r = posix::fcntl64(m.mem, m.core, i.2, cmd, va);
+        let ty = m.ld::<i16>(p) as i32;
+        m.free(va);
+        m.free(p);
+        if r == 0 { Ok(ty) } else { Err(m.ld::<i32>(m.errno())) }
+    }
+
+    #[test]
+    fn a_librarys_instances_lock_a_file_as_processes() {
+        let _p = processes();
+        use libc::{F_GETLK, F_RDLCK, F_SETLK, F_UNLCK, F_WRLCK, O_RDWR};
+        let path = std::env::temp_dir().join(format!("crt-lock-{}", std::process::id()));
+        std::fs::write(&path, [0u8; 64]).unwrap();
+        let (mut a, mut b) = (instance(&path, O_RDWR), instance(&path, O_RDWR));
+        let refused = Err(libc::EAGAIN);
+        assert_eq!(lock(&mut a, F_SETLK, F_RDLCK, 10, 5), Ok(F_RDLCK));
+        assert_eq!(lock(&mut b, F_SETLK, F_RDLCK, 12, 5), Ok(F_RDLCK));
+        assert_eq!(lock(&mut a, F_SETLK, F_WRLCK, 10, 5), refused);
+        assert_eq!(lock(&mut a, F_SETLK, F_WRLCK, 10, 2), Ok(F_WRLCK));
+        assert_eq!(lock(&mut b, F_GETLK, F_RDLCK, 11, 1), Ok(F_WRLCK));
+        assert_eq!(lock(&mut b, F_GETLK, F_WRLCK, 13, 1), Ok(F_RDLCK));
+        assert_eq!(lock(&mut b, F_GETLK, F_WRLCK, 15, 0), Ok(F_UNLCK));
+        // its own locks are not in an instance's way, and a part is given back
+        assert_eq!(lock(&mut a, F_GETLK, F_WRLCK, 10, 2), Ok(F_UNLCK));
+        assert_eq!(lock(&mut a, F_SETLK, F_UNLCK, 11, 1), Ok(F_UNLCK));
+        assert_eq!(lock(&mut b, F_SETLK, F_WRLCK, 11, 1), Ok(F_WRLCK));
+        assert_eq!(lock(&mut b, F_SETLK, F_WRLCK, 10, 1), refused);
+        // another process: what was locked is kept from it until the file is
+        // closed, from when an instance that has the file gives a lock back
+        #[cfg(target_os = "linux")]
+        {
+            use nix::fcntl::{FcntlArg, fcntl};
+            let f = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+            let free = |at: i64| {
+                let mut fl = nix::libc::flock { l_type: F_RDLCK as i16, l_whence: 0, l_start: at, l_len: 1, l_pid: 0 };
+                fcntl(&f, FcntlArg::F_OFD_GETLK(&mut fl)).unwrap();
+                fl.l_type as i32 == F_UNLCK
+            };
+            assert!(free(9) && free(17) && !free(10) && !free(16));
+            assert_eq!(lock(&mut b, F_SETLK, F_UNLCK, 11, 1), Ok(F_UNLCK));
+            assert_eq!(lock(&mut a, F_SETLK, F_UNLCK, 0, 0), Ok(F_UNLCK));
+            assert_eq!(lock(&mut b, F_SETLK, F_UNLCK, 0, 0), Ok(F_UNLCK));
+            assert!(!free(10) && !free(16));
+            // (an instance gone, as a process killed, holds nothing)
+            assert_eq!(lock(&mut a, F_SETLK, F_WRLCK, 0, 1), Ok(F_WRLCK));
+            drop(a);
+            assert_eq!(lock(&mut b, F_SETLK, F_WRLCK, 0, 1), Ok(F_WRLCK));
+            assert_eq!(posix::close(&mut b.0, &mut b.1.core, b.2), 0);
+            assert!(free(0) && free(10) && free(16));
+            // a file only read: others may read it too, and it is not kept
+            let mut c = instance(&path, libc::O_RDONLY);
+            assert_eq!(lock(&mut c, F_SETLK, F_RDLCK, 3, 2), Ok(F_RDLCK));
+            assert!(free(3));
+            let fl = |ty: i32| nix::libc::flock { l_type: ty as i16, l_whence: 0, l_start: 4, l_len: 1, l_pid: 0 };
+            assert!(fcntl(&f, FcntlArg::F_OFD_SETLK(&fl(F_WRLCK))).is_err());
+            assert_eq!(lock(&mut c, F_SETLK, F_UNLCK, 3, 2), Ok(F_UNLCK));
+            assert!(fcntl(&f, FcntlArg::F_OFD_SETLK(&fl(F_WRLCK))).is_ok());
+            assert_eq!(lock(&mut c, F_GETLK, F_RDLCK, 3, 2), Ok(F_WRLCK));
+            assert_eq!(lock(&mut c, F_SETLK, F_RDLCK, 3, 2), refused);
+            drop(c);
+            assert!(fcntl(&f, FcntlArg::F_OFD_SETLK(&fl(F_UNLCK))).is_ok());
+            // a file opened as any other: this process has the locks its
+            // instances have, no more and no longer
+            let (mut a, mut b) = (opened(&path, O_RDWR, false), opened(&path, O_RDWR, false));
+            let other = |ty: i32| {
+                let r = fcntl(&f, FcntlArg::F_OFD_SETLK(&fl(ty))).is_ok();
+                fcntl(&f, FcntlArg::F_OFD_SETLK(&fl(F_UNLCK))).unwrap();
+                r
+            };
+            assert_eq!(lock(&mut a, F_SETLK, F_RDLCK, 4, 1), Ok(F_RDLCK));
+            assert_eq!(lock(&mut b, F_SETLK, F_RDLCK, 4, 1), Ok(F_RDLCK));
+            assert_eq!((other(F_RDLCK), other(F_WRLCK)), (true, false));
+            assert_eq!(lock(&mut a, F_SETLK, F_UNLCK, 4, 1), Ok(F_UNLCK));
+            assert_eq!((other(F_RDLCK), other(F_WRLCK)), (true, false));
+            assert_eq!(lock(&mut b, F_SETLK, F_WRLCK, 4, 1), Ok(F_WRLCK));
+            assert_eq!((other(F_RDLCK), other(F_WRLCK)), (false, false));
+            assert_eq!(lock(&mut b, F_SETLK, F_RDLCK, 4, 1), Ok(F_RDLCK));
+            assert_eq!((other(F_RDLCK), other(F_WRLCK)), (true, false));
+            assert_eq!(lock(&mut b, F_SETLK, F_UNLCK, 4, 1), Ok(F_UNLCK));
+            assert!(other(F_WRLCK));
+            // opened to be kept too, by another instance: kept from when it
+            // has it until it is closed, whoever locks it
+            let mut c = instance(&path, O_RDWR);
+            assert_eq!(lock(&mut a, F_SETLK, F_RDLCK, 4, 1), Ok(F_RDLCK));
+            fcntl(&f, FcntlArg::F_OFD_SETLK(&fl(F_RDLCK))).unwrap();
+            assert_eq!(lock(&mut c, F_SETLK, F_RDLCK, 4, 1), refused);
+            fcntl(&f, FcntlArg::F_OFD_SETLK(&fl(F_UNLCK))).unwrap();
+            assert_eq!(lock(&mut c, F_SETLK, F_RDLCK, 4, 1), Ok(F_RDLCK));
+            assert_eq!(lock(&mut a, F_SETLK, F_UNLCK, 4, 1), Ok(F_UNLCK));
+            assert!(!other(F_RDLCK));
+            // (a lock given back by one that has no other: it has not got it)
+            assert_eq!(lock(&mut c, F_SETLK, F_UNLCK, 4, 1), Ok(F_UNLCK));
+            assert!(other(F_WRLCK));
+            assert_eq!(lock(&mut c, F_SETLK, F_RDLCK, 4, 2), Ok(F_RDLCK));
+            assert_eq!(lock(&mut c, F_SETLK, F_UNLCK, 4, 1), Ok(F_UNLCK));
+            assert_eq!(lock(&mut c, F_SETLK, F_UNLCK, 5, 1), Ok(F_UNLCK));
+            assert!(!other(F_RDLCK));
+            for at in [5, 7] {
+                assert_eq!(lock(&mut b, F_SETLK, F_RDLCK, at, 1), Ok(F_RDLCK));
+                assert_eq!(lock(&mut b, F_SETLK, F_UNLCK, at, 1), Ok(F_UNLCK));
+            }
+            assert!(!free(5) && !free(7));
+            // closed: what the others have stays, as they have it
+            assert_eq!(lock(&mut a, F_SETLK, F_RDLCK, 4, 1), Ok(F_RDLCK));
+            assert_eq!(lock(&mut a, F_SETLK, F_WRLCK, 7, 1), Ok(F_WRLCK));
+            assert_eq!(posix::close(&mut c.0, &mut c.1.core, c.2), 0);
+            assert_eq!((other(F_RDLCK), other(F_WRLCK)), (true, false));
+            assert!(free(5) && !free(7));
+            drop((a, b, c));
+            assert!(other(F_WRLCK) && free(7));
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// fcntl(fd, F_SETLK, ty on [start, start + len)) in `m`: 0, or its errno.
     fn set_lock(m: &mut M, fd: i32, ty: i32, start: i64, len: i64) -> i32 {
         let va = m.block(8 + posix::FLOCK_SIZE, Kind::Heap);
@@ -2614,52 +2778,304 @@ mod tests {
         panic!("the memory never came back");
     }
 
-    #[test]
-    fn a_shared_map_keeps_the_file() {
-        use linux_abi::{EAGAIN, F_RDLCK, F_UNLCK, F_WRLCK, MAP_SHARED, O_RDWR, PROT_READ, PROT_WRITE};
-        let path = std::env::temp_dir().join(format!("crt-shared-map-{}-shm", std::process::id()));
-        std::fs::write(&path, [0u8; 8192]).unwrap();
-        let (mut mem_a, mut a) = Runtime::new(&[]);
-        let (mut mem_b, mut b) = Runtime::new(&[]);
-        let a = &mut M { mem: &mut mem_a, core: &mut a.core };
-        let b = &mut M { mem: &mut mem_b, core: &mut b.core };
-        let map = |m: &mut M, fd| {
-            let p = posix::mmap64(m.mem, m.core, Ptr::NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-            assert_ne!(p.addr(), u64::MAX);
-            p
-        };
-        let open = |m: &mut M| {
-            let name = m.new_cstr(&posix::from_host_path(&path));
-            posix::open(m.mem, m.core, name, O_RDWR, Ptr::NULL)
-        };
-        // one instance has a lock that says it uses the file, and maps it
-        let fa = open(a);
-        assert_eq!(set_lock(a, fa, F_RDLCK, 128, 1), 0);
-        let pa = map(a, fa);
-        a.st(pa, 7u32);
-        assert_eq!(set_lock(a, fa, F_WRLCK, 120, 1), 0);
-        assert_eq!(set_lock(a, fa, F_UNLCK, 120, 1), 0);
-        // another gets a map too, and no lock while the first has the file,
-        // whose bytes say nothing
-        let fb = open(b);
-        assert_eq!(set_lock(b, fb, F_RDLCK, 128, 1), 0);
-        let fa = {
-            let pb = map(b, fb);
-            assert_eq!(b.ld::<u32>(pb), 0);
-            assert_eq!(set_lock(b, fb, F_WRLCK, 120, 1), EAGAIN);
-            assert_eq!(set_lock(b, fb, F_RDLCK, 121, 1), EAGAIN);
-            assert_eq!(posix::close(a.mem, a.core, fa), 0);
-            assert_eq!(set_lock(b, fb, F_WRLCK, 120, 1), 0);
-            let fa = open(a);
-            assert_eq!(set_lock(a, fa, F_WRLCK, 121, 1), EAGAIN);
-            fa
-        };
-        // (Windows lets nobody read a file that is locked)
-        for (m, fd) in [(a, fa), (b, fb)] {
-            assert_eq!(posix::close(m.mem, m.core, fd), 0);
+    /// Whether a file has these bytes: their number at least, on Windows,
+    /// where bytes that an instance has locked are kept from other handles.
+    fn holds(path: &std::path::Path, bytes: &[u8]) -> bool {
+        const ERROR_LOCK_VIOLATION: i32 = 33;
+        match std::fs::read(path) {
+            Err(e) if cfg!(windows) && e.raw_os_error() == Some(ERROR_LOCK_VIOLATION) => {
+                std::fs::metadata(path).unwrap().len() == bytes.len() as u64
+            }
+            r => r.unwrap() == bytes,
         }
-        assert_eq!(std::fs::read(&path).unwrap(), [0u8; 8192]);
-        let _ = std::fs::remove_file(&path);
+    }
+
+    /// As SQLite's unixOpenSharedMemory, for the database that i.2 is: it has
+    /// a lock on that, asks about it, and opens the index's file.
+    fn open_index(i: &mut (Vec<u8>, Runtime, i32), shm: &std::path::Path) -> i32 {
+        lock(i, libc::F_SETLK, libc::F_RDLCK, 9, 1).unwrap();
+        let m = &mut M { mem: &mut i.0, core: &mut i.1.core };
+        let st = m.malloc(posix::STAT_SIZE as u64);
+        assert_eq!(posix::fstat(m.mem, m.core, i.2, st), 0);
+        let name = m.new_cstr(&posix::from_host_path(shm));
+        let va = m.malloc(8);
+        m.st(va, 0o600i32);
+        let fd = posix::open(m.mem, m.core, name, libc::O_RDWR | libc::O_CREAT, va);
+        assert!(fd >= 0);
+        fd
+    }
+
+    /// A database `path` and its index, which has no lock yet, as i.2.
+    fn indexed(path: &std::path::Path, shm: &std::path::Path) -> (Vec<u8>, Runtime, i32) {
+        let mut i = opened(path, libc::O_RDWR | libc::O_CREAT, false);
+        i.2 = open_index(&mut i, shm);
+        i
+    }
+
+    /// Maps the first parts of an index to write.
+    fn map(i: &mut (Vec<u8>, Runtime, i32), len: usize) -> Ptr {
+        let rw = libc::PROT_READ | libc::PROT_WRITE;
+        posix::mmap64(&mut i.0, &mut i.1.core, Ptr::NULL, len as u64, rw, libc::MAP_SHARED, i.2, 0)
+    }
+
+    /// The memory of an index, as SQLite uses it (walIndexAppend and others).
+    struct Log<'a> {
+        i: &'a mut (Vec<u8>, Runtime, i32),
+        parts: Vec<Ptr>,
+    }
+
+    impl Log<'_> {
+        fn map(&mut self) {
+            let off = self.parts.len() as i64 * 32768;
+            let rw = libc::PROT_READ | libc::PROT_WRITE;
+            let p = posix::mmap64(&mut self.i.0, &mut self.i.1.core, Ptr::NULL, 32768, rw, libc::MAP_SHARED, self.i.2, off);
+            assert_ne!(p.addr(), u64::MAX);
+            self.parts.push(p);
+        }
+        fn lock(&mut self, ty: i32) {
+            lock(self.i, libc::F_SETLK, ty, 120, 1).unwrap();
+        }
+        fn head(&self, at: i64) -> u32 {
+            self.i.0.ld(self.parts[0].add(at))
+        }
+        fn last(&self) -> u32 {
+            self.head(16)
+        }
+        /// A frame's part, where its part's page numbers begin, and its number in the part.
+        fn place(&self, frame: u32) -> (Ptr, i64, u32) {
+            let part = (frame + 33) / 4096;
+            let p = self.parts[part as usize];
+            if part == 0 { (p, 136, frame) } else { (p, 0, (frame + 33) % 4096 + 1) }
+        }
+        fn slot(&mut self, part: Ptr, k: u32) -> Ptr {
+            part.add(16384 + (k % 8192) as i64 * 2)
+        }
+        /// Forgets the frames after the last one (walCleanupHash).
+        fn clean(&mut self) {
+            if self.last() == 0 {
+                return;
+            }
+            let (part, begin, n) = self.place(self.last());
+            for k in 0..8192 {
+                let s = self.slot(part, k);
+                if self.i.0.ld::<u16>(s) as u32 > n {
+                    self.i.0.st(s, 0u16);
+                }
+            }
+            self.i.0.bytes_mut(part.add(begin + n as i64 * 4), (16384 - begin - n as i64 * 4) as usize).fill(0);
+        }
+        fn append(&mut self, frame: u32, page: u32) {
+            while (frame + 33) / 4096 >= self.parts.len() as u32 {
+                self.map();
+            }
+            let (part, begin, n) = self.place(frame);
+            if n == 1 {
+                self.i.0.bytes_mut(part.add(begin), (32768 - begin) as usize).fill(0);
+            }
+            let at = part.add(begin + (n as i64 - 1) * 4);
+            if self.i.0.ld::<u32>(at) != 0 {
+                self.clean();
+            }
+            let mut k = page * 383;
+            while { let s = self.slot(part, k); self.i.0.ld::<u16>(s) != 0 } {
+                k += 1;
+            }
+            self.i.0.st(at, page);
+            let s = self.slot(part, k);
+            self.i.0.st(s, n as u16);
+        }
+        fn commit(&mut self, last: u32, salt: u32) {
+            for at in [48, 0] {
+                self.i.0.st(self.parts[0].add(at + 16), last);
+                self.i.0.st(self.parts[0].add(at + 32), salt);
+            }
+        }
+        /// The last frame of a page, by the hash tables.
+        fn find(&mut self, page: u32) -> u32 {
+            let last = self.last();
+            for i in (0..=(last + 33) / 4096).rev() {
+                let p = self.parts[i as usize];
+                let (begin, zero) = if i == 0 { (136, 0) } else { (0, i * 4096 - 34) };
+                let (mut k, mut found) = (page * 383, 0);
+                loop {
+                    let s = self.slot(p, k);
+                    let n = self.i.0.ld::<u16>(s) as u32;
+                    if n == 0 {
+                        break;
+                    }
+                    if zero + n <= last && self.i.0.ld::<u32>(p.add(begin + (n as i64 - 1) * 4)) == page {
+                        found = found.max(zero + n);
+                    }
+                    k += 1;
+                }
+                if found != 0 {
+                    return found;
+                }
+            }
+            0
+        }
+    }
+
+    #[test]
+    fn instances_share_an_index() {
+        use libc::{F_RDLCK, F_SETLK, F_UNLCK, F_WRLCK};
+        let db = std::env::temp_dir().join(format!("crt-index-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("crt-index-{}-shm", std::process::id()));
+        std::fs::write(&path, [0u8; 8]).unwrap();
+        let mut all: Vec<_> = (0..3).map(|_| indexed(&db, &path)).collect();
+        for i in &mut all {
+            lock(i, F_SETLK, F_RDLCK, 128, 1).unwrap();
+        }
+        let mut logs: Vec<_> = all.iter_mut().map(|i| Log { i, parts: Vec::new() }).collect();
+        logs.iter_mut().for_each(Log::map);
+        let mut x = 1u64;
+        let mut rnd = |n: u32| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 20) as u32 % n
+        };
+        let mut pages: Vec<u32> = Vec::new();
+        let mut salt = 0;
+        for turn in 0..3000 {
+            let w = &mut logs[rnd(3) as usize];
+            w.lock(F_WRLCK);
+            assert_eq!((w.last() as usize, w.head(32)), (pages.len(), salt), "{turn}");
+            if rnd(200) == 0 {
+                salt += 1;
+                pages.clear();
+                w.commit(0, salt);
+            }
+            let (many, last) = (rnd(50) == 0, pages.len());
+            for _ in 0..if many { rnd(5000) } else { rnd(8) } {
+                pages.push(1 + rnd(3000));
+                w.append(pages.len() as u32, *pages.last().unwrap());
+            }
+            if rnd(5) == 0 {
+                pages.truncate(last);
+                w.clean();
+            } else {
+                w.commit(pages.len() as u32, salt);
+            }
+            w.lock(F_UNLCK);
+            // (another one, which may have missed some)
+            let r = &mut logs[rnd(3) as usize];
+            if rnd(2) == 0 {
+                lock(r.i, F_SETLK, F_RDLCK, 124, 1).unwrap();
+            } else {
+                posix::pthread_mutex_lock(&mut r.i.0, &mut r.i.1.core, Ptr::NULL);
+            }
+            assert_eq!(r.last() as usize, pages.len());
+            while (pages.len() + 33) / 4096 >= r.parts.len() {
+                r.map();
+            }
+            for _ in 0..20 {
+                let page = 1 + rnd(3000);
+                assert_eq!(r.find(page) as usize, pages.iter().rposition(|p| *p == page).map_or(0, |i| i + 1), "{turn}");
+            }
+        }
+        // what checkpoints and readers note, by two at once
+        let [a, b, c] = &mut logs[..] else { unreachable!() };
+        lock(a.i, F_SETLK, F_WRLCK, 121, 1).unwrap();
+        lock(b.i, F_SETLK, F_WRLCK, 125, 1).unwrap();
+        a.i.0.st(a.parts[0].add(96), 11u32);
+        b.i.0.st(b.parts[0].add(104), 12u32);
+        lock(a.i, F_SETLK, F_UNLCK, 121, 1).unwrap();
+        assert_eq!((b.head(96), b.head(104)), (0, 12));
+        lock(b.i, F_SETLK, F_UNLCK, 125, 1).unwrap();
+        c.lock(F_RDLCK);
+        assert_eq!([(a.head(96), a.head(104)), (b.head(96), b.head(104)), (c.head(96), c.head(104))], [(11, 0), (11, 12), (11, 12)]);
+        // the file cut short
+        assert_eq!(posix::ftruncate(&mut c.i.0, &mut c.i.1.core, c.i.2, 3), 0);
+        lock(a.i, F_SETLK, F_RDLCK, 121, 1).unwrap();
+        assert_eq!((a.last(), a.head(96), a.head(104)), (0, 0, 0));
+        // (the file itself sees nothing)
+        assert!(holds(&path, &[0; 3]));
+        // unmapped, and only by one with a lock, in order, to write
+        let (p, n) = (a.parts[0], a.parts.len());
+        assert_eq!(posix::munmap(&mut a.i.0, &mut a.i.1.core, p, 32768), 0);
+        assert_eq!(posix::munmap(&mut a.i.0, &mut a.i.1.core, p, 32768), -1);
+        assert!(n > 1);
+        let mut d = indexed(&db, &path);
+        let rw = libc::PROT_READ | libc::PROT_WRITE;
+        let mut map = |prot, len, off| posix::mmap64(&mut d.0, &mut d.1.core, Ptr::NULL, len, prot, libc::MAP_SHARED, d.2, off).addr();
+        assert_eq!(map(rw, 32768, 0), u64::MAX);
+        lock(&mut d, F_SETLK, F_RDLCK, 128, 1).unwrap();
+        let mut map = |prot, len, off| posix::mmap64(&mut d.0, &mut d.1.core, Ptr::NULL, len, prot, libc::MAP_SHARED, d.2, off).addr();
+        for (prot, len, off) in [(libc::PROT_READ, 32768, 0), (rw, 4096, 0), (rw, 32768, 4096), (rw, 32768, 32768)] {
+            assert_eq!(map(prot, len, off), u64::MAX);
+        }
+        // (also after another one is gone)
+        let mut e = indexed(&db, &path);
+        lock(&mut e, F_SETLK, F_RDLCK, 128, 1).unwrap();
+        drop(e);
+        assert_ne!(map(rw, 65536, 0), u64::MAX);
+        drop((all, d));
+        let _ = (std::fs::remove_file(&path), std::fs::remove_file(&db));
+    }
+
+    #[test]
+    fn an_index_is_kept_from_other_processes() {
+        // however the database was opened, and by a program too: an index's
+        // memory is one process's (D50)
+        use linux_abi::{EAGAIN, F_RDLCK, F_UNLCK, F_WRLCK, MAP_SHARED, PROT_READ, PROT_WRITE};
+        let db = std::env::temp_dir().join(format!("crt-program-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("crt-program-{}-shm", std::process::id()));
+        std::fs::write(&path, [7u8; 8192]).unwrap();
+        let (mut mem, mut a, fd) = indexed(&db, &path);
+        let a = &mut M { mem: &mut mem, core: &mut a.core };
+        #[cfg(target_os = "linux")]
+        let f = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        // another process: what SQLite does (its first lock on byte 128 tells
+        // that it uses the index, the others are the index's own)
+        #[cfg(target_os = "linux")]
+        let other = |at: i64, ty: i32| {
+            use nix::fcntl::{FcntlArg, fcntl};
+            let fl = nix::libc::flock { l_type: ty as i16, l_whence: 0, l_start: at, l_len: 1, l_pid: 0 };
+            fcntl(&f, FcntlArg::F_OFD_SETLK(&fl)).is_ok()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let other = |_: i64, _: i32| false;
+        // it was there first: this one maps zeros and gets none of the locks,
+        // nor is it in the way of the other's
+        if cfg!(target_os = "linux") {
+            assert!(other(128, F_RDLCK));
+        }
+        assert_eq!(set_lock(a, fd, F_RDLCK, 128, 1), 0);
+        let p = posix::mmap64(a.mem, a.core, Ptr::NULL, 32768, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        assert_ne!(p.addr(), u64::MAX);
+        assert_eq!(a.ld::<u64>(p), 0);
+        if cfg!(target_os = "linux") {
+            for ty in [F_WRLCK, F_RDLCK] {
+                assert_eq!(set_lock(a, fd, ty, 120, 1), EAGAIN);
+            }
+            assert!(other(120, F_WRLCK) && other(128, F_WRLCK) && other(0, F_UNLCK));
+            assert!(other(120, F_UNLCK) && other(128, F_UNLCK));
+            assert_eq!(std::fs::read(&path).unwrap(), [7u8; 8192]);
+        }
+        // gone, the index is this one's: the file gets a header of zeros
+        // (and stays as long as it is: the other may have it mapped, and dies
+        // where its memory has no file), and the other sees that it is used
+        assert_eq!((set_lock(a, fd, F_WRLCK, 120, 1), set_lock(a, fd, F_UNLCK, 120, 1)), (0, 0));
+        assert!(holds(&path, &[[0u8; 128].as_slice(), &[7; 8192 - 128]].concat()));
+        if cfg!(target_os = "linux") {
+            assert!(!other(120, F_RDLCK) && !other(127, F_RDLCK) && !other(128, F_WRLCK) && other(128, F_RDLCK));
+            // (which takes nothing away)
+            assert_eq!((set_lock(a, fd, F_WRLCK, 121, 1), set_lock(a, fd, F_RDLCK, 124, 1)), (0, 0));
+        }
+        // another instance that comes and goes changes nothing
+        let mut b = indexed(&db, &path);
+        assert_eq!(lock(&mut b, linux_abi::F_SETLK, F_RDLCK, 128, 1), Ok(F_RDLCK));
+        assert_eq!(lock(&mut b, linux_abi::F_SETLK, F_RDLCK, 123, 1), Ok(F_RDLCK));
+        drop(b);
+        if cfg!(target_os = "linux") {
+            assert!(!other(120, F_RDLCK) && !other(127, F_RDLCK) && !other(128, F_WRLCK));
+        }
+        // no more used, it is anyone's
+        assert_eq!(posix::munmap(a.mem, a.core, p, 32768), 0);
+        assert_eq!(posix::close(a.mem, a.core, fd), 0);
+        assert!(!cfg!(target_os = "linux") || other(120, F_WRLCK) && other(128, F_WRLCK));
+        let _ = (std::fs::remove_file(&path), std::fs::remove_file(&db));
     }
 
     #[test]
@@ -2691,6 +3107,471 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// SQLite's locks for reading a database (unixLock): PENDING, the shared
+    /// range, PENDING back.
+    #[cfg(target_os = "linux")]
+    fn begin_read(i: &mut (Vec<u8>, Runtime, i32)) -> Result<(), i32> {
+        use libc::{F_RDLCK, F_SETLK, F_UNLCK};
+        lock(i, F_SETLK, F_RDLCK, PENDING, 1)?;
+        let r = lock(i, F_SETLK, F_RDLCK, PENDING + 2, 510);
+        lock(i, F_SETLK, F_UNLCK, PENDING, 1)?;
+        r.map(|_| ())
+    }
+    #[cfg(target_os = "linux")]
+    const PENDING: i64 = 0x4000_0000;
+
+    /// Who is refused a file, or a part of it, is in no one's way after.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refused_lock_leaves_nothing_behind() {
+        use libc::{EAGAIN, F_RDLCK, F_SETLK, F_UNLCK, F_WRLCK, O_RDWR};
+        use nix::fcntl::{FcntlArg, fcntl};
+        let _p = processes();
+        let path = std::env::temp_dir().join(format!("crt-refused-{}", std::process::id()));
+        std::fs::write(&path, b"x").unwrap();
+        let f = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let other = |ty: i32, at: i64, len: i64| {
+            let fl = nix::libc::flock { l_type: ty as i16, l_whence: 0, l_start: at, l_len: len, l_pid: 0 };
+            fcntl(&f, FcntlArg::F_OFD_SETLK(&fl)).is_ok()
+        };
+        let (shared, reserved) = (PENDING + 2, PENDING + 1);
+        let (mut a, mut b) = (instance(&path, O_RDWR), instance(&path, O_RDWR));
+        // another process reads: each is refused, and that one can commit
+        assert!(other(F_RDLCK, shared, 510));
+        for i in [&mut a, &mut b] {
+            assert_eq!(begin_read(i), Err(EAGAIN));
+        }
+        assert!(other(F_WRLCK, PENDING, 1) && other(F_WRLCK, shared, 510) && other(F_WRLCK, reserved, 1));
+        assert_eq!(begin_read(&mut a), Err(EAGAIN));
+        assert!(other(F_UNLCK, 0, 0));
+        // (the same where another instance only reads it, not to be kept)
+        let mut c = opened(&path, O_RDWR, false);
+        assert_eq!(begin_read(&mut c), Ok(()));
+        assert!(other(F_RDLCK, shared, 510));
+        assert_eq!(begin_read(&mut a), Err(EAGAIN));
+        assert!(other(F_WRLCK, PENDING, 1) && other(F_WRLCK, reserved, 1) && !other(F_WRLCK, shared, 510));
+        assert!(other(F_UNLCK, 0, 0));
+        // one that has it keeps it, also from a third's refusals
+        assert_eq!(begin_read(&mut a), Ok(()));
+        assert!(!other(F_RDLCK, shared, 1) && !other(F_RDLCK, PENDING, 1));
+        assert_eq!(lock(&mut a, F_SETLK, F_WRLCK, reserved, 1), Ok(F_WRLCK));
+        assert_eq!(lock(&mut b, F_SETLK, F_WRLCK, reserved, 1), Err(EAGAIN));
+        assert_eq!(lock(&mut b, F_SETLK, F_UNLCK, 0, 0), Ok(F_UNLCK));
+        assert!(!other(F_RDLCK, shared, 1) && !other(F_RDLCK, PENDING, 1) && !other(F_RDLCK, reserved, 1));
+        // gone, only what the program's own connection has is left
+        drop((a, b));
+        assert!(other(F_WRLCK, PENDING, 2) && other(F_RDLCK, shared, 510) && !other(F_WRLCK, shared, 510));
+        drop(c);
+        assert!(other(F_WRLCK, 0, 0));
+        // RESERVED refused, which no other process has without the file: the
+        // rest is as it was
+        assert!(other(F_UNLCK, 0, 0) && other(F_WRLCK, reserved, 1));
+        let mut a = instance(&path, O_RDWR);
+        assert_eq!(begin_read(&mut a), Ok(()));
+        assert_eq!(lock(&mut a, F_SETLK, F_WRLCK, reserved, 1), Err(EAGAIN));
+        assert!(other(F_UNLCK, reserved, 1) && other(F_WRLCK, reserved, 1) && !other(F_RDLCK, shared, 510));
+        drop(a);
+        assert!(other(F_WRLCK, 0, 0));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The process locks a file by what its instances have open: also when
+    /// the file could not be opened to write any more, and when the first of
+    /// them only reads it.
+    #[test]
+    fn a_file_is_locked_by_a_descriptor_that_can() {
+        use libc::{EAGAIN, F_RDLCK, F_SETLK, F_UNLCK, F_WRLCK, O_RDONLY, O_RDWR};
+        let _p = processes();
+        let path = std::env::temp_dir().join(format!("crt-writable-{}", std::process::id()));
+        std::fs::write(&path, b"x").unwrap();
+        let read_only = |yes: bool| {
+            let mut p = std::fs::metadata(&path).unwrap().permissions();
+            p.set_readonly(yes);
+            std::fs::set_permissions(&path, p).unwrap();
+        };
+        // the reader first, then two that write: they lock what they ask for
+        let mut r = opened(&path, O_RDONLY, false);
+        assert_eq!(lock(&mut r, F_SETLK, F_RDLCK, 10, 5), Ok(F_RDLCK));
+        let (mut a, mut b) = (opened(&path, O_RDWR, false), opened(&path, O_RDWR, false));
+        read_only(true);
+        assert_eq!(lock(&mut a, F_SETLK, F_WRLCK, 20, 5), Ok(F_WRLCK));
+        assert_eq!(lock(&mut b, F_SETLK, F_WRLCK, 20, 5), Err(EAGAIN));
+        assert_eq!(lock(&mut b, F_SETLK, F_WRLCK, 12, 1), Err(EAGAIN));
+        #[cfg(target_os = "linux")]
+        {
+            use nix::fcntl::{FcntlArg, fcntl};
+            let f = std::fs::File::open(&path).unwrap();
+            let read = |at: i64| {
+                let fl = |ty: i32| nix::libc::flock { l_type: ty as i16, l_whence: 0, l_start: at, l_len: 1, l_pid: 0 };
+                let r = fcntl(&f, FcntlArg::F_OFD_SETLK(&fl(F_RDLCK))).is_ok();
+                fcntl(&f, FcntlArg::F_OFD_SETLK(&fl(F_UNLCK))).unwrap();
+                r
+            };
+            assert!(read(12) && !read(20));
+            // to be kept, and the first to lock its file
+            let two = path.with_extension("two");
+            std::fs::write(&two, b"x").unwrap();
+            let mut k = instance(&two, O_RDWR);
+            std::fs::set_permissions(&two, std::fs::metadata(&path).unwrap().permissions()).unwrap();
+            assert_eq!(begin_read(&mut k), Ok(()));
+            let g = std::fs::File::open(&two).unwrap();
+            let fl = nix::libc::flock { l_type: F_RDLCK as i16, l_whence: 0, l_start: PENDING, l_len: 1, l_pid: 0 };
+            assert!(fcntl(&g, FcntlArg::F_OFD_SETLK(&fl)).is_err());
+            std::fs::remove_file(&two).unwrap();
+        }
+        // (the reader gone, the others' locks are theirs)
+        drop(r);
+        assert_eq!(lock(&mut b, F_SETLK, F_WRLCK, 12, 1), Ok(F_WRLCK));
+        assert_eq!(lock(&mut b, F_SETLK, F_WRLCK, 20, 5), Err(EAGAIN));
+        assert_eq!(lock(&mut a, F_SETLK, F_UNLCK, 0, 0), Ok(F_UNLCK));
+        drop((a, b));
+        read_only(false);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// What an instance did to its index is there for the others when they
+    /// can see that it went on, whatever locks it has; and all of a
+    /// database's instances have one index, whichever file it is in.
+    #[test]
+    fn an_index_is_shared_by_what_others_can_see() {
+        use libc::{F_RDLCK, F_SETLK, F_UNLCK, F_WRLCK, O_RDWR};
+        let dir = std::env::temp_dir().join(format!("crt-seen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (db, shm) = (dir.join("a"), dir.join("a-shm"));
+        std::fs::write(&db, b"x").unwrap();
+        let index = |i: &mut (Vec<u8>, Runtime, i32)| {
+            let fd = open_index(i, &shm);
+            let m = &mut M { mem: &mut i.0, core: &mut i.1.core };
+            assert_eq!(set_lock(m, fd, F_RDLCK, 128, 1), 0);
+            assert_eq!(set_lock(m, fd, F_RDLCK, 123, 1), 0);
+            let p = posix::mmap64(m.mem, m.core, Ptr::NULL, 32768, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0);
+            assert_ne!(p.addr(), u64::MAX);
+            (fd, p)
+        };
+        let (mut a, mut b) = (opened(&db, O_RDWR, false), opened(&db, O_RDWR, false));
+        let (fa, pa) = index(&mut a);
+        // (the file made anew: Windows keeps the one that is open by its name)
+        #[cfg(unix)]
+        std::fs::remove_file(&shm).unwrap();
+        let (_, pb) = index(&mut b);
+        // no lock on the index at all: seen with the next call on any file
+        let sees = |b: &mut (Vec<u8>, Runtime, i32)| {
+            lock(b, F_SETLK, F_RDLCK, 9, 1).unwrap();
+            b.0.ld::<u32>(pb.add(96))
+        };
+        let text = a.1.core.malloc(&mut a.0, 8);
+        let mut n = 0;
+        let calls: [&dyn Fn(&mut (Vec<u8>, Runtime, i32)); 5] = [
+            &|a| assert_eq!(lock(a, F_SETLK, F_WRLCK, 2, 1), Ok(F_WRLCK)),
+            &|a| assert_eq!(lock(a, F_SETLK, F_UNLCK, 2, 1), Ok(F_UNLCK)),
+            &|a| assert_eq!(posix::pwrite64(&mut a.0, &mut a.1.core, a.2, text, 8, 0), 8),
+            &|a| assert_eq!(posix::ftruncate64(&mut a.0, &mut a.1.core, a.2, 4), 0),
+            &|a| assert_eq!(posix::close(&mut a.0, &mut a.1.core, fa), 0),
+        ];
+        for call in calls {
+            n += 1;
+            a.0.st(pa.add(96), n);
+            assert_eq!(sees(&mut b), n - 1);
+            call(&mut a);
+            assert_eq!(sees(&mut b), n);
+        }
+        drop((a, b));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file is an index if it is used as one, and of the database that
+    /// SQLite asks about: its name says neither, and it is as it was until
+    /// that is certain.
+    #[test]
+    fn a_file_is_an_index_by_its_use() {
+        let _p = processes();
+        use libc::{EAGAIN, ENODEV, F_RDLCK, F_SETLK, F_UNLCK, F_WRLCK, O_CREAT, O_RDWR};
+        let dir = std::env::temp_dir().join(format!("crt-use-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (db, shm) = (dir.join("a"), dir.join("a-shm"));
+        std::fs::write(&shm, [7u8; 5000]).unwrap();
+        // a database with an index's name: locked, never touched, never mapped
+        let mut a = opened(&shm, O_RDWR, false);
+        for (ty, at) in [(F_RDLCK, 128), (F_WRLCK, 128), (F_WRLCK, 120), (F_UNLCK, 0)] {
+            assert_eq!(lock(&mut a, F_SETLK, ty, at, 1), Ok(ty));
+            assert_eq!(map(&mut a, 32768).addr(), u64::MAX);
+            let e = a.1.core.errno();
+            assert_eq!(a.0.ld::<i32>(e), ENODEV);
+        }
+        assert!(holds(&shm, &[7; 5000]));
+        // in use as one, it is no other's index; nor is the index a database
+        let mut b = indexed(&db, &shm);
+        assert_eq!(lock(&mut b, F_SETLK, F_RDLCK, 128, 1), Err(EAGAIN));
+        drop(a);
+        assert_eq!(lock(&mut b, F_SETLK, F_RDLCK, 128, 1), Ok(F_RDLCK));
+        assert!(holds(&shm, &[7; 5000]));
+        assert_ne!(map(&mut b, 32768).addr(), u64::MAX);
+        let mut a = opened(&shm, O_RDWR, false);
+        assert_eq!(lock(&mut a, F_SETLK, F_RDLCK, 9, 1), Err(EAGAIN));
+        drop((a, b));
+        // nor in the same instance, in either order
+        for index_first in [false, true] {
+            std::fs::write(&shm, [7u8; 5000]).unwrap();
+            let mut c = opened(&db, O_RDWR, false);
+            let name = c.1.core.new_cstr(&mut c.0, &posix::from_host_path(&shm));
+            let index = open_index(&mut c, &shm);
+            let file = posix::open(&mut c.0, &mut c.1.core, name, O_RDWR, Ptr::NULL);
+            let of = [(file, 9), (index, 128)];
+            for (n, (fd, at)) in [of[index_first as usize], of[!index_first as usize]].into_iter().enumerate() {
+                c.2 = fd;
+                assert_eq!(lock(&mut c, F_SETLK, F_RDLCK, at, 1), if n == 0 { Ok(F_RDLCK) } else { Err(EAGAIN) });
+            }
+            assert!(holds(&shm, &[7; 5000]));
+        }
+        // the first lock is another, no database is asked about, or that has
+        // no lock: no index
+        for case in 0..3 {
+            std::fs::write(&shm, [7u8; 5000]).unwrap();
+            let mut c = if case == 0 { opened(&shm, O_RDWR, false) } else { indexed(&db, &shm) };
+            if case == 1 {
+                lock(&mut c, F_SETLK, F_RDLCK, 120, 1).unwrap();
+            }
+            if case == 2 {
+                c = opened(&db, O_RDWR, false);
+                let name = c.1.core.new_cstr(&mut c.0, &posix::from_host_path(&shm));
+                c.2 = posix::open(&mut c.0, &mut c.1.core, name, O_RDWR, Ptr::NULL);
+            }
+            assert_eq!(lock(&mut c, F_SETLK, F_RDLCK, 128, 1), if case == 1 { Err(EAGAIN) } else { Ok(F_RDLCK) });
+            assert_eq!(map(&mut c, 32768).addr(), u64::MAX, "{case}");
+            assert!(holds(&shm, &[7; 5000]));
+        }
+        // a database moved, and a new one by its name: each its own index
+        let mut old = indexed(&db, &shm);
+        assert_eq!(lock(&mut old, F_SETLK, F_RDLCK, 128, 1), Ok(F_RDLCK));
+        let p = map(&mut old, 32768);
+        std::fs::rename(&db, dir.join("b")).unwrap();
+        let mut refused = indexed(&db, &shm);
+        assert_eq!(lock(&mut refused, F_SETLK, F_RDLCK, 128, 1), Err(EAGAIN));
+        std::fs::rename(&shm, dir.join("b-shm")).unwrap();
+        let mut new = indexed(&db, &shm);
+        assert_eq!(lock(&mut new, F_SETLK, F_RDLCK, 128, 1), Ok(F_RDLCK));
+        let q = map(&mut new, 32768);
+        old.0.st(p.add(96), 5u32);
+        assert_eq!(lock(&mut old, F_SETLK, F_WRLCK, 121, 1), Ok(F_WRLCK));
+        assert_eq!(lock(&mut new, F_SETLK, F_WRLCK, 121, 1), Ok(F_WRLCK));
+        assert_eq!(new.0.ld::<u32>(q.add(96)), 0);
+        // and one more of the old, by its new names
+        let mut b = indexed(&dir.join("b"), &dir.join("b-shm"));
+        assert_eq!(lock(&mut b, F_SETLK, F_RDLCK, 128, 1), Ok(F_RDLCK));
+        let r = map(&mut b, 32768);
+        assert_eq!(b.0.ld::<u32>(r.add(96)), 5);
+        assert_eq!(lock(&mut b, F_SETLK, F_WRLCK, 121, 1), Err(EAGAIN));
+        drop((old, new, refused, b));
+        // a file removed, and a new one by its name (Windows keeps the one
+        // that is open by it)
+        let mut old = opened(&db, O_RDWR, false);
+        assert_eq!(lock(&mut old, F_SETLK, F_WRLCK, 9, 1), Ok(F_WRLCK));
+        std::fs::remove_file(&db).unwrap();
+        if cfg!(unix) {
+            let mut new = opened(&db, O_RDWR | O_CREAT, false);
+            assert_eq!(lock(&mut new, F_SETLK, F_WRLCK, 9, 1), Ok(F_WRLCK));
+        }
+        drop(old);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An instance made dead in the middle of a change of an index, with its
+    /// locks: a process that was killed.
+    #[test]
+    fn a_killed_instance_leaves_what_a_process_would() {
+        let _p = processes();
+        use libc::{EAGAIN, EBADF, EIO, F_RDLCK, F_SETLK, F_UNLCK, F_WRLCK, O_CREAT, O_RDWR};
+        let dir = std::env::temp_dir().join(format!("crt-kill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (db, shm, journal) = (dir.join("a"), dir.join("a-shm"), dir.join("a-journal"));
+        std::fs::write(&journal, b"hot").unwrap();
+        let (mut a, mut b) = (indexed(&db, &shm), indexed(&db, &shm));
+        let (mut la, mut lb) = (Log { i: &mut a, parts: Vec::new() }, Log { i: &mut b, parts: Vec::new() });
+        for l in [&mut la, &mut lb] {
+            lock(l.i, F_SETLK, F_RDLCK, 128, 1).unwrap();
+            l.map();
+        }
+        la.lock(F_WRLCK);
+        la.append(1, 70);
+        la.commit(1, 3);
+        la.lock(F_UNLCK);
+        // two frames and half a header (its first copy is still the old one)
+        la.lock(F_WRLCK);
+        la.append(2, 71);
+        la.append(3, 72);
+        la.i.0.st(la.parts[0].add(48 + 16), 3u32);
+        la.i.0.st(la.parts[0].add(16), 3u32);
+        assert_eq!(lock(lb.i, F_SETLK, F_WRLCK, 120, 1), Err(EAGAIN));
+        la.i.1.core.stopped();
+        la.i.1.core.stopped();
+        // the other has the locks and what was there before, and goes on
+        lb.lock(F_WRLCK);
+        assert_eq!((lb.last(), lb.head(48 + 16), lb.head(32)), (1, 1, 3));
+        assert_eq!((lb.find(70), lb.find(71), lb.find(72)), (1, 0, 0));
+        lb.clean();
+        lb.append(2, 72);
+        lb.commit(2, 3);
+        lb.lock(F_UNLCK);
+        // nothing it still does is seen: it gets no file, and removes none
+        la.i.0.st(la.parts[0].add(16), 9u32);
+        let errno = |i: &mut (Vec<u8>, Runtime, i32)| {
+            let e = i.1.core.errno();
+            i.0.ld::<i32>(e)
+        };
+        for (ty, at) in [(F_WRLCK, 120), (F_UNLCK, 120), (F_RDLCK, 128)] {
+            assert_eq!(lock(la.i, F_SETLK, ty, at, 1), Err(EBADF));
+        }
+        let name = la.i.1.core.new_cstr(&mut la.i.0, &posix::from_host_path(&journal));
+        assert_eq!(posix::open(&mut la.i.0, &mut la.i.1.core, name, O_RDWR | O_CREAT, Ptr::NULL), -1);
+        assert_eq!(errno(la.i), EIO);
+        assert_eq!(posix::unlink(&mut la.i.0, &mut la.i.1.core, name), -1);
+        assert_eq!(errno(la.i), EIO);
+        assert_eq!(posix::pwrite64(&mut la.i.0, &mut la.i.1.core, la.i.2, name, 1, 0), -1);
+        assert_eq!(posix::ftruncate(&mut la.i.0, &mut la.i.1.core, la.i.2, 0), -1);
+        assert_eq!(posix::close(&mut la.i.0, &mut la.i.1.core, la.i.2), -1);
+        assert_eq!(std::fs::read(&journal).unwrap(), b"hot");
+        lb.lock(F_WRLCK);
+        assert_eq!((lb.last(), lb.find(72)), (2, 2));
+        // (gone, it takes nothing with it)
+        drop(a);
+        let mut c = indexed(&db, &shm);
+        assert_eq!(lock(&mut c, F_SETLK, F_RDLCK, 128, 1), Ok(F_RDLCK));
+        assert_eq!(lock(&mut c, F_SETLK, F_WRLCK, 120, 1), Err(EAGAIN));
+        drop((b, c));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An index that another process has, where the system does not say who has
+    /// which lock: it is in use (Linux: `an_index_is_owned_and_...`), not being
+    /// made, for which SQLite waits ten seconds.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn an_index_in_use_elsewhere_is_busy_at_once() {
+        let _p = processes();
+        use linux_abi::{EAGAIN, F_GETLK, F_RDLCK, F_SETLK, F_UNLCK, F_WRLCK, O_RDWR};
+        let dir = std::env::temp_dir().join(format!("crt-elsewhere-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (db, shm) = (dir.join("a.db"), dir.join("a.db-shm"));
+        std::fs::write(&shm, [7u8; 32768]).unwrap();
+        // (the same to the system: another handle)
+        let other = std::fs::OpenOptions::new().read(true).write(true).open(&shm).unwrap();
+        other.lock().unwrap();
+        let (mut a, mut b) = (indexed(&db, &shm), indexed(&db, &shm));
+        for i in [&mut a, &mut b] {
+            assert_eq!(lock(i, F_GETLK, F_WRLCK, 128, 1), Ok(F_RDLCK));
+            assert_eq!(lock(i, F_SETLK, F_WRLCK, 128, 1), Err(EAGAIN));
+            assert_eq!(lock(i, F_SETLK, F_RDLCK, 128, 1), Ok(F_RDLCK));
+            let p = map(i, 32768);
+            assert_eq!(i.0.ld::<u64>(p), 0);
+            for (ty, at) in [(F_WRLCK, 120), (F_RDLCK, 124)] {
+                assert_eq!(lock(i, F_SETLK, ty, at, 1), Err(EAGAIN));
+            }
+        }
+        // the other one goes, and the index is this process's
+        drop(other);
+        assert_eq!(lock(&mut a, F_SETLK, F_WRLCK, 120, 1), Ok(F_WRLCK));
+        assert!(holds(&shm, &[[0u8; 128].as_slice(), &[7; 32768 - 128]].concat()));
+        assert_eq!(lock(&mut b, F_SETLK, F_WRLCK, 120, 1), Err(EAGAIN));
+        assert_eq!(lock(&mut a, F_SETLK, F_UNLCK, 120, 1), Ok(F_UNLCK));
+        assert_eq!(lock(&mut b, F_SETLK, F_WRLCK, 120, 1), Ok(F_WRLCK));
+        let other = std::fs::OpenOptions::new().read(true).write(true).open(&shm).unwrap();
+        assert!(other.try_lock_shared().is_err());
+        drop((a, b));
+        other.try_lock().unwrap();
+        drop(other);
+        // (not of a file that is no index)
+        let mut c = opened(&shm, O_RDWR, false);
+        let other = std::fs::OpenOptions::new().read(true).write(true).open(&shm).unwrap();
+        other.lock().unwrap();
+        assert_eq!(lock(&mut c, F_GETLK, F_WRLCK, 128, 1), Ok(F_WRLCK));
+        assert_eq!(lock(&mut c, F_SETLK, F_RDLCK, 128, 1), Err(EAGAIN));
+        drop((c, other));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file that another process has locked whole is not taken for another
+    /// one, however its locks are asked for.
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_file_is_no_other_file() {
+        let dir = std::env::temp_dir().join(format!("crt-whole-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let all = std::fs::OpenOptions::new().read(true).write(true).create(true).to_owned();
+        for shared in [false, true] {
+            let mut a = opened(&dir.join("a"), libc::O_RDWR | libc::O_CREAT, false);
+            let other = all.open(dir.join("a")).unwrap();
+            if shared { other.lock_shared() } else { other.lock() }.unwrap();
+            let id = |i: &mut (Vec<u8>, Runtime, i32)| {
+                let m = &mut M { mem: &mut i.0, core: &mut i.1.core };
+                let st = m.malloc(posix::STAT_SIZE as u64);
+                assert_eq!(posix::fstat(m.mem, m.core, i.2, st), 0);
+                m.ld::<u64>(st.add(8))
+            };
+            let mut b = opened(&dir.join("b"), libc::O_RDWR | libc::O_CREAT, false);
+            let mut c = opened(&dir.join("a"), libc::O_RDWR, false);
+            assert!(id(&mut a) != id(&mut b) && id(&mut b) != id(&mut c));
+            drop(other);
+            assert_eq!(id(&mut opened(&dir.join("b"), libc::O_RDWR, false)), id(&mut b));
+            assert_ne!(id(&mut opened(&dir.join("a"), libc::O_RDWR, false)), id(&mut b));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What an instance closed has no handle left, whatever others open
+    /// meanwhile: Windows may keep a removed file's name until the last
+    /// one is closed, and what is written by that name goes with it.
+    #[cfg(windows)]
+    #[test]
+    fn a_closed_file_is_closed() {
+        let dir = std::env::temp_dir().join(format!("crt-closed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let open = |i: &mut (Vec<u8>, Runtime, i32), path: &std::path::Path| {
+            let m = &mut M { mem: &mut i.0, core: &mut i.1.core };
+            let (name, va) = (m.new_cstr(&posix::from_host_path(path)), m.malloc(8));
+            m.st(va, 0o600i32);
+            let fd = posix::open(m.mem, m.core, name, libc::O_RDWR | libc::O_CREAT, va);
+            assert!(fd >= 0);
+            (m.free(name), m.free(va));
+            fd
+        };
+        std::thread::scope(|s| {
+            for k in 0..3 {
+                let (dir, stop) = (&dir, &stop);
+                s.spawn(move || {
+                    let mut i = opened(&dir.join(format!("other-{k}")), libc::O_RDWR | libc::O_CREAT, false);
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        let fd = open(&mut i, &dir.join(format!("more-{k}")));
+                        assert_eq!(posix::close(&mut i.0, &mut i.1.core, fd), 0);
+                    }
+                });
+            }
+            let mut a = opened(&dir.join("a"), libc::O_RDWR | libc::O_CREAT, false);
+            let journal = dir.join("a-journal");
+            let left = (0..1500u32).filter(|n| {
+                let fd = open(&mut a, &journal);
+                let m = &mut M { mem: &mut a.0, core: &mut a.1.core };
+                let st = m.malloc(posix::STAT_SIZE as u64);
+                assert_eq!(posix::fstat(m.mem, m.core, fd, st), 0);
+                let number = m.ld::<u64>(st.add(8));
+                m.free(st);
+                let its = posix::open_files().1.iter().find(|f| f.0 == number).unwrap().1.clone();
+                // (for the others to have come to it)
+                let t = std::time::Instant::now();
+                while t.elapsed() < std::time::Duration::from_micros(25) * (n % 64) {}
+                assert_eq!(posix::close(&mut a.0, &mut a.1.core, fd), 0);
+                its.strong_count() > 0
+            });
+            let left = left.count();
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(left, 0);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn maps_are_private_and_shared_ones_are_refused() {
         let path = std::env::temp_dir().join(format!("crt-map-{}", std::process::id()));
@@ -2702,7 +3583,7 @@ mod tests {
         assert!(fd >= 0);
         let rw = libc::PROT_READ | libc::PROT_WRITE;
         // MAP_SHARED: refused (D50), as a system without shared memory would
-        // (but for a scratch file: `a_shared_map_keeps_the_file`), locked too
+        // (but for an index: `instances_share_an_index`), locked too
         assert_eq!(set_lock(m, fd, libc::F_WRLCK, 0, 0), 0);
         for prot in [libc::PROT_READ, rw] {
             let p = posix::mmap64(m.mem, m.core, Ptr::NULL, 4096, prot, libc::MAP_SHARED, fd, 0);
@@ -3041,6 +3922,8 @@ mod tests {
         let m = &mut M { mem: &mut mem_, core: &mut core_ };
         let st = m.malloc(posix::STAT_SIZE as u64);
         let name = c_path(m, &path);
+        // (open, for its number: Windows' files have none otherwise)
+        let fd = posix::open(m.mem, m.core, name, libc::O_RDONLY, Ptr::NULL);
         assert_eq!(posix::stat64(m.mem, m.core, name, st), 0);
         #[cfg(unix)]
         {
@@ -3058,7 +3941,6 @@ mod tests {
         assert_eq!(m.ld::<i64>(st.add(48)), 5000);
         assert_eq!(m.ld::<u32>(st.add(24)) & libc::S_IFMT, libc::S_IFREG);
         // fstat of an open file: the same; lstat of a link: the link (Unix)
-        let fd = posix::open(m.mem, m.core, name, libc::O_RDONLY, Ptr::NULL);
         let st2 = m.malloc(posix::STAT_SIZE as u64);
         assert_eq!(posix::fstat64(m.mem, m.core, fd, st2), 0);
         assert_eq!(m.bytes(st, 64), m.bytes(st2, 64));

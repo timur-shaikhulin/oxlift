@@ -319,10 +319,10 @@ index 0000000000..21253ffc9c
 +#endif // CLANG_CIR_OXLIFT_POLICY_H
 diff --git a/clang/include/clang/CIR/Oxlift/Rules.def b/clang/include/clang/CIR/Oxlift/Rules.def
 new file mode 100644
-index 0000000000..caa98b0546
+index 0000000000..14d168d3bf
 --- /dev/null
 +++ b/clang/include/clang/CIR/Oxlift/Rules.def
-@@ -0,0 +1,91 @@
+@@ -0,0 +1,93 @@
 +//===- Rules.def - oxlift's rules -------------------------------*- C++ -*-===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -405,6 +405,8 @@ index 0000000000..caa98b0546
 +     "a callback whose arguments a code selects: value \"Enum@K; CODE=Variant(field:KIND@J,...); ...\": the closure is given an Enum, its variant chosen by argument K, its fields read from arguments J (KIND: handle RECORD, text, i64 through the pointer)")
 +RULE(ApiReach, "api.reach", 1, false, Force, Emit,
 +     "a record the API reaches outside its functions' types (through SQL, or an op's argument): value \"yes\"")
++RULE(ApiShared, "api.shared", 1, false, Force, Emit,
++     "functions before which the files of a method table's entry are made the process's, shared by its libraries (Level 1's `share_kept_files`): value \"table=RECORD method=FIELD find=FN kept=NAME by=NAME\" (entry `kept` gets the method of entry `by`, called within Runtime::keeping)")
 +RULE(ApiRustc, "api.rustc", 1, false, None, Emit, "rustc accepts the safe signature (else api:NAME is demoted)")
 +
 +// functions in safe Rust
@@ -7516,10 +7518,10 @@ index 0000000000..98fda4d265
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/EmitCapi.cpp b/clang/lib/CIR/Rust/EmitCapi.cpp
 new file mode 100644
-index 0000000000..0064cbf9f4
+index 0000000000..93e8045747
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/EmitCapi.cpp
-@@ -0,0 +1,2497 @@
+@@ -0,0 +1,2574 @@
 +//===- EmitCapi.cpp - Level 1: the C API in safe Rust -------------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -8148,9 +8150,48 @@ index 0000000000..0064cbf9f4
 +         ">(p)) }\n}\n";
 +}
 +
++/// `share_kept_files` of Level 1 (api.shared): a library's private method
++/// that gives the entry KEPT of a method table's list the method of the
++/// entry BY, called through the type's dispatch within `Runtime::keeping`.
++/// `find` is the engine's function that finds an entry by its name, `box`
++/// the closure's type, `call` the dispatch, `params` the closure's
++/// parameters after the entry itself, `args` their names.
++static std::string ckKeptFiles(const std::string &table, const std::string &method, const std::string &find,
++                               const std::string &kept, const std::string &by, const std::string &box,
++                               const std::string &call, const std::string &params, const std::string &args,
++                               const std::string &ret) {
++  return "        /// The files SQLite opens by its `" + kept + "` VFS, the default, are this\n"
++         "        /// process's alone, and its libraries share them: SQLite keeps their\n"
++         "        /// WAL index in one library's memory, so they are opened by its `" + by + "`\n"
++         "        /// VFS, which shares it, and the runtime keeps them from other\n"
++         "        /// processes (`Runtime::keeping`).\n"
++         "        fn share_kept_files(&mut self) {\n"
++         "            let (mem, m) = self.parts();\n"
++         "            if m.is_dead() { return; }\n"
++         "            let mut vfs = |name: &str| {\n"
++         "                let name = m.new_bytes(mem, &AsText::text_bytes(name));\n"
++         "                if name.is_null() {\n                    return None;\n                }\n"
++         "                let v = engine::" + find + "(mem, m, name);\n"
++         "                m.free(mem, name);\n"
++         "                (!v.is_null()).then(|| (v, mem.view::<engine::" + table + ">(v)." + method + "()))\n"
++         "            };\n"
++         "            let Some((kept, own)) = vfs(\"" + kept + "\") else { return };\n"
++         "            if own.object_index().is_some() {\n"
++         "                return; // (done, or a program's own)\n            }\n"
++         "            let Some((unix, open)) = vfs(\"" + by + "\") else { return };\n"
++         "            if own != open {\n                return;\n            }\n"
++         "            let f = m.new_shared_object(std::sync::Arc::new(Box::new(move |mem: &mut [u8], m: &mut Runtime, _vfs: Ptr, " +
++         params + "|" + ret + " {\n"
++         "                m.keeping(|m| engine::" + call + "(mem, m, open, unix, " + args + "))\n"
++         "            }) as Box<" + box + ">));\n"
++         "            mem.view_mut::<engine::" + table + ">(kept).set_" + method + "(f);\n"
++         "        }\n\n";
++}
++
 +std::string Emitter::ckApi() {
 +  ckComputeApiFacts();
 +  std::vector<std::string> methods, skipped;
++  std::string sharedFiles;   // api.shared's value: the files the libraries of a process share
 +  std::set<std::string> handles;
 +  bool usesAlloc = false;
 +  auto handleOf = [&](Ty t) -> std::string {   // the handle record t points to (or data struct)
@@ -9316,6 +9357,15 @@ index 0000000000..0064cbf9f4
 +    // (the others only read the library's memory: its files are closed)
 +    if (!stopped.empty() && StringRef(ret).starts_with(" -> Result<"))
 +      body += "        if m.is_dead() { return Err(stopped(\"" + cn + "\")); }\n";
++    if (policy.configured()) {
++      clang::oxlift::Answer a = policy.decide(clang::oxlift::Rule::ApiShared, cn, -1);
++      if (a.forced()) {
++        if (!sharedFiles.empty() && sharedFiles != a.value)
++          throw Unsupported("api.shared " + cn + ": another value than another function's");
++        sharedFiles = a.value;
++        body = "        self.share_kept_files();\n" + body;
++      }
++    }
 +    std::string call = "engine::" + name + "(" + join(args, ", ") + ")";
 +    if (name.empty()) {
 +      // through the table's field, or the pointer given: the
@@ -9679,6 +9729,34 @@ index 0000000000..0064cbf9f4
 +                     ") { self.0 = self.0 " + op + " o.0; }\n    }\n\n";
 +      }
 +  }
++  std::string keptFiles;
++  if (!sharedFiles.empty()) {
++    std::string table = ruleWord(sharedFiles, "table"), method = ruleWord(sharedFiles, "method");
++    std::string find = defined(ruleWord(sharedFiles, "find"));
++    for (auto &[key, rec] : T.records)
++      if (T.recordName(key) == table && rec.kind == "struct")
++        for (size_t k = 0; k < rec.members->size(); ++k) {
++          Ty mt = (*rec.members)[k].type;
++          if (T.fname(key, k) != method || mt->kind != Kind::Ptr || mt->elem->kind != Kind::Func)
++            continue;
++          Ty ft = mt->elem;
++          auto d = ckDispatch.find(ckSig(ft));
++          if (d == ckDispatch.end() || find.empty())
++            continue;
++          // (the names say what xOpen's are: the entry, then these)
++          static const char *names[] = {"name", "file", "flags", "out"};
++          std::vector<std::string> ps, as;
++          for (size_t i = 1; i < ft->params.size(); ++i) {
++            as.push_back(ft->params.size() == 5 ? names[i - 1] : "a" + std::to_string(i));
++            ps.push_back(as.back() + ": " + rust(ft->params[i]));
++          }
++          keptFiles = ckKeptFiles(table, method, find, ruleWord(sharedFiles, "kept"), ruleWord(sharedFiles, "by"),
++                                  ckSharedClosureType(ft), d->second.first, join(ps, ", "), join(as, ", "),
++                                  ft->ret->kind == Kind::Void ? "" : " -> " + rust(ft->ret));
++        }
++    if (keptFiles.empty())
++      throw Unsupported("api.shared: " + sharedFiles);
++  }
 +  std::string inc;
 +  for (const std::string &f : apiIncludes)
 +    inc += "    include!(\"" + f + "\");\n";
@@ -9982,7 +10060,8 @@ index 0000000000..0064cbf9f4
 +         "        /// The library over the memory and state a closure of it is called with\n"
 +         "        /// (the state is taken, and given back by `given_back`).\n"
 +         "        pub(crate) fn lent(mem: &'m mut [u8], m: &mut Runtime) -> Library<'m> { Library { buf: Buf::Lent(mem), m: std::mem::replace(m, Runtime::empty()) } }\n\n"
-+         "        pub(crate) fn given_back(mut self, m: &mut Runtime) { std::mem::swap(m, &mut self.m); }\n\n"
++         "        pub(crate) fn given_back(mut self, m: &mut Runtime) { std::mem::swap(m, &mut self.m); }\n\n" +
++         keptFiles +
 +         "        /// A library of its own with this one's memory copied and its state taken:\n"
 +         "        /// what stands for this one where a library that owns its memory is\n"
 +         "        /// needed while this one is lent. Its memory does not grow; `rejoin`\n"
@@ -12788,10 +12867,10 @@ index 0000000000..ed770db01a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..3699fcd0cb
+index 0000000000..9a5776bc24
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,9983 @@
+@@ -0,0 +1,9984 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -14470,9 +14549,10 @@ index 0000000000..3699fcd0cb
 +// ---- connections
 +
 +/// A library instance and the connections that use it (oxlift D46). An
-+/// instance locks a file as a process does, and the safe engine keeps a
-+/// database file to one process (its `unix-excl` VFS, D40), so all the
-+/// connections of this process to one database file use one instance,
++/// instance locks a file as a process does, so connections of two instances
++/// (one attached the other's file) wait for each other as those of two
++/// processes; the runtime keeps a file to one process (D40). The
++/// connections of this process to one main database file use one instance,
 +/// held for each call: they take turns. A memory or temporary database
 +/// has an instance of its own.
 +struct Instance {

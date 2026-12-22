@@ -27,6 +27,7 @@ api.nullable         since 1  emit      force           the handle and text para
 api.constants        since 1  emit      force           an int parameter or result that takes a group of the header's constants: value "PARAM=Type(PREFIX_,NAME,...)[ flags]; return=Type(...)": Level 1 types it as Type, a newtype whose constants are the header's (C names, C values); flags: a set (|, &, contains)
 api.event            since 1  emit      force           a callback whose arguments a code selects: value "Enum@K; CODE=Variant(field:KIND@J,...); ...": the closure is given an Enum, its variant chosen by argument K, its fields read from arguments J (KIND: handle RECORD, text, i64 through the pointer)
 api.reach            since 1  emit      force           a record the API reaches outside its functions' types (through SQL, or an op's argument): value "yes"
+api.shared           since 1  emit      force           functions before which the files of a method table's entry are made the process's, shared by its libraries (Level 1's `share_kept_files`): value "table=RECORD method=FIELD find=FN kept=NAME by=NAME" (entry `kept` gets the method of entry `by`, called within Runtime::keeping)
 api.rustc            since 1  emit      -               rustc accepts the safe signature (else api:NAME is demoted)
 safe.fn              since 1  emit      disable         a function whose pointers all have safe roles is written in safe Rust (disable: keep it unsafe)
 safe.callee          since 1  emit      -               a function in safe Rust calls only functions in safe Rust

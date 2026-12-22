@@ -45,6 +45,7 @@ groups:
 | `api.nullable` | the handles and text whose NULL means something the header documents (the others are not `Option`) | `sqlite3_next_stmt(db, NULL)` gives the first statement |
 | `api.constants` | a parameter or result that takes a group of the header's constants: a type of that group | `sqlite3_open_v2`'s flags are `OpenFlags` |
 | `api.event` | a callback whose arguments a code selects: one enum, a variant per code | `sqlite3_trace_v2`'s `TraceEvent` |
+| `api.shared` | the files that the libraries of one process share and other processes do not get | `sqlite3_open_v2`: the files of the `unix-excl` VFS |
 
 A rule names a function, or a method table such as `sqlite3_module`, and
 then its targets: a parameter by name, a callback's parameter as

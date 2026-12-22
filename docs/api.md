@@ -260,7 +260,19 @@ Instances and files (D31): two instances in one process lock a file as two
 processes would. POSIX record locks belong to the process, so crt takes
 open file description locks (`F_OFD_*`) through one description per file
 and instance: an instance's connections share its locks, other instances
-are excluded (found by rusqlite's `test_default_busy`). What needs two
+are excluded (found by rusqlite's `test_default_busy`). A file open in one
+instance can be open in, or attached to, another, in WAL mode too: crt
+shares the `-shm` file's map between them (safe.md). The default VFS keeps a
+file to the process, from the first read until the last such connection
+closes (D40): SQLite's `unix-excl` keeps a WAL index in one instance's
+memory, so Level 1 opens its files by the `unix` VFS, within
+`Runtime::keeping` (the rule `api.shared`; SQLite then names the VFS of such
+a file `unix`). A file opened by `unix` itself, or read-only, has SQLite's
+own locks, and only its WAL index is kept to the process; a file open both
+ways is kept to it. As in SQLite, a file in WAL mode needs its `-shm` file:
+where that cannot be made, in a directory that cannot be written, even a
+read fails (SQLITE_READONLY, or SQLITE_CANTOPEN if a log was left there).
+What needs two
 connections in one instance (a shared cache, `unlock_notify`) is Level 1's
 (several connections on one `Library`), but for the main databases of
 Level 2's connections: those of one file (D46), or of one shared memory

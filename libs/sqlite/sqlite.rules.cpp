@@ -338,6 +338,12 @@ OXLIFT_LIBRARY(sqlite) {
        "the database's memory: a copy that is the library's own, so it always frees it (SQLITE_DESERIALIZE_FREEONCLOSE)",
        "sqlite3.h sqlite3_deserialize: \"... the database uses the buffer P\"; \"... SQLite should take ownership of this "
        "memory and automatically free it when it has finished using it\"");
+  // the default VFS keeps a file to this process, whose libraries share it (D31, D40)
+  fact(Rule::ApiShared, {"sqlite3_open", "sqlite3_open16", "sqlite3_open_v2", "sqlite3_vfs_find"},
+       "table=sqlite3_vfs method=xOpen find=sqlite3_vfs_find kept=unix-excl by=unix",
+       "unix-excl keeps a WAL index in one library's memory; its files are opened by the unix VFS, which "
+       "shares it, and the runtime keeps them from other processes",
+       "sqlite3.c unixOpen: UNIXFILE_EXCL where the VFS's name is unix-excl; unixShmMap: heap memory where bProcessLock");
   // ---- Level 2 (D30): the function that plays each role of
   // cir-rust's pattern "an SQL database API in rusqlite's shape", and the
   // constants, SQL and names the pattern needs. The names of the error

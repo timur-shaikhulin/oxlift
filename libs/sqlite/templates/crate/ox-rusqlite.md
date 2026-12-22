@@ -90,12 +90,19 @@ Each runs with `cargo run --example NAME` in the crate's folder.
 
 - **One process per database file.** While a connection has a file open,
   another process (the `sqlite3` tool included) is refused it. WAL works
-  inside the process. A read-only connection alone lets others use a file
-  that is not in WAL mode, as SQLite does.
+  inside the process. A file that is not in WAL mode is shared with others,
+  by SQLite's own locks, where it is opened read-only or with the `unix` VFS
+  (`file:PATH?vfs=unix`) and no other connection of the process has it open
+  in the default way.
+  As in SQLite, a file in WAL mode has a `-shm` file beside it: where that
+  cannot be made, in a directory that cannot be written, even a read fails
+  (`SQLITE_READONLY`, or `SQLITE_CANTOPEN` if a log was left there).
 - **Connections take turns.** The connections of one database file share
   one instance of SQLite, and each call holds it for the call: a pool and
   threads work, one at a time. Other files and in-memory databases have
-  instances of their own.
+  instances of their own. A file can be open in one connection and attached
+  to another: they wait for each other's locks, as in rusqlite. A shared
+  in-memory database cannot be attached to a connection of another one.
 - **No raw pointers.** Whatever needs one is not available:
   `Connection::handle()`, `ToSqlOutput::Pointer`, `Row::get_pointer`.
   Use SQLite's own API instead (`Connection::capi()`). A virtual table's
