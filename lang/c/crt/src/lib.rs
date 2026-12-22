@@ -1844,6 +1844,29 @@ mod tests {
     }
 
     #[test]
+    fn atanh_is_c_s_below_zero_too() {
+        let (mut mem_, mut core_) = Core::new(&[], 0);
+        let m = &mut M { mem: &mut mem_, core: &mut core_ };
+        // (glibc's results; another C library's ln_1p may differ in the last digit)
+        for (x, want) in [
+            (1e-300, 1e-300),
+            (0.1, 0.10033534773107558),
+            (0.5, 0.5493061443340548),
+            (0.9, 1.4722194895832204),
+            (0.9999, 4.951718775643098),
+            (0.999999999, 10.708206522644144),
+            (1.0, f64::INFINITY),
+        ] {
+            let up = posix::atanh(m.mem, m.core, x);
+            let down = posix::atanh(m.mem, m.core, -x);
+            assert!(up.to_bits().abs_diff(f64::to_bits(want)) <= 2, "atanh({x}) = {up}");
+            assert_eq!(down, -up, "atanh({})", -x);
+        }
+        assert!(posix::atanh(m.mem, m.core, -1.5).is_nan() && posix::atanh(m.mem, m.core, f64::NAN).is_nan());
+        assert_eq!(posix::atanh(m.mem, m.core, -0.0).to_bits(), (-0.0f64).to_bits());
+    }
+
+    #[test]
     fn strtol_negative_overflow_and_sscanf_modifiers() {
         let (mut mem_, mut core_) = Core::new(&[], 0);
         let m = &mut M { mem: &mut mem_, core: &mut core_ };
@@ -2177,7 +2200,8 @@ mod tests {
     fn localtime_is_c_s() {
         let _p = processes();
         // localtime_r through jiff against the system's `date` (C's), for
-        // zones by name and by POSIX rule, in and out of summer time
+        // zones by name, by file and by POSIX rule (with and without the
+        // dates of its summer time), in and out of summer time
         let Ok(probe) = std::process::Command::new("date").arg("-d").arg("@0").output() else { return };
         if !probe.status.success() {
             return;
@@ -2187,7 +2211,8 @@ mod tests {
         let t = m.malloc(8);
         let tm = m.malloc(56);
         let key = m.new_cstr(b"TZ");
-        for zone in ["UTC", "America/New_York", "Europe/Berlin", "Asia/Kolkata", "EST5EDT", "<+0330>-3:30"] {
+        for zone in ["UTC", "America/New_York", "Europe/Berlin", "Asia/Kolkata", "EST5EDT", "<+0330>-3:30",
+            "/usr/share/zoneinfo/Europe/Berlin", ":/usr/share/zoneinfo/Asia/Kolkata", "CET-1CEST", "NZST-12NZDT"] {
             let v = m.new_cstr(zone.as_bytes());
             assert_eq!(posix::setenv(m.mem, m.core, key, v, 1), 0);
             for secs in [0i64, 1_700_000_000, 1_720_000_000, -86_400 * 365 * 30] {
@@ -2221,6 +2246,109 @@ mod tests {
                 assert_eq!(mine[10], parts[9], "{zone} at {secs}: zone name");
             }
         }
+    }
+
+    /// A zone file (TZif, version 2): its changes (when, to which type), its
+    /// types (offset, summer time, name's place in `names`) and the rule after them.
+    fn zone_file(changes: &[(i64, u8)], types: &[(i32, u8, u8)], names: &[u8], rule: &str) -> Vec<u8> {
+        let head = |changes: usize, types: usize, names: usize| {
+            let mut h = b"TZif2".to_vec();
+            h.resize(20, 0);
+            for n in [0, 0, 0, changes, types, names] {
+                h.extend((n as u32).to_be_bytes());
+            }
+            h
+        };
+        // (the part of version 1: one type, no change)
+        let mut f = head(0, 1, 1);
+        f.extend([0; 7]);
+        f.extend(head(changes.len(), types.len(), names.len()));
+        f.extend(changes.iter().flat_map(|c| c.0.to_be_bytes()));
+        f.extend(changes.iter().map(|c| c.1));
+        for t in types {
+            f.extend(t.0.to_be_bytes());
+            f.extend([t.1, t.2]);
+        }
+        f.extend(names);
+        f.extend(format!("\n{rule}\n").bytes());
+        f
+    }
+    /// The instance's TZ (or another variable) set to a value.
+    fn set_env(m: &mut M, key: &str, v: &[u8]) {
+        let (k, v) = (m.new_cstr(key.as_bytes()), m.new_cstr(v));
+        assert_eq!(posix::setenv(m.mem, m.core, k, v, 1), 0);
+    }
+    /// localtime's offset and whether it is summer time.
+    fn local(m: &mut M, secs: i64) -> (i64, i32) {
+        let t = m.malloc(8);
+        m.st(t, secs);
+        let tm = posix::localtime(m.mem, m.core, t);
+        (m.ld(tm.add(40)), m.ld(tm.add(32)))
+    }
+
+    #[test]
+    fn localtime_takes_files_and_summer_time_without_dates() {
+        let (mut mem_, mut core_) = Core::new(&[], 0);
+        let m = &mut M { mem: &mut mem_, core: &mut core_ };
+        let dir = std::env::temp_dir().join(format!("crt-zones-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("us")).unwrap();
+        let berlin = zone_file(&[(1, 0)], &[(3600, 0, 0), (7200, 1, 4)], b"CET\0CEST\0", "CET-1CEST,M3.5.0,M10.5.0/3");
+        std::fs::write(dir.join("Berlin"), &berlin).unwrap();
+        std::fs::write(dir.join("broken"), &berlin[..60]).unwrap();
+        let (jan, jul) = (1_705_320_000, 1_720_000_000);
+        // a zone file by its path, and by its name in TZDIR
+        set_env(m, "TZDIR", &posix::from_host_path(&dir));
+        let path = |name: &str| posix::from_host_path(&dir.join(name));
+        for tz in [path("Berlin"), [b":", &path("Berlin")[..]].concat(), b"Berlin".to_vec(), b":./Berlin".to_vec()] {
+            set_env(m, "TZ", &tz);
+            assert_eq!([local(m, jan), local(m, jul)], [(3600, 0), (7200, 1)], "{}", String::from_utf8_lossy(&tz));
+        }
+        // no zone at all: UTC
+        for tz in [path("none"), path("broken"), path(""), b"garbage".to_vec(), b"".to_vec(), b":".to_vec()] {
+            set_env(m, "TZ", &tz);
+            assert_eq!([local(m, jan), local(m, jul)], [(0, 0); 2], "{}", String::from_utf8_lossy(&tz));
+        }
+        // a summer time without dates has those of the United States, by its own clock
+        for tz in ["CET-1CEST", "CET-1CEST,", ":CET-1CEST-2"] {
+            set_env(m, "TZ", tz.as_bytes());
+            let (start, end) = (1_710_032_400, 1_730_592_000);
+            assert_eq!([start - 1, start, end - 1, end].map(|t| local(m, t).0), [3600, 7200, 7200, 3600], "{tz}");
+        }
+        // or those of the file posixrules, moved as glibc moves them
+        let changes = [(1_710_054_000, 1), (1_730_613_600, 0), (1_741_503_600, 1)];
+        let us = zone_file(&changes, &[(-18000, 0, 0), (-14400, 1, 4)], b"EST\0EDT\0", "EST5EDT,M3.2.0,M11.1.0");
+        std::fs::write(dir.join("us").join("posixrules"), us).unwrap();
+        set_env(m, "TZDIR", &path("us"));
+        for (tz, std, dst, start, end) in [
+            ("CET-1CEST", 3600, 7200, 1_710_075_600, 1_730_620_800),
+            ("NZST-12NZDT", 43200, 46800, 1_710_115_200, 1_730_660_400),
+        ] {
+            set_env(m, "TZ", tz.as_bytes());
+            assert_eq!([start - 1, start, end - 1, end].map(|t| local(m, t).0), [std, dst, dst, std], "{tz}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn localtime_keeps_its_zone_until_tz_changes() {
+        let (mut mem_, mut core_) = Core::new(&[], 0);
+        let m = &mut M { mem: &mut mem_, core: &mut core_ };
+        let path = std::env::temp_dir().join(format!("crt-zone-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let tz = posix::from_host_path(&path);
+        // that there is no zone is kept too (each row would look for it again)
+        set_env(m, "TZ", &tz);
+        assert_eq!(local(m, 0), (0, 0));
+        std::fs::write(&path, zone_file(&[], &[(19800, 0, 0)], b"IST\0", "IST-5:30")).unwrap();
+        assert_eq!(local(m, 0), (0, 0));
+        set_env(m, "TZ", b"XYZ-1");
+        assert_eq!(local(m, 0), (3600, 0));
+        set_env(m, "TZ", &tz);
+        assert_eq!(local(m, 0), (19800, 0));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(local(m, 0), (19800, 0));
+        set_env(m, "TZ", b"");
+        assert_eq!(local(m, 0), (0, 0));
     }
 
     #[cfg(windows)]
