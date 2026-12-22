@@ -955,6 +955,17 @@ fn wal_backup_to_memory_and_restore_readonly() -> std::result::Result<(), Box<dy
     Ok(())
 }
 
+/// A value of 60 MB on a new connection (ox-sqlite issue 16).
+#[cfg(not(windows))]
+#[test]
+fn a_big_blob_on_a_new_connection() -> Result<()> {
+    let db = conn();
+    db.execute_batch("CREATE TABLE b(x BLOB)")?;
+    db.execute("INSERT INTO b VALUES (?1)", [&vec![7u8; 60_000_000]])?;
+    assert_eq!(db.query_row("SELECT length(x) FROM b", [], |r| r.get::<_, i64>(0))?, 60_000_000);
+    Ok(())
+}
+
 #[test]
 fn serialize_savepoint_and_drop_panic_unwind() -> Result<()> {
     let mut db = conn();

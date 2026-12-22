@@ -67,7 +67,9 @@ double` values (clang is told to make none of the first kind:
   needs the state too takes both (`rt.alloca(mem, n)`,
   `crt::c::malloc(mem, rt, n)`). A slice cannot grow while it is lent: a
   program's memory is made once (2 GiB of zero pages, used as touched);
-  a library instance's starts at 64 MiB and its owner doubles it between
+  a library instance's is made once too, all the 4 GiB an address can name
+  (less where the system refuses it; on Windows, which sets memory aside
+  when it is asked for, it starts at 64 MiB) and its owner doubles it between
   calls when more than half is in use (`Core::grown`), so one call can
   use at least as much again as is in use.
 * **`Runtime`** is the program's state: `Core` (where the stack and the heap

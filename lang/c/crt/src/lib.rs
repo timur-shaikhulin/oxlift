@@ -1043,7 +1043,7 @@ impl M<'_> {
     /// A new heap block holding s's bytes (the safe API's copies in).
     pub fn new_bytes(&mut self, s: &[u8]) -> Ptr {
         let p = self.malloc(s.len() as u64);
-        if !s.is_empty() {
+        if !s.is_empty() && !p.is_null() {
             self.bytes_mut(p, s.len()).copy_from_slice(s);
         }
         p
@@ -1052,7 +1052,9 @@ impl M<'_> {
     /// A new heap C string with s's bytes and a NUL.
     pub fn new_cstr(&mut self, s: &[u8]) -> Ptr {
         let p = self.malloc(s.len() as u64 + 1);
-        self.bytes_mut(p, s.len()).copy_from_slice(s);
+        if !p.is_null() {
+            self.bytes_mut(p, s.len()).copy_from_slice(s);
+        }
         p
     }
 
@@ -1223,6 +1225,12 @@ impl Core {
         }
     }
 
+    /// The bytes of the memory in use, from its start: the globals, the
+    /// stack and the heap so far. Past them it was never written.
+    pub fn in_use(&self) -> usize {
+        (self.brk - BASE) as usize
+    }
+
     // ---- with the memory: what the translation and the API call on the
     // state (crt's own code uses `M`)
 
@@ -1266,8 +1274,28 @@ pub fn utf16_nul(s: &[u16]) -> Vec<u8> {
 /// until used. A program runs as one call, so its memory is not grown.
 const PROGRAM_MEMORY: usize = 1 << 31;
 
-/// The memory a library's instance starts with (`Runtime::for_library`).
+/// The least memory a library's instance starts with (`library_memory`).
 const LIBRARY_MEMORY: usize = 64 << 20;
+
+/// The memory a library's instance starts with. It cannot grow during a
+/// call, so it is all the 4 GiB an address can name, of zero pages the
+/// system gives when they are first touched: 64 MiB or 4 GiB cost the same
+/// until used. Less where the system would refuse twice that (a limit on
+/// the process's address space, a small machine: the rest is the host
+/// program's), and the least on Windows, which sets memory aside when it is
+/// asked for; there `Core::grown` makes it larger between calls.
+fn library_memory() -> usize {
+    let gives = |n: usize| {
+        let mut v: Vec<u8> = Vec::new();
+        let ok = v.try_reserve_exact(n).is_ok();
+        std::hint::black_box(&v);
+        ok
+    };
+    if cfg!(windows) {
+        return LIBRARY_MEMORY;
+    }
+    [MEM_MAX, 1 << 31, 1 << 30, 1 << 28].into_iter().find(|&n| gives(2 * n)).unwrap_or(LIBRARY_MEMORY)
+}
 
 impl Runtime {
     /// A program's memory and state, with its globals at their addresses.
@@ -1275,10 +1303,10 @@ impl Runtime {
         Runtime::with_memory(globals, PROGRAM_MEMORY)
     }
 
-    /// A library instance's memory and state: `LIBRARY_MEMORY` to start
+    /// A library instance's memory and state: `library_memory` to start
     /// with, grown by its owner between calls (`Core::grown`).
     pub fn for_library(globals: &[Global]) -> (Vec<u8>, Self) {
-        Runtime::with_memory(globals, LIBRARY_MEMORY)
+        Runtime::with_memory(globals, library_memory())
     }
 
     /// A memory of `size` bytes at least, and its state.
@@ -1800,6 +1828,26 @@ mod tests {
         assert_eq!(m.ld::<u32>(p), 0x1234_5678u32);
         assert!(m.calloc(1 << 20, 1 << 20).is_null());
         m.free(p);
+    }
+
+    /// A library's instance can use in one call what an address can name,
+    /// where the system gives it (here), and a copy that does not fit is
+    /// null, not a write through null.
+    #[test]
+    fn a_library_has_room_in_one_call() {
+        let (mut mem, mut rt) = Runtime::for_library(&[]);
+        if cfg!(all(target_os = "linux", target_pointer_width = "64")) {
+            let p = rt.malloc(&mut mem, 200 << 20);
+            assert!(!p.is_null());
+            mem.st(p.add((200 << 20) - 8), 7u64);
+            rt.free(&mut mem, p);
+        }
+        let (mut mem, mut rt) = Runtime::with_memory(&[], 0);
+        let big = vec![1u8; 4 << 20];
+        assert!(rt.new_bytes(&mut mem, &big).is_null());
+        assert!(rt.new_cstr(&mut mem, &big).is_null());
+        let p = rt.new_bytes(&mut mem, b"ok");
+        assert_eq!(mem.bytes(p, 2), b"ok");
     }
 
     /// A path as the C program's NUL-terminated string.

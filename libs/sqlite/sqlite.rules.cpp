@@ -890,7 +890,7 @@ OXLIFT_LIBRARY(sqlite) {
        "SQLITE_NOTFOUND: the right side is not known (no value is returned)", "sqlite3.h sqlite3_vtab_rhs_value");
   fact(Rule::ApiResult, {"sqlite3_errmsg"}, "message", "an error's message", "sqlite3.h sqlite3_errmsg");
   fact(Rule::ApiResult, {"sqlite3_extended_errcode"}, "extended", "an error's extended code", "sqlite3.h sqlite3_extended_errcode");
-  fact(Rule::ApiResult, {"sqlite3_errstr"}, "text", "a code's text", "sqlite3.h sqlite3_errstr");
+  fact(Rule::ApiResult, {"sqlite3_errstr"}, "text nomem=SQLITE_NOMEM", "a code's text, and the code of no memory", "sqlite3.h sqlite3_errstr");
   fact(Rule::ApiResult, {"sqlite3_db_handle"}, "db_of", "a statement's connection", "sqlite3.h sqlite3_db_handle");
   // the handles NULL means something for; the others are not Option
   fact(Rule::ApiNullable, {"sqlite3_next_stmt"}, "pStmt", "NULL: the first statement",

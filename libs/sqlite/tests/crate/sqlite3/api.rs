@@ -324,6 +324,68 @@ fn serialize_and_deserialize() {
     assert_eq!(l.sqlite3_close(db2), Ok(()));
 }
 
+/// One call can use as much memory as SQLite's own limits let it, on a new
+/// connection (ox-sqlite issue 15). On Windows an instance starts smaller.
+#[cfg(not(windows))]
+#[test]
+fn one_call_can_use_much_memory() {
+    let mut l = Library::new();
+    let db = open(&mut l);
+    let sql = "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 100000) \
+               SELECT length(group_concat(printf('%0600d', n), '')) FROM c";
+    let stmt = prepare(&mut l, db, sql);
+    assert_eq!(l.sqlite3_step(stmt), Ok(Step::Row));
+    assert_eq!(l.sqlite3_column_int(stmt, 0), 60_000_000);
+    assert_eq!(l.sqlite3_finalize(stmt), Ok(()));
+    // a recursive trigger to SQLite's own limit, and past it
+    exec(&mut l, db, "PRAGMA recursive_triggers = ON; CREATE TABLE tc(n INTEGER); INSERT INTO tc VALUES (0); \
+                      CREATE TRIGGER tr AFTER UPDATE ON tc WHEN NEW.n < 900 BEGIN UPDATE tc SET n = NEW.n + 1; END; \
+                      UPDATE tc SET n = 1");
+    let stmt = prepare(&mut l, db, "SELECT n FROM tc");
+    assert_eq!(l.sqlite3_step(stmt), Ok(Step::Row));
+    assert_eq!(l.sqlite3_column_int(stmt, 0), 900);
+    assert_eq!(l.sqlite3_finalize(stmt), Ok(()));
+    exec(&mut l, db, "DROP TRIGGER tr; CREATE TRIGGER tr AFTER UPDATE ON tc WHEN NEW.n < 5000 \
+                      BEGIN UPDATE tc SET n = NEW.n + 1; END");
+    let stmt = prepare(&mut l, db, "UPDATE tc SET n = 1");
+    let e = l.sqlite3_step(stmt).unwrap_err();
+    assert!(e.to_string().contains("nested too deep"), "{e}");
+    assert!(l.sqlite3_finalize(stmt).is_err());
+    // values and SQL of 60 MiB, given in one call
+    let big = vec![b'x'; 60 << 20];
+    let stmt = prepare(&mut l, db, "SELECT length(?1), length(?2)");
+    assert_eq!(l.sqlite3_bind_blob(stmt, 1, Some(&big)), Ok(()));
+    assert_eq!(l.sqlite3_bind_text(stmt, 2, Some(&big)), Ok(()));
+    assert_eq!(l.sqlite3_step(stmt), Ok(Step::Row));
+    assert_eq!((l.sqlite3_column_int(stmt, 0), l.sqlite3_column_int(stmt, 1)), (60 << 20, 60 << 20));
+    assert_eq!(l.sqlite3_finalize(stmt), Ok(()));
+    assert_eq!(l.sqlite3_close(db), Ok(()));
+}
+
+/// Where the library's allocator refuses the copy of a parameter, the
+/// answer is SQLite's code for it, not a panic (ox-sqlite issue 16).
+#[test]
+fn no_memory_for_a_parameter_is_an_error() {
+    let mut l = Library::new();
+    let db = open(&mut l);
+    exec(&mut l, db, "CREATE TABLE t(a); INSERT INTO t VALUES (42)");
+    let (image, size) = l.sqlite3_serialize(db, Some("main"), SerializeFlags(0));
+    let image = image.expect("a copy");
+    let mut bytes = l.alloc_bytes(image, size as usize).to_vec();
+    l.sqlite3_free(image);
+    let db2 = open(&mut l);
+    l.sqlite3_hard_heap_limit64(4096);
+    let e = l.sqlite3_deserialize(db2, Some("main"), Some(&mut bytes), size, DeserializeFlags(0)).unwrap_err();
+    assert_eq!(e.code, SQLITE_NOMEM);
+    // and the library goes on
+    l.sqlite3_hard_heap_limit64(0);
+    let flags = DeserializeFlags((SQLITE_DESERIALIZE_FREEONCLOSE | SQLITE_DESERIALIZE_RESIZEABLE) as u32);
+    assert_eq!(l.sqlite3_deserialize(db2, Some("main"), Some(&mut bytes), size, flags), Ok(()));
+    let stmt = prepare(&mut l, db2, "SELECT a FROM t");
+    assert_eq!(l.sqlite3_step(stmt), Ok(Step::Row));
+    assert_eq!(l.sqlite3_finalize(stmt), Ok(()));
+}
+
 #[test]
 fn dynamic_strings() {
     let mut l = Library::new();

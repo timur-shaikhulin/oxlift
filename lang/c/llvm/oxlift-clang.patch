@@ -319,7 +319,7 @@ index 0000000000..21253ffc9c
 +#endif // CLANG_CIR_OXLIFT_POLICY_H
 diff --git a/clang/include/clang/CIR/Oxlift/Rules.def b/clang/include/clang/CIR/Oxlift/Rules.def
 new file mode 100644
-index 0000000000..9bff9df1b3
+index 0000000000..5e2d66baa4
 --- /dev/null
 +++ b/clang/include/clang/CIR/Oxlift/Rules.def
 @@ -0,0 +1,91 @@
@@ -396,7 +396,7 @@ index 0000000000..9bff9df1b3
 +RULE(ApiLevel2, "api.level2", 1, true, Force, Emit,
 +     "a function's role in Level 2, the pattern of rusqlite's shape: value \"ROLE; KEY=VALUE; ...\" (the constants, SQL and flags the pattern names)")
 +RULE(ApiResult, "api.result", 1, false, Force, Emit,
-+     "what an int result is: value \"code\" (a result code: Level 1 returns Result), \"code ok=CODE[:Name],... [enum=E] [errmsg=PARAM] [db=PARAM] [close=FN] [some=PARAM,...] [early]\" (other codes of success, typed by the enum E; an out-parameter that is the message; the handle the message is read from, closed by FN on failure; handles set on success; the statement's connection read before the call, which frees the statement), \"value\" (a number, not a code); for the error's text: \"message\" (sqlite3_errmsg), \"extended\" (sqlite3_extended_errcode), \"text\" (sqlite3_errstr), \"db_of\" (sqlite3_db_handle)")
++     "what an int result is: value \"code\" (a result code: Level 1 returns Result), \"code ok=CODE[:Name],... [enum=E] [errmsg=PARAM] [db=PARAM] [close=FN] [some=PARAM,...] [early]\" (other codes of success, typed by the enum E; an out-parameter that is the message; the handle the message is read from, closed by FN on failure; handles set on success; the statement's connection read before the call, which frees the statement), \"value\" (a number, not a code); for the error's text: \"message\" (sqlite3_errmsg), \"extended\" (sqlite3_extended_errcode), \"text [nomem=CODE]\" (sqlite3_errstr; the code of no memory, the answer when a parameter cannot be copied in), \"db_of\" (sqlite3_db_handle)")
 +RULE(ApiNullable, "api.nullable", 1, false, Force, Emit,
 +     "the handle and text parameters whose NULL means something the header documents: value \"PARAM,...\"; other handles and text are not Option")
 +RULE(ApiConstants, "api.constants", 1, false, Force, Emit,
@@ -7515,10 +7515,10 @@ index 0000000000..2c503b638a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/EmitCapi.cpp b/clang/lib/CIR/Rust/EmitCapi.cpp
 new file mode 100644
-index 0000000000..c505e82307
+index 0000000000..c133f3d7a3
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/EmitCapi.cpp
-@@ -0,0 +1,2114 @@
+@@ -0,0 +1,2142 @@
 +//===- EmitCapi.cpp - Level 1: the C API in safe Rust -------------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -8049,8 +8049,9 @@ index 0000000000..c505e82307
 +        st.replace(at, ph.size(), keep ? "o_" + gv + " = o; " : "");
 +    }
 +  }
-+  build = "{ let v = " + pn + "; " + join(ids, " ") + (ids.empty() ? "" : " ") + decls + "let p = engine::" + alloc + "(mem, m, " +
-+          std::to_string(size) + "); mem.bytes_mut(p, " + std::to_string(size) +
++  // (no memory for it: null, and no closure is made)
++  build = "'t: { let v = " + pn + "; " + join(ids, " ") + (ids.empty() ? "" : " ") + decls + "let p = engine::" + alloc + "(mem, m, " +
++          std::to_string(size) + "); if p.is_null() { break 't (Ptr::NULL, Vec::new()); } mem.bytes_mut(p, " + std::to_string(size) +
 +          ").fill(0); let mut objs: Vec<Ptr> = Vec::new(); " + join(sets, " ") + " (p, objs) }";
 +  return "";
 +}
@@ -8211,6 +8212,7 @@ index 0000000000..c505e82307
 +    return a.forced() ? a.value : "";
 +  };
 +  std::string errMsgFn, errExtFn, errTextFn, dbOfFn, dbType, stmtType, errOffsetFn, errTextCn;
++  std::string noMemory;   // the code for no memory ("text nomem=CODE")
 +  for (const std::string &cn : apiFns) {
 +    std::string r = resultRule(cn), d = defined(cn);
 +    if (d.empty())
@@ -8222,9 +8224,10 @@ index 0000000000..c505e82307
 +      dbType = p0;
 +    } else if (r == "extended") {
 +      errExtFn = d;
-+    } else if (r == "text") {
++    } else if (r == "text" || StringRef(r).starts_with("text nomem=")) {
 +      errTextFn = d;
 +      errTextCn = cn;
++      noMemory = r == "text" ? "" : r.substr(sizeof("text nomem=") - 1);
 +    } else if (r == "offset") {
 +      errOffsetFn = d;
 +    } else if (r == "db_of") {
@@ -8420,14 +8423,16 @@ index 0000000000..c505e82307
 +    std::vector<std::string> ps, pre, args = {"mem", "m"}, post0, post, late, notes;
 +    bool needA = false, needS = false;
 +    // a copy of bytes `b` (an expression of &[u8]) in the library: its own
-+    // allocator's when it keeps it
++    // allocator's when it keeps it. Where there is no memory for a copy
++    // `short` is set, and the function is not called (below)
 +    auto copyIn = [&](const std::string &b, bool keep) {
 +      if (!keep || kAlloc.empty())
-+        return "m.new_bytes(mem, " + b + ")";
++        return "copied(&mut short, m.new_bytes(mem, " + b + "))";
 +      // (at least a byte: the allocator gives NULL for 0, where the
-+    // function expects a buffer)
-+    return "{ let b: &[u8] = " + b + "; let p = engine::" + kAlloc +
-+           "(mem, m, b.len().max(1) as u64); if !b.is_empty() { mem.bytes_mut(p, b.len()).copy_from_slice(b); } p }";
++      // function expects a buffer)
++      return "{ let b: &[u8] = " + b + "; let p = engine::" + kAlloc +
++             "(mem, m, b.len().max(1) as u64); if !b.is_empty() && !p.is_null() { mem.bytes_mut(p, b.len()).copy_from_slice(b); } "
++             "copied(&mut short, p) }";
 +    };
 +    for (size_t i = 0; i < np && why.empty(); ++i) {
 +      Ty t = ft->params[i];
@@ -8543,7 +8548,7 @@ index 0000000000..c505e82307
 +        }
 +        std::string tv = "t" + std::to_string(i);
 +        ps.push_back(pn + ": " + T.recordName(t->elem->key));
-+        pre.push_back("let (" + a + ", " + tv + ") = " + build + ";");
++        pre.push_back("let (" + a + ", " + tv + ") = " + build + "; copied(&mut short, " + a + ");");
 +        args.push_back(a);
 +        tableObjs.push_back(tv);
 +        tableBlocks.push_back(a);
@@ -8770,8 +8775,8 @@ index 0000000000..c505e82307
 +          continue;
 +        }
 +        ps.push_back(pn + ": " + sigOpt("&[&CStr]"));
-+        std::string build = "{ let p = m.malloc(mem, 8 * (v.len() as u64 + 1)); for (k, s) in v.iter().enumerate() { "
-+                            "let q = m.new_cstr(mem, s.to_bytes()); mem.st(p.add(8 * k as i64), q); } p }";
++        std::string build = "{ let p = copied(&mut short, m.malloc(mem, 8 * (v.len() as u64 + 1))); for (k, s) in v.iter().enumerate() { "
++                            "if short { break; } let q = copied(&mut short, m.new_cstr(mem, s.to_bytes())); mem.st(p.add(8 * k as i64), q); } p }";
 +        pre.push_back("let " + a + " = " +
 +                      (opt ? "match " + pn + " { Some(v) => " + build + ", None => Ptr::NULL };" : "{ let v = " + pn + "; " + build + " };"));
 +        args.push_back(a);
@@ -9023,6 +9028,8 @@ index 0000000000..c505e82307
 +            someNames.insert(v.str());
 +        } else if (key == "early") {
 +          dbEarly = true;
++        } else if (key == "nomem" && ws[0] == "text") {
++          // (read above, for every function)
 +        } else {
 +          throw Unsupported("api.result " + cn + ": unknown " + key.str());
 +        }
@@ -9167,6 +9174,20 @@ index 0000000000..c505e82307
 +      }
 +      body += "        assert!(!f.is_null(), \"" + cn + ": NULL\");\n";
 +    }
++    bool copies = false;
++    for (const std::string &l : pre)
++      copies = copies || StringRef(l).contains("&mut short");
++    if (copies) {
++      body += "        let mut short = false;\n";
++      // no memory for what the call is given: what the function itself says
++      // of no memory (its code; null), without the call, so what was copied
++      // is freed below as after any failed call. (A closure given with it
++      // is dropped with the Library.)
++      std::string none = isCode && !noMemory.empty()                       ? noMemory
++                         : rt->kind == Kind::Ptr || rt->kind == Kind::VPtr ? "Ptr::NULL"
++                                                                           : "panic!(\"out of memory\")";
++      call = "if short { " + none + " } else { " + call + " }";
++    }
 +    for (const std::string &l : pre)
 +      body += "        " + l + "\n";
 +    // a panic of the engine (a checked access) named by the function.
@@ -9298,6 +9319,8 @@ index 0000000000..c505e82307
 +  // a panic of the engine, named by the function it stopped in; a
 +  // panic of a closure the caller wrote goes through it unchanged
 +  std::string faultDef =
++      "    /// What a parameter was copied to; no memory for it: `short`.\n"
++      "    fn copied(short: &mut bool, p: Ptr) -> Ptr {\n        *short |= p.is_null();\n        p\n    }\n\n"
 +      "    /// A panic of a closure the caller gave, on its way through the engine.\n"
 +      "    struct CallerPanic(Box<dyn std::any::Any + Send>);\n\n"
 +      "    /// The engine stopped on a checked access in function `f`: a\n"
@@ -9607,7 +9630,11 @@ index 0000000000..c505e82307
 +         "        /// needed while this one is lent. Its memory does not grow; `rejoin`\n"
 +         "        /// brings it back.\n"
 +         "        pub fn detach(&mut self) -> Library<'static> {\n"
-+         "            Library { buf: Buf::Fixed(self.mem().to_vec()), m: std::mem::replace(&mut self.m, Runtime::empty()) }\n"
++         "            // (what is in use: the rest is zero pages, touched by neither side)\n"
++         "            let (mem, n) = (self.mem(), self.m.in_use());\n"
++         "            let mut v = vec![0u8; mem.len()];\n"
++         "            v[..n].copy_from_slice(&mem[..n]);\n"
++         "            Library { buf: Buf::Fixed(v), m: std::mem::replace(&mut self.m, Runtime::empty()) }\n"
 +         "        }\n\n"
 +         "        /// The memory and the state of `d`, which `detach` gave, back in this library.\n"
 +         "        pub fn rejoin(&mut self, d: Library<'static>) {\n"
@@ -9615,7 +9642,8 @@ index 0000000000..c505e82307
 +         "            let v = match buf { Buf::Own(v) | Buf::Fixed(v) => v, Buf::Lent(_) => unreachable!() };\n"
 +         "            let mem: &mut [u8] = match &mut self.buf { Buf::Own(o) | Buf::Fixed(o) => &mut o[..], Buf::Lent(s) => &mut **s };\n"
 +         "            assert_eq!(mem.len(), v.len(), \"rejoin: not the library detach gave\");\n"
-+         "            mem.copy_from_slice(&v);\n"
++         "            let n = m.in_use();\n"
++         "            mem[..n].copy_from_slice(&v[..n]);\n"
 +         "            self.m = m;\n"
 +         "        }\n\n"
 +         "        /// This library lent on: a library over its memory and state for as long\n"
