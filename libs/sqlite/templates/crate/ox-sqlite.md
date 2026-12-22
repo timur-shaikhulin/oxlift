@@ -135,6 +135,9 @@ an FTS5 tokenizer and a page cache written in safe Rust.
   of a project that uses it takes under a minute on 8 cores and about
   2.3 GB of memory (measured 2026-12-20); later builds reuse it. The
   package is about 3 MB.
+- In a debug build, an expression nested a few hundred levels deep needs
+  more stack than a thread's usual 2 MB: give the thread more, or build
+  the engine with `opt-level = 1` (`[profile.dev.package.ox-sqlite]`).
 - Self-contained: the safe runtime (`crt`) is folded inside `src/crt/` (with
   its Linux x86-64 guest ABI mapping in `src/crt/linux_abi.rs`). Only
   `jiff` (local time, with bundled platform tzdb), `nix` on Unix, and

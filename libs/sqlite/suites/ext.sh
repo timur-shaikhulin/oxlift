@@ -6,7 +6,7 @@
 #   3. dbfuzz: fuzzdata1..8.db & dbfuzz2-seed1.db through ox-sqlite public API + the translated dbfuzz/dbfuzz2 vs C
 #   4. oom_ioerr: sqlite3_hard_heap_limit64 OOM sweeps + safe VFS IOERR_WRITE/FULL/SHORT_READ fault sweeps
 #   5. fuzzcheck_deep: 5-mode FUZZCHECK_DEEP=1 (231,955 cases matched vs C)
-#   6. feature_matrix: --no-default-features, each of 8 optional features individually, and --all-features --release
+#   6. feature_matrix: --no-default-features (with stack.rs: a debug build's stack), each of 8 optional features individually, and --all-features --release
 # Sharded (docs/gates-design.md): the groups run at once, each to
 # its own files, reported in this order; what needs no runner (fuzzcheck_deep,
 # the dbfuzz translations, the feature builds, each with its own target
@@ -84,9 +84,10 @@ feature_one() {
 run_feature_matrix() {
   local d=$r/feature_matrix feat n
   mkdir -p "$d"
-  export CC=/bin/false CXX=/bin/false CARGO_PROFILE_DEV_OPT_LEVEL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_INCREMENTAL=false RUST_MIN_STACK=16777216
+  export CC=/bin/false CXX=/bin/false CARGO_PROFILE_DEV_OPT_LEVEL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_INCREMENTAL=false
+  unset RUST_MIN_STACK   # (debug builds, on the 2 MB a test's thread has: ox-sqlite#67)
   local feats=(i128_blob uuid url serde_json chrono time jiff csvtab)
-  feature_one none --no-default-features --test features &
+  feature_one none --no-default-features --test features --test stack &
   for feat in "${feats[@]}"; do
     feature_one "$feat" --features "$feat" --test features &
   done
