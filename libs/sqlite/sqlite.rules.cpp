@@ -614,7 +614,12 @@ OXLIFT_LIBRARY(sqlite) {
   fact(Rule::ApiLevel2, {"sqlite3_set_errmsg"}, "set_errmsg", "sets the connection's error (Connection::set_errmsg)",
        "rusqlite 0.43 (src/lib.rs, src/error.rs): the C function its method calls");
   fact(Rule::ApiLevel2, {"sqlite3_free"}, "free", "frees the allocator's block", rusqliteObj);
-  fact(Rule::ApiLevel2, {"sqlite3_backup_init"}, "backup_init; backup.BUSY=SQLITE_BUSY; backup.LOCKED=SQLITE_LOCKED", "starts a backup; its results", rusqliteObj);
+  fact(Rule::ApiLevel2, {"sqlite3_backup_init"},
+       "backup_init; backup.BUSY=SQLITE_BUSY; backup.LOCKED=SQLITE_LOCKED; DATA_VERSION_PRAGMA=\"data_version\"; "
+       "PAGE_COUNT_PRAGMA=\"page_count\"; LOCK_EXCLUSIVE=\"PRAGMA locking_mode=EXCLUSIVE\"",
+       "starts a backup; its results; what tells that its source has changed, and the source's size; how a copy with a "
+       "write-ahead log is read without shared memory", "rusqlite 0.43 (src/backup.rs); "
+       "https://sqlite.org/pragma.html#pragma_data_version; https://sqlite.org/wal.html#use_of_wal_without_shared_memory");
   fact(Rule::ApiLevel2, {"sqlite3_backup_step"}, "backup_step", "copies pages", rusqliteObj);
   fact(Rule::ApiLevel2, {"sqlite3_backup_finish"}, "backup_finish", "ends it", rusqliteObj);
   fact(Rule::ApiLevel2, {"sqlite3_backup_remaining"}, "backup_remaining", "pages left", rusqliteObj);

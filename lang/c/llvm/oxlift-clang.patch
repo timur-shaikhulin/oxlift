@@ -9663,7 +9663,7 @@ index 0000000000..c133f3d7a3
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/EmitLevel2.cpp b/clang/lib/CIR/Rust/EmitLevel2.cpp
 new file mode 100644
-index 0000000000..09eeda9850
+index 0000000000..9f3cec19f9
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/EmitLevel2.cpp
 @@ -0,0 +1,615 @@
@@ -9906,7 +9906,7 @@ index 0000000000..09eeda9850
 +                       "BEGIN_IMMEDIATE",    "BEGIN_EXCLUSIVE", "COMMIT",         "ROLLBACK",        "SAVEPOINT",
 +                       "RELEASE", "ROLLBACK_TO", "UTF8",  "ERROR",           "CONSTRAINT_FUNCTION", "CONSTRAINT",
 +                       "READ_ONLY_PRAGMA", "READ_ONLY_ON", "BUSY",    "BUSY_TIMEOUT_PRAGMA", "BUSY_TIMEOUT_GET",
-+                       "CHECKPOINT_PRAGMA"};
++                       "CHECKPOINT_PRAGMA", "DATA_VERSION_PRAGMA", "PAGE_COUNT_PRAGMA", "LOCK_EXCLUSIVE"};
 +
 +/// A comma list at depth 0 (types contain `<a, b>`).
 +std::vector<std::string> splitTypes(StringRef s) {
@@ -12431,10 +12431,10 @@ index 0000000000..ed770db01a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..dee9e6a88f
+index 0000000000..8f42a79669
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,8849 @@
+@@ -0,0 +1,9091 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -14587,20 +14587,10 @@ index 0000000000..dee9e6a88f
 +    /// lock can go on (oxlift D46). An answer the library gives without
 +    /// asking to wait (a deadlock it sees) is returned as it is.
 +    fn retrying(&self, mut call: impl FnMut(&mut LibraryGuard<'_>) -> i32) -> i32 {
-+        use std::sync::atomic::Ordering;
 +        let start = std::time::Instant::now();
 +        let mut count = 0;
 +        loop {
-+            self.busy_wanted.store(false, Ordering::Relaxed);
-+            let r = {
-+                let mut l = self.lib.borrow_mut();
-+                if count > 0 && !self.lent_to_callback {
-+                    // (the library asks a handler that has said no again
-+                    // only in a step or a prepare)
-+                    record_busy(&mut l, self.db, &self.busy_wanted);
-+                }
-+                call(&mut l)
-+            };
++            let r = self.attempt(count > 0, &mut call);
 +            // a shared cache's table another connection holds:
 +            // waited for as rusqlite's `unlock_notify` waits, the instance
 +            // released; a statement halted by it starts again on the retry
@@ -14608,11 +14598,30 @@ index 0000000000..dee9e6a88f
 +            if r == l1::notify::LOCKED_SHAREDCACHE && self.wait_unlock() {
 +                continue;
 +            }
-+            if r & 0xff != l1::BUSY || !self.busy_wanted.load(Ordering::Relaxed) || !self.wait(count, start) {
++            if r & 0xff != l1::BUSY || !self.wait_wanted(count, start) {
 +                return r;
 +            }
 +            count += 1;
 +        }
++    }
++
++    /// Makes `call` in the instance once (`again`: after a wait); whether
++    /// it would wait for a lock is recorded.
++    fn attempt(&self, again: bool, call: impl FnOnce(&mut LibraryGuard<'_>) -> i32) -> i32 {
++        self.busy_wanted.store(false, std::sync::atomic::Ordering::Relaxed);
++        let mut l = self.lib.borrow_mut();
++        if again && !self.lent_to_callback {
++            // (the library asks a handler that has said no again only in a
++            // step or a prepare)
++            record_busy(&mut l, self.db, &self.busy_wanted);
++        }
++        call(&mut l)
++    }
++
++    /// Waits, if the last `attempt` would have: `false` if it would not, or
++    /// there is no time left.
++    fn wait_wanted(&self, count: i32, start: std::time::Instant) -> bool {
++        self.busy_wanted.load(std::sync::atomic::Ordering::Relaxed) && self.wait(count, start)
 +    }
 +
 +    /// `retrying` for a call that gives a `Result`.
@@ -18783,9 +18792,14 @@ index 0000000000..dee9e6a88f
 +}
 +
 +/// Copying a database (rusqlite's `backup`). Two connections are two
-+/// instances (D31): the source is serialized and opened as a database of
++/// instances (D31), and the library's backup needs both in one: a step
++/// serializes the source and opens the bytes, the image, as a database of
 +/// its own in the destination's library, from which the library's backup
-+/// copies, page by page.
++/// copies, page by page. Each step looks at the source first. When it has
++/// changed, the pages already copied are copied again, from a new image
++/// that the last step makes: until then the destination shows nothing of
++/// the copy, so the steps between only count. The two instances are never
++/// held at once; the source stays locked for reading while a step copies.
 +pub mod backup {
 +    use super::*;
 +    use std::time::Duration;
@@ -18818,10 +18832,119 @@ index 0000000000..dee9e6a88f
 +
 +    /// A backup from one connection's database to another's.
 +    pub struct Backup<'a, 'b> {
++        from: &'a Connection,
++        from_name: CString,
 +        to: &'b Connection,
-+        from_copy: l1::Db,
-+        b: l1::Backup,
-+        phantom: std::marker::PhantomData<&'a Connection>,
++        to_name: CString,
++        state: RefCell<State>,
++    }
++
++    /// Where a backup is.
++    struct State {
++        /// the source's image in the destination's library, and the
++        /// library's backup from it, which holds the destination's lock
++        image: Option<(l1::Db, l1::Backup)>,
++        /// that backup has the destination's lock
++        locked: bool,
++        /// the source has changed since the image was made
++        stale: bool,
++        /// the source as the last step saw it
++        version: Option<Version>,
++        /// pages copied, or counted as copied
++        done: i32,
++        /// pages in all
++        pages: i32,
++        /// the result that ended it: every page is copied, or an error
++        ended: Option<i32>,
++    }
++
++    /// What tells a source that has changed.
++    #[derive(Clone, Copy, PartialEq, Eq)]
++    struct Version {
++        /// changes with every change but this connection's own commits
++        others: i64,
++        /// changes with every change
++        all: [u8; 4],
++    }
++
++    /// The source, as a step finds it.
++    struct Source {
++        version: Version,
++        pages: i32,
++        done: i32,
++        stale: bool,
++        /// its bytes, if the step has to copy from a new image
++        bytes: Option<Vec<u8>>,
++        reading: l1::Stmt,
++    }
++
++    /// A statement that keeps the source read, its instance free, until
++    /// this is dropped.
++    struct Reading<'a>(&'a Connection, l1::Stmt);
++
++    impl Drop for Reading<'_> {
++        fn drop(&mut self) {
++            l1::finalize(&mut self.0.lib.borrow_mut(), self.1);
++        }
++    }
++
++    fn code_of(e: Error) -> i32 {
++        e.sqlite_error().map_or(l1::ERROR, |e| e.extended_code)
++    }
++
++    /// Steps `sql`, in `db`, to its first row.
++    fn row_of(l: &mut Lib, db: l1::Db, sql: &[u8]) -> std::result::Result<l1::Stmt, i32> {
++        let mut stmt = None;
++        let mut tail: &[u8] = &[];
++        let mut r = l1::prepare(l, db, sql, 0, &mut stmt, &mut tail);
++        if let Some(stmt) = stmt {
++            r = l1::step(l, stmt);
++            if r == l1::ROW {
++                return Ok(stmt);
++            }
++            l1::finalize(l, stmt);
++        }
++        Err(r)
++    }
++
++    /// Starts a backup to `to_name` of `to` from `bytes`, opened as a
++    /// database of its own in the same library (none: an empty one).
++    fn open_image(l: &mut Lib, to: l1::Db, to_name: &CStr, bytes: Vec<u8>) -> Result<(l1::Db, l1::Backup)> {
++        let image = open_in(l, l1::MEMORY_DB, OpenFlags::default().bits(), None)?;
++        let mut r = l1::OK;
++        if !bytes.is_empty() {
++            r = serialize::deserialize_into(l, image, MAIN_DB, bytes, false);
++            if r == l1::OK {
++                // (a database with a write-ahead log is read without shared
++                // memory by a connection that locks it for itself)
++                match row_of(l, image, l1::LOCK_EXCLUSIVE.as_bytes()) {
++                    Ok(stmt) => {
++                        l1::finalize(l, stmt);
++                    }
++                    Err(e) => r = e,
++                }
++            }
++        }
++        let e = if r != l1::OK {
++            error_from_code(r, None)
++        } else if let Some(b) = l1::backup_init(l, to, to_name, image, MAIN_DB) {
++            return Ok((image, b));
++        } else {
++            let code = l1::errcode(l, to);
++            error_of(l, to, code)
++        };
++        l1::close(l, image);
++        Err(e)
++    }
++
++    impl State {
++        fn close_image(&mut self, l: &mut Lib) {
++            if let Some((image, b)) = self.image.take() {
++                l1::backup_finish(l, b);
++                l1::close(l, image);
++            }
++            self.locked = false;
++        }
 +    }
 +
 +    impl Backup<'_, '_> {
@@ -18832,58 +18955,179 @@ index 0000000000..dee9e6a88f
 +
 +        /// The database `from_name` of `from` to the database `to_name` of `to`.
 +        pub fn new_with_names<'a, 'b, F: Name, T: Name>(from: &'a Connection, from_name: F, to: &'b mut Connection, to_name: T) -> Result<Backup<'a, 'b>> {
-+            let (from_name, to_name) = (from_name.as_cstr()?, to_name.as_cstr()?);
-+            let mut bytes = from.retrying_result(|l| serialize::serialize_of(l, from.db, &from_name))?;
-+            if bytes.len() >= 20 && &bytes[..16] == b"SQLite format 3\0" && bytes[18] == 2 && bytes[19] == 2 {
-+                bytes[18] = 1;
-+                bytes[19] = 1;
-+            }
-+            let to: &'b Connection = to;
-+            let mut l = to.lib.borrow_mut();
-+            let mut copy = None;
-+            let r = l1::open(&mut l, l1::MEMORY_DB, &mut copy, OpenFlags::default().bits(), None);
-+            let Some(copy) = copy.filter(|_| r == l1::OK) else {
-+                return Err(error_from_code(r, None));
-+            };
-+            if !bytes.is_empty() {
-+                let r = serialize::deserialize_into(&mut l, copy, MAIN_DB, bytes, true);
-+                if r != l1::OK {
-+                    l1::close(&mut l, copy);
-+                    return Err(error_from_code(r, None));
++            let (from_name, to_name) = (from_name.as_cstr()?.into_owned(), to_name.as_cstr()?.into_owned());
++            // (from an empty image, until the first step: it says whether
++            // the destination can be one)
++            let image = open_image(&mut to.lib.borrow_mut(), to.db, &to_name, Vec::new())?;
++            let state = State { image: Some(image), locked: false, stale: false, version: None, done: 0, pages: 0, ended: None };
++            let b = Backup { from, from_name, to, to_name, state: RefCell::new(state) };
++            b.probe(&mut from.lib.borrow_mut(), |_, _| ())?;
++            Ok(b)
++        }
++
++        /// `f` on a backup of the library's from the source to an empty
++        /// memory database beside it.
++        fn probe<T>(&self, l: &mut Lib, f: impl FnOnce(&mut Lib, l1::Backup) -> T) -> Result<T> {
++            let beside = open_in(l, l1::MEMORY_DB, OpenFlags::default().bits(), None)?;
++            let r = match l1::backup_init(l, beside, MAIN_DB, self.from.db, &self.from_name) {
++                Some(b) => {
++                    let r = f(l, b);
++                    l1::backup_finish(l, b);
++                    Ok(r)
 +                }
-+            }
-+            match l1::backup_init(&mut l, to.db, &to_name, copy, MAIN_DB) {
-+                Some(b) => Ok(Backup { to, from_copy: copy, b, phantom: std::marker::PhantomData }),
 +                None => {
-+                    let code = l1::errcode(&mut l, to.db);
-+                    let e = error_of(&mut l, to.db, code);
-+                    l1::close(&mut l, copy);
-+                    Err(e)
++                    let code = l1::errcode(l, beside);
++                    Err(error_of(l, beside, code))
 +                }
++            };
++            l1::close(l, beside);
++            r
++        }
++
++        /// Looks at the source for a step of `num_pages`, or gives the
++        /// library's result (it is locked, or being written).
++        fn look(&self, l: &mut Lib, s: &State, num_pages: i32) -> std::result::Result<Source, i32> {
++            // the library's own backup says whether it can be read now
++            let r = self.probe(l, |l, b| l1::backup_step(l, b, 0)).map_err(code_of)?;
++            if r != l1::OK && r != l1::DONE {
++                return Err(r);
 +            }
++            // (reading until this statement is finalized, once the
++            // destination is locked: two backups each way cannot each lock
++            // the other's source, and wait for ever)
++            let reading = row_of(l, self.from.db, &self.pragma_of_source(l1::PAGE_COUNT_PRAGMA))?;
++            self.look_reading(l, s, num_pages, reading).inspect_err(|_| {
++                l1::finalize(l, reading);
++            })
++        }
++
++        /// "PRAGMA source.name".
++        fn pragma_of_source(&self, name: &str) -> Vec<u8> {
++            let mut sql = b"PRAGMA \"".to_vec();
++            for &c in self.from_name.to_bytes() {
++                sql.extend_from_slice(if c == b'"' { b"\"\"" } else { std::slice::from_ref(&c) });
++            }
++            sql.extend_from_slice(b"\".");
++            sql.extend_from_slice(name.as_bytes());
++            sql
++        }
++
++        /// `look`, the source being read by `reading`, whose row is its
++        /// number of pages.
++        fn look_reading(&self, l: &mut Lib, s: &State, num_pages: i32, reading: l1::Stmt) -> std::result::Result<Source, i32> {
++            let pages = i32::try_from(l1::column_int64(l, reading, 0)).unwrap_or(i32::MAX);
++            let version = row_of(l, self.from.db, &self.pragma_of_source(l1::DATA_VERSION_PRAGMA))?;
++            let others = l1::column_int64(l, version, 0);
++            l1::finalize(l, version);
++            let mut all = [0; 4];
++            l1::file_control(l, self.from.db, Some(&self.from_name), l1::fcntl::DataVersion, &mut all);
++            let version = Version { others, all };
++
++            let (mut done, mut stale) = (s.done, s.stale);
++            let mut anew = false;
++            if s.version != Some(version) {
++                // The library's backup follows its source connection's own
++                // commits to a file, and starts again after others.
++                let file = l1::db_filename(l, self.from.db, &self.from_name).is_some_and(|f| !l.filename_text(f).is_empty());
++                if !file || s.version.is_none_or(|v| v.others != version.others) {
++                    done = 0;
++                }
++                stale = s.locked;
++                anew = !s.locked;
++            }
++            if stale && (num_pages < 0 || done.saturating_add(num_pages) >= pages) {
++                anew = true;
++            }
++            let bytes = if !anew {
++                None
++            } else if pages == 0 {
++                Some(Vec::new())
++            } else {
++                Some(serialize::serialize_of(l, self.from.db, &self.from_name).map_err(code_of)?)
++            };
++            Ok(Source { version, pages, done, stale, bytes, reading })
 +        }
 +
 +        /// How far it is.
 +        #[must_use]
 +        pub fn progress(&self) -> Progress {
-+            let mut l = self.to.lib.borrow_mut();
-+            Progress { remaining: l1::backup_remaining(&mut l, self.b), pagecount: l1::backup_pagecount(&mut l, self.b) }
++            let s = self.state.borrow();
++            Progress { remaining: s.pages - s.done, pagecount: s.pages }
 +        }
 +
 +        /// Copies `num_pages` pages (-1: all).
 +        pub fn step(&self, num_pages: i32) -> Result<StepResult> {
-+            let r = self.to.retrying(|l| l1::backup_step(l, self.b, num_pages));
-+            if r == l1::DONE {
-+                Ok(StepResult::Done)
-+            } else if r == l1::OK {
-+                Ok(StepResult::More)
++            let mut s = self.state.borrow_mut();
++            let r = match s.ended {
++                Some(r) => r,
++                None => self.copy(&mut s, num_pages),
++            };
++            if r == l1::OK {
++                return Ok(StepResult::More);
 +            } else if r == l1::backup::BUSY {
-+                Ok(StepResult::Busy)
++                return Ok(StepResult::Busy);
 +            } else if r == l1::backup::LOCKED {
-+                Ok(StepResult::Locked)
-+            } else {
-+                Err(self.to.error(r))
++                return Ok(StepResult::Locked);
 +            }
++            s.ended = Some(r);
++            if r == l1::DONE { Ok(StepResult::Done) } else { Err(self.to.error(r)) }
++        }
++
++        /// A step: the library's result.
++        fn copy(&self, s: &mut State, num_pages: i32) -> i32 {
++            let start = std::time::Instant::now();
++            let mut count = 0;
++            loop {
++                let mut found = None;
++                let r = self.from.retrying(|l| match self.look(l, s, num_pages) {
++                    Ok(f) => {
++                        found = Some(f);
++                        l1::OK
++                    }
++                    Err(r) => r,
++                });
++                let Some(source) = found else { return r };
++                let reading = Reading(self.from, source.reading);
++                let r = self.copy_from(s, source, num_pages, count > 0);
++                drop(reading);
++                // (the wait for the destination, with the source's lock
++                // free too: a backup the other way can go on)
++                if r != l1::backup::BUSY || !self.to.wait_wanted(count, start) {
++                    return r;
++                }
++                count += 1;
++            }
++        }
++
++        /// The destination's part of a step, `source` being read.
++        fn copy_from(&self, s: &mut State, source: Source, num_pages: i32, again: bool) -> i32 {
++            let Source { version, pages, done, stale, bytes, .. } = source;
++            s.version = Some(version);
++            s.stale = stale;
++            if stale && bytes.is_none() {
++                (s.pages, s.done) = (pages, done + num_pages);
++                return l1::OK;
++            }
++            let r = self.to.attempt(again, |l| {
++                if let Some(bytes) = bytes {
++                    s.close_image(l);
++                    match open_image(l, self.to.db, &self.to_name, bytes) {
++                        Ok(image) => s.image = Some(image),
++                        Err(e) => return code_of(e),
++                    }
++                }
++                let Some((_, b)) = s.image else { return l1::ERROR };
++                // (a new image in the place of a stale one: all of it)
++                let r = l1::backup_step(l, b, if stale { -1 } else { num_pages });
++                if r == l1::OK || r == l1::DONE {
++                    s.locked = true;
++                    s.pages = l1::backup_pagecount(l, b);
++                    s.done = if stale { done.max(s.pages) } else { s.pages - l1::backup_remaining(l, b) };
++                }
++                r
++            });
++            s.stale = false;
++            r
 +        }
 +
 +        /// Copies `pages_per_step` pages at a time, pausing between steps,
@@ -18905,9 +19149,7 @@ index 0000000000..dee9e6a88f
 +
 +    impl Drop for Backup<'_, '_> {
 +        fn drop(&mut self) {
-+            let mut l = self.to.lib.borrow_mut();
-+            l1::backup_finish(&mut l, self.b);
-+            l1::close(&mut l, self.from_copy);
++            self.state.get_mut().close_image(&mut self.to.lib.borrow_mut());
 +        }
 +    }
 +
