@@ -2,7 +2,9 @@
 # a release is its own pull request, kept open and up to date, and the
 # publication waits for the owner.
 #
-#   prepare   (a push to main, or by hand with the part to raise): the
+#   prepare   (a push to main, every night, for the merges a workflow
+#             made, which start nothing, or by hand with the part to
+#             raise): the
 #             branch release/next = main + the crates' next version
 #             ([crates] in oxlift.toml and, through the translator, each
 #             Cargo.toml) + the changelog's unreleased part closed under
@@ -45,6 +47,7 @@ jobs:
       version: ${{ steps.p.outputs.version }}
       tagged: ${{ steps.p.outputs.tagged }}
       unreleased: ${{ steps.p.outputs.unreleased }}
+      current: ${{ steps.c.outputs.current }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -68,10 +71,16 @@ jobs:
           print("unreleased=" + str(bool(m and m.group(1).strip())).lower())
           PY
 
+      # (at night: nothing to do when release/next is made from this commit)
+      - id: c
+        run: |
+          git fetch -q origin release/next 2> /dev/null && [ "$(git rev-parse FETCH_HEAD~1)" = "$(git rev-parse HEAD)" ] && c=true || c=false
+          echo "current=$c" >> "$GITHUB_OUTPUT"; echo "release/next is made from this commit: $c"
+
   prepare:
     name: The release's pull request, up to date
     needs: plan
-    if: needs.plan.outputs.unreleased == 'true'
+    if: needs.plan.outputs.unreleased == 'true' && !(github.event_name == 'schedule' && needs.plan.outputs.current == 'true')
     runs-on: ubuntu-24.04
     # (a container's steps run in sh unless told otherwise)
     defaults: { run: { shell: bash } }

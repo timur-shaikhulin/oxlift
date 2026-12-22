@@ -127,8 +127,8 @@ logs.
 
 ## A release
 
-Merging into `main` is not a release. After a merge,
-`.github/workflows/release.yml` keeps one pull request, "Release X.Y.Z",
+Merging into `main` is not a release. After a merge, and every night for
+the merges the factory made, `.github/workflows/release.yml` keeps one pull request, "Release X.Y.Z",
 up to date: the crates' next version (the present one, if it was never
 released) and the changelog's unreleased part closed under it. It never
 merges by itself. Its CI fails while an issue labelled `likelihood:high`
