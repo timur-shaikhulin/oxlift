@@ -1,0 +1,99 @@
+# What a library's crates stand on, looked at every night as a user's cargo
+# would take it today: the dependencies' newest versions, not the ones the
+# gates are made with. Two questions:
+#   1. is there more `unsafe` in them than oxlift's list has
+#      (core/no_unsafe.sh check --newest; docs/safe.md),
+#   2. is there a known problem in them (core/advisories.sh).
+# What is found becomes an issue of the repository labelled `dependencies`;
+# the same finding is said once, not every night. No pull request waits for
+# this: another project's release must not stop ours. Called by the
+# repository's own workflow, on a schedule or by hand:
+#
+#   jobs:
+#     dependencies:
+#       uses: timur-shaikhulin/oxlift/.github/workflows/dependencies.yml@<commit>
+#       permissions: { contents: read, issues: write }
+name: dependencies
+on:
+  workflow_call:
+permissions:
+  contents: read
+  issues: write
+jobs:
+  image:
+    name: The gates' image
+    runs-on: ubuntu-24.04
+    outputs:
+      gates: ${{ steps.toml.outputs.gates }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: toml
+        run: |
+          v=$(python3 -c 'import tomllib; print(tomllib.load(open("oxlift.toml", "rb"))["images"]["gates"])')
+          [[ "$v" =~ ^[a-z0-9./-]+@sha256:[0-9a-f]{64}$ ]] || { echo "oxlift.toml: [images] gates is not NAME@sha256:DIGEST"; exit 1; }
+          echo "gates=$v" >> "$GITHUB_OUTPUT"
+
+  look:
+    name: The newest versions
+    needs: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    # (a container's steps run in sh unless told otherwise)
+    defaults: { run: { shell: bash } }
+    container: ${{ needs.image.outputs.gates }}
+    outputs:
+      found: ${{ steps.look.outputs.found }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: More unsafe than the list has, known problems
+        id: look
+        run: |
+          set -uo pipefail
+          export OXLIFT_TOML=$GITHUB_WORKSPACE/oxlift.toml OXLIFT_CARGO_OFFLINE=
+          cd /opt/oxlift/src
+          : > /tmp/found
+          try() { # WHAT COMMAND...
+            local what=$1 r=0; shift
+            echo "::group::$what"
+            "$@" 2>&1 | tee /tmp/log || r=${PIPESTATUS[0]}
+            echo "::endgroup::"
+            case $r in
+              0) ;;
+              1) grep '^FAIL ' /tmp/log | sed 's/^FAIL //' >> /tmp/found || echo "$what: failed without saying why" >> /tmp/found ;;
+              *) echo "$what: the check itself could not run (exit $r)" >> /tmp/found ;;
+            esac
+          }
+          try "The unsafe of the newest versions" core/no_unsafe.sh check "$GITHUB_WORKSPACE/crates" --newest
+          try "The advisories' check, on planted problems" core/advisories.sh test
+          try "Known problems of the newest versions" core/advisories.sh check "$GITHUB_WORKSPACE/crates"
+          cat /tmp/found
+          { echo "found<<END-OF-FOUND"; cat /tmp/found; echo "END-OF-FOUND"; } >> "$GITHUB_OUTPUT"
+          [ ! -s /tmp/found ]
+
+  say:
+    name: What is found becomes an issue
+    needs: [image, look]
+    if: failure()
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          FOUND: ${{ needs.look.outputs.found }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          R=$GITHUB_REPOSITORY t="The dependencies' newest versions: something was found"
+          [ -n "$FOUND" ] || FOUND="the look itself failed before it found anything"
+          gh label create dependencies -R "$R" --color 0366d6 --description "What the crates stand on" 2> /dev/null || true
+          n=$(gh issue list -R "$R" --label dependencies --state open --limit 100 --json number,title | T="$t" jq -r '[.[] | select(.title == env.T) | .number][0] // empty')
+          new=$FOUND
+          if [ -n "$n" ]; then
+            # (only what this issue does not say yet)
+            gh issue view "$n" -R "$R" --json body,comments --jq '.body, .comments[].body' > said
+            new=$(grep -vxFf said <<< "$FOUND" || true)
+            [ -n "$new" ] || { echo "#$n says all of it already"; exit 0; }
+          fi
+          { echo 'With the newest versions of the dependencies, those a program that adds the crates today gets:'
+            echo; echo '```'; echo "$new"; echo '```'; echo
+            echo "Run: $GITHUB_SERVER_URL/$R/actions/runs/$GITHUB_RUN_ID"; } > body
+          if [ -n "$n" ]; then gh issue comment "$n" -R "$R" --body-file body; else gh issue create -R "$R" --title "$t" --label dependencies --body-file body; fi

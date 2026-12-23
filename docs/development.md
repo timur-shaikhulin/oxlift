@@ -217,7 +217,7 @@ how it is laid out and checked. From here it takes:
 | `crates/`, `platform/` | `./oxlift library -o DIR` (core/library.sh), from `DIR/oxlift.toml` |
 | the first lines of every Rust file, each crate's `NOTICE` and `authors` | `core/crate.sh` from the root's `NOTICE` and the library's name and version; `lang/c/translate.py` (`--origin`, `--package-notice`) |
 | `reports/` | `core/reports.py` |
-| its workflows' steps | `.github/workflows/library.yml`, `factory.yml`, `release.yml`, `issues.yml`, `retry.yml` |
+| its workflows' steps | `.github/workflows/library.yml`, `factory.yml`, `release.yml`, `issues.yml`, `retry.yml`, `dependencies.yml` |
 
 Its README, `docs/` and `examples/` are written there by hand. The
 translation is refused when it links to a repository of the owner's that
