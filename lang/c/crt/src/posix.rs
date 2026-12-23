@@ -124,8 +124,9 @@ pub struct State {
     pub(super) env: std::collections::HashMap<Vec<u8>, Option<Vec<u8>>>,
     pub(super) env_ptrs: std::collections::HashMap<Vec<u8>, (Vec<u8>, Ptr)>,
     #[cfg(unix)]
-    /// open descriptors' files, by descriptor
-    fd_files: Vec<Option<FdFile>>,
+    /// open descriptors' files, each with its descriptor: few, whatever
+    /// numbers the process's other files leave for them
+    fd_files: Vec<(i32, FdFile)>,
     /// The instance's open files by their OS descriptor number (unique in
     /// the process, as C's); a number it did not open is EBADF here.
     #[cfg(unix)]
@@ -1558,12 +1559,9 @@ mod plat {
                 if let Some(id) = file_id(m, fd) {
                     let files = &mut m.posix.fd_files;
                     let key = shared::Key::File(id);
-                    let used = files.iter().flatten().find(|f| f.key == key).and_then(|f| f.used.clone());
+                    let used = files.iter().find(|(_, f)| f.key == key).and_then(|(_, f)| f.used.clone());
                     let writable = flags & abi::O_ACCMODE != abi::O_RDONLY;
-                    if files.len() <= fd as usize {
-                        files.resize_with(fd as usize + 1, || None);
-                    }
-                    files[fd as usize] = Some(FdFile { id, key, writable, used });
+                    files.push((fd, FdFile { id, key, writable, used }));
                 }
                 fd
             }
@@ -1572,8 +1570,8 @@ mod plat {
     }
 
     pub fn close(m: &mut M, fd: i32) -> i32 {
-        if let Some(f) = m.posix.fd_files.get_mut(fd as usize) {
-            *f = None;
+        if let Some(i) = m.posix.fd_files.iter().position(|(n, _)| *n == fd) {
+            m.posix.fd_files.swap_remove(i);
         }
         match m.posix.files.remove(&fd) {
             Some(f) => {
@@ -1589,14 +1587,14 @@ mod plat {
     /// The use of fd's file, if the instance has locked or shared it, and
     /// whether fd can write.
     pub fn in_use(s: &State, fd: i32) -> Option<(&Arc<shared::Use>, bool)> {
-        let f = s.fd_files.get(fd as usize)?.as_ref()?;
+        let (_, f) = s.fd_files.iter().find(|(n, _)| *n == fd)?;
         Some((f.used.as_ref()?, f.writable))
     }
 
     /// The instance uses fd's file from now on (`in_use`), as the index of
     /// `db`'s, if there is one.
     pub fn begin_use(m: &mut Core, fd: i32, db: Option<i32>) -> Result<(), i32> {
-        let file = |fd: i32| m.posix.fd_files.get(fd as usize).and_then(Option::as_ref).ok_or(abi::EBADF);
+        let file = |fd: i32| m.posix.fd_files.iter().find(|(n, _)| *n == fd).map(|(_, f)| f).ok_or(abi::EBADF);
         let f = file(fd)?;
         let (id, writable) = (f.id, f.writable);
         let key = match db {
@@ -1606,17 +1604,15 @@ mod plat {
         let u = Arc::new(shared::Use::new(key, id, m.id, || {
             Ok((lock_file(m, fd)?, writable, db.map(|db| lock_file(m, db)).transpose()?))
         })?);
-        for (i, f) in m.posix.fd_files.iter_mut().enumerate() {
-            if let Some(f) = f.as_mut().filter(|f| i == fd as usize || f.key == key) {
-                (f.key, f.used) = (key, Some(u.clone()));
-            }
+        for (_, f) in m.posix.fd_files.iter_mut().filter(|(n, f)| *n == fd || f.key == key) {
+            (f.key, f.used) = (key, Some(u.clone()));
         }
         Ok(())
     }
 
     /// Closes the instance's files, those of its indexes first (`State::abandon`).
     pub fn close_all(s: &mut State) {
-        for f in s.fd_files.iter_mut().flatten().filter(|f| f.used.as_ref().is_some_and(|u| u.is_index())) {
+        for f in s.fd_files.iter_mut().map(|(_, f)| f).filter(|f| f.used.as_ref().is_some_and(|u| u.is_index())) {
             f.used = None;
         }
         s.fd_files.clear();
