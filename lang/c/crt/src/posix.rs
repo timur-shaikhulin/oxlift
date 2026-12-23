@@ -909,6 +909,12 @@ mod plat {
                         let conflict = match (cur, ty) {
                             (LockMode::Exclusive, _) => false,
                             (LockMode::Shared, abi::F_RDLCK) => false,
+                            // The instance reads the file, so nobody has a part of it
+                            // locked for writing. That others read it too is no conflict:
+                            // SQLite asks here whether a writer is alive (the RESERVED
+                            // byte, which is never locked for reading), and would take a
+                            // crashed one's journal for a live one's and not roll it back.
+                            (LockMode::Shared, _) if !m.posix.scratch_fds.contains(&fd) => false,
                             (LockMode::Shared, _) => {
                                 // Probe on our own lock fd: try_lock succeeds iff no other holder exists.
                                 let Some(f) = m.posix.locks.get(&id).and_then(|e| e.file.as_ref()) else {
