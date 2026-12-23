@@ -366,6 +366,16 @@ fn a_file_it_cannot_write_is_opened_read_only() -> Result<()> {
         let rw = Connection::open(&path)?;
         assert!(rw.is_readonly("main")?);
         assert_eq!(count(&rw)?, 1);
+        // made writable meanwhile, it can be written by who opens it now
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(false);
+        std::fs::set_permissions(&path, perm.clone()).unwrap();
+        let new = Connection::open(&path)?;
+        assert_eq!(count(&new)?, 1);
+        new.execute("INSERT INTO t VALUES (2)", [])?;
+        for c in [&ro, &rw, &new] {
+            assert_eq!(count(c)?, 2);
+        }
     }
     #[allow(clippy::permissions_set_readonly_false)]
     perm.set_readonly(false);
@@ -825,7 +835,7 @@ fn a_write_that_waits_for_a_reader_ends_as_without_one() -> Result<()> {
         c.get::<i64>(0)
     })?;
     let n = rollbacks.clone();
-    b.rollback_hook(Some(move || drop(n.fetch_add(1, SeqCst))))?;
+    b.rollback_hook(Some(move || { n.fetch_add(1, SeqCst); }))?;
     let reading = "BEGIN; SELECT count(*) FROM t";
     let rows = "SELECT (SELECT group_concat(x) FROM t) || ' ' || (SELECT count(*) FROM l) || ' ' || (SELECT count(*) FROM c)";
     // what it gives, how often it waits when it may three times, and the
@@ -982,6 +992,1231 @@ fn a_name_that_is_not_utf_8_is_no_path() -> Result<()> {
     assert_eq!(a.path(), None);
     let b = Connection::open(d.join("n\u{fffd}.db"))?;
     assert!(b.path().is_some_and(|p| Path::new(p).exists()));
+    drop((a, b));
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+#[test]
+fn a_file_attached_and_open_in_two_instances() -> Result<()> {
+    // One connection's main file is another's attached one: their instances
+    // lock it as two processes do, and in WAL mode share its index (D31).
+    let d = dir("attach");
+    for mode in ["WAL", "DELETE"] {
+        let count = |c: &Connection, t: &str| c.query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get::<_, i64>(0));
+        let (pa, pb) = (d.join(format!("a-{mode}.db")), d.join(format!("b-{mode}.db")));
+        let make = |p: &Path| -> Result<Connection> {
+            let c = Connection::open(p)?;
+            c.pragma_update_and_check(None, "journal_mode", mode, |r| r.get::<_, String>(0))?;
+            c.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1), (2), (3)")?;
+            Ok(c)
+        };
+        let (a, b) = (make(&pa)?, make(&pb)?);
+        // attached while it is open, then opened again while it is attached
+        b.execute("ATTACH ?1 AS x", [pa.to_str().unwrap()])?;
+        assert_eq!(count(&b, "x.t")?, 3, "{mode}");
+        b.execute("INSERT INTO x.t VALUES (4)", [])?;
+        a.execute("INSERT INTO t VALUES (5)", [])?;
+        assert_eq!((count(&a, "t")?, count(&b, "x.t")?), (5, 5), "{mode}");
+        drop(a);
+        let a = Connection::open(&pa)?;
+        a.execute("INSERT INTO t VALUES (6)", [])?;
+        assert_eq!((count(&a, "t")?, count(&b, "x.t")?), (6, 6), "{mode}");
+        // a memory database's connection attaches both
+        let m = Connection::open_in_memory()?;
+        m.execute("ATTACH ?1 AS x", [pa.to_str().unwrap()])?;
+        m.execute("ATTACH ?1 AS y", [pb.to_str().unwrap()])?;
+        assert_eq!(count(&m, "x.t JOIN y.t USING (x)")?, 3, "{mode}");
+        drop(m);
+        // a write transaction on it is waited for, with the instances free
+        while_held(&a, "BEGIN IMMEDIATE; INSERT INTO t VALUES (7)", move || b.execute("INSERT INTO x.t VALUES (8)", []))?;
+        assert_eq!(count(&a, "t")?, 8, "{mode}");
+        // only attached, the file is kept from another process too
+        drop(a);
+        let b = Connection::open(&pb)?;
+        b.execute("ATTACH ?1 AS x", [pa.to_str().unwrap()])?;
+        assert_eq!(count(&b, "x.t")?, 8);
+        assert_eq!(probe(&pa), "err Some(DatabaseBusy)", "{mode}");
+        b.execute_batch("DETACH x")?;
+        assert_eq!(probe_released(&pa), "ok 8", "{mode}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+#[test]
+fn a_wal_read_in_one_instance_and_written_in_another() -> Result<()> {
+    let d = dir("attach-wal");
+    let pa = d.join("a.db");
+    let a = Connection::open(&pa)?;
+    a.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0))?;
+    a.execute_batch("PRAGMA wal_autocheckpoint = 0; CREATE TABLE t(x)")?;
+    let b = Connection::open(d.join("b.db"))?;
+    b.busy_timeout(Duration::ZERO)?;
+    b.execute("ATTACH ?1 AS x", [pa.to_str().unwrap()])?;
+    b.execute_batch("PRAGMA wal_autocheckpoint = 0")?;
+    let count = |c: &Connection, t: &str| c.query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get::<_, i64>(0));
+    let checkpoint = |c: &Connection, sql: &str| c.query_row(sql, [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)));
+    // more frames than one part of the index has, from both sides
+    let fill = |t: &str| {
+        format!("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000) INSERT INTO {t} SELECT zeroblob(3000) FROM n")
+    };
+    a.execute(&fill("t"), [])?;
+    b.execute(&fill("x.t"), [])?;
+    assert_eq!((count(&a, "t")?, count(&b, "x.t")?), (6000, 6000));
+    // a reader keeps its snapshot, and the checkpoint from its frames
+    a.execute_batch("BEGIN")?;
+    assert_eq!(count(&a, "t")?, 6000);
+    b.execute("INSERT INTO x.t VALUES (1)", [])?;
+    assert_eq!((count(&a, "t")?, count(&b, "x.t")?), (6000, 6001));
+    assert_eq!(checkpoint(&b, "PRAGMA x.wal_checkpoint(TRUNCATE)")?.0, 1);
+    assert_eq!(count(&a, "t")?, 6000);
+    let e = a.execute("INSERT INTO t VALUES (2)", []).unwrap_err();
+    assert_eq!(e.sqlite_error_code(), Some(ErrorCode::DatabaseBusy)); // its snapshot is old
+    a.execute_batch("COMMIT")?;
+    assert_eq!(count(&a, "t")?, 6001);
+    // the WAL starts again, and both go on
+    assert_eq!(checkpoint(&b, "PRAGMA x.wal_checkpoint(TRUNCATE)")?, (0, 0));
+    a.execute("INSERT INTO t VALUES (2)", [])?;
+    b.execute("INSERT INTO x.t VALUES (3)", [])?;
+    assert_eq!((count(&a, "t")?, count(&b, "x.t")?), (6003, 6003));
+    assert_eq!(b.query_row("PRAGMA x.integrity_check", [], |r| r.get::<_, String>(0))?, "ok");
+    drop((a, b));
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+#[test]
+fn threads_that_own_and_attach_one_file() -> Result<()> {
+    let d = dir("attach-pool");
+    for mode in ["WAL", "DELETE"] {
+        let path = d.join(format!("{mode}.db"));
+        let db = Connection::open(&path)?;
+        db.pragma_update_and_check(None, "journal_mode", mode, |r| r.get::<_, String>(0))?;
+        db.execute_batch("CREATE TABLE t(k, n)")?;
+        drop(db);
+        let threads: Vec<_> = (0..6)
+            .map(|k| {
+                let (path, own) = (path.clone(), d.join(format!("{mode}-{k}.db")));
+                std::thread::spawn(move || -> Result<()> {
+                    let (db, t) = if k % 2 == 0 {
+                        (Connection::open(&path)?, "main.t")
+                    } else {
+                        let db = Connection::open(own)?;
+                        db.execute("ATTACH ?1 AS x", [path.to_str().unwrap()])?;
+                        (db, "x.t")
+                    };
+                    db.busy_timeout(Duration::from_secs(60))?;
+                    for n in 0..30 {
+                        db.execute(&format!("INSERT INTO {t} VALUES (?1, ?2)"), (k, n))?;
+                        let c: i64 = db.query_row(&format!("SELECT count(*) FROM {t} WHERE k = ?1"), [k], |r| r.get(0))?;
+                        assert_eq!(c, n + 1);
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap()?;
+        }
+        let db = Connection::open(&path)?;
+        assert_eq!(db.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0))?, 180);
+        assert_eq!(db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))?, "ok");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+/// The name by which a connection opens a file by the `unix` VFS.
+fn uri(p: &Path) -> String {
+    let p = p.display().to_string().replace('\\', "/");
+    format!("file:{}{p}?vfs=unix", if p.starts_with('/') { "" } else { "/" })
+}
+
+#[test]
+fn a_file_opened_by_the_unix_vfs_is_shared_with_other_processes() -> Result<()> {
+    // By `vfs=unix` a file has SQLite's own locks and nothing more, unless it
+    // is in WAL mode, whose index is this process's memory (D50).
+    let d = dir("unix-vfs");
+    let count = |c: &Connection, t: &str| c.query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get::<_, i64>(0));
+    let busy = "err Some(DatabaseBusy)";
+    for mode in ["DELETE", "WAL"] {
+        for by in ["uri", "argument", "attach"] {
+            let path = d.join(format!("{mode}-{by}.db"));
+            let make = Connection::open(&path)?;
+            make.pragma_update_and_check(None, "journal_mode", mode, |r| r.get::<_, String>(0))?;
+            make.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1)")?;
+            drop(make);
+            let db = match by {
+                "uri" => Connection::open(uri(&path))?,
+                "argument" => Connection::open_with_flags_and_vfs(&path, OpenFlags::default(), "unix")?,
+                _ => {
+                    let db = Connection::open_in_memory()?;
+                    db.execute("ATTACH ?1 AS x", [uri(&path)])?;
+                    db
+                }
+            };
+            let t = if by == "attach" { "x.t" } else { "main.t" };
+            let shared = |n: i64| if mode == "WAL" { busy.to_owned() } else { format!("ok {n}") };
+            assert_eq!(count(&db, t)?, 1);
+            db.execute(&format!("INSERT INTO {t} VALUES (2)"), [])?;
+            assert_eq!(probe(&path), shared(2), "{mode} {by}");
+            // (another process that shares it too reads until the writer needs
+            // the file for itself; on macOS a lock is the whole file's)
+            if cfg!(target_os = "linux") {
+                db.execute_batch(&format!("BEGIN; INSERT INTO {t} VALUES (3)"))?;
+                assert_eq!(probe(Path::new(&uri(&path))), shared(2), "{mode} {by}");
+                assert_eq!(probe(&path), busy, "{mode} {by}"); // (it would keep the file)
+                db.execute_batch("ROLLBACK; BEGIN EXCLUSIVE")?;
+                assert_eq!(probe(Path::new(&uri(&path))), busy, "{mode} {by}");
+                db.execute_batch("COMMIT")?;
+                assert_eq!(probe(&path), shared(2), "{mode} {by}");
+            }
+            // opened by the default VFS too: it is this process's then, until
+            // that connection is closed
+            for other in ["main", "attached"] {
+                let plain = if other == "main" { Connection::open(&path)? } else { Connection::open_in_memory()? };
+                if other == "attached" {
+                    plain.execute("ATTACH ?1 AS x", [path.to_str().unwrap()])?;
+                }
+                assert_eq!(count(&plain, "t")?, 2);
+                assert_eq!(probe(&path), busy, "{mode} {by} {other}");
+                assert_eq!(count(&db, t)?, 2);
+                drop(plain);
+                assert_eq!(probe(&path), shared(2), "{mode} {by} {other}");
+            }
+            drop(db);
+            assert_eq!(probe_released(&path), "ok 2", "{mode} {by}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+/// Run in another process by `a_refused_connection_leaves_nothing_behind`:
+/// reads a file that it shares, and writes it when it is told to.
+#[test]
+fn child_reader() {
+    let Ok(path) = std::env::var("OX_SQLITE_EXCL_READER") else {
+        return;
+    };
+    let db = Connection::open(path).unwrap();
+    db.busy_timeout(Duration::ZERO).unwrap();
+    db.execute_batch("BEGIN; SELECT count(*) FROM t").unwrap();
+    println!("READER reads");
+    std::io::stdin().read_line(&mut String::new()).unwrap();
+    db.execute_batch("COMMIT").unwrap();
+    println!("READER wrote {:?}", db.execute("INSERT INTO t VALUES (2)", []).map_err(|e| e.sqlite_error_code()));
+}
+
+/// Run in another process by `processes_that_share_a_file_lose_nothing`: two
+/// threads, each with connections of its own, which are closed again after a
+/// few rows. Says how many rows of each are committed.
+#[test]
+fn child_writer() {
+    let Ok(arg) = std::env::var("OX_SQLITE_EXCL_WRITER") else {
+        return;
+    };
+    let (process, path) = arg.split_once(' ').unwrap();
+    let process: u64 = process.parse().unwrap();
+    let end = std::time::Instant::now() + writers_time();
+    let writer = move |id: u64, path: &str| {
+        let mut x = (id + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut rnd = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 20) % n
+        };
+        let mut rows = 0i64;
+        // (what else than a wait for the other ones goes wrong is an error)
+        let waits = |r: Result<()>| match r {
+            Err(e) if matches!(e.sqlite_error_code(), Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)) => false,
+            r => r.map(|()| true).unwrap(),
+        };
+        // (each gets its turn, if only when the others have ended)
+        let late = end + Duration::from_secs(60);
+        while std::time::Instant::now() < if rows == 0 { late } else { end } {
+            let mut few = || -> Result<()> {
+                let db = Connection::open(path)?;
+                db.busy_timeout(Duration::from_millis([0, 5, 2000][rnd(3) as usize]))?;
+                for _ in 0..=rnd(4) {
+                    let n: i64 = db.query_row("SELECT count(*) FROM t WHERE w = ?1", [id as i64], |r| r.get(0))?;
+                    assert_eq!(n, rows, "rows of writer {id}");
+                    db.execute("INSERT INTO t VALUES (?1, ?2, zeroblob(?3))", [id as i64, rows, rnd(3000) as i64])?;
+                    rows += 1;
+                }
+                Ok(())
+            };
+            if !waits(few()) {
+                std::thread::sleep(Duration::from_micros(rnd(500)));
+            }
+        }
+        println!("WRITER {id} {rows}");
+    };
+    std::thread::scope(|s| {
+        for t in 0..2 {
+            s.spawn(move || writer(2 * process + t, path));
+        }
+    });
+}
+
+/// How long the processes write: `OX_SQLITE_EXCL_SECS`, or two seconds, in
+/// each journal mode.
+fn writers_time() -> Duration {
+    Duration::from_secs(std::env::var("OX_SQLITE_EXCL_SECS").map_or(2, |s| s.parse().unwrap()))
+}
+
+#[test]
+fn processes_that_share_a_file_lose_nothing() -> Result<()> {
+    // Opened by `vfs=unix`, a database in WAL mode is one process's at a
+    // time, until its connections are closed. Whoever closes the last one
+    // copies the log into the database and removes it, which nobody else may
+    // be in the middle of using.
+    for mode in ["WAL", "DELETE"] {
+        writers(mode)?;
+    }
+    Ok(())
+}
+
+fn writers(mode: &str) -> Result<()> {
+    let d = dir(&format!("writers-{mode}"));
+    let path = d.join("a.db");
+    let db = Connection::open(&path)?;
+    db.pragma_update_and_check(None, "journal_mode", mode, |r| r.get::<_, String>(0))?;
+    db.execute_batch("CREATE TABLE t(w, n, pad); CREATE INDEX i ON t(w, n)")?;
+    drop(db);
+    let children: Vec<_> = (0..2)
+        .map(|process| {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["child_writer", "--exact", "--nocapture", "--test-threads=1"])
+                .env("OX_SQLITE_EXCL_WRITER", format!("{process} {}", uri(&path)))
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    let mut said = Vec::new();
+    for child in children {
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{:?}", out.status);
+        for l in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Some((_, l)) = l.split_once("WRITER ") {
+                said.push(l.split(' ').map(|n| n.trim().parse().unwrap()).collect::<Vec<i64>>());
+            }
+        }
+    }
+    said.sort();
+    let db = Connection::open(&path)?;
+    assert_eq!(db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))?, "ok");
+    println!("{mode}: rows of each writer: {said:?}");
+    assert!(said.len() == 4 && said.iter().all(|w| w[1] > 0), "{mode} {said:?}");
+    for w in said {
+        let (n, last) = db.query_row("SELECT count(*), max(n) FROM t WHERE w = ?1", [w[0]], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?)))?;
+        assert_eq!((n, last.map_or(0, |n| n + 1)), (w[1], w[1]), "{mode} writer {}", w[0]);
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+/// Closing the last connection, SQLite goes from reading the file to having it
+/// alone, copies the log into it and removes that. Nobody else may have the
+/// file in between: the log would be taken from under them. (Linux: the locks
+/// of these handles are others than SQLite's there.)
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn nobody_has_the_file_as_its_log_is_closed() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let d = dir("closing");
+    let path = d.join("a.db");
+    let make = Connection::open(&path)?;
+    make.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0))?;
+    make.execute_batch("CREATE TABLE t(x)")?;
+    drop(make);
+    let (stop, had) = (AtomicBool::new(false), AtomicBool::new(false));
+    let (closed, failed) = std::thread::scope(|s| {
+        for _ in 0..2 {
+            s.spawn(|| {
+                let file = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+                while !stop.load(SeqCst) {
+                    if file.try_lock().is_ok() {
+                        // a log is there from when the file is read until it is
+                        // copied and removed, with the file locked all the time
+                        if beside(&path, "-wal").exists() {
+                            had.store(true, SeqCst);
+                        }
+                        let _ = file.unlock();
+                        // (nobody has it: time for the connection, which asks only
+                        // now and then, to get it)
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    std::thread::yield_now();
+                }
+            });
+        }
+        let start = std::time::Instant::now();
+        let (mut closed, mut failed) = (0, None);
+        while start.elapsed() < Duration::from_secs(3) && !had.load(SeqCst) {
+            let row = Connection::open(uri(&path)).and_then(|db| {
+                db.busy_timeout(Duration::from_secs(5))?;
+                db.execute("INSERT INTO t VALUES (1)", [])
+            });
+            closed += row.is_ok() as u32;
+            failed = row.err().or(failed);
+        }
+        stop.store(true, SeqCst);
+        (closed, failed)
+    });
+    assert!(!had.load(SeqCst), "the file was somebody else's while it had a log, after {closed} rows");
+    assert!(closed > 0, "{failed:?}");
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+/// A connection that would keep the file reads it beside another one that
+/// shares it and beside another process: it writes nothing then, but reads on
+/// after its transaction, and leaves the others reading when it is closed.
+#[test]
+fn a_transaction_ends_beside_other_readers() -> Result<()> {
+    use std::io::{BufRead, Write};
+    let d = dir("reads-on");
+    let path = d.join("a.db");
+    let make = Connection::open(&path)?;
+    make.execute_batch(
+        "CREATE TABLE t(x); WITH n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000)
+         INSERT INTO t SELECT zeroblob(100) FROM n",
+    )?;
+    drop(make);
+    let shares = Connection::open(uri(&path))?;
+    shares.execute_batch("BEGIN")?;
+    assert_eq!(count(&shares)?, 3000);
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["child_reader", "--exact", "--nocapture", "--test-threads=1"])
+        .env("OX_SQLITE_EXCL_READER", uri(&path))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines().map(|l| l.unwrap());
+    assert!(lines.any(|l| l.contains("READER reads")));
+    let db = Connection::open(&path)?;
+    db.busy_timeout(Duration::ZERO)?;
+    // (macOS: a lock is the whole file's, and to write needs all of it)
+    let writes = |r: Result<()>| assert!(r.is_ok() || !cfg!(target_os = "linux") && code(r) & 0xff == 5);
+    for end in ["ROLLBACK", "COMMIT", "INSERT INTO t VALUES (1); COMMIT"] {
+        writes(db.execute_batch("BEGIN IMMEDIATE"));
+        let mut s = db.prepare("SELECT x FROM t")?;
+        let mut rows = s.query([])?;
+        let mut n = rows.next()?.is_some() as u32;
+        if !db.is_autocommit() && db.execute_batch(end).is_err() {
+            db.execute_batch("ROLLBACK")?;
+        }
+        while rows.next()?.is_some() {
+            n += 1;
+        }
+        assert_eq!(n, 3000, "{end}");
+    }
+    child.stdin.take().unwrap().write_all(b"go\n").unwrap();
+    assert!(child.wait().unwrap().success());
+    // its next own read keeps the file from others, until it is closed: then
+    // they read again, though a library of this process still does
+    let apart = Connection::open_in_memory()?;
+    apart.execute("ATTACH ?1 AS x", [uri(&path)])?;
+    apart.execute_batch("BEGIN")?;
+    assert_eq!(count(&apart)?, 3000);
+    shares.execute_batch("COMMIT")?;
+    assert_eq!(count(&db)?, 3000);
+    assert_eq!(probe(Path::new(&uri(&path))), "err Some(DatabaseBusy)");
+    drop((db, shares));
+    assert_eq!(probe(Path::new(&uri(&path))), "ok 3000");
+    assert_eq!(count(&apart)?, 3000);
+    drop(apart);
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+#[test]
+fn a_refused_connection_leaves_nothing_behind() -> Result<()> {
+    // A connection that would keep the file and does not get it, because
+    // another process reads it, is not in that one's way while it stays open.
+    use std::io::{BufRead, Write};
+    let d = dir("refused");
+    for mode in ["DELETE", "WAL"] {
+        let path = d.join(format!("{mode}.db"));
+        let db = Connection::open(&path)?;
+        db.pragma_update_and_check(None, "journal_mode", mode, |r| r.get::<_, String>(0))?;
+        db.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1)")?;
+        drop(db);
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["child_reader", "--exact", "--nocapture", "--test-threads=1"])
+            .env("OX_SQLITE_EXCL_READER", uri(&path))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines().map(|l| l.unwrap());
+        let mut says = || lines.find_map(|l| l.split_once("READER ").map(|(_, a)| a.trim().to_owned())).unwrap_or_default();
+        assert_eq!(says(), "reads", "{mode}");
+        let (db, other) = (Connection::open(&path)?, Connection::open_in_memory()?);
+        db.busy_timeout(Duration::ZERO)?;
+        other.busy_timeout(Duration::ZERO)?;
+        let refused = |r: Result<i64>| assert_eq!(r.unwrap_err().sqlite_error_code(), Some(ErrorCode::DatabaseBusy), "{mode}");
+        refused(count(&db));
+        let attach = || other.execute("ATTACH ?1 AS x", [path.to_str().unwrap()]).map(|n| n as i64);
+        refused(attach());
+        refused(db.execute("INSERT INTO t VALUES (3)", []).map(|n| n as i64));
+        child.stdin.take().unwrap().write_all(b"go\n").unwrap();
+        assert_eq!(says(), "wrote Ok(1)", "{mode}");
+        assert!(child.wait().unwrap().success());
+        // nor in a third one's
+        assert_eq!(probe(Path::new(&uri(&path))), "ok 2", "{mode}");
+        // now it gets the file, and keeps it
+        attach()?;
+        assert_eq!((count(&db)?, count(&other)?), (2, 2), "{mode}");
+        assert_eq!(probe(Path::new(&uri(&path))), "err Some(DatabaseBusy)", "{mode}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+#[test]
+fn what_is_committed_in_exclusive_locking_mode_is_everyones() -> Result<()> {
+    // SQLite takes no locks on the WAL's index then: whichever way it leaves
+    // the mode, the next connection finds what was committed in it.
+    let d = dir("locking-mode");
+    for way in ["read", "commit", "restart", "truncate", "refused", "journal", "vacuum", "detach", "close"] {
+        let path = d.join(format!("{way}.db"));
+        let attached = |own: &str| -> Result<Connection> {
+            let c = Connection::open(d.join(format!("{way}-{own}.db")))?;
+            c.busy_timeout(Duration::ZERO)?;
+            c.execute("ATTACH ?1 AS x", [path.to_str().unwrap()])?;
+            Ok(c)
+        };
+        let insert = |c: &Connection| c.execute("INSERT INTO x.t VALUES (1)", []);
+        let mode = |c: &Connection, m: &str| c.query_row(&format!("PRAGMA x.locking_mode={m}"), [], |r| r.get::<_, String>(0));
+        let a = attached("a")?;
+        a.pragma_update_and_check(Some("x"), "journal_mode", "WAL", |r| r.get::<_, String>(0))?;
+        a.execute_batch("PRAGMA x.wal_autocheckpoint=0; CREATE TABLE x.t(v); INSERT INTO x.t VALUES (0)")?;
+        assert_eq!(mode(&a, "exclusive")?, "exclusive");
+        for _ in 0..4 {
+            insert(&a)?;
+        }
+        // (to attach a file is to read it)
+        assert_eq!(attached("b").unwrap_err().sqlite_error_code(), Some(ErrorCode::DatabaseBusy), "{way}");
+        let checkpoint = |how: &str| a.query_row(&format!("PRAGMA x.wal_checkpoint({how})"), [], |r| r.get::<_, i64>(0));
+        match way {
+            "restart" | "truncate" => {
+                assert_eq!(checkpoint(way)?, 0, "{way}");
+                insert(&a)?;
+            }
+            "vacuum" => a.execute_batch("VACUUM x; INSERT INTO x.t VALUES (1)")?,
+            "journal" => {
+                for m in ["delete", "wal"] {
+                    assert_eq!(a.query_row(&format!("PRAGMA x.journal_mode={m}"), [], |r| r.get::<_, String>(0))?, m);
+                }
+                insert(&a)?;
+            }
+            _ => insert(&a).map(drop)?,
+        }
+        let mut a = Some(a);
+        let c = a.as_ref().unwrap();
+        match way {
+            "detach" => c.execute_batch("DETACH x")?,
+            "close" => a = None,
+            // (a log begun in the mode has its index in the connection's own
+            // memory, and SQLite keeps the mode until that is closed)
+            "journal" => {
+                assert_eq!((mode(c, "normal")?.as_str(), count(c)?), ("exclusive", 6));
+                a = None;
+            }
+            _ => {
+                assert_eq!(mode(c, "normal")?, "normal");
+                match way {
+                    // (the statement that would leave the mode fails)
+                    "refused" => assert!(c.execute_batch("INSERT INTO x.t VALUES (1), (abs(-9223372036854775808))").is_err()),
+                    "commit" => insert(c).map(drop)?,
+                    _ => assert_eq!(count(c)?, 6),
+                }
+            }
+        }
+        let b = attached("b")?;
+        let mut n = if way == "commit" { 7 } else { 6 };
+        assert_eq!(count(&b)?, n, "{way}");
+        insert(&b)?;
+        n += 1;
+        if let Some(a) = a.filter(|_| way != "detach") {
+            assert_eq!(count(&a)?, n, "{way}");
+            insert(&a)?;
+            n += 1;
+        }
+        assert_eq!(count(&b)?, n, "{way}");
+        assert_eq!(b.query_row("PRAGMA x.integrity_check", [], |r| r.get::<_, String>(0))?, "ok", "{way}");
+        drop(b);
+        assert_eq!(count(&Connection::open(&path)?)?, n, "{way}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+/// One file open in one instance and attached to others, which switch
+/// `locking_mode` on and off, write, check point, vacuum, change the journal
+/// mode, come and go at random, `steps` times from a seed: whatever one
+/// reads is what was committed. In locking_mode=EXCLUSIVE SQLite changes the
+/// WAL index with no lock on its file.
+fn modes(d: &Path, seed: u64, steps: u32) -> Result<[u32; 10]> {
+    type State = (i64, i64);
+    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut rnd = |n: u64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x >> 20) % n
+    };
+    let path = d.join(format!("modes{seed}.db"));
+    let read = |c: &Connection| c.query_row("SELECT count(*), total(v) FROM t", [], |r| Ok((r.get(0)?, r.get::<_, f64>(1)? as i64)));
+    let open = |i: usize| -> Result<Connection> {
+        let c = Connection::open(if i == 0 { path.clone() } else { d.join(format!("own{seed}-{i}.db")) })?;
+        c.busy_timeout(Duration::ZERO)?;
+        if i > 0 {
+            c.execute("ATTACH ?1 AS x", [path.to_str()])?;
+        }
+        Ok(c)
+    };
+    // a refusal is no fault; whatever else goes wrong is one
+    let ok = |step: u32, what: &str, r: Result<()>| match r {
+        Ok(()) => true,
+        Err(e) if matches!(e.sqlite_error_code(), Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)) => false,
+        Err(e) => panic!("seed {seed} step {step}: {what}: {e}"),
+    };
+    let first = open(0)?;
+    first.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=OFF; CREATE TABLE t(id INTEGER PRIMARY KEY, v, w); CREATE INDEX tv ON t(v);")?;
+    let mut all = vec![Some(first), Some(open(1)?), Some(open(2)?)];
+    // what a connection in a read transaction sees, and what is committed
+    let mut held: [Option<State>; 3] = [None; 3];
+    let mut now: State = (0, 0);
+    let mut did = [0; 10];
+    for step in 1..=steps {
+        let i = rnd(3) as usize;
+        let op = if held[i].is_some() { 8 } else { [0, 0, 0, 0, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9][rnd(14) as usize] };
+        let name = if i == 0 { "main" } else { "x" };
+        let Some(c) = &all[i] else {
+            all[i] = open(i).ok();
+            continue;
+        };
+        let sees = |want: State| -> bool {
+            let mut got = None;
+            let done = ok(step, "read", read(c).map(|s| got = Some(s)));
+            assert!(!done || got == Some(want), "seed {seed} step {step}: connection {i} reads {got:?}, not {want:?}");
+            done
+        };
+        let done = match op {
+            // a transaction, committed or not
+            0 | 9 => ok(step, "write", c.execute_batch("BEGIN IMMEDIATE")) && {
+                assert!(sees(now), "seed {seed} step {step}: a writer cannot read");
+                let n = [1, 3, 40][rnd(3) as usize];
+                let sql = format!("INSERT INTO t(v, w) WITH RECURSIVE n(k) AS (VALUES(1) UNION ALL SELECT k + 1 FROM n WHERE k < {n}) SELECT {step} + k, zeroblob(300) FROM n; DELETE FROM t WHERE id % 97 = {};", step % 97);
+                let mut new = now;
+                let r = c.execute_batch(&sql).and_then(|()| read(c)).map(|s| new = s);
+                assert!(ok(step, "change", r));
+                let committed = op == 0 && ok(step, "commit", c.execute_batch("COMMIT"));
+                if committed {
+                    now = new;
+                } else {
+                    c.execute_batch("ROLLBACK")?;
+                }
+                committed || op == 9
+            },
+            1 => {
+                let to = ["exclusive", "normal", "normal"][rnd(3) as usize];
+                let r = c.query_row(&format!("PRAGMA {name}.locking_mode={to}"), [], |_| Ok(()));
+                // (left with the next read, or by whatever comes)
+                ok(step, "locking_mode", r) && (rnd(2) == 0 || sees(now))
+            }
+            2..=5 => {
+                let how = ["PASSIVE", "FULL", "RESTART", "TRUNCATE"][op - 2];
+                let r = c.query_row(&format!("PRAGMA {name}.wal_checkpoint({how})"), [], |r| r.get::<_, i64>(0));
+                let mut busy = 0;
+                ok(step, how, r.map(|b| busy = b)) && busy == 0
+            }
+            6 => {
+                let to = if rnd(3) == 0 { "delete" } else { "wal" };
+                ok(step, to, c.query_row(&format!("PRAGMA {name}.journal_mode={to}"), [], |_| Ok(())))
+            }
+            7 if rnd(3) == 0 => ok(step, "vacuum", c.execute_batch(&format!("VACUUM {name}"))),
+            // gone, and back at another turn
+            7 if i == 0 => {
+                all[0] = None;
+                true
+            }
+            7 => ok(step, "detach", c.execute_batch("DETACH x")) && {
+                all[i] = None;
+                true
+            },
+            _ => match held[i] {
+                Some(then) if rnd(3) > 0 => sees(then),
+                Some(_) => {
+                    held[i] = None;
+                    ok(step, "end of a read", c.execute_batch("COMMIT"))
+                }
+                None if rnd(3) > 0 => sees(now),
+                None => {
+                    c.execute_batch("BEGIN")?;
+                    let done = sees(now);
+                    if done {
+                        held[i] = Some(now);
+                    } else {
+                        c.execute_batch("ROLLBACK")?;
+                    }
+                    done
+                }
+            },
+        };
+        did[op] += u32::from(done);
+    }
+    drop(all);
+    let c = open(0)?;
+    assert_eq!(read(&c)?, now, "seed {seed}: at the end");
+    assert_eq!(c.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))?, "ok", "seed {seed}");
+    Ok(did)
+}
+
+#[test]
+fn locking_modes_at_random() -> Result<()> {
+    let d = dir("modes");
+    for seed in [322, 523] {
+        let did = modes(&d, seed, 200)?;
+        assert!(did.iter().all(|n| *n > 0), "{seed}: {did:?}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+// (Windows may keep the name of a file that is removed while it is open)
+#[cfg(unix)]
+#[test]
+fn a_file_of_two_names_and_an_index_removed() -> Result<()> {
+    // The connections of one database have one WAL index, found by the
+    // database, not by its name or the -shm file (as SQLite finds it).
+    let d = dir("names");
+    let make = |name: &str| -> Result<(PathBuf, Connection)> {
+        let path = d.join(name);
+        let c = Connection::open(&path)?;
+        c.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0))?;
+        c.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1)")?;
+        Ok((path, c))
+    };
+    let attached = |path: &Path| -> Result<Connection> {
+        let c = Connection::open_in_memory()?;
+        c.execute("ATTACH ?1 AS x", [path.to_str().unwrap()])?;
+        Ok(c)
+    };
+    // the index's file removed, once and again, and made anew by the next
+    let (path, a) = make("shm.db")?;
+    let mut all = vec![a];
+    for n in 1..5 {
+        std::fs::remove_file(beside(&path, "-shm")).unwrap();
+        all.push(attached(&path)?);
+        for c in &all {
+            assert_eq!(count(c)?, n);
+        }
+        all[n as usize / 2].execute("INSERT INTO t VALUES (2)", [])?;
+    }
+    drop(all);
+    assert_eq!(count(&Connection::open(&path)?)?, 5);
+    // another name has another log: it is refused while the first is open
+    let cantopen = 14;
+    for how in ["link", "rename"] {
+        let (path, a) = make(&format!("{how}.db"))?;
+        assert_eq!(a.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, i64>(0))?, 0);
+        let new = d.join(format!("{how}-new.db"));
+        if how == "link" { std::fs::hard_link(&path, &new).unwrap() } else { std::fs::rename(&path, &new).unwrap() }
+        assert_eq!(code(attached(&new).and_then(|b| count(&b))), cantopen, "{how}");
+        assert_eq!(count(&a)?, 1, "{how}");
+        if how == "rename" {
+            // (what is written to the log of a name that is gone is lost)
+            std::fs::rename(&new, &path).unwrap();
+        }
+        // who was refused is in nobody's way
+        for c in [&a, &attached(&path)?] {
+            c.execute("INSERT INTO t VALUES (2)", [])?;
+        }
+        drop(a);
+        if how == "rename" {
+            std::fs::rename(&path, &new).unwrap();
+        }
+        let b = attached(&new)?;
+        assert_eq!(count(&b)?, 3, "{how}");
+        b.execute("INSERT INTO t VALUES (3)", [])?;
+    }
+    // a file put away while it is open, and a new one by its name
+    let (path, a) = make("rotate.db")?;
+    drop(a);
+    let a = Connection::open(&path)?;
+    std::fs::rename(&path, d.join("rotate-old.db")).unwrap();
+    let (_, new) = make("rotate.db")?;
+    let _ = count(&a);
+    drop(new);
+    for n in 1..4 {
+        let new = Connection::open(&path)?;
+        assert_eq!(count(&new)?, n);
+        new.execute("INSERT INTO t VALUES (2)", [])?;
+    }
+    // a database that has the name of another file's log
+    let (path, a) = make("notes-wal")?;
+    std::fs::write(d.join("notes"), "no database").unwrap();
+    assert_eq!(count(&a)?, 1);
+    assert_eq!(count(&Connection::open(&path)?)?, 1);
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+/// Two names of one database, used in turn: in SQLite each writes by its own
+/// log and the index of both, and in some of these orders the file is damaged.
+/// Whatever was written without an error is there, by both names.
+#[test]
+fn a_second_name_does_not_damage_the_file() -> Result<()> {
+    let d = std::env::temp_dir().join(format!("ox-sqlite-second-name-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    for case in 0..16 {
+        let (first, three, order, attach) = (case & 1, case & 2 != 0, case & 4 != 0, case & 8 != 0);
+        std::fs::create_dir_all(&d).unwrap();
+        let (one, two) = (d.join("one.db"), d.join("two.db"));
+        let open = |p: &Path| -> Result<Connection> {
+            let c = Connection::open(if attach { Path::new(":memory:") } else { p })?;
+            if attach {
+                c.execute("ATTACH ? AS x", [p.to_str()])?;
+            }
+            c.busy_timeout(Duration::ZERO)?;
+            Ok(c)
+        };
+        let a = open(&one)?;
+        let x = if attach { "x" } else { "main" };
+        a.pragma_update_and_check(Some(x), "journal_mode", "wal", |_| Ok(()))?;
+        a.execute_batch(&format!(
+            "CREATE TABLE {x}.t(v INTEGER, p TEXT); CREATE INDEX {x}.i ON t(p, v); INSERT INTO t VALUES (1, 'a');
+             CREATE TABLE {x}.u(v); CREATE TABLE {x}.w(v)"
+        ))?;
+        a.query_row(&format!("PRAGMA {x}.wal_checkpoint(TRUNCATE)"), [], |_| Ok(()))?;
+        std::fs::hard_link(&one, &two).unwrap();
+        let mut c = [Some(a), open(&two).ok()];
+        let mut wrote = [1, 0];
+        for (who, table) in [(first, 0), (1 - first, 1)] {
+            for v in 0..if three { 3 } else { 1 } {
+                let sql = ["INSERT INTO t VALUES (?1, printf('%0*d', 10 + 97 * (?1 % 7), ?1))", "INSERT INTO u VALUES (?1)"][table];
+                if c[who].as_ref().is_some_and(|c| c.execute(sql, [v + 7]).is_ok()) {
+                    wrote[table] += 1;
+                }
+            }
+        }
+        c[usize::from(order)] = None;
+        c[usize::from(!order)] = None;
+        for p in [&two, &one] {
+            let c = Connection::open(p)?;
+            let n = |t: &str| c.query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get::<_, i32>(0));
+            let whole: String = c.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+            assert_eq!((whole.as_str(), n("t")?, n("u")?), ("ok", wrote[0], wrote[1]), "case {case}, {p:?}");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+    // both names in one connection
+    std::fs::create_dir_all(&d).unwrap();
+    let (one, two) = (d.join("one.db"), d.join("two.db"));
+    let c = Connection::open(&one)?;
+    c.pragma_update_and_check(None, "journal_mode", "wal", |_| Ok(()))?;
+    c.execute_batch("CREATE TABLE t(v); INSERT INTO t VALUES (1)")?;
+    std::fs::hard_link(&one, &two).unwrap();
+    let r = c.execute("ATTACH ? AS x", [two.to_str()]);
+    assert_eq!(r.unwrap_err().sqlite_error().map(|e| e.extended_code), Some(14));
+    c.execute("INSERT INTO t VALUES (2)", [])?;
+    drop(c);
+    let c = Connection::open(&two)?;
+    assert_eq!(c.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i32>(0))?, 2);
+    drop(c);
+    std::fs::remove_dir_all(&d).unwrap();
+    Ok(())
+}
+
+/// A log that is left as its last connection closes has commits the database
+/// has not got: the second name is refused until the first has been opened.
+#[test]
+fn a_second_name_and_a_log_that_was_left() -> Result<()> {
+    let d = std::env::temp_dir().join(format!("ox-sqlite-log-left-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let (one, two) = (d.join("one.db"), d.join("two.db"));
+    let c = Connection::open(&one)?;
+    c.pragma_update_and_check(None, "journal_mode", "wal", |_| Ok(()))?;
+    c.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (0)")?;
+    std::fs::hard_link(&one, &two).unwrap();
+    // left by a reader that is closed last
+    let ro = Connection::open_with_flags(&one, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    assert_eq!(count(&ro)?, 1);
+    drop(c);
+    drop(ro);
+    assert!(std::fs::metadata(beside(&one, "-wal")).unwrap().len() > 0);
+    assert_eq!(code(Connection::open(&two).and_then(|c| count(&c))), 14);
+    assert_eq!(count(&Connection::open(&one)?)?, 1);
+    let c = Connection::open(&two)?;
+    c.execute("INSERT INTO t VALUES (0)", [])?;
+    drop(c);
+    // the first name was away for a moment, as another file's log was opened
+    let leave = |path: &Path| -> Result<()> {
+        let ro = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        count(&ro)?;
+        Connection::open(path)?.execute("INSERT INTO t VALUES (0)", []).map(drop)
+    };
+    let other = d.join("other.db");
+    let wal = |path: &Path| -> Result<()> {
+        let c = Connection::open(path)?;
+        c.pragma_update_and_check(None, "journal_mode", "wal", |_| Ok(()))?;
+        c.execute_batch("CREATE TABLE IF NOT EXISTS t(x)")
+    };
+    wal(&other)?;
+    leave(&one)?;
+    std::fs::rename(&one, d.join("away")).unwrap();
+    leave(&other)?;
+    std::fs::rename(d.join("away"), &one).unwrap();
+    assert_eq!(code(Connection::open(&two).and_then(|c| count(&c))), 14);
+    assert_eq!(count(&Connection::open(&one)?)?, 3);
+    // a copy of links, of the log too: the first name's stays when the copy's
+    // is removed
+    let links = d.join("links");
+    std::fs::create_dir(&links).unwrap();
+    let c = Connection::open(&one)?;
+    c.execute("INSERT INTO t VALUES (0)", [])?;
+    for f in ["one.db", "one.db-wal"] {
+        std::fs::hard_link(d.join(f), links.join(f)).unwrap();
+    }
+    let copy = Connection::open(links.join("one.db"))?;
+    assert_eq!(count(&copy)?, 4);
+    drop(c);
+    drop(copy);
+    let insert = || Connection::open(&two).and_then(|c| c.execute("INSERT INTO t VALUES (0)", []));
+    assert_eq!(code(insert()), 14);
+    assert_eq!(count(&Connection::open(&one)?)?, 4);
+    assert_eq!(insert()?, 1);
+    assert_eq!(count(&Connection::open(&one)?)?, 5);
+    // a link by the name of another database whose log was left: the log of
+    // that one does not become this one's
+    leave(&other)?;
+    let c = Connection::open(&one)?;
+    let rows = count(&c)? + 1;
+    c.execute("INSERT INTO t VALUES (0)", [])?;
+    std::fs::remove_file(&other).unwrap();
+    std::fs::hard_link(&one, &other).unwrap();
+    assert_eq!(code(Connection::open(&other).and_then(|c| count(&c))), 14);
+    assert_eq!(count(&Connection::open(&one)?)?, rows);
+    drop(c);
+    std::fs::remove_file(beside(&other, "-wal")).unwrap();
+    assert_eq!(count(&Connection::open(&one)?)?, rows);
+
+    // and by one that tries the other name as the last one closes
+    let wrote = std::sync::Mutex::new(rows);
+    std::thread::scope(|s| {
+        for path in [&one, &two] {
+            let wrote = &wrote;
+            s.spawn(move || {
+                for _ in 0..200 {
+                    let Ok(c) = Connection::open(path) else { continue };
+                    let _ = c.busy_timeout(Duration::from_millis(1));
+                    if c.execute("INSERT INTO t VALUES (1)", []).is_ok() {
+                        *wrote.lock().unwrap() += 1;
+                    }
+                }
+            });
+        }
+    });
+    let mut opened = 0;
+    for path in [&one, &two, &one] {
+        let c = Connection::open(path)?;
+        // (one of them, where its log was left, first)
+        if let Ok(n) = count(&c) {
+            assert_eq!(n, *wrote.lock().unwrap());
+            assert_eq!(c.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))?, "ok");
+            opened += 1;
+        }
+    }
+    assert!(opened >= 2);
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+/// A database may have the name of an index: whatever way it is opened, it
+/// is what it was, and one that is in use is never taken for one.
+#[test]
+fn a_database_with_the_name_of_an_index() -> Result<()> {
+    let d = dir("shm-name");
+    let path = d.join("notes-shm");
+    let c = Connection::open(&path)?;
+    c.execute_batch("CREATE TABLE t(x); WITH n(k) AS (VALUES(1) UNION ALL SELECT k + 1 FROM n WHERE k < 1000) INSERT INTO t SELECT k FROM n")?;
+    drop(c);
+    let bytes = std::fs::read(&path).unwrap();
+    let attached = |name: &str| -> Result<Connection> {
+        let c = Connection::open_in_memory()?;
+        c.execute("ATTACH ?1 AS x", [name])?;
+        Ok(c)
+    };
+    for way in ["open", "read-only", "attach", "attach, vfs=unix"] {
+        let c = match way {
+            "open" => Connection::open(&path)?,
+            "read-only" => Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?,
+            "attach" => attached(path.to_str().unwrap())?,
+            _ => attached(&uri(&path))?,
+        };
+        assert_eq!(count(&c)?, 1000, "{way}");
+        drop(c);
+        assert!(std::fs::read(&path).unwrap() == bytes, "{way}");
+    }
+    // made by SQLite itself, and then written, in WAL mode too
+    let copy = d.join("copy-shm");
+    let c = Connection::open(&path)?;
+    c.execute("VACUUM INTO ?1", [copy.to_str().unwrap()])?;
+    let b = Connection::open(&copy)?;
+    assert_eq!(b.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0))?, "wal");
+    b.execute("INSERT INTO t VALUES (0)", [])?;
+    let a = attached(copy.to_str().unwrap())?;
+    a.execute("INSERT INTO t VALUES (0)", [])?;
+    assert_eq!((count(&a)?, count(&b)?, count(&c)?), (1002, 1002, 1000));
+    drop((a, b));
+    assert_eq!(count(&Connection::open(&copy)?)?, 1002);
+    #[cfg(feature = "backup")]
+    {
+        let copy = d.join("backup-shm");
+        for _ in 0..2 {
+            c.backup("main", &copy, None::<fn(::ox_rusqlite::backup::Progress)>)?;
+        }
+        assert_eq!(count(&Connection::open(&copy)?)?, 1000);
+    }
+    // the database whose index would have the name of one in use: refused
+    // (C makes an index of it)
+    let e = Connection::open(d.join("notes"))?;
+    let r = e.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0)).and_then(|_| e.execute_batch("CREATE TABLE t(x)"));
+    assert_eq!(code(r), IOERR_LOCK);
+    assert!(std::fs::read(&path).unwrap() == bytes);
+    c.execute("INSERT INTO t VALUES (0)", [])?;
+    assert_eq!(count(&c)?, 1001);
+    // (the other one first: once this is closed, it is an index to SQLite)
+    drop(e);
+    drop(c);
+    assert_eq!(count(&attached(path.to_str().unwrap())?)?, 1001);
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+/// The file that a `-shm` file would be the index of is not the one it is
+/// the index of (`SQLITE_IOERR_LOCK`).
+const IOERR_LOCK: i32 = 3850;
+
+/// Databases at names that others had before, all in WAL mode, with
+/// connections that are older than their files' names: each connection has
+/// its own database's rows, as in SQLite.
+#[test]
+fn a_database_moved_and_a_new_one_by_its_name() -> Result<()> {
+    let wal = |c: &Connection, x: &str| c.query_row(&format!("PRAGMA {x}.journal_mode=WAL"), [], |r| r.get::<_, String>(0));
+    let fine = |c: &Connection| c.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0));
+    let old_log = |d: &Path| -> Result<()> {
+        // a log that nobody has checkpointed: copied while it is open
+        let c = Connection::open(d.join("made.db"))?;
+        wal(&c, "main")?;
+        c.execute_batch("PRAGMA wal_autocheckpoint=0; CREATE TABLE t(x)")?;
+        for _ in 0..40 {
+            c.execute("INSERT INTO t VALUES (zeroblob(3000))", [])?;
+        }
+        for s in ["", "-wal"] {
+            std::fs::copy(beside(&d.join("made.db"), s), beside(&d.join("a.db"), s)).unwrap();
+        }
+        Ok(())
+    };
+    for way in ["idle", "used"] {
+        for attach in [false, true] {
+            let d = dir(&format!("moved-{way}-{attach}"));
+            old_log(&d)?;
+            let (a, b) = (d.join("a.db"), d.join("b.db"));
+            // open since before the move, and used before or only after
+            let old = Connection::open(&a)?;
+            let moved: &[&str] = if way == "used" { &["", "-wal", "-shm"] } else { &["", "-wal"] };
+            if way == "used" {
+                assert_eq!(count(&old)?, 40);
+            }
+            for s in moved {
+                std::fs::rename(beside(&a, s), beside(&b, s)).unwrap();
+            }
+            let (new, x) = if attach { (Connection::open_in_memory()?, "x") } else { (Connection::open(&a)?, "main") };
+            if attach {
+                new.execute("ATTACH ?1 AS x", [a.to_str().unwrap()])?;
+            }
+            wal(&new, x)?;
+            new.execute_batch(&format!("CREATE TABLE {x}.t(x)"))?;
+            let other = Connection::open_in_memory()?;
+            other.execute("ATTACH ?1 AS x", [b.to_str().unwrap()])?;
+            for n in 1..=6 {
+                new.execute("INSERT INTO t VALUES (zeroblob(3000))", [])?;
+                other.execute("INSERT INTO t VALUES (zeroblob(3000))", [])?;
+                if way == "used" {
+                    assert_eq!(count(&old)?, 40 + n, "{way} {attach}");
+                }
+                assert_eq!((count(&new)?, count(&other)?), (n, 40 + n), "{way} {attach}");
+            }
+            assert_eq!((fine(&new)?, fine(&other)?), ("ok".to_owned(), "ok".to_owned()), "{way} {attach}");
+            drop((old, new, other));
+            assert_eq!((count(&Connection::open(&a)?)?, count(&Connection::open(&b)?)?), (6, 46), "{way} {attach}");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+    // the index left behind, in use: the new database gets none until the
+    // old one's connections are closed (in C both write it). These write no
+    // more: with the log left behind too, SQLite has removed it for the new
+    // database, and what they would add to it is lost.
+    for left in ["-shm", "-wal and -shm"] {
+        let d = dir("moved-index");
+        let (a, b) = (d.join("a.db"), d.join("b.db"));
+        let old = Connection::open(&a)?;
+        wal(&old, "main")?;
+        old.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1)")?;
+        std::fs::rename(&a, &b).unwrap();
+        if left == "-shm" {
+            std::fs::rename(beside(&a, "-wal"), beside(&b, "-wal")).unwrap();
+        }
+        old.execute("INSERT INTO t VALUES (2)", [])?;
+        let new = Connection::open(&a)?;
+        assert_eq!(code(wal(&new, "main").and_then(|_| new.execute_batch("CREATE TABLE t(x)"))), IOERR_LOCK, "{left}");
+        old.busy_timeout(Duration::ZERO)?;
+        let refused = old.execute("INSERT INTO t VALUES (3)", []).unwrap_err();
+        assert_eq!(refused.sqlite_error_code(), Some(ErrorCode::DatabaseBusy), "{left}");
+        assert_eq!(count(&old)?, 2, "{left}");
+        // (SQLite does not copy a log as it closes a database that was moved)
+        let copied = old.query_row("PRAGMA wal_checkpoint", [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))?;
+        assert!(copied.0 == 0 && copied.1 == copied.2, "{left} {copied:?}");
+        drop((old, new));
+        let new = Connection::open(&a)?;
+        wal(&new, "main")?;
+        new.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1)")?;
+        assert_eq!((count(&new)?, count(&Connection::open(&b)?)?), (1, 2), "{left}");
+        drop(new);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    Ok(())
+}
+
+/// Databases that get other names, with their logs and indexes, exchange
+/// them, are removed and made anew, at random, while connections of every
+/// age write, read and check point: each reads what was committed to the
+/// database it has opened, whatever is at its name now.
+#[test]
+fn names_at_random() -> Result<()> {
+    let d = dir("names-random");
+    let parts = ["", "-wal", "-shm"];
+    for seed in 1u64..=12 {
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut rnd = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            ((x >> 20) % n) as usize
+        };
+        let name = |i: usize| d.join(format!("{seed}-{i}.db"));
+        let set = |from: &Path, to: &Path| {
+            for s in parts {
+                if beside(from, s).exists() {
+                    std::fs::rename(beside(from, s), beside(to, s)).unwrap();
+                }
+            }
+        };
+        // which database is at a name, the rows of each, and the connections
+        let mut at: [Option<usize>; 3] = [None; 3];
+        let mut rows: Vec<i64> = Vec::new();
+        let mut all: Vec<(usize, Connection)> = Vec::new();
+        let mut busy = 0;
+        for step in 0..150 {
+            let i = rnd(3);
+            let say = |what: &str| format!("seed {seed} step {step}: {what}");
+            match rnd(12) {
+                0..3 if all.len() < 8 => {
+                    let (c, x) = if rnd(2) == 0 { (Connection::open(name(i))?, "main") } else { (Connection::open_in_memory()?, "x") };
+                    c.busy_timeout(Duration::ZERO)?;
+                    if x == "x" {
+                        c.execute("ATTACH ?1 AS x", [name(i).to_str().unwrap()])?;
+                    }
+                    let db = at[i].unwrap_or_else(|| {
+                        rows.push(0);
+                        rows.len() - 1
+                    });
+                    if at[i].is_none() {
+                        c.query_row(&format!("PRAGMA {x}.journal_mode=WAL"), [], |_| Ok(()))?;
+                        c.execute_batch(&format!("CREATE TABLE {x}.t(x)"))?;
+                        at[i] = Some(db);
+                    }
+                    assert_eq!(count(&c)?, rows[db], "{}", say("a new connection"));
+                    all.push((db, c));
+                }
+                0..7 if !all.is_empty() => {
+                    let (db, c) = &all[rnd(all.len() as u64)];
+                    c.execute("INSERT INTO t VALUES (zeroblob(1000 + ?1))", [step]).unwrap_or_else(|e| panic!("{}", say(&e.to_string())));
+                    rows[*db] += 1;
+                }
+                7 if !all.is_empty() => {
+                    let (_, c) = &all[rnd(all.len() as u64)];
+                    let how = ["PASSIVE", "TRUNCATE"][rnd(2)];
+                    busy += c.query_row(&format!("PRAGMA wal_checkpoint({how})"), [], |r| r.get::<_, i64>(0))?;
+                }
+                8 if !all.is_empty() => drop(all.swap_remove(rnd(all.len() as u64))),
+                // to a name of its own, or in exchange with another
+                9 => {
+                    set(&name(i), &d.join(format!("{seed}-moved{step}.db")));
+                    at[i] = None;
+                }
+                10 => {
+                    let (j, t) = ((i + 1) % 3, d.join("t"));
+                    set(&name(i), &t);
+                    set(&name(j), &name(i));
+                    set(&t, &name(j));
+                    at.swap(i, j);
+                }
+                // (Windows may keep a name until its file is closed)
+                11 if cfg!(unix) => {
+                    for s in parts {
+                        let _ = std::fs::remove_file(beside(&name(i), s));
+                    }
+                    at[i] = None;
+                }
+                _ => {}
+            }
+            for (db, c) in &all {
+                assert_eq!(count(c).unwrap_or_else(|e| panic!("{}", say(&e.to_string()))), rows[*db], "{}", say("a row lost"));
+            }
+        }
+        assert_eq!(busy, 0);
+        for (_, c) in &all {
+            assert_eq!(c.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))?, "ok");
+        }
+        drop(all);
+        for (i, db) in at.iter().enumerate() {
+            if let Some(db) = db {
+                assert_eq!(count(&Connection::open(name(i))?)?, rows[*db], "seed {seed}: at the end");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+/// The index of a long log, which another instance than the first makes
+/// longer (Windows lets only one handle write the file).
+#[test]
+fn an_index_grows_by_every_instance() -> Result<()> {
+    let d = dir("grows");
+    let path = d.join("a.db");
+    let a = Connection::open(&path)?;
+    a.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()))?;
+    a.execute_batch("PRAGMA page_size=512; PRAGMA wal_autocheckpoint=0; PRAGMA synchronous=OFF; CREATE TABLE t(x)")?;
+    let b = Connection::open_in_memory()?;
+    b.execute("ATTACH ?1 AS x", [path.to_str().unwrap()])?;
+    b.execute_batch("PRAGMA x.wal_autocheckpoint=0; PRAGMA x.synchronous=OFF")?;
+    for (n, c) in [&b, &a, &b].into_iter().enumerate() {
+        c.execute("INSERT INTO t VALUES (zeroblob(20000000))", [])?;
+        assert_eq!((count(&a)?, count(&b)?), (n as i64 + 1, n as i64 + 1));
+    }
     drop((a, b));
     let _ = std::fs::remove_dir_all(&d);
     Ok(())

@@ -100,6 +100,10 @@ fn a_panic_in_the_middle_of_a_write() -> Result<()> {
             assert_eq!(count(&new)?, COMMITTED, "{mode} {transaction}");
             assert_eq!(new.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))?, "ok");
             new.execute("INSERT INTO t VALUES (-1, 'after')", [])?;
+            // (also once more, when SQLite has removed the log)
+            drop(new);
+            let new = Connection::open(path)?;
+            assert_eq!(count(&new)?, COMMITTED + 1, "{mode} {transaction}");
 
             // and closing what stopped changes nothing
             drop((select, named, fresh));

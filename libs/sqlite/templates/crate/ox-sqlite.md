@@ -104,10 +104,25 @@ that this configuration builds, and each one is called by a test. Use it
 when you are porting C code, or need what rusqlite's API does not offer.
 
 One process uses a database file at a time: while a `Library` has a file
-open, another process (the `sqlite3` tool included) is refused it. WAL
-works inside the process. A file that is not in WAL mode is shared with
-others, by SQLite's own locks, where it is opened read-only or with the
-`unix` VFS.
+open, another process (the `sqlite3` tool included) is refused it. Inside
+the process any number of libraries can have it open, or attached, in WAL
+mode too: they wait for each other's locks as processes do. A file that is
+not in WAL mode is shared with other processes, by SQLite's own locks, where
+it is opened read-only or with the `unix` VFS, and no connection of the
+process has it open in the default way.
+
+Unlike in SQLite, a file in WAL mode that is open is refused by another
+name (a hard link; a symbolic link is the same name), or once it was
+renamed: "unable to open database file" (`SQLITE_CANTOPEN`). SQLite accepts
+it, but two names have two logs, by which it can damage the file. A `-wal`
+file may be left when the last connection closes (a read-only one, for
+instance): then open the file by its first name, which copies the log into
+it, before the other name.
+
+As in SQLite, a file in WAL mode has a `-shm` file beside it, also in the
+default way: where that cannot be made, in a directory that cannot be
+written, even a read fails (`SQLITE_READONLY`, or `SQLITE_CANTOPEN` if a log
+was left there).
 
 ## Tested
 

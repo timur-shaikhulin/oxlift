@@ -104,14 +104,46 @@ double` values (clang is told to make none of the first kind:
   strings, printf/scanf, time, files, locks, private mmaps (a copy of the
   file's bytes; no memory is shared with another process, so atomic and
   volatile accesses are plain checked ones, D50: `MAP_SHARED` is refused with
-  `ENODEV`, but for a locked `*-shm` file mapped to be written, SQLite's
-  scratch file, whose map is the instance's own memory while the instance
-  keeps the file locked from others; its bytes in the file become zero),
+  `ENODEV`, but for SQLite's WAL index, mapped to be written: a file whose
+  first lock is the one on its byte 128 and that was opened after a `fstat`
+  of a file which the instance has locked, its database, as SQLite does it.
+  Its name says nothing, and it is not written before it is mapped. Each
+  instance has a copy, brought up to date when it takes or
+  gives back a lock; what the instance changed is given to the others before
+  its next call by which they can see that it went on, a lock of any file, a
+  write or a close, whatever locks it has, since SQLite changes an index
+  without a lock on it in `locking_mode=EXCLUSIVE`. The process keeps the
+  file locked from others; its header in the file becomes zeros, and
+  the file the index when the last instance lets go of it and the file stays),
   qsort (through
   the program's dispatch), what SQLite's shell and fuzzcheck call. File
   locks are an instance's own, as a process's (open file description
-  locks through one description per file and `Core`, `F_OFD_*`): two
-  instances in one process exclude each other (D31).
+  locks, `F_OFD_*`, through one description per file and process, and a table
+  of which instance has what): two instances in one process exclude each
+  other (D31). A file whose descriptor was opened within `Runtime::keeping`
+  is the process's alone from when an instance has it, that is, when it gives
+  a lock back (SQLite's PENDING) and has another one, until the last such
+  descriptor closes; an attempt that is refused leaves no lock behind. An
+  index is found by its database's file, as in SQLite, not by its own, and
+  is kept open with it, so an inode is not another file's by then. While
+  instances use a file as one thing, a database or the index of one, it is
+  refused as another (`EAGAIN`; SQLite says SQLITE_BUSY, or for an index
+  SQLITE_IOERR_LOCK): so when a database was moved without its `-shm` file,
+  a new one under its name waits until the connections to the old one are
+  closed, and these read on but write no more (SQLITE_BUSY), where C goes on
+  with one index for both. An index is of one log too, the file by the
+  database's name and `-wal` as it is opened: where another log of a
+  database would be opened, the database has a second name (a hard link), or
+  was renamed, or its log removed, while it is open, and the second log is
+  refused (SQLITE_CANTOPEN) until the first is closed (the owner's decision,
+  2026-12-23: C goes on, and reads one log's frames as the other's, which can
+  damage the file). A log that is left with content when the last connection
+  closes (a read-only one was the last, or somebody else read at that moment)
+  counts until it is gone or empty: a connection by the first name copies it
+  into the database. The process knows of it only if it had the log open. On
+  Windows two handles are one file's if a lock by
+  one refuses the other, and a shared lock is exchanged for an exclusive one
+  with SQLite's PENDING byte locked, since the system has no such exchange.
 * **The operating system** (D47; 2026-12-20): through
   `std`, `nix` on Unix, and on Windows `file-guard`, `jiff` (the name of the
   system's time zone) and `jiff-tzdb` (the zones' files), with no `unsafe`. `crt::linux_abi` maps Linux x86-64 guest ABI
@@ -119,7 +151,7 @@ double` values (clang is told to make none of the first kind:
   `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`,
   `x86_64-pc-windows-msvc`, and `aarch64-pc-windows-msvc`), rejecting
   `O_TMPFILE` off Linux with `EOPNOTSUPP`. On Linux, file locks use `nix`'s
-  `F_OFD_*` via `/proc/self/fd`; on macOS, OFD-scoped `File::try_lock*`
+  `F_OFD_*` on a duplicate of the instance's descriptor; on macOS, OFD-scoped `File::try_lock*`
   (`flock(2)`) with per-file range tracking; on Windows, byte-range
   `file-guard` (`LockFileEx`/`UnlockFileEx` over `Arc<File>`), a virtual-POSIX
   `/C:/...` path codec, synthetic `WinFd::Dir`/`Urandom`, and rename-aside

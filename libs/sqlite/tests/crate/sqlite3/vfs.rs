@@ -547,7 +547,8 @@ fn safe_vfs_v2_wal_and_ioerr_injection() {
 #[test]
 fn a_wal_file_opened_read_only_and_by_the_unix_vfs() {
     // The -shm file cannot be shared with another process, so its memory is
-    // the instance's, which keeps the file from others while it has it (D50).
+    // the instances' of this process, which keep the file from others while
+    // one has it (D50).
     let dir = std::env::temp_dir().join(format!("ox-sqlite-l1-wal-ro-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -557,13 +558,17 @@ fn a_wal_file_opened_read_only_and_by_the_unix_vfs() {
     let db = l.sqlite3_open_v2(&path, rw, Some("unix")).unwrap();
     exec(&mut l, db, c"PRAGMA journal_mode = WAL; CREATE TABLE t(b); INSERT INTO t VALUES ('a'), ('b')");
     assert_eq!(count(&mut l, db), 2);
-    // another instance, as another process: refused as by a lock
+    // another instance has the file as another process would: each sees what
+    // the other wrote, and waits for its locks
     let mut other = Library::new();
     let b = other.sqlite3_open_v2(&path, rw, Some("unix")).unwrap();
-    assert_eq!(other.sqlite3_exec(b, c"SELECT * FROM t", None).unwrap_err().code & 0xff, SQLITE_BUSY);
-    // and not once the file is free
-    assert_eq!(l.sqlite3_close(db), Ok(()));
+    assert_eq!(count(&mut other, b), 2);
+    exec(&mut l, db, c"BEGIN IMMEDIATE");
+    assert_eq!(other.sqlite3_exec(b, c"INSERT INTO t VALUES ('c')", None).unwrap_err().code & 0xff, SQLITE_BUSY);
+    exec(&mut l, db, c"ROLLBACK");
     exec(&mut other, b, c"INSERT INTO t VALUES ('c')");
+    assert_eq!(count(&mut l, db), 3);
+    assert_eq!(l.sqlite3_close(db), Ok(()));
     assert_eq!(count(&mut other, b), 3);
     assert_eq!(other.sqlite3_close(b), Ok(()));
     for vfs in [None, Some("unix")] {
@@ -653,4 +658,208 @@ fn a_crashed_transaction_is_not_read_beside_another_reader() {
     assert_eq!(integrity_ok(&mut l, db), "ok");
     assert_eq!(l.sqlite3_close(db), Ok(()));
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn libraries_share_a_file_opened_by_the_default_vfs() {
+    // SQLite's unix-excl VFS keeps a WAL index in one library's memory; the
+    // libraries of this process share it all the same, as SQLite's
+    // connections in one process do.
+    let dir = std::env::temp_dir().join(format!("ox-sqlite-l1-libraries-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let rw = OpenFlags(SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
+    for mode in ["WAL", "DELETE"] {
+        let path = CString::new(dir.join(format!("{mode}.db")).to_str().unwrap()).unwrap();
+        let (mut a, mut b) = (Library::new(), Library::new());
+        // (nothing here initializes the library before the program does)
+        assert_eq!(a.sqlite3_config(Config::SQLITE_CONFIG_URI, &mut [Arg::Int(1)]), Ok(()));
+        // the VFS's method taken before any file is opened
+        let excl = b.sqlite3_vfs_find(Some("unix-excl")).unwrap();
+        assert_eq!(b.sqlite3_vfs_find(None), Some(excl));
+        let open = b.view(excl).xOpen().unwrap();
+        let da = a.sqlite3_open(&path).unwrap();
+        assert_eq!(b.view(excl).xOpen(), Some(open));
+        let db = b.sqlite3_open_v2(&path, rw, Some("unix-excl")).unwrap();
+        exec(&mut a, da, &CString::new(format!("PRAGMA journal_mode = {mode}; CREATE TABLE t(b); INSERT INTO t VALUES ('a')")).unwrap());
+        assert_eq!(count(&mut b, db), 1);
+        exec(&mut b, db, c"INSERT INTO t VALUES ('b')");
+        assert_eq!(count(&mut a, da), 2);
+        exec(&mut a, da, c"BEGIN IMMEDIATE");
+        assert_eq!(b.sqlite3_exec(db, c"INSERT INTO t VALUES ('c')", None).unwrap_err().code & 0xff, SQLITE_BUSY);
+        exec(&mut a, da, c"COMMIT");
+        // also once the library has started again
+        assert_eq!(b.sqlite3_close(db), Ok(()));
+        assert_eq!(b.sqlite3_shutdown(), Ok(()));
+        let db = b.sqlite3_open(&path).unwrap();
+        exec(&mut b, db, c"INSERT INTO t VALUES ('c')");
+        assert_eq!((count(&mut a, da), count(&mut b, db)), (3, 3));
+        assert_eq!((a.sqlite3_close(da), b.sqlite3_close(db)), (Ok(()), Ok(())));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_library_that_goes_in_exclusive_locking_mode() {
+    // It changes the WAL's index with no lock on the -shm file then: what it
+    // committed is there for the next one, whether it closes the file, also
+    // with the log to stay, is dropped with it open, or leaves the mode.
+    let dir = std::env::temp_dir().join(format!("ox-sqlite-l1-gone-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for how in ["closed", "persistent", "dropped", "dropped in a transaction", "left", "left and dropped"] {
+        let path = CString::new(dir.join(format!("{how}.db")).to_str().unwrap()).unwrap();
+        let mut l = Library::new();
+        let db = l.sqlite3_open(&path).unwrap();
+        exec(&mut l, db, c"PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; CREATE TABLE t(b); INSERT INTO t VALUES (1)");
+        exec(&mut l, db, c"PRAGMA locking_mode = EXCLUSIVE; INSERT INTO t VALUES (2); INSERT INTO t VALUES (3)");
+        exec(&mut l, db, c"PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO t VALUES (4); INSERT INTO t VALUES (5)");
+        let mut other = Library::new();
+        let b = other.sqlite3_open(&path).unwrap();
+        assert_eq!(other.sqlite3_exec(b, c"SELECT * FROM t", None).unwrap_err().code & 0xff, SQLITE_BUSY, "{how}");
+        if how.starts_with("left") {
+            exec(&mut l, db, c"PRAGMA locking_mode = NORMAL; SELECT count(*) FROM t");
+        }
+        let mut still = None;
+        match how {
+            "dropped in a transaction" => exec(&mut l, db, c"BEGIN; INSERT INTO t VALUES (6)"),
+            "closed" => assert_eq!(l.sqlite3_close(db), Ok(())),
+            "persistent" => {
+                let mut on = 1i32.to_ne_bytes();
+                assert_eq!(l.sqlite3_file_control(db, Some("main"), FileControl::SQLITE_FCNTL_PERSIST_WAL, &mut on), Ok(()));
+                assert_eq!(l.sqlite3_close(db), Ok(()));
+            }
+            _ => {}
+        }
+        if how == "left" {
+            still = Some(l);
+        } else {
+            drop(l);
+        }
+        assert_eq!(count(&mut other, b), 5, "{how}");
+        exec(&mut other, b, c"INSERT INTO t VALUES (7)");
+        if let Some(l) = &mut still {
+            assert_eq!(count(l, db), 6, "{how}");
+            exec(l, db, c"INSERT INTO t VALUES (8); DELETE FROM t WHERE b = 8");
+        }
+        assert_eq!(count(&mut other, b), 6, "{how}");
+        assert_eq!(integrity_ok(&mut other, b), "ok", "{how}");
+        assert_eq!(other.sqlite3_close(b), Ok(()));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_library_ends_while_others_have_the_file_and_start() {
+    // The memory of one that ended serves the next at once (`Runtime::retire`),
+    // while its files are still being closed: nothing of it, an uncommitted
+    // transaction with pages in the log or the database, reaches the ones that
+    // have the file open or the one that starts on its memory. (Small pages: one
+    // that used more than 1 MiB does not leave its memory.)
+    let dir = std::env::temp_dir().join(format!("ox-sqlite-l1-ends-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sql = |s: String| CString::new(s).unwrap();
+    for mode in ["WAL", "DELETE"] {
+        let path = CString::new(dir.join(format!("{mode}.db")).to_str().unwrap()).unwrap();
+        let open = || {
+            let mut l = Library::new();
+            let db = l.sqlite3_open(&path).unwrap();
+            assert_eq!(l.sqlite3_busy_timeout(db, 60_000), Ok(()));
+            (l, db)
+        };
+        let (mut second, db) = open();
+        exec(&mut second, db, &sql(format!("PRAGMA page_size = 1024; PRAGMA journal_mode = {mode}; PRAGMA wal_autocheckpoint = 20; CREATE TABLE t(b)")));
+        let turns = 25;
+        std::thread::scope(|s| {
+            let ends: Vec<_> = (0..3)
+                .map(|k| {
+                    let open = &open;
+                    s.spawn(move || {
+                        for turn in 0..turns {
+                            let (mut l, db) = open();
+                            exec(&mut l, db, &sql(format!("BEGIN IMMEDIATE; INSERT INTO t VALUES ({k}); COMMIT")));
+                            exec(&mut l, db, c"PRAGMA cache_size = 5; BEGIN IMMEDIATE; INSERT INTO t VALUES (randomblob(20000))");
+                            if (turn + k) % 3 == 0 {
+                                assert_eq!(l.sqlite3_close(db), Ok(()));
+                            }
+                        }
+                    })
+                })
+                .collect();
+            let mut seen = 0;
+            while ends.iter().any(|t| !t.is_finished()) {
+                let n = count(&mut second, db);
+                assert!((seen..=3 * turns).contains(&n), "{mode}: {seen}, then {n}");
+                seen = n;
+                // (Rests as long as it wrote: a connection that waits only asks now
+                // and then, in SQLite too, and never gets a file in use all the time.)
+                let start = std::time::Instant::now();
+                exec(&mut second, db, c"BEGIN IMMEDIATE; UPDATE t SET b = b; COMMIT");
+                std::thread::sleep(start.elapsed());
+            }
+        });
+        assert_eq!(count(&mut second, db), 3 * turns, "{mode}");
+        assert_eq!(integrity_ok(&mut second, db), "ok", "{mode}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_index_left_behind_is_what_c_leaves() {
+    // The -shm file stays where the last connection cannot remove it, one
+    // that only reads, or shall not: it has the index then, as in C, whose
+    // memory it is (ox-sqlite#31).
+    let dir = std::env::temp_dir().join(format!("ox-sqlite-l1-left-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("a.db");
+    let path = CString::new(file.to_str().unwrap()).unwrap();
+    let left = || std::fs::read(dir.join("a.db-shm")).ok().map(|b| {
+        let words: Vec<u32> = b.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+        assert_eq!((b.len(), &b[..48]), (32768, &b[48..96]));
+        words
+    });
+    let mut l = Library::new();
+    let db = l.sqlite3_open(&path).unwrap();
+    exec(&mut l, db, c"PRAGMA page_size = 4096; PRAGMA journal_mode = WAL; CREATE TABLE t(b); INSERT INTO t VALUES (1), (2)");
+    assert_eq!(l.sqlite3_close(db), Ok(()));
+    assert_eq!(left(), None);
+    // by one that only reads, beside another instance that does
+    let mut other = Library::new();
+    let ro = OpenFlags::SQLITE_OPEN_READONLY;
+    let (db, b) = (l.sqlite3_open_v2(&path, ro, None).unwrap(), other.sqlite3_open_v2(&path, ro, None).unwrap());
+    assert_eq!((count(&mut l, db), count(&mut other, b)), (2, 2));
+    assert_eq!(l.sqlite3_close(db), Ok(()));
+    if cfg!(target_os = "linux") {
+        assert!(left().unwrap().iter().all(|w| *w == 0));
+    }
+    assert_eq!(other.sqlite3_close(b), Ok(()));
+    let w = left().unwrap();
+    // (the version, that it is made, no page size yet, no frame, the header's
+    // sums, the readers' marks)
+    assert_eq!((w[0], w[3], w[4]), (3007000, 1, 0));
+    assert_eq!((w[10], w[11]), (0x06180738, 0x09db9335));
+    assert_eq!(w[24..34], [0, 0, !0, !0, !0, !0, 0, 0, 0, 0]);
+    assert!(w[34..].iter().all(|w| *w == 0));
+    // by one that writes, and keeps the log and the index: a table's root
+    // page and the first one, by frames, and where they are found
+    let db = l.sqlite3_open(&path).unwrap();
+    let mut on = 1i32.to_ne_bytes();
+    assert_eq!(l.sqlite3_file_control(db, Some("main"), FileControl::SQLITE_FCNTL_PERSIST_WAL, &mut on), Ok(()));
+    exec(&mut l, db, c"UPDATE t SET b = 3; CREATE TABLE u(b)");
+    assert_eq!(l.sqlite3_close(db), Ok(()));
+    let w = left().unwrap();
+    assert_eq!((w[0], w[3], w[4], w[5]), (3007000, 4096 << 16 | 1, 3, 3));
+    assert_eq!((w[24], w[32], &w[34..38]), (3, 3, &[2, 1, 3, 0][..]));
+    // one that goes with the file open may not have said all it did: zeros,
+    // which are no index
+    let mut l = Library::new();
+    let db = l.sqlite3_open(&path).unwrap();
+    exec(&mut l, db, c"BEGIN; INSERT INTO t VALUES (4)");
+    drop(l);
+    assert!(left().unwrap().iter().all(|w| *w == 0));
+    let db = other.sqlite3_open(&path).unwrap();
+    assert_eq!((count(&mut other, db), integrity_ok(&mut other, db).as_str()), (2, "ok"));
+    let _ = std::fs::remove_dir_all(&dir);
 }

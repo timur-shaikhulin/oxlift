@@ -27,51 +27,8 @@ enum LockMode {
     Exclusive,
 }
 
-#[derive(Clone, Copy)]
 #[cfg(all(unix, not(target_os = "linux")))]
-struct LockRange {
-    start: i64,
-    end: i64,
-    write: bool,
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
-fn update_lock_ranges(ranges: &[LockRange], start: i64, len: i64, ty: i32) -> Result<(Vec<LockRange>, LockMode), i32> {
-    if start < 0 || len < 0 {
-        return Err(abi::EINVAL);
-    }
-    let end = if len == 0 { i64::MAX } else { start.saturating_add(len) };
-    let mut next = Vec::with_capacity(ranges.len() + 2);
-    for &r in ranges {
-        if r.end <= start || r.start >= end {
-            next.push(r);
-        } else {
-            if r.start < start {
-                next.push(LockRange { start: r.start, end: start, write: r.write });
-            }
-            if r.end > end {
-                next.push(LockRange { start: end, end: r.end, write: r.write });
-            }
-        }
-    }
-    match ty {
-        abi::F_RDLCK => next.push(LockRange { start, end, write: false }),
-        abi::F_WRLCK => next.push(LockRange { start, end, write: true }),
-        abi::F_UNLCK => {}
-        _ => return Err(abi::EINVAL),
-    }
-    let mode = if next.is_empty() {
-        LockMode::None
-    } else if next.iter().any(|r| r.write) {
-        LockMode::Exclusive
-    } else {
-        LockMode::Shared
-    };
-    Ok((next, mode))
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
-fn apply_std_lock(file: &File, cur: LockMode, want: LockMode, blocking: bool) -> Result<(), i32> {
+fn apply_std_lock(file: &File, cur: LockMode, want: LockMode) -> Result<(), i32> {
     if cur == want {
         return Ok(());
     }
@@ -83,49 +40,45 @@ fn apply_std_lock(file: &File, cur: LockMode, want: LockMode, blocking: bool) ->
     match (cur, want) {
         (_, LockMode::None) => file.unlock().map_err(|e| abi::errno_from_io(&e)),
         (LockMode::None, LockMode::Shared) | (LockMode::Exclusive, LockMode::Shared) => {
-            if blocking {
-                file.lock_shared().map_err(|e| abi::errno_from_io(&e))
-            } else {
-                map_try(file.try_lock_shared())
-            }
+            map_try(file.try_lock_shared())
         }
-        (LockMode::None, LockMode::Exclusive) | (LockMode::Shared, LockMode::Exclusive) => {
-            if blocking {
-                file.lock().map_err(|e| abi::errno_from_io(&e))
-            } else {
-                map_try(file.try_lock())
-            }
+        (LockMode::None, LockMode::Exclusive) => map_try(file.try_lock()),
+        // (flock(2) may give the shared one up when it refuses the other)
+        (LockMode::Shared, LockMode::Exclusive) => {
+            map_try(file.try_lock()).inspect_err(|_| drop(file.try_lock_shared()))
         }
         (LockMode::Shared, LockMode::Shared) | (LockMode::Exclusive, LockMode::Exclusive) => Ok(()),
     }
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
-struct UnixLockEntry {
-    file: Option<File>,
-    path: std::path::PathBuf,
-    refs: u32,
-    ranges: Vec<LockRange>,
-    os_lock: LockMode,
+/// An open descriptor's file.
+#[cfg(unix)]
+struct FdFile {
+    id: (u64, u64),
+    /// what the instance shares of it (an index: by its database)
+    key: shared::Key,
+    writable: bool,
+    /// the instance's use of its locks and shared memory: every descriptor
+    /// of the file has it, so the locks go with the last
+    used: Option<std::sync::Arc<shared::Use>>,
 }
 
 #[cfg(windows)]
 struct WinOpenFile {
     file: Option<std::sync::Arc<File>>,
-    path: PathBuf,
-    key: String,
-    dev: u64,
+    /// `number`
     ino: u64,
     writable: bool,
     refs: u32,
-    guards: Vec<(i64, i64, bool, file_guard::FileGuard<std::sync::Arc<File>>)>,
     pending_unlink: Vec<PathBuf>,
 }
 
 #[cfg(windows)]
 impl Drop for WinOpenFile {
     fn drop(&mut self) {
-        self.guards.clear();
+        // (not while `number` has a hold on it: closed is closed, for who
+        // removes the file next)
+        let _open = plat::open_files();
         self.file.take();
         for p in self.pending_unlink.drain(..) {
             let _ = std::fs::remove_file(p);
@@ -135,7 +88,8 @@ impl Drop for WinOpenFile {
 
 #[cfg(windows)]
 enum WinFd {
-    File { idx: usize, pos: u64, writable: bool, append: bool },
+    /// `used`: as `FdFile::used`
+    File { idx: usize, pos: u64, writable: bool, append: bool, used: Option<std::sync::Arc<shared::Use>> },
     Dir { path: PathBuf, dev: u64, ino: u64 },
     Urandom,
 }
@@ -156,34 +110,32 @@ pub struct State {
     dlerr_alloc: Ptr,
     dirs: Vec<Option<(std::fs::ReadDir, Ptr)>>,
     maps: Vec<MapEntry>,
-    /// The instance's hold on its open files, by `plat::lock_key`.
-    holds: std::collections::HashMap<(u64, u64), Hold>,
+    /// files are opened to be kept to this process (`Runtime::keeping`)
+    pub(super) keeping: bool,
+    /// the descriptors opened so
+    kept_fds: Vec<i32>,
+    /// the instance's copies of the indexes it shares
+    indexes: Vec<IndexCopy>,
+    /// the open descriptor whose file the program asked about last (`fstat`)
+    asked: Option<i32>,
+    /// the descriptors opened since, each with that one (`index_of`)
+    opened_after: Vec<(i32, i32)>,
+    /// the name each open descriptor's file was opened by
+    names: Vec<(i32, Vec<u8>)>,
+    /// the descriptors of databases' logs
+    logs: Vec<(i32, shared::Log)>,
     /// Per-instance environment overrides (avoids process-global `setenv`/`unsetenv` UB).
     pub(super) env: std::collections::HashMap<Vec<u8>, Option<Vec<u8>>>,
     pub(super) env_ptrs: std::collections::HashMap<Vec<u8>, (Vec<u8>, Ptr)>,
-    /// Linux file locks: an instance (a `Core`) locks as a process of its own
-    /// would (D31: instances coordinate through file locks, in one process
-    /// too), using open file description locks (F_OFD_*) through one lock
-    /// descriptor per (dev, ino).
-    #[cfg(target_os = "linux")]
-    locks: std::collections::HashMap<(u64, u64), (Option<File>, u32)>,
-    /// Non-Linux Unix (macOS) file locks: OFD-scoped `std::fs::File::try_lock*`
-    /// (`flock(2)` on XNU shares the advisory lock table with `fcntl(F_SETLK)`).
-    #[cfg(all(unix, not(target_os = "linux")))]
-    locks: std::collections::HashMap<(u64, u64), UnixLockEntry>,
-    /// open descriptors: their file
     #[cfg(unix)]
-    fd_files: std::collections::HashMap<i32, (u64, u64)>,
-    /// the open descriptors opened with O_RDONLY
-    #[cfg(unix)]
-    read_only_fds: std::collections::HashSet<i32>,
-    /// the open descriptors of files that may have a shared map (`SCRATCH`)
-    scratch_fds: std::collections::HashSet<i32>,
+    /// open descriptors' files, each with its descriptor: few, whatever
+    /// numbers the process's other files leave for them
+    fd_files: Vec<(i32, FdFile)>,
     /// The instance's open files by their OS descriptor number (unique in
     /// the process, as C's); a number it did not open is EBADF here.
     #[cfg(unix)]
     files: std::collections::HashMap<i32, File>,
-    /// Windows shared OS file handles (one handle per canonical path inside a
+    /// Windows shared OS file handles (one handle per file inside a
     /// `Core` so mandatory `LockFileEx` never blocks the instance's own I/O).
     #[cfg(windows)]
     win_files: Vec<Option<WinOpenFile>>,
@@ -191,60 +143,1218 @@ pub struct State {
     win_fds: std::collections::HashMap<i32, WinFd>,
     #[cfg(windows)]
     win_next_fd: i32,
-    #[cfg(windows)]
-    win_inodes: std::collections::HashMap<String, u64>,
-    #[cfg(windows)]
-    win_next_ino: u64,
-    #[cfg(windows)]
-    win_unlink_seq: u64,
 }
 
-impl State {
-    /// Lets go of every file, as the end of a process does: nothing is
-    /// written, the locks go with the descriptors. (The one place that does.)
-    pub(super) fn abandon(&mut self) {
-        let env = std::mem::take(&mut self.env);
-        *self = State { env, ..State::default() };
-    }
-}
-
-/// An emulated memory map: a block with a file region's bytes. Writes the
-/// program makes through the file (pwrite, write) are copied into it; its
-/// own changes stay its own, as POSIX has them for `MAP_PRIVATE`. A
-/// `MAP_SHARED` one is this instance's alone (`own_file`).
+/// An emulated private memory map (`MAP_PRIVATE`): a block with a file
+/// region's bytes. Writes the program makes through the file (pwrite,
+/// write) are copied into it; its own changes stay its own, as POSIX has
+/// them. (`MAP_SHARED`: `IndexCopy`.)
 struct MapEntry {
     at: Ptr,
     len: usize,
     id: (u64, u64),
     off: i64,
-    shared: bool,
 }
 
-/// What an instance holds of an open file, until its last descriptor of it
-/// is closed.
-#[derive(Default)]
-struct Hold {
-    /// the ranges it has locked: start, end, for writing
-    ranges: Vec<(i64, i64, bool)>,
-    shared_map: SharedMap,
+// =========================================================================
+// One file in several instances
+// =========================================================================
+
+/// What a kernel gives the processes that have one file open, given to the
+/// instances (`Core`s) of this process: byte-range locks (`fcntl`'s), and
+/// shared memory for the one use a library makes of it (`Index`). Each
+/// instance is a process to the others (D31); to other processes they are
+/// one, with the locks of all of them.
+///
+/// A file opened to be kept (`Runtime::keeping`) is this process's alone from
+/// when an instance has it until the last such descriptor is closed (D40). An
+/// instance has it when it gives a lock back while it has another one: SQLite
+/// locks a byte (PENDING) to ask for the file, then its range, and gives the
+/// byte back. Every lock through such a descriptor is one no other process
+/// may have, not even to read; but until then a lock given back is given
+/// back, so who was refused the range is in nobody's way.
+///
+/// Memory is not shared with another process, so none may use an index
+/// meanwhile (D50): the first lock takes all of it (`State::own`).
+mod shared {
+    use super::abi;
+    use std::collections::HashMap;
+    use std::fs::File;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+
+    pub type Id = (u64, u64);
+    /// What instances share: a file, or the index of a database's log. That
+    /// is found by the database's id, as SQLite finds it in a process: the
+    /// -shm file may have been removed, or have another name for each of the
+    /// database's. An id is one file's for as long as the state found by it
+    /// is there, which has the file open; and a file is only one of these at
+    /// a time (`Use::new`).
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum Key {
+        File(Id),
+        Index(Id),
+    }
+    #[cfg(unix)]
+    pub type OsFile = File;
+    #[cfg(windows)]
+    pub type OsFile = Arc<File>;
+
+    fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+        m.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    struct Range {
+        owner: u64,
+        start: i64,
+        end: i64,
+        write: bool,
+        /// no other process may have the range, whatever the instance does
+        /// with it (a file to be kept)
+        alone: bool,
+    }
+
+    impl Range {
+        /// The process has the range by an exclusive lock.
+        fn exclusive(&self) -> bool {
+            self.write || self.alone
+        }
+        fn meets(&self, start: i64, end: i64) -> bool {
+            self.start < end && start < self.end
+        }
+    }
+
+    /// The bytes of an index in each of the parts it is mapped by.
+    pub const PART: usize = 32768;
+    /// The bytes before the first part's page numbers.
+    pub const HEAD: usize = 136;
+    /// The first of the header's two copies.
+    const HEADER: std::ops::Range<usize> = 0..48;
+    /// The byte of an index's file that whoever uses it has a read lock on
+    /// (SQLite's UNIX_SHM_DMS): who gets a write lock on it is the first.
+    pub const MARK: (i64, i64) = (128, 129);
+    /// The byte whoever adds to the log has an exclusive lock on
+    /// (WAL_WRITE_LOCK).
+    const WRITER: i64 = 120;
+    /// Page numbers in a part; the hash table's slots are after them.
+    const PAGES: usize = 4096;
+    const SLOTS: usize = 8192;
+
+    /// The memory of SQLite's index of a write-ahead log (the -shm file),
+    /// which its instances share: each has a copy in its own memory
+    /// (`IndexCopy`), and this one is what they bring theirs together by.
+    /// The file itself has a header of zeros while it is used (`State::own`),
+    /// and the index when the last instance has gone (`State::leave`).
+    ///
+    /// The format is SQLite's documented one ("WAL-File Format", version
+    /// 3007000): a header (the last frame at 16, the log's salts at 32),
+    /// twice, and what checkpoints and readers note, `HEAD` bytes in all;
+    /// then, for each frame of the log in turn, its page's number, and in
+    /// each part a hash table that finds a page's frames in the part.
+    #[derive(Default)]
+    pub struct Index {
+        parts: Vec<Box<[u8]>>,
+        /// an instance is gone with stores in its copy that nobody got
+        lost: bool,
+        /// another database has the name of this one's (`Use::new`)
+        displaced: bool,
+    }
+
+    fn u32_at(b: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+    }
+
+    /// Which frames an index of header `new` has that one of header `old`
+    /// has not, as places (part * PAGES + page number in the part). An index
+    /// only grows while its log's salts are the same.
+    fn news(old: &[u8], new: &[u8]) -> std::ops::Range<usize> {
+        let last = |h| u32_at(h, 16) as usize;
+        let first = if old[32..40] == new[32..40] && last(old) <= last(new) { last(old) } else { 0 };
+        // (the first frame, 1, is after the header)
+        let place = |frame: usize| frame + HEAD / 4 - 1;
+        place(first + 1)..place(last(new) + 1)
+    }
+
+    /// Adds to a part of an index the frames of `new` (places in the part)
+    /// that `from` has, as SQLite does (walIndexAppend). The whole part is
+    /// copied where SQLite clears it, or something of it: at its first
+    /// frame, and where there is a number from before.
+    pub fn append(to: &mut [u8], from: &[u8], first_part: bool, new: std::ops::Range<usize>) {
+        let begin = if first_part { HEAD / 4 } else { 0 };
+        for place in new {
+            let n = (place - begin + 1) as u16;
+            let at = place * 4;
+            let slot = |k: usize| PAGES * 4 + k % SLOTS * 2;
+            let mut found = None;
+            if place != begin && u32_at(to, at) == 0 {
+                let hash = u32_at(from, at) as usize * 383;
+                for k in hash..hash + SLOTS {
+                    let v = u16::from_le_bytes([from[slot(k)], from[slot(k) + 1]]);
+                    if v == n {
+                        found = Some(slot(k));
+                    }
+                    if v == n || v == 0 {
+                        break;
+                    }
+                }
+            }
+            let Some(slot) = found else {
+                to[begin * 4..].copy_from_slice(&from[begin * 4..]);
+                return;
+            };
+            to[at..at + 4].copy_from_slice(&from[at..at + 4]);
+            to[slot..slot + 2].copy_from_slice(&n.to_le_bytes());
+        }
+    }
+
+    /// Calls `copy` for each part that has some of `places`: the part, and
+    /// the places in it.
+    fn by_part(places: std::ops::Range<usize>, mut copy: impl FnMut(usize, std::ops::Range<usize>)) {
+        let mut at = places.start;
+        while at < places.end {
+            let part = at / PAGES;
+            let end = places.end.min((part + 1) * PAGES);
+            copy(part, at - part * PAGES..end - part * PAGES);
+            at = end;
+        }
+    }
+
+    struct State {
+        /// the descriptor this process locks the file by, and whether it can write
+        os: OsFile,
+        writable: bool,
+        /// the instances' locks
+        locks: Vec<Range>,
+        /// the instances that have the file, for whom this process keeps it
+        keepers: Vec<u64>,
+        /// the ranges it keeps
+        kept: Vec<(i64, i64)>,
+        /// it may have others from the system, only while an instance has them
+        lent: bool,
+        index: Index,
+        #[cfg(all(unix, not(target_os = "linux")))]
+        mode: super::LockMode,
+        #[cfg(windows)]
+        guards: Vec<Guard>,
+    }
+
+    /// A lock the system gave this process: its range, whether it is
+    /// exclusive, and what gives it back.
+    #[cfg(windows)]
+    pub type Guard = (i64, i64, bool, file_guard::FileGuard<Arc<File>>);
+
+    #[cfg(windows)]
+    pub fn guard(os: &OsFile, start: i64, end: i64, exclusive: bool) -> Result<Guard, i32> {
+        use file_guard::Lock;
+        let len = if end == i64::MAX { 1usize << 40 } else { (end - start) as usize };
+        let lock = if exclusive { Lock::Exclusive } else { Lock::Shared };
+        file_guard::try_lock(os.clone(), lock, start as usize, len)
+            .map(|g| (start, end, exclusive, g))
+            .map_err(|e| abi::errno_from_io(&e))
+    }
+
+    /// `[start, end)` without `holes`.
+    fn outside(start: i64, end: i64, holes: impl Iterator<Item = (i64, i64)>) -> Vec<(i64, i64)> {
+        let mut left = vec![(start, end)];
+        for (a, b) in holes {
+            left = left
+                .into_iter()
+                .flat_map(|(s, e)| if b <= s || a >= e { [(s, e), (0, 0)] } else { [(s, a), (b, e)] })
+                .filter(|(s, e)| s < e)
+                .collect();
+        }
+        left
+    }
+
+    impl State {
+        /// Takes (or, `F_UNLCK`, gives back) a range from other processes.
+        #[cfg(target_os = "linux")]
+        fn os_lock(&mut self, start: i64, end: i64, ty: i32) -> Result<(), i32> {
+            use nix::fcntl::{FcntlArg, fcntl};
+            fcntl(&self.os, FcntlArg::F_OFD_SETLK(&flock(start, end, ty))).map(|_| ()).map_err(abi::errno_from_nix)
+        }
+        /// The type of another process's lock in the way (`F_UNLCK`: none).
+        #[cfg(target_os = "linux")]
+        fn os_test(&mut self, start: i64, end: i64, ty: i32, _index: bool) -> Result<i32, i32> {
+            use nix::{fcntl::{FcntlArg, fcntl}, libc};
+            let mut fl = flock(start, end, ty);
+            fcntl(&self.os, FcntlArg::F_OFD_GETLK(&mut fl)).map_err(abi::errno_from_nix)?;
+            Ok(match fl.l_type as i32 {
+                libc::F_RDLCK => abi::F_RDLCK,
+                libc::F_WRLCK => abi::F_WRLCK,
+                _ => abi::F_UNLCK,
+            })
+        }
+
+        // (macOS: the whole file, by flock(2): what the strictest of the
+        // locks needs, those asked for and those there are)
+        #[cfg(all(unix, not(target_os = "linux")))]
+        fn os_lock(&mut self, _start: i64, _end: i64, ty: i32) -> Result<(), i32> {
+            use super::LockMode;
+            let want = if ty == abi::F_WRLCK || !self.kept.is_empty() || self.locks.iter().any(Range::exclusive) {
+                LockMode::Exclusive
+            } else if ty == abi::F_RDLCK || !self.locks.is_empty() {
+                LockMode::Shared
+            } else {
+                LockMode::None
+            };
+            super::apply_std_lock(&self.os, self.mode, want)?;
+            self.mode = want;
+            Ok(())
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
+        fn os_test(&mut self, _start: i64, _end: i64, ty: i32, index: bool) -> Result<i32, i32> {
+            use super::LockMode;
+            let had = self.mode;
+            // Where this process reads a database, nobody has a part of it
+            // locked for writing. That others read it too is no conflict:
+            // SQLite asks here whether a writer is alive (the RESERVED byte,
+            // which is never locked for reading), and would take a crashed
+            // one's journal for a live one's and not roll it back.
+            if had == LockMode::Exclusive || (had == LockMode::Shared && (ty == abi::F_RDLCK || !index)) {
+                return Ok(abi::F_UNLCK);
+            }
+            let want = if ty == abi::F_RDLCK { LockMode::Shared } else { LockMode::Exclusive };
+            match super::apply_std_lock(&self.os, had, want) {
+                Ok(()) => super::apply_std_lock(&self.os, want, had).map(|()| abi::F_UNLCK),
+                Err(abi::EAGAIN) => Ok(abi::F_WRLCK),
+                Err(e) => Err(e),
+            }
+        }
+
+        #[cfg(windows)]
+        fn os_lock(&mut self, start: i64, end: i64, ty: i32) -> Result<(), i32> {
+            let write = ty == abi::F_WRLCK;
+            let has: Vec<(i64, i64, bool)> =
+                self.guards.iter().filter(|g| g.0 < end && start < g.1).map(|g| (g.0, g.1, g.2)).collect();
+            if ty == abi::F_UNLCK {
+                return self.unlock(start, end, has);
+            }
+            // What the process has it keeps, and asks only for the rest: a
+            // lock given back to be asked for again is one that another
+            // process may get meanwhile.
+            let enough = has.iter().filter(|g| !write || g.2).map(|g| (g.0, g.1));
+            let missing = outside(start, end, enough);
+            let reads: Vec<_> = has.iter().filter(|g| !g.2).map(|g| (g.0, g.1)).collect();
+            // Windows has no exchange of a shared lock for an exclusive one:
+            // the shared one must go first. So nobody may ask for the range
+            // meanwhile, which SQLite's lock on PENDING, two bytes before
+            // it, is for: whoever wants to read a database or to have it
+            // alone locks that first. (SQLite's own Windows VFS has it for
+            // each exclusive lock, its unix VFS not when it goes from
+            // reading straight to that, as a log is closed; and for the mark
+            // of an index that is one of the bytes `own` has by then.)
+            let _pending = match write && !reads.is_empty() && start >= 2 {
+                true if !self.guards.iter().any(|g| g.2 && g.0 <= start - 2 && start - 1 <= g.1) => {
+                    Some(guard(&self.os, start - 2, start - 1, true)?)
+                }
+                _ => None,
+            };
+            if write {
+                self.guards.retain(|g| g.2 || g.1 <= start || end <= g.0);
+            }
+            let new: Result<Vec<_>, i32> = missing.into_iter().map(|(s, e)| guard(&self.os, s, e, write)).collect();
+            if write {
+                for (s, e) in reads {
+                    for (s, e) in outside(s, e, new.is_ok().then_some((start, end)).into_iter()) {
+                        self.guards.extend(guard(&self.os, s, e, false));
+                    }
+                }
+            }
+            self.guards.extend(new?);
+            if !write {
+                // (to read only, what was locked for writing)
+                for g in self.guards.iter_mut().filter(|g| g.2 && start <= g.0 && g.1 <= end) {
+                    g.3.downgrade().map_err(|e| abi::errno_from_io(&e))?;
+                    g.2 = false;
+                }
+            }
+            Ok(())
+        }
+
+        /// Gives a range back to other processes; `has`: the locks on it.
+        /// One that is on more goes on with the rest.
+        #[cfg(windows)]
+        fn unlock(&mut self, start: i64, end: i64, has: Vec<(i64, i64, bool)>) -> Result<(), i32> {
+            let more = |g: &(i64, i64, bool)| g.0 < start || end < g.1;
+            let mut rest = Vec::new();
+            for (s, e, _) in has.iter().filter(|g| more(g) && !g.2) {
+                for (s, e) in outside(*s, *e, [(start, end)].into_iter()) {
+                    rest.push(guard(&self.os, s, e, false)?);
+                }
+            }
+            self.guards.retain(|g| g.1 <= start || end <= g.0);
+            // (an exclusive one is in its own way, so it goes first: SQLite
+            // gives such a lock back as it took it)
+            for (s, e, _) in has.iter().filter(|g| more(g) && g.2) {
+                for (s, e) in outside(*s, *e, [(start, end)].into_iter()) {
+                    rest.push(guard(&self.os, s, e, true)?);
+                }
+            }
+            self.guards.extend(rest);
+            Ok(())
+        }
+        #[cfg(windows)]
+        fn os_test(&mut self, start: i64, end: i64, ty: i32, _index: bool) -> Result<i32, i32> {
+            let shared = |g: &Guard| g.0 <= start && end <= g.1;
+            if ty == abi::F_RDLCK && self.guards.iter().any(shared) {
+                return Ok(abi::F_UNLCK);
+            }
+            match self.os_lock(start, end, ty) {
+                Ok(()) => {
+                    self.lent = true;
+                    self.settle(start, end, true);
+                    Ok(abi::F_UNLCK)
+                }
+                Err(abi::EAGAIN) => Ok(abi::F_WRLCK),
+                Err(e) => Err(e),
+            }
+        }
+
+        /// Gives other processes what no instance needs of a range and this
+        /// process does not keep: all of what no instance has locked, and
+        /// (`read`: an exclusive lock went) reading what they only read.
+        fn settle(&mut self, start: i64, end: i64, read: bool) {
+            if !self.lent {
+                return;
+            }
+            for (s, e) in self.not_kept(start, end) {
+                let only_read = |r: &&Range| read && !r.exclusive() && r.meets(s, e);
+                let some: Vec<_> = self.locks.iter().filter(only_read).map(|r| (r.start.max(s), r.end.min(e))).collect();
+                for (a, b) in some {
+                    for (a, b) in outside(a, b, self.locks.iter().filter(|r| r.exclusive()).map(|r| (r.start, r.end))) {
+                        let _ = self.os_lock(a, b, abi::F_RDLCK);
+                    }
+                }
+                for (a, b) in outside(s, e, self.locks.iter().map(|r| (r.start, r.end))) {
+                    let _ = self.os_lock(a, b, abi::F_UNLCK);
+                }
+            }
+            self.lent &= !self.locks.is_empty();
+        }
+
+        fn is_kept(&self, start: i64, end: i64) -> bool {
+            self.kept.iter().any(|(s, e)| *s <= start && end <= *e)
+        }
+
+        /// The parts of a range this process does not keep.
+        fn not_kept(&self, start: i64, end: i64) -> Vec<(i64, i64)> {
+            outside(start, end, self.kept.iter().copied())
+        }
+
+        /// This process keeps the range (`kept`: apart from each other).
+        fn keep(&mut self, mut start: i64, mut end: i64) {
+            self.kept.retain(|(s, e)| {
+                let apart = *e < start || end < *s;
+                if !apart {
+                    (start, end) = (start.min(*s), end.max(*e));
+                }
+                apart
+            });
+            self.kept.push((start, end));
+        }
+
+        /// The instance `owner` has no lock in the range, or this one.
+        fn set(&mut self, owner: u64, start: i64, end: i64, ty: i32, alone: bool) {
+            let mut i = 0;
+            while let Some(r) = self.locks.get_mut(i) {
+                if r.owner != owner || r.end <= start || end <= r.start {
+                    i += 1;
+                    continue;
+                }
+                let (first, last, write, alone) = (r.start, r.end, r.write, r.alone);
+                match (first < start, end < last) {
+                    (false, false) => {
+                        self.locks.swap_remove(i);
+                        continue;
+                    }
+                    (false, true) => r.start = end,
+                    (true, more) => {
+                        r.end = start;
+                        if more {
+                            self.locks.push(Range { owner, start: end, end: last, write, alone });
+                        }
+                    }
+                }
+                i += 1;
+            }
+            if ty != abi::F_UNLCK {
+                self.locks.push(Range { owner, start, end, write: ty == abi::F_WRLCK, alone });
+            }
+        }
+
+        fn conflict(&self, owner: u64, start: i64, end: i64, ty: i32) -> Option<&Range> {
+            self.locks.iter().find(|r| r.owner != owner && r.meets(start, end) && (r.write || ty == abi::F_WRLCK))
+        }
+
+        /// Whether the instance has a write lock in the range.
+        fn writing(&self, owner: u64, start: i64, end: i64) -> bool {
+            self.locks.iter().any(|r| r.owner == owner && r.write && r.meets(start, end))
+        }
+
+        /// Takes a range from other processes, `alone`: also from who reads it.
+        #[cold]
+        fn take(&mut self, start: i64, end: i64, ty: i32, alone: bool) -> Result<(), i32> {
+            for (s, e) in self.not_kept(start, end) {
+                let had = self.locks.iter().filter(|r| r.alone).map(|r| (r.start, r.end));
+                for (s, e) in outside(s, e, had) {
+                    self.lent = true;
+                    if let Err(code) = self.os_lock(s, e, if alone { abi::F_WRLCK } else { ty }) {
+                        self.settle(start, end, true);
+                        return Err(code);
+                    }
+                }
+                if !self.keepers.is_empty() {
+                    self.keep(s, e);
+                }
+            }
+            Ok(())
+        }
+
+        /// The instance `owner` has the file now, to be kept: what it has
+        /// locked, and `[start, end)`, which it gives back.
+        #[cold]
+        fn keep_for(&mut self, owner: u64, start: i64, end: i64) {
+            self.keepers.push(owner);
+            self.keep(start, end);
+            let has: Vec<_> = self.locks.iter().filter(|r| r.owner == owner && r.alone).map(|r| (r.start, r.end)).collect();
+            for (s, e) in has {
+                self.keep(s, e);
+            }
+        }
+
+        /// The instance `owner` has no descriptor any more for which the
+        /// file is kept: other processes get what no instance has locked, if
+        /// it was the last one.
+        fn unkeep(&mut self, owner: u64) {
+            self.locks.iter_mut().filter(|r| r.owner == owner).for_each(|r| r.alone = false);
+            let had = self.keepers.len();
+            self.keepers.retain(|o| *o != owner);
+            // (no keepers: an index, kept while any instance uses it)
+            if had > 0 && self.keepers.is_empty() {
+                self.lent |= !self.kept.is_empty();
+                self.kept.clear();
+            }
+            self.settle(0, i64::MAX, true);
+        }
+
+        /// Keeps an index from other processes until no instance uses it,
+        /// but for `MARK`, a lock as any other: so others see that the index
+        /// is in use, and wait for the locks they need. Only when no other
+        /// process has it. Refused, the process has no lock on `MARK` either
+        /// until it asks again: two that wait for each other would never end.
+        #[cold]
+        fn own(&mut self) -> Result<(), i32> {
+            let rest = [(0, MARK.0), (MARK.1, i64::MAX)];
+            let mut r = Ok(());
+            for (s, e) in [rest[0], MARK, rest[1]] {
+                r = r.and_then(|()| self.os_lock(s, e, abi::F_WRLCK));
+            }
+            if !self.index.parts.is_empty() {
+                r = r.and_then(|()| self.zeros());
+            }
+            if r.is_err() {
+                let locks = std::mem::take(&mut self.locks);
+                for (s, e) in [rest[0], MARK, rest[1]] {
+                    let _ = self.os_lock(s, e, abi::F_UNLCK);
+                }
+                self.locks = locks;
+                return r;
+            }
+            self.kept.extend(rest);
+            let marked = self.locks.iter().any(|r| r.start < MARK.1 && MARK.0 < r.end);
+            self.lent = marked;
+            // (it only tells others that the index is in use)
+            let _ = self.os_lock(MARK.0, MARK.1, if marked { abi::F_RDLCK } else { abi::F_UNLCK });
+            Ok(())
+        }
+
+        /// The file of an index gets a header of zeros, which is none, once
+        /// this process keeps it and an instance has mapped it (before, it
+        /// may not be one): so another process that maps it meanwhile, and
+        /// goes on when this one is gone, makes the index again from the log.
+        /// Only that, up to `MARK`, and the file stays as long as it is:
+        /// another process may have it mapped by now, waiting for the locks,
+        /// and dies where a page of its memory has no file any more.
+        #[cold]
+        fn zeros(&self) -> Result<(), i32> {
+            let len = self.os.metadata().map_err(|e| abi::errno_from_io(&e))?.len().min(MARK.0 as u64);
+            write_at(&self.os, &[0; MARK.0 as usize][..len as usize], 0).map_err(|e| abi::errno_from_io(&e))
+        }
+
+        /// No instance uses the index any more: its file has it from now on, as
+        /// in C, where it is the memory. Only what is certain to be the index,
+        /// and only while no other process uses the file, which else has seen
+        /// zeros and makes the index again. (SQLite removes the file first, if
+        /// it does: there is nothing to write then. Whoever opens it next cuts
+        /// it, so nothing relies on what is here.)
+        #[cold]
+        fn leave(&mut self) {
+            if self.index.parts.is_empty() || self.index.lost || self.kept.is_empty() {
+                return;
+            }
+            let Ok(d) = self.os.metadata() else { return };
+            #[cfg(unix)]
+            if std::os::unix::fs::MetadataExt::nlink(&d) == 0 {
+                return;
+            }
+            self.lent = true;
+            if self.os_lock(MARK.0, MARK.1, abi::F_WRLCK).is_err() {
+                return;
+            }
+            let parts = self.index.parts.iter().enumerate();
+            let r = parts.map(|(i, p)| (i * PART, p)).take_while(|(at, _)| (*at as u64) < d.len()).try_for_each(|(at, p)| {
+                write_at(&self.os, &p[..PART.min(d.len() as usize - at)], at as u64)
+            });
+            if r.is_err() {
+                let _ = self.zeros();
+            }
+        }
+
+        /// `F_SETLK`; `keep`: this process keeps the file; `index`: it is one.
+        fn lock(&mut self, owner: u64, start: i64, end: i64, ty: i32, keep: bool, index: bool) -> Result<(), i32> {
+            if ty != abi::F_UNLCK {
+                let ended = self.index.displaced && ty == abi::F_WRLCK && start <= WRITER && WRITER < end;
+                if ended || self.conflict(owner, start, end, ty).is_some() {
+                    return Err(abi::EAGAIN);
+                }
+                if index && self.kept.is_empty() && (start, end) != MARK {
+                    self.own()?;
+                }
+                // To read on what it reads already, as after a transaction,
+                // is never refused: the file is the process's the next time.
+                let reads = |r: &Range| r.owner == owner && !r.alone && r.start <= start && end <= r.end;
+                let keep = keep && !(ty == abi::F_RDLCK && self.locks.iter().any(reads));
+                if !self.is_kept(start, end) {
+                    self.take(start, end, ty, keep || !self.keepers.is_empty())?;
+                }
+                self.set(owner, start, end, ty, keep);
+                return Ok(());
+            }
+            let was = |f: fn(&Range) -> bool| self.locks.iter().any(|r| r.owner == owner && f(r) && r.meets(start, end));
+            let (alone, exclusive) = (was(|r| r.alone), was(Range::exclusive));
+            self.set(owner, start, end, ty, false);
+            if keep && alone && !self.keepers.contains(&owner) && self.locks.iter().any(|r| r.owner == owner && r.alone) {
+                self.keep_for(owner, start, end);
+            }
+            if self.lent && !self.is_kept(start, end) {
+                self.settle(start, end, exclusive);
+            }
+            Ok(())
+        }
+
+        /// Locks the file from now on by `os`, which can write, not by a
+        /// descriptor that cannot (so all its locks only read): `os` has
+        /// them too before the other one gives them back.
+        #[cold]
+        fn lock_by(&mut self, os: OsFile) -> Result<(), i32> {
+            let old = std::mem::replace(&mut self.os, os);
+            #[cfg(all(unix, not(target_os = "linux")))]
+            let mode = std::mem::take(&mut self.mode);
+            #[cfg(windows)]
+            let guards = std::mem::take(&mut self.guards);
+            let all: Vec<_> = self.locks.iter().map(|r| (r.start, r.end)).collect();
+            let r = all.into_iter().try_for_each(|(s, e)| self.os_lock(s, e, abi::F_RDLCK));
+            let other = if r.is_ok() { old } else { std::mem::replace(&mut self.os, old) };
+            // (closing it is not enough: it is an instance's descriptor too)
+            #[cfg(target_os = "linux")]
+            let _ = nix::fcntl::fcntl(&other, nix::fcntl::FcntlArg::F_OFD_SETLK(&flock(0, i64::MAX, abi::F_UNLCK)));
+            #[cfg(all(unix, not(target_os = "linux")))]
+            {
+                let _ = other.unlock();
+                self.mode = if r.is_ok() { self.mode } else { mode };
+            }
+            #[cfg(windows)]
+            {
+                self.guards = if r.is_ok() { std::mem::take(&mut self.guards) } else { guards };
+                drop(other);
+            }
+            self.writable = r.is_ok();
+            r
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_at(f: &File, b: &[u8], at: u64) -> std::io::Result<()> {
+        std::os::unix::fs::FileExt::write_all_at(f, b, at)
+    }
+    #[cfg(windows)]
+    fn write_at(f: &File, b: &[u8], at: u64) -> std::io::Result<()> {
+        let n = std::os::windows::fs::FileExt::seek_write(f, b, at)?;
+        if n == b.len() { Ok(()) } else { Err(std::io::ErrorKind::WriteZero.into()) }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn flock(start: i64, end: i64, ty: i32) -> nix::libc::flock {
+        use nix::libc;
+        let l_type = match ty {
+            abi::F_RDLCK => libc::F_RDLCK,
+            abi::F_WRLCK => libc::F_WRLCK,
+            _ => libc::F_UNLCK,
+        } as i16;
+        let l_len = if end == i64::MAX { 0 } else { end - start };
+        libc::flock { l_type, l_whence: libc::SEEK_SET as i16, l_start: start, l_len, l_pid: 0 }
+    }
+
+    /// A file whose locks or shared memory an instance has used.
+    struct Shared {
+        /// the one its locks are on, open in `state` (an index: the first
+        /// -shm file it was found by)
+        file: Id,
+        /// an index's database, open for its id's sake
+        _db: Option<OsFile>,
+        state: Mutex<State>,
+        /// counts the changes to the state's index
+        changes: AtomicU64,
+    }
+
+    /// A database's log that an instance has open, or that was left when the
+    /// last one closed it.
+    struct OpenLog {
+        /// its database's file
+        db: Id,
+        /// (of use only while it is open: a closed file has no id on Windows)
+        log: Id,
+        /// the name of the database the log is named after
+        name: Vec<u8>,
+        uses: usize,
+    }
+
+    fn logs() -> MutexGuard<'static, Vec<OpenLog>> {
+        static LOGS: Mutex<Vec<OpenLog>> = Mutex::new(Vec::new());
+        locked(&LOGS)
+    }
+
+    /// What the system says of files by their names.
+    pub struct Names {
+        /// the id of a file; who has it open knows it by the same
+        pub id: fn(&[u8]) -> Option<Id>,
+        /// whether a file that is closed has the same id when it is open again
+        pub lasting: bool,
+        /// (0: there is none)
+        pub size: fn(&[u8]) -> u64,
+        /// whether two names are one file's
+        pub same: fn(&[u8], &[u8]) -> bool,
+    }
+
+    /// An instance's descriptor of a database's log: the file by the
+    /// database's name and `-wal`.
+    pub struct Log {
+        db: Id,
+    }
+
+    impl Log {
+        /// `open`s the log of the database `db` by the database's name, unless
+        /// the database has another one (None): then it has a second name, a
+        /// hard link, or was renamed, or its log removed, while it is open. A
+        /// library finds the index by the database, so one index would be for
+        /// both logs: by one log's frames the other's are read, and copied
+        /// into the database, as pages they are not (C does that).
+        ///
+        /// A log may be left when it is closed, with commits the database has
+        /// not got: SQLite copies them only if nobody else reads the
+        /// database. Written by another name meanwhile, the database would be
+        /// damaged when that log is read again. So a log counts until it is
+        /// gone or empty; while its database has not got the name, it is
+        /// nobody's.
+        ///
+        /// Of the logs that were left only `db`'s is looked at: a file that is
+        /// open for a moment, for that, is in the way of who removes it.
+        pub fn open(
+            db: Id, name: &[u8], names: &Names, open: impl FnOnce() -> Option<(i32, Id)>,
+        ) -> Option<(i32, Option<Log>)> {
+            let log_of = |name: &[u8]| [name, b"-wal"].concat();
+            let mut logs = logs();
+            // the one that is open, else those that were left (another file may
+            // have the name of one by now: its log is none of `db`'s)
+            let known = logs.iter().position(|l| l.uses > 0 && l.db == db);
+            if let Some(l) = known.map(|i| &logs[i]) {
+                if (names.id)(&log_of(name)) != Some(l.log) {
+                    return None;
+                }
+            } else {
+                let mut other = false;
+                logs.retain(|l| {
+                    if l.uses > 0 {
+                        return true;
+                    }
+                    let now = (names.id)(&l.name);
+                    let its = now == Some(db) && (l.db == db || !names.lasting);
+                    if now.is_some() && !its {
+                        return true;
+                    }
+                    // (a name that is gone may come back)
+                    let left = (names.size)(&log_of(&l.name)) > 0;
+                    other |= left && its && !(names.same)(&log_of(&l.name), &log_of(name));
+                    left
+                });
+                if other {
+                    return None;
+                }
+            }
+            let Some((fd, log)) = open() else { return Some((-1, None)) };
+            match known.map(|i| &mut logs[i]) {
+                Some(l) => {
+                    l.uses += 1;
+                    // (the directory was renamed)
+                    if (names.id)(&l.name) != Some(db) {
+                        l.name = name.to_vec();
+                    }
+                }
+                None => {
+                    logs.retain(|l| l.uses > 0 || l.name != name);
+                    logs.push(OpenLog { db, log, name: name.to_vec(), uses: 1 });
+                }
+            }
+            Some((fd, Some(Log { db })))
+        }
+
+        /// The file by this name was removed: none is left, if it was a log.
+        pub fn removed(file: &[u8]) {
+            if let Some(name) = file.strip_suffix(b"-wal") {
+                logs().retain(|l| l.uses > 0 || l.name != name);
+            }
+        }
+    }
+
+    impl Drop for Log {
+        fn drop(&mut self) {
+            if let Some(l) = logs().iter_mut().find(|l| l.uses > 0 && l.db == self.db) {
+                l.uses -= 1;
+            }
+        }
+    }
+
+    type All = HashMap<Key, (Arc<Shared>, usize)>;
+
+    /// The files' shared states, each with the number of instances that use it.
+    fn all() -> MutexGuard<'static, All> {
+        static ALL: OnceLock<Mutex<All>> = OnceLock::new();
+        locked(ALL.get_or_init(Default::default))
+    }
+
+    /// An instance's use of a file's locks and shared memory, from its first
+    /// to when the instance has the file open no more.
+    pub struct Use {
+        pub key: Key,
+        /// the file it came with (`Shared::file`: an index's may be another)
+        came_with: Id,
+        owner: u64,
+        file: Arc<Shared>,
+    }
+
+    /// The memory of an instance that has a copy of an index.
+    pub trait Copied {
+        fn part(&mut self, i: usize) -> Option<&mut [u8]>;
+    }
+
+    /// What a copy of an index was when it was last brought together with
+    /// the shared one: its first bytes, and the count of changes.
+    pub struct Seen {
+        pub head: [u8; HEAD],
+        changes: u64,
+    }
+
+    impl Use {
+        /// Of `file`, which `key` finds. `os`, if no instance uses it yet: a
+        /// descriptor to lock the file by, whether it can write, and an
+        /// index's database. Refused where the file is in use as another
+        /// thing: an index as a database, or as the index of another one,
+        /// which has the name of the first now, and may have its log too.
+        /// Nothing says whether it has, so neither one index for both is
+        /// right, nor two. The first one writes no more then: where the new
+        /// database was empty, SQLite has removed the log by that name, and
+        /// what is still added to it is in no file when it is closed. (It
+        /// can still copy its log into the database by a checkpoint, which
+        /// keeps what it had. In C the new one cuts the index, and the first
+        /// gets errors, for that too.)
+        pub fn new(
+            key: Key, file: Id, owner: u64, os: impl FnOnce() -> Result<(OsFile, bool, Option<OsFile>), i32>,
+        ) -> Result<Use, i32> {
+            let mut all = all();
+            if let Some((other, (f, _))) = all.iter().find(|(k, (f, _))| **k != key && f.file == file) {
+                if let (Key::Index(_), Key::Index(_)) = (other, key) {
+                    locked(&f.state).index.displaced = true;
+                }
+                return Err(abi::EAGAIN);
+            }
+            let came_with = file;
+            if let Some((file, uses)) = all.get_mut(&key) {
+                *uses += 1;
+                return Ok(Use { key, came_with, owner, file: file.clone() });
+            }
+            let (os, writable, _db) = os()?;
+            let state = State {
+                os,
+                writable,
+                keepers: Vec::new(),
+                locks: Vec::new(),
+                kept: Vec::new(),
+                lent: false,
+                index: Index::default(),
+                #[cfg(all(unix, not(target_os = "linux")))]
+                mode: super::LockMode::None,
+                #[cfg(windows)]
+                guards: Vec::new(),
+            };
+            let file = Arc::new(Shared { file, _db, state: Mutex::new(state), changes: AtomicU64::new(0) });
+            all.insert(key, (file.clone(), 1));
+            Ok(Use { key, came_with, owner, file })
+        }
+
+        /// `F_SETLK`. `writable`: through a descriptor that can write; one
+        /// that cannot never takes away what the instance has locked for
+        /// writing through another: a program that keeps a file for itself
+        /// (SQLite's unix-excl) keeps it while it also reads it through one
+        /// of its own (D50). `os`: the descriptor, for this process to lock
+        /// the file by.
+        pub fn lock(
+            &self, start: i64, end: i64, ty: i32, writable: bool, keep: bool, os: impl FnOnce() -> Result<OsFile, i32>,
+        ) -> Result<(), i32> {
+            let mut st = locked(&self.file.state);
+            if !writable {
+                if ty == abi::F_WRLCK {
+                    // (in a process SQLite asks its own connections first)
+                    let taken = st.conflict(self.owner, start, end, ty).is_some();
+                    return Err(if taken { abi::EAGAIN } else { abi::EBADF });
+                }
+                if st.writing(self.owner, start, end) {
+                    return Ok(());
+                }
+            } else if !st.writable && ty != abi::F_UNLCK {
+                if self.came_with != self.file.file {
+                    return Err(abi::EAGAIN);
+                }
+                st.lock_by(os()?)?;
+            }
+            match st.lock(self.owner, start, end, ty, keep, writable && self.is_index()) {
+                Err(abi::EAGAIN) if ty == abi::F_RDLCK && self.marks(start, end) && st.conflict(self.owner, start, end, ty).is_none() => {
+                    st.set(self.owner, start, end, ty, false);
+                    Ok(())
+                }
+                r => r,
+            }
+        }
+
+        /// Whether the range is an index's `MARK` and the system does not say
+        /// who has what (all but Linux: only that a lock is refused). Another
+        /// process that has it uses the index then: the instance shall have
+        /// the mark too, and be refused what it locks next (`State::own`).
+        /// SQLite would wait for one that makes the file, ten seconds.
+        fn marks(&self, start: i64, end: i64) -> bool {
+            cfg!(not(target_os = "linux")) && self.is_index() && (start, end) == MARK
+        }
+
+        /// The memory of an index, not a file (`Key`).
+        pub fn is_index(&self) -> bool {
+            matches!(self.key, Key::Index(_))
+        }
+
+        /// The handle this process locks the instance's file by, to write an
+        /// index's file by too: Windows lets no other write where that has a
+        /// lock.
+        #[cfg(windows)]
+        pub fn handle(&self) -> Option<OsFile> {
+            let st = locked(&self.file.state);
+            (self.is_index() && st.writable && self.came_with == self.file.file).then(|| st.os.clone())
+        }
+
+        /// Whether the instance has a lock on the file, a database's.
+        pub fn has_database(&self) -> bool {
+            !self.is_index() && locked(&self.file.state).locks.iter().any(|r| r.owner == self.owner)
+        }
+
+        /// The instance closes the last descriptor for which the file is kept.
+        pub fn unkeep(&self) {
+            locked(&self.file.state).unkeep(self.owner);
+        }
+
+        /// `F_GETLK`: the type of a lock in the way (`F_UNLCK`: none).
+        pub fn test(&self, start: i64, end: i64, ty: i32) -> Result<i32, i32> {
+            let mut st = locked(&self.file.state);
+            if let Some(r) = st.conflict(self.owner, start, end, ty) {
+                return Ok(if r.write { abi::F_WRLCK } else { abi::F_RDLCK });
+            }
+            for (s, e) in st.not_kept(start, end) {
+                let other = st.os_test(s, e, ty, self.is_index())?;
+                if other != abi::F_UNLCK && self.marks(start, end) {
+                    return Ok(abi::F_RDLCK);
+                }
+                if other != abi::F_UNLCK {
+                    return Ok(other);
+                }
+            }
+            Ok(abi::F_UNLCK)
+        }
+
+        /// Part `i` of the index, for a new copy: only to an instance that
+        /// has a lock on the file, and only what this process can own.
+        pub fn part(&self, i: usize, to: &mut [u8]) -> Result<(), i32> {
+            let st = &mut *locked(&self.file.state);
+            if !st.writable || !st.locks.iter().any(|r| r.owner == self.owner) {
+                return Err(abi::ENODEV);
+            }
+            if st.index.parts.is_empty() && !st.kept.is_empty() {
+                st.zeros()?;
+            }
+            while st.index.parts.len() <= i {
+                let mut part = Vec::new();
+                part.try_reserve_exact(PART).map_err(|_| abi::ENOMEM)?;
+                part.resize(PART, 0);
+                st.index.parts.push(part.into());
+            }
+            to.copy_from_slice(&st.index.parts[i]);
+            Ok(())
+        }
+
+        /// The instance goes and its copy with it, whatever it stored there.
+        pub fn lose(&self) {
+            locked(&self.file.state).index.lost = true;
+        }
+
+        /// Whether another instance has changed the index since `seen`.
+        pub fn changed(&self, seen: &Seen) -> bool {
+            self.file.changes.load(Ordering::Acquire) != seen.changes
+        }
+
+        /// The bytes the instances' index has: a -shm file made anew, or one
+        /// of another name, has fewer.
+        pub fn size(&self) -> usize {
+            locked(&self.file.state).index.parts.len() * PART
+        }
+
+        /// Brings the copy up to what other instances made of the index.
+        pub fn catch_up(&self, copy: &mut dyn Copied, seen: &mut Seen) {
+            self.exchange(&mut locked(&self.file.state).index, copy, seen, false);
+        }
+
+        /// Gives the others what this instance did to its copy (see `exchange`).
+        pub fn publish(&self, copy: &mut dyn Copied, seen: &mut Seen) {
+            if copy.part(0).is_some_and(|p| p[..HEAD] != seen.head) {
+                self.exchange(&mut locked(&self.file.state).index, copy, seen, true);
+            }
+        }
+
+        /// Brings the instance's copy and the shared index together: what
+        /// others changed is copied in and, to `publish`, what this one did
+        /// is copied out, both only as much as there is of it: the changed
+        /// words of the first `HEAD` bytes, and the frames the header says
+        /// are new. That is all a reader looks at.
+        ///
+        /// The rule: what an instance stored in its copy is given to the
+        /// others before its next call by which they can see that it went on
+        /// (`posix::publish`): any lock or unlock of any file, a write, a
+        /// file made, cut, closed or removed, the end of the map. So no one
+        /// sees something an instance did after a store and not the store,
+        /// and that is all that processors promise of shared memory: an
+        /// instance that has not published yet is one whose stores the
+        /// others do not see yet. It asks nothing of SQLite's locks, which
+        /// are not always on this file: in locking_mode=EXCLUSIVE, and while
+        /// it closes a log, SQLite changes an index by the lock of the
+        /// database file alone. (An index in one connection's own memory,
+        /// where the mode was set before the log was opened, or where a VFS
+        /// has no shared memory, is not here at all.)
+        ///
+        /// The other way, an instance sees what others published after each
+        /// lock it gets, on any file, and at a memory barrier: SQLite reads
+        /// again after it has a lock what it read before (walTryBeginRead).
+        fn exchange(&self, index: &mut Index, copy: &mut dyn Copied, seen: &mut Seen, publish: bool) {
+            let changes = self.file.changes.load(Ordering::Relaxed);
+            let news_in = changes != seen.changes;
+            if !news_in && !publish {
+                return;
+            }
+            let Some(mine) = copy.part(0).and_then(|p| p.first_chunk::<HEAD>()) else { return };
+            let mut mine = *mine;
+            let news_out = publish && mine != seen.head;
+            if !news_in && !news_out {
+                return;
+            }
+            let Some(theirs) = index.parts.first().and_then(|p| p.first_chunk::<HEAD>()) else { return };
+            let mut theirs = *theirs;
+            if news_out && mine[HEADER] != seen.head[HEADER] {
+                by_part(news(&theirs, &mine), |i, new| {
+                    if let (Some(to), Some(from)) = (index.parts.get_mut(i), copy.part(i)) {
+                        append(to, from, i == 0, new);
+                    }
+                });
+            } else if news_in && theirs[HEADER] != seen.head[HEADER] {
+                by_part(news(&seen.head, &theirs), |i, new| {
+                    if let (Some(to), Some(from)) = (copy.part(i), index.parts.get(i)) {
+                        append(to, from, i == 0, new);
+                    }
+                });
+            }
+            let words = mine.chunks_exact_mut(4).zip(theirs.chunks_exact_mut(4)).zip(seen.head.chunks_exact_mut(4));
+            for ((mine, theirs), seen) in words {
+                if mine == seen {
+                    mine.copy_from_slice(theirs);
+                    seen.copy_from_slice(theirs);
+                } else if publish {
+                    theirs.copy_from_slice(mine);
+                    seen.copy_from_slice(mine);
+                }
+            }
+            if let Some(p) = copy.part(0) {
+                p[..HEAD].copy_from_slice(&mine);
+            }
+            seen.changes = changes;
+            if news_out {
+                index.parts[0][..HEAD].copy_from_slice(&theirs);
+                seen.changes = changes + 1;
+                self.file.changes.store(seen.changes, Ordering::Release);
+            }
+        }
+
+        /// A new copy's: its first bytes, just copied.
+        pub fn seen(&self, head: [u8; HEAD]) -> Seen {
+            Seen { head, changes: self.file.changes.load(Ordering::Acquire) }
+        }
+
+        /// The file now ends at `size`: what is shared of it past there is zero.
+        pub fn truncated(&self, size: usize) {
+            let st = &mut *locked(&self.file.state);
+            for (i, p) in st.index.parts.iter_mut().enumerate() {
+                p[size.saturating_sub(i * PART).min(PART)..].fill(0);
+            }
+            self.file.changes.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    impl Drop for Use {
+        fn drop(&mut self) {
+            // (the list held: another instance finds the file in use, or not)
+            let mut all = all();
+            {
+                let mut st = locked(&self.file.state);
+                st.set(self.owner, 0, i64::MAX, abi::F_UNLCK, false);
+                st.unkeep(self.owner);
+                let uses = all.get_mut(&self.key).map_or(0, |e| {
+                    e.1 -= 1;
+                    e.1
+                });
+                if uses == 0 {
+                    st.leave();
+                    // (now, not when the descriptor is closed: a process
+                    // started meanwhile may have a copy of it for a moment)
+                    st.lent |= !st.kept.is_empty();
+                    st.kept.clear();
+                    all.remove(&self.key);
+                }
+                st.settle(0, i64::MAX, true);
+            }
+        }
+    }
 }
 
-/// How the name of a file ends that may have a shared map: SQLite's memory of
-/// its write-ahead log, made again from the log when it says nothing. What
-/// such a map has in the file is lost (`own_file`), so no other file gets one.
-const SCRATCH: &[u8] = b"-shm";
+/// An instance's copy of an index.
+struct IndexCopy {
+    used: std::sync::Arc<shared::Use>,
+    /// where its parts are in the instance's memory
+    parts: Vec<Option<Ptr>>,
+    seen: shared::Seen,
+}
 
-/// Whether the instance has the file for itself, for a shared map of it
-/// (`own_file`).
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum SharedMap {
-    /// it has no shared map
-    #[default]
-    None,
-    /// it does: every lock it asks for is granted
-    Owned,
-    /// another one uses the file: every lock is refused until that ends
-    Refused,
+struct Parts<'a> {
+    mem: &'a mut [u8],
+    at: &'a [Option<Ptr>],
+}
+
+impl shared::Copied for Parts<'_> {
+    fn part(&mut self, i: usize) -> Option<&mut [u8]> {
+        let at = (*self.at.get(i)?)?;
+        Some(self.mem.bytes_mut(at, shared::PART))
+    }
+}
+
+/// Brings the instance's copies up to what others made of the indexes.
+fn catch_up(mem: &mut [u8], m: &mut Core) {
+    for c in m.posix.indexes.iter_mut().filter(|c| c.used.changed(&c.seen)) {
+        c.used.catch_up(&mut Parts { mem, at: &c.parts }, &mut c.seen);
+    }
+}
+
+/// Gives the other instances what this one did to its copies of indexes:
+/// called before each call by which others can see that it went on, which is
+/// the rule that makes copies as good as shared memory
+/// (`shared::Use::exchange`).
+fn publish(mem: &mut [u8], m: &mut Core) {
+    for c in m.posix.indexes.iter_mut() {
+        c.used.publish(&mut Parts { mem, at: &c.parts }, &mut c.seen);
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        self.abandon();
+    }
+}
+
+impl State {
+    /// Lets go of every file, as the end of a process does (`Core::stopped`, and
+    /// the instance's end): what it did to its indexes since its last call is
+    /// not published, its locks are gone, and its descriptors are no more. It
+    /// needs nothing of the instance's memory (`Core::retire`). The indexes go
+    /// first: nobody else uses one that was changed in
+    /// locking_mode=EXCLUSIVE, and the next one that gets the database file
+    /// makes it again from the log. (The one place that lets go of them.)
+    pub(super) fn abandon(&mut self) {
+        self.indexes.drain(..).for_each(|c| c.used.lose());
+        // (first: a file that is closed gets another id on Windows)
+        self.logs.clear();
+        plat::close_all(self);
+    }
+}
+
+/// The database that fd's file is the index of (`shared::Index`), if fd is an
+/// index's: its id. SQLite's unixOpenSharedMemory asks about the database's
+/// file (for its mode), opens the -shm file, and locks that at `MARK` before
+/// anything else. So it is the file asked about last before fd was opened,
+/// where the first lock is that one, and whoever opens an index reads the
+/// database, that is, has a lock on it. Its name says nothing: a database may
+/// have such a name, and another file the database's by now.
+fn index_of(m: &Core, fd: i32) -> Option<i32> {
+    let (_, db) = m.posix.opened_after.iter().find(|(f, _)| *f == fd)?;
+    plat::in_use(&m.posix, *db)?.0.has_database().then_some(*db)
+}
+
+/// `fcntl`'s record locks: the instance's among this process's
+/// (`shared`), this process's among the system's.
+fn record_lock(m: &mut M, fd: i32, cmd: i32, p: Ptr) -> Result<i32, i32> {
+    let ty = m.ld::<i16>(p) as i32;
+    let (start, len): (i64, i64) = (m.ld(p.add(8)), m.ld(p.add(16)));
+    let known = matches!(ty, abi::F_RDLCK | abi::F_WRLCK) || (ty == abi::F_UNLCK && cmd != abi::F_GETLK);
+    if !known || m.ld::<i16>(p.add(2)) as i32 != abi::SEEK_SET || start < 0 || len < 0 {
+        return Err(abi::EINVAL);
+    }
+    let end = if len == 0 { i64::MAX } else { start.saturating_add(len) };
+    let db = if (start, end) == shared::MARK { index_of(m, fd) } else { None };
+    match plat::in_use(&m.posix, fd) {
+        None => plat::begin_use(m, fd, db)?,
+        // (a database of the instance's own, as in `Use::new`)
+        Some((used, _)) if db.is_some() && !used.is_index() => return Err(abi::EAGAIN),
+        _ => {}
+    }
+    publish(m.mem, m.core);
+    let r = loop {
+        let Some((used, writable)) = plat::in_use(&m.core.posix, fd) else { break Err(abi::EBADF) };
+        if cmd == abi::F_GETLK {
+            break used.test(start, end, ty);
+        }
+        // (a file only read here is not kept from others who read it)
+        let keep = writable && m.core.posix.kept_fds.contains(&fd);
+        match used.lock(start, end, ty, writable, keep, || plat::lock_file(m.core, fd)) {
+            Err(abi::EAGAIN) if cmd == abi::F_SETLKW => std::thread::sleep(std::time::Duration::from_millis(1)),
+            r => break r.map(|()| 0),
+        }
+    };
+    catch_up(m.mem, m.core);
+    let other = r?;
+    if cmd == abi::F_GETLK {
+        m.st(p, other as i16);
+        m.st(p.add(24), 0i32);
+    }
+    Ok(0)
 }
 
 /// Platform-neutral byte <-> `OsStr` conversions.
@@ -385,7 +1495,7 @@ fn os_path_buf(b: &[u8]) -> std::path::PathBuf {
     std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b))
 }
 
-/// After bytes were written to fd at off: the private maps of that file see them.
+/// After bytes were written to fd at off: the maps of that file see them.
 fn sync_maps(m: &mut M, fd: i32, off: i64, b: &[u8]) {
     if m.posix.maps.is_empty() || b.is_empty() {
         return;
@@ -445,6 +1555,8 @@ fn ret_n(m: &mut M, r: Result<usize, i32>) -> i64 {
 /// gid, rdev, size, blksize, blocks, then atime, mtime, ctime with their
 /// nanoseconds.
 pub const STAT_SIZE: usize = 144;
+/// where it has the file's size
+const STAT_SIZE_AT: i64 = 48;
 /// glibc's struct flock on x86-64 (32 bytes): l_type (i16), l_whence
 /// (i16), l_start (i64 at 8), l_len (i64 at 16), l_pid (i32 at 24).
 pub const FLOCK_SIZE: usize = 32;
@@ -457,6 +1569,7 @@ pub const FLOCK_SIZE: usize = 32;
 mod plat {
     use super::*;
     use nix::libc;
+    use std::sync::Arc;
 
     /// One of the standard streams as a file of its own (a duplicate of its
     /// descriptor, for what std's streams do not offer: its metadata).
@@ -495,18 +1608,21 @@ mod plat {
         }
     }
 
+    fn id_at(p: &[u8]) -> Option<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(os_path_buf(p)).ok().map(|md| (md.dev(), md.ino()))
+    }
+
+    pub const NAMES: shared::Names = shared::Names {
+        id: id_at,
+        lasting: true,
+        size: |p| std::fs::metadata(os_path_buf(p)).map_or(0, |md| md.len()),
+        same: |a, b| id_at(a).is_some_and(|id| id_at(b) == Some(id)),
+    };
+
     pub fn file_id(m: &Core, fd: i32) -> Option<(u64, u64)> {
         use std::os::unix::fs::MetadataExt;
         with_file(m, fd, |f| f.metadata()).ok().map(|md| (md.dev(), md.ino()))
-    }
-
-    /// The file whose locks fd takes, if it can take any.
-    pub fn lock_key(m: &Core, fd: i32) -> Option<(u64, u64)> {
-        m.posix.fd_files.get(&fd).copied()
-    }
-
-    pub fn is_read_only(m: &Core, fd: i32) -> bool {
-        m.posix.read_only_fds.contains(&fd)
     }
 
     pub fn open64(m: &mut M, p: Ptr, flags: i32, va: Ptr) -> i32 {
@@ -579,10 +1695,13 @@ mod plat {
             Ok(f) => {
                 let fd = f.as_raw_fd();
                 m.posix.files.insert(fd, f);
-                if flags & abi::O_ACCMODE == abi::O_RDONLY {
-                    m.posix.read_only_fds.insert(fd);
+                if let Some(id) = file_id(m, fd) {
+                    let files = &mut m.posix.fd_files;
+                    let key = shared::Key::File(id);
+                    let used = files.iter().find(|(_, f)| f.key == key).and_then(|(_, f)| f.used.clone());
+                    let writable = flags & abi::O_ACCMODE != abi::O_RDONLY;
+                    files.push((fd, FdFile { id, key, writable, used }));
                 }
-                opened(m, fd, &host_path);
                 fd
             }
             Err(e) => fail(m, errno_of(&e)),
@@ -590,8 +1709,9 @@ mod plat {
     }
 
     pub fn close(m: &mut M, fd: i32) -> i32 {
-        closed(m, fd);
-        m.posix.read_only_fds.remove(&fd);
+        if let Some(i) = m.posix.fd_files.iter().position(|(n, _)| *n == fd) {
+            m.posix.fd_files.swap_remove(i);
+        }
         match m.posix.files.remove(&fd) {
             Some(f) => {
                 drop(f);
@@ -603,77 +1723,46 @@ mod plat {
         }
     }
 
-    #[cfg(target_os = "linux")]
-    fn opened(m: &mut M, fd: i32, _path: &std::path::Path) {
-        let Some(id) = file_id(m, fd) else { return };
-        if let Some(e) = m.posix.locks.get_mut(&id) {
-            e.1 += 1;
-        } else {
-            let again = format!("/proc/self/fd/{fd}");
-            let l = File::options()
-                .read(true)
-                .write(true)
-                .open(&again)
-                .or_else(|_| m.posix.files[&fd].try_clone())
-                .ok();
-            m.posix.locks.insert(id, (l, 1));
-        }
-        m.posix.fd_files.insert(fd, id);
+    /// The use of fd's file, if the instance has locked or shared it, and
+    /// whether fd can write.
+    pub fn in_use(s: &State, fd: i32) -> Option<(&Arc<shared::Use>, bool)> {
+        let (_, f) = s.fd_files.iter().find(|(n, _)| *n == fd)?;
+        Some((f.used.as_ref()?, f.writable))
     }
 
-    #[cfg(not(target_os = "linux"))]
-    fn opened(m: &mut M, fd: i32, path: &std::path::Path) {
-        let Some(id) = file_id(m, fd) else { return };
-        if let Some(e) = m.posix.locks.get_mut(&id) {
-            e.refs += 1;
-        } else {
-            // Open an independent open file description for OFD-scoped flock(2)
-            // locking (macOS lacks /proc/self/fd and F_OFD_SETLK).
-            let l = File::options()
-                .read(true)
-                .write(true)
-                .open(path)
-                .or_else(|_| File::options().read(true).open(path))
-                .or_else(|_| m.posix.files[&fd].try_clone())
-                .ok();
-            m.posix.locks.insert(
-                id,
-                UnixLockEntry {
-                    file: l,
-                    path: path.to_path_buf(),
-                    refs: 1,
-                    ranges: Vec::new(),
-                    os_lock: LockMode::None,
-                },
-            );
+    /// The instance uses fd's file from now on (`in_use`), as the index of
+    /// `db`'s, if there is one.
+    pub fn begin_use(m: &mut Core, fd: i32, db: Option<i32>) -> Result<(), i32> {
+        let file = |fd: i32| m.posix.fd_files.iter().find(|(n, _)| *n == fd).map(|(_, f)| f).ok_or(abi::EBADF);
+        let f = file(fd)?;
+        let (id, writable) = (f.id, f.writable);
+        let key = match db {
+            Some(db) => shared::Key::Index(file(db)?.id),
+            None => f.key,
+        };
+        let u = Arc::new(shared::Use::new(key, id, m.id, || {
+            Ok((lock_file(m, fd)?, writable, db.map(|db| lock_file(m, db)).transpose()?))
+        })?);
+        for (_, f) in m.posix.fd_files.iter_mut().filter(|(n, f)| *n == fd || f.key == key) {
+            (f.key, f.used) = (key, Some(u.clone()));
         }
-        m.posix.fd_files.insert(fd, id);
+        Ok(())
     }
 
-    #[cfg(target_os = "linux")]
-    fn closed(m: &mut M, fd: i32) {
-        let st = &mut m.posix;
-        let Some(id) = st.fd_files.remove(&fd) else { return };
-        if let Some(e) = st.locks.get_mut(&id) {
-            e.1 -= 1;
-            if e.1 == 0 {
-                st.locks.remove(&id);
-                st.holds.remove(&id);
-            }
+    /// Closes the instance's files, those of its indexes first (`State::abandon`).
+    pub fn close_all(s: &mut State) {
+        for f in s.fd_files.iter_mut().map(|(_, f)| f).filter(|f| f.used.as_ref().is_some_and(|u| u.is_index())) {
+            f.used = None;
         }
+        s.fd_files.clear();
+        s.files.clear();
     }
 
-    #[cfg(not(target_os = "linux"))]
-    fn closed(m: &mut M, fd: i32) {
-        let st = &mut m.posix;
-        let Some(id) = st.fd_files.remove(&fd) else { return };
-        if let Some(e) = st.locks.get_mut(&id) {
-            e.refs -= 1;
-            if e.refs == 0 {
-                st.locks.remove(&id);
-                st.holds.remove(&id);
-            }
-        }
+    /// A descriptor to lock fd's file by: fd again (a lock is the open
+    /// file's, not the descriptor's, and one that can write gives exclusive
+    /// ones; to open the file once more may be refused by now).
+    pub fn lock_file(m: &Core, fd: i32) -> Result<File, i32> {
+        with_file(m, fd, File::try_clone)
     }
 
     pub fn read(m: &mut M, fd: i32, buf: Ptr, n: u64) -> i64 {
@@ -831,157 +1920,8 @@ mod plat {
         use nix::fcntl::{FcntlArg, FdFlag, fcntl as nix_fcntl};
         match cmd {
             abi::F_GETLK | abi::F_SETLK | abi::F_SETLKW => {
-                #[cfg(target_os = "linux")]
-                {
-                    let p: Ptr = m.ld(va);
-                    let l_type = match m.ld::<i16>(p) as i32 {
-                        abi::F_RDLCK => libc::F_RDLCK as i16,
-                        abi::F_WRLCK => libc::F_WRLCK as i16,
-                        abi::F_UNLCK => libc::F_UNLCK as i16,
-                        _ => return fail(m, abi::EINVAL),
-                    };
-                    let l_whence = match m.ld::<i16>(p.add(2)) as i32 {
-                        abi::SEEK_SET => libc::SEEK_SET as i16,
-                        abi::SEEK_CUR => libc::SEEK_CUR as i16,
-                        abi::SEEK_END => libc::SEEK_END as i16,
-                        _ => return fail(m, abi::EINVAL),
-                    };
-                    let mut fl = libc::flock {
-                        l_type,
-                        l_whence,
-                        l_start: m.ld(p.add(8)),
-                        l_len: m.ld(p.add(16)),
-                        l_pid: 0,
-                    };
-                    let lock = m
-                        .posix
-                        .fd_files
-                        .get(&fd)
-                        .and_then(|id| m.posix.locks.get(id))
-                        .and_then(|e| e.0.as_ref());
-                    let f = match lock.or(m.posix.files.get(&fd)) {
-                        Some(f) => f,
-                        None => return fail(m, abi::EBADF),
-                    };
-                    let r = match cmd {
-                        abi::F_GETLK => nix_fcntl(f, FcntlArg::F_OFD_GETLK(&mut fl)),
-                        abi::F_SETLK => nix_fcntl(f, FcntlArg::F_OFD_SETLK(&fl)),
-                        _ => nix_fcntl(f, FcntlArg::F_OFD_SETLKW(&fl)),
-                    };
-                    match r {
-                        Ok(v) => {
-                            if cmd == abi::F_GETLK {
-                                let out_type = match fl.l_type as i32 {
-                                    libc::F_RDLCK => abi::F_RDLCK as i16,
-                                    libc::F_WRLCK => abi::F_WRLCK as i16,
-                                    _ => abi::F_UNLCK as i16,
-                                };
-                                let out_whence = match fl.l_whence as i32 {
-                                    libc::SEEK_CUR => abi::SEEK_CUR as i16,
-                                    libc::SEEK_END => abi::SEEK_END as i16,
-                                    _ => abi::SEEK_SET as i16,
-                                };
-                                m.st(p, out_type);
-                                m.st(p.add(2), out_whence);
-                                m.st(p.add(8), fl.l_start);
-                                m.st(p.add(16), fl.l_len);
-                                m.st(p.add(24), fl.l_pid);
-                            }
-                            v
-                        }
-                        Err(e) => fail(m, abi::errno_from_nix(e)),
-                    }
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    let p: Ptr = m.ld(va);
-                    let ty = m.ld::<i16>(p) as i32;
-                    let start: i64 = m.ld(p.add(8));
-                    let len: i64 = m.ld(p.add(16));
-                    let Some(id) = m.posix.fd_files.get(&fd).copied() else {
-                        return fail(m, abi::EBADF);
-                    };
-                    if cmd == abi::F_GETLK {
-                        let (cur, probe_path) = match m.posix.locks.get(&id) {
-                            Some(e) => (e.os_lock, e.path.clone()),
-                            None => return fail(m, abi::EBADF),
-                        };
-                        let conflict = match (cur, ty) {
-                            (LockMode::Exclusive, _) => false,
-                            (LockMode::Shared, abi::F_RDLCK) => false,
-                            // The instance reads the file, so nobody has a part of it
-                            // locked for writing. That others read it too is no conflict:
-                            // SQLite asks here whether a writer is alive (the RESERVED
-                            // byte, which is never locked for reading), and would take a
-                            // crashed one's journal for a live one's and not roll it back.
-                            (LockMode::Shared, _) if !m.posix.scratch_fds.contains(&fd) => false,
-                            (LockMode::Shared, _) => {
-                                // Probe on our own lock fd: try_lock succeeds iff no other holder exists.
-                                let Some(f) = m.posix.locks.get(&id).and_then(|e| e.file.as_ref()) else {
-                                    return fail(m, abi::EBADF);
-                                };
-                                match f.try_lock() {
-                                    Ok(()) => {
-                                        let _ = f.lock_shared();
-                                        false
-                                    }
-                                    Err(std::fs::TryLockError::WouldBlock) => true,
-                                    Err(std::fs::TryLockError::Error(e)) => return fail(m, errno_of(&e)),
-                                }
-                            }
-                            (LockMode::None, _) => {
-                                // Open a fresh OFD to test against other instances and processes.
-                                let f = File::options()
-                                    .read(true)
-                                    .open(&probe_path)
-                                    .or_else(|_| {
-                                        m.posix.locks.get(&id).and_then(|e| e.file.as_ref()).ok_or_else(|| {
-                                            std::io::Error::from_raw_os_error(libc::EBADF)
-                                        })?.try_clone()
-                                    });
-                                let f = match f {
-                                    Ok(f) => f,
-                                    Err(e) => return fail(m, errno_of(&e)),
-                                };
-                                let res = if ty == abi::F_RDLCK { f.try_lock_shared() } else { f.try_lock() };
-                                match res {
-                                    Ok(()) => {
-                                        let _ = f.unlock();
-                                        false
-                                    }
-                                    Err(std::fs::TryLockError::WouldBlock) => true,
-                                    Err(std::fs::TryLockError::Error(e)) => return fail(m, errno_of(&e)),
-                                }
-                            }
-                        };
-                        if conflict {
-                            m.st(p, abi::F_WRLCK as i16);
-                            m.st(p.add(24), 0i32);
-                        } else {
-                            m.st(p, abi::F_UNLCK as i16);
-                        }
-                        return 0;
-                    }
-                    let blocking = cmd == abi::F_SETLKW;
-                    let Some(entry) = m.posix.locks.get_mut(&id) else {
-                        return fail(m, abi::EBADF);
-                    };
-                    let (next_ranges, want) = match update_lock_ranges(&entry.ranges, start, len, ty) {
-                        Ok(v) => v,
-                        Err(e) => return fail(m, e),
-                    };
-                    let Some(ref f) = entry.file else {
-                        return fail(m, abi::EBADF);
-                    };
-                    match apply_std_lock(f, entry.os_lock, want, blocking) {
-                        Ok(()) => {
-                            entry.ranges = next_ranges;
-                            entry.os_lock = want;
-                            0
-                        }
-                        Err(e) => fail(m, e),
-                    }
-                }
+                let p: Ptr = m.ld(va);
+                record_lock(m, fd, cmd, p).unwrap_or_else(|e| fail(m, e))
             }
             abi::F_GETFL => match with_fd(m, fd, |f| nix_fcntl(f, FcntlArg::F_GETFL)) {
                 Ok(v) => host_flags_to_linux_fl(v),
@@ -1160,11 +2100,14 @@ mod plat {
 // Windows backend (pure std, zero nix, zero unsafe)
 // =========================================================================
 
+#[cfg(all(windows, test))]
+pub(super) use plat::open_files;
 #[cfg(windows)]
 mod plat {
     use super::*;
     use std::os::windows::fs::FileExt;
     use std::os::windows::fs::OpenOptionsExt;
+    use std::sync::Arc;
 
     const FILE_SHARE_ALL: u32 = 1 | 2 | 4; // FILE_SHARE_READ | WRITE | DELETE
 
@@ -1185,14 +2128,137 @@ mod plat {
         s.replace('/', "\\").to_ascii_lowercase()
     }
 
-    fn alloc_inode(m: &mut M, key: &str) -> u64 {
-        if let Some(&ino) = m.posix.win_inodes.get(key) {
-            return ino;
+    /// The device of what has a number by its path: a directory, an entry of
+    /// one. (Nothing is shared by it.)
+    const BY_PATH: u64 = 2;
+
+    /// The number of what is at a path, the same in every instance.
+    fn alloc_inode(_m: &mut M, key: &str) -> u64 {
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock, PoisonError};
+        static ALL: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+        let mut all = ALL.get_or_init(Default::default).lock().unwrap_or_else(PoisonError::into_inner);
+        let next = all.len() as u64 + 2;
+        *all.entry(key.to_owned()).or_insert(next)
+    }
+
+    /// The files the instances have open, by their numbers, and the last number.
+    type Numbers = (u64, Vec<(u64, std::sync::Weak<File>)>);
+    pub fn open_files() -> std::sync::MutexGuard<'static, Numbers> {
+        static OPEN: std::sync::Mutex<Numbers> = std::sync::Mutex::new((0, Vec::new()));
+        OPEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// An open file's number: the same for every handle of it in this
+    /// process, and never another file's. std says of no two handles whether
+    /// they are one file's, and a path may be another file's by now; but a
+    /// lock by one is in the way of the others. The first of two bytes that
+    /// only this process asks for, far behind what SQLite locks, is locked by
+    /// `f`; a handle of the same file gets the second and not the first. (Who
+    /// gets neither has a file that somebody locked whole: it is not `f`'s,
+    /// which would have got none; and none can be locked whole meanwhile.)
+    /// `stays`: an instance has the handle from now on.
+    fn number(f: &Arc<File>, stays: bool) -> u64 {
+        let (last, open) = &mut *open_files();
+        open.retain(|(_, f)| f.strong_count() > 0);
+        let at = (1 << 62) + 2 * std::process::id() as i64;
+        let lock = |f: &Arc<File>, at| shared::guard(f, at, at + 1, true);
+        let mine = lock(f, at);
+        // (refused, `f` has a number of its own: to an instance that has the
+        // file by another one it is another process, by the system's locks)
+        let same = |o: &Arc<File>| {
+            let second = lock(o, at + 1);
+            mine.is_ok() && second.is_ok() && matches!(lock(o, at), Err(abi::EAGAIN))
+        };
+        let known = open.iter().find(|(_, o)| o.upgrade().is_some_and(|o| same(&o))).map(|(n, _)| *n);
+        let n = known.unwrap_or_else(|| {
+            *last += 1;
+            *last
+        });
+        if stays {
+            open.push((n, Arc::downgrade(f)));
         }
-        m.posix.win_next_ino = m.posix.win_next_ino.saturating_add(1).max(2);
-        let ino = m.posix.win_next_ino;
-        m.posix.win_inodes.insert(key.to_owned(), ino);
-        ino
+        n
+    }
+
+    pub const NAMES: shared::Names = shared::Names {
+        id: |p| {
+            let WinPath::Host(p) = to_host_path(p) else { return None };
+            Some((1, number_at(&p))).filter(|id| id.1 != 0)
+        },
+        lasting: false,
+        size: |p| match to_host_path(p) {
+            WinPath::Host(p) => std::fs::metadata(p).map_or(0, |md| md.len()),
+            _ => 0,
+        },
+        same: |a, b| {
+            let (WinPath::Host(p), WinPath::Host(q)) = (to_host_path(a), to_host_path(b)) else { return false };
+            if p == q {
+                return true;
+            }
+            // (a file has its number while it is open)
+            let open = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_ALL).open(p);
+            open.map(Arc::new).is_ok_and(|f| number(&f, true) == number_at(&q))
+        },
+    };
+
+    /// The number of the file at a path (0: it cannot be opened).
+    fn number_at(p: &Path) -> u64 {
+        let f = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_ALL).open(p);
+        f.map_or(0, |f| number(&Arc::new(f), false))
+    }
+
+    fn entry(s: &State, fd: i32) -> Option<(&WinOpenFile, usize, bool)> {
+        let WinFd::File { idx, writable, .. } = s.win_fds.get(&fd)? else { return None };
+        Some((s.win_files.get(*idx)?.as_ref()?, *idx, *writable))
+    }
+
+    /// The use of fd's file, if the instance has locked or shared it, and
+    /// whether fd can write.
+    pub fn in_use(s: &State, fd: i32) -> Option<(&Arc<shared::Use>, bool)> {
+        let WinFd::File { used, writable, .. } = s.win_fds.get(&fd)? else { return None };
+        Some((used.as_ref()?, *writable))
+    }
+
+    /// The instance uses fd's file from now on (`in_use`), as the index of
+    /// `db`'s, if there is one.
+    pub fn begin_use(m: &mut Core, fd: i32, db: Option<i32>) -> Result<(), i32> {
+        let (e, idx, _) = entry(&m.posix, fd).ok_or(abi::EBADF)?;
+        let id = (1, e.ino);
+        let key = match db {
+            Some(db) => entry(&m.posix, db).map(|(db, ..)| shared::Key::Index((1, db.ino))).ok_or(abi::EBADF)?,
+            None => shared::Key::File(id),
+        };
+        let u = Arc::new(shared::Use::new(key, id, m.id, || {
+            Ok((lock_file(m, fd)?, e.writable, db.map(|db| lock_file(m, db)).transpose()?))
+        })?);
+        if let Some(Some(e)) = m.posix.win_files.get_mut(idx) {
+            e.file = u.handle().or(e.file.take());
+        }
+        for (f, other) in m.posix.win_fds.iter_mut() {
+            if let WinFd::File { idx: i, used, .. } = other
+                && (*f == fd || *i == idx && used.is_none() && !u.is_index())
+            {
+                *used = Some(u.clone());
+            }
+        }
+        Ok(())
+    }
+
+    /// Closes the instance's files, those of its indexes first (`State::abandon`).
+    pub fn close_all(s: &mut State) {
+        for f in s.win_fds.values_mut() {
+            if let WinFd::File { used, .. } = f {
+                used.take_if(|u| u.is_index());
+            }
+        }
+        s.win_fds.clear();
+        s.win_files.clear();
+    }
+
+    /// A handle to lock fd's file by: the instance's.
+    pub fn lock_file(m: &Core, fd: i32) -> Result<Arc<File>, i32> {
+        entry(&m.posix, fd).and_then(|(e, ..)| e.file.clone()).ok_or(abi::EBADF)
     }
 
     fn alloc_fd(m: &mut M, entry: WinFd) -> i32 {
@@ -1205,11 +2271,8 @@ mod plat {
         fd
     }
 
-    fn find_open_by_key(m: &Core, key: &str) -> Option<usize> {
-        m.posix
-            .win_files
-            .iter()
-            .position(|slot| slot.as_ref().is_some_and(|e| e.key == key))
+    fn find_open(m: &Core, ino: u64) -> Option<usize> {
+        m.posix.win_files.iter().position(|slot| slot.as_ref().is_some_and(|e| e.ino == ino))
     }
 
     fn push_open_file(m: &mut M, entry: WinOpenFile) -> usize {
@@ -1299,22 +2362,10 @@ mod plat {
 
     pub fn file_id(m: &Core, fd: i32) -> Option<(u64, u64)> {
         match m.posix.win_fds.get(&fd)? {
-            WinFd::File { idx, .. } => m.posix.win_files.get(*idx)?.as_ref().map(|e| (e.dev, e.ino)),
+            WinFd::File { idx, .. } => m.posix.win_files.get(*idx)?.as_ref().map(|e| (1, e.ino)),
             WinFd::Dir { dev, ino, .. } => Some((*dev, *ino)),
             WinFd::Urandom => Some((0, 0)),
         }
-    }
-
-    /// The file whose locks fd takes, if it can take any.
-    pub fn lock_key(m: &Core, fd: i32) -> Option<(u64, u64)> {
-        match m.posix.win_fds.get(&fd)? {
-            WinFd::File { .. } => file_id(m, fd),
-            _ => None,
-        }
-    }
-
-    pub fn is_read_only(m: &Core, fd: i32) -> bool {
-        matches!(m.posix.win_fds.get(&fd), Some(WinFd::File { writable: false, .. }))
     }
 
     pub fn open64(m: &mut M, p: Ptr, flags: i32, _va: Ptr) -> i32 {
@@ -1351,55 +2402,15 @@ mod plat {
                 }
                 let key = canonical_key(&host);
                 let ino = alloc_inode(m, &key);
-                return alloc_fd(m, WinFd::Dir { path: host, dev: 1, ino });
+                return alloc_fd(m, WinFd::Dir { path: host, dev: BY_PATH, ino });
             }
         } else if (flags & abi::O_DIRECTORY) != 0 {
             return fail(m, abi::ENOENT);
         }
 
-        let key = canonical_key(&host);
         let is_excl = (flags & abi::O_CREAT) != 0 && (flags & abi::O_EXCL) != 0;
         let is_creat = (flags & abi::O_CREAT) != 0;
         let is_trunc = (flags & abi::O_TRUNC) != 0;
-
-        // Reuse existing shared OS handle inside this Core so mandatory LockFileEx
-        // never blocks another logical fd of the same instance.
-        if let Some(idx) = find_open_by_key(m, &key) {
-            if is_excl {
-                return fail(m, abi::EEXIST);
-            }
-            let need_upgrade = want_write && !m.posix.win_files[idx].as_ref().unwrap().writable;
-            if need_upgrade {
-                let mut o = std::fs::OpenOptions::new();
-                o.read(true).write(true).share_mode(FILE_SHARE_ALL);
-                if is_trunc {
-                    o.truncate(true);
-                }
-                if !m.posix.win_files[idx].as_ref().unwrap().guards.is_empty() {
-                    return fail(m, abi::EACCES);
-                }
-                match o.open(&host) {
-                    Ok(f) => {
-                        let e = m.posix.win_files[idx].as_mut().unwrap();
-                        e.file = Some(std::sync::Arc::new(f));
-                        e.writable = true;
-                        e.refs += 1;
-                    }
-                    Err(e) => return fail(m, errno_of(&e)),
-                }
-            } else {
-                let e = m.posix.win_files[idx].as_mut().unwrap();
-                if is_trunc && want_write {
-                    if let Some(ref f) = e.file {
-                        if let Err(err) = f.set_len(0) {
-                            return fail(m, errno_of(&err));
-                        }
-                    }
-                }
-                e.refs += 1;
-            }
-            return alloc_fd(m, WinFd::File { idx, pos: 0, writable: want_write, append });
-        }
 
         // The shared handle is writable where it can be, also for a read-only
         // logical fd (which refuses writes itself): a later read-write one
@@ -1424,33 +2435,41 @@ mod plat {
         }
         match both.map_or_else(|| o.open(&host), Ok) {
             Ok(f) => {
-                let ino = alloc_inode(m, &key);
-                let idx = push_open_file(
-                    m,
-                    WinOpenFile {
-                        file: Some(std::sync::Arc::new(f)),
-                        path: host,
-                        key,
-                        dev: 1,
-                        ino,
-                        writable: handle_writable,
-                        refs: 1,
-                        guards: Vec::new(),
-                        pending_unlink: Vec::new(),
-                    },
-                );
-                alloc_fd(m, WinFd::File { idx, pos: 0, writable: want_write, append })
+                let file = std::sync::Arc::new(f);
+                let ino = number(&file, true);
+                // One shared OS handle inside this Core, so mandatory
+                // LockFileEx never blocks another logical fd of the instance.
+                let idx = match find_open(m, ino) {
+                    Some(idx) => {
+                        if let Some(Some(e)) = m.posix.win_files.get_mut(idx) {
+                            e.refs += 1;
+                            if handle_writable && !e.writable {
+                                (e.file, e.writable) = (Some(file), true);
+                            }
+                        }
+                        idx
+                    }
+                    None => {
+                        let (file, writable) = (Some(file), handle_writable);
+                        push_open_file(m, WinOpenFile { file, ino, writable, refs: 1, pending_unlink: Vec::new() })
+                    }
+                };
+                let used = m.posix.win_fds.values().find_map(|f| match f {
+                    WinFd::File { idx: i, used: Some(u), .. } if *i == idx && !u.is_index() => Some(u.clone()),
+                    _ => None,
+                });
+                alloc_fd(m, WinFd::File { idx, pos: 0, writable: want_write, append, used })
             }
             Err(e) => fail(m, errno_of(&e)),
         }
     }
 
     pub fn close(m: &mut M, fd: i32) -> i32 {
-        let id = lock_key(m, fd);
         let Some(entry) = m.posix.win_fds.remove(&fd) else {
             return if (0..=2).contains(&fd) { 0 } else { fail(m, abi::EBADF) };
         };
-        if let WinFd::File { idx, .. } = entry {
+        if let WinFd::File { idx, used, .. } = entry {
+            drop(used);
             let remove = if let Some(Some(e)) = m.posix.win_files.get_mut(idx) {
                 e.refs -= 1;
                 e.refs == 0
@@ -1461,9 +2480,6 @@ mod plat {
                 // Dropping WinOpenFile closes the OS handle (releasing LockFileEx) and
                 // removes any pending_unlink renamed files.
                 m.posix.win_files[idx] = None;
-                if let Some(id) = id {
-                    m.posix.holds.remove(&id);
-                }
             }
         }
         0
@@ -1513,7 +2529,7 @@ mod plat {
             return ret_n(m, r.map(|_| v.len()).map_err(|e| errno_of(&e)));
         }
         let Some((idx, pos, writable, append)) = m.posix.win_fds.get(&fd).and_then(|w| match w {
-            WinFd::File { idx, pos, writable, append } => Some((*idx, *pos, *writable, *append)),
+            WinFd::File { idx, pos, writable, append, .. } => Some((*idx, *pos, *writable, *append)),
             _ => None,
         }) else {
             return fail(m, abi::EBADF) as i64;
@@ -1599,7 +2615,7 @@ mod plat {
                 let Some(ref f) = e.file else { return fail(m, abi::EBADF) };
                 match f.metadata() {
                     Ok(md) => {
-                        let b = stat_bytes_win(e.dev, e.ino, &md);
+                        let b = stat_bytes_win(1, e.ino, &md);
                         m.bytes_mut(st, STAT_SIZE).copy_from_slice(&b);
                         0
                     }
@@ -1648,9 +2664,11 @@ mod plat {
         let r = if follow { std::fs::metadata(&host) } else { std::fs::symlink_metadata(&host) };
         match r {
             Ok(md) => {
-                let key = canonical_key(&host);
-                let ino = alloc_inode(m, &key);
-                let buf = stat_bytes_win(1, ino, &md);
+                let (dev, ino) = match md.is_file() {
+                    true => (1, number_at(&host)),
+                    false => (BY_PATH, alloc_inode(m, &canonical_key(&host))),
+                };
+                let buf = stat_bytes_win(dev, ino, &md);
                 m.bytes_mut(st, STAT_SIZE).copy_from_slice(&buf);
                 0
             }
@@ -1738,169 +2756,10 @@ mod plat {
     }
 
     pub fn fcntl64(m: &mut M, fd: i32, cmd: i32, va: Ptr) -> i32 {
-        use std::sync::Arc;
-        let lock_len_of = |len: i64| -> usize { if len == 0 { 1usize << 40 } else { len as usize } };
-        let acquire_guard = |f: &Arc<File>, write: bool, start: i64, end: i64, blocking: bool| {
-            let mode = if write { file_guard::Lock::Exclusive } else { file_guard::Lock::Shared };
-            let l = if end == i64::MAX { 1usize << 40 } else { (end - start) as usize };
-            if blocking {
-                file_guard::lock(Arc::clone(f), mode, start as usize, l)
-            } else {
-                file_guard::try_lock(Arc::clone(f), mode, start as usize, l)
-            }
-        };
         match cmd {
             abi::F_GETLK | abi::F_SETLK | abi::F_SETLKW => {
                 let p: Ptr = m.ld(va);
-                let ty = m.ld::<i16>(p) as i32;
-                let start: i64 = m.ld(p.add(8));
-                let len: i64 = m.ld(p.add(16));
-                if start < 0 || len < 0 {
-                    return fail(m, abi::EINVAL);
-                }
-                let end = if len == 0 { i64::MAX } else { start.saturating_add(len) };
-                let Some(idx) = (match m.posix.win_fds.get(&fd) {
-                    Some(WinFd::File { idx, .. }) => Some(*idx),
-                    _ => None,
-                }) else {
-                    return fail(m, abi::EBADF);
-                };
-                if cmd == abi::F_GETLK {
-                    if ty != abi::F_RDLCK && ty != abi::F_WRLCK {
-                        return fail(m, abi::EINVAL);
-                    }
-                    let (self_blocks, probe_path) = match m.posix.win_files.get(idx).and_then(|s| s.as_ref()) {
-                        Some(e) => {
-                            let covered = e
-                                .guards
-                                .iter()
-                                .any(|(gs, ge, gw, _)| *gs < end && *ge > start && (*gw || ty == abi::F_RDLCK));
-                            (covered, e.path.clone())
-                        }
-                        None => return fail(m, abi::EBADF),
-                    };
-                    if self_blocks {
-                        m.st(p, abi::F_UNLCK as i16);
-                        return 0;
-                    }
-                    let probe = std::fs::OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .share_mode(FILE_SHARE_ALL)
-                        .open(&probe_path)
-                        .or_else(|_| {
-                            std::fs::OpenOptions::new()
-                                .read(true)
-                                .share_mode(FILE_SHARE_ALL)
-                                .open(&probe_path)
-                        });
-                    let probe = match probe {
-                        Ok(f) => f,
-                        Err(e) => return fail(m, errno_of(&e)),
-                    };
-                    let want = if ty == abi::F_RDLCK {
-                        file_guard::Lock::Shared
-                    } else {
-                        file_guard::Lock::Exclusive
-                    };
-                    let l = lock_len_of(len);
-                    match file_guard::try_lock(&probe, want, start as usize, l) {
-                        Ok(g) => {
-                            drop(g);
-                            m.st(p, abi::F_UNLCK as i16);
-                        }
-                        Err(e) if abi::errno_from_io(&e) == abi::EAGAIN => {
-                            m.st(p, abi::F_WRLCK as i16);
-                            m.st(p.add(24), 0i32);
-                        }
-                        Err(e) => return fail(m, errno_of(&e)),
-                    }
-                    return 0;
-                }
-                let blocking = cmd == abi::F_SETLKW;
-                let Some(Some(entry)) = m.posix.win_files.get_mut(idx) else {
-                    return fail(m, abi::EBADF);
-                };
-                let Some(ref f) = entry.file else {
-                    return fail(m, abi::EBADF);
-                };
-                let f = Arc::clone(f);
-                match ty {
-                    abi::F_UNLCK => {
-                        let old = std::mem::take(&mut entry.guards);
-                        let mut detached = Vec::new();
-                        for g in old {
-                            if g.0 < end && g.1 > start {
-                                detached.push((g.0, g.1, g.2));
-                            } else {
-                                entry.guards.push(g);
-                            }
-                        }
-                        // Drop detached guards before re-acquiring any trimmed remnants.
-                        for (gs, ge, gw) in detached {
-                            if gs < start {
-                                if let Ok(ng) = acquire_guard(&f, gw, gs, start, false) {
-                                    entry.guards.push((gs, start, gw, ng));
-                                }
-                            }
-                            if ge > end {
-                                if let Ok(ng) = acquire_guard(&f, gw, end, ge, false) {
-                                    entry.guards.push((end, ge, gw, ng));
-                                }
-                            }
-                        }
-                        0
-                    }
-                    abi::F_RDLCK | abi::F_WRLCK => {
-                        let want_write = ty == abi::F_WRLCK;
-                        if entry
-                            .guards
-                            .iter()
-                            .any(|(gs, ge, gw, _)| *gs <= start && *ge >= end && *gw == want_write)
-                        {
-                            return 0;
-                        }
-                        let old = std::mem::take(&mut entry.guards);
-                        let mut detached = Vec::new();
-                        for g in old {
-                            if g.0 < end && g.1 > start {
-                                detached.push((g.0, g.1, g.2));
-                            } else {
-                                entry.guards.push(g);
-                            }
-                        }
-                        // Win32 LockFileEx fails if overlapping ranges are locked twice on the same handle;
-                        // release detached overlapping guards (already dropped above) before acquiring.
-                        match acquire_guard(&f, want_write, start, end, blocking) {
-                            Ok(ng) => {
-                                entry.guards.push((start, end, want_write, ng));
-                                for (gs, ge, gw) in detached {
-                                    if gs < start {
-                                        if let Ok(rg) = acquire_guard(&f, gw, gs, start, false) {
-                                            entry.guards.push((gs, start, gw, rg));
-                                        }
-                                    }
-                                    if ge > end {
-                                        if let Ok(rg) = acquire_guard(&f, gw, end, ge, false) {
-                                            entry.guards.push((end, ge, gw, rg));
-                                        }
-                                    }
-                                }
-                                0
-                            }
-                            Err(e) => {
-                                let code = abi::errno_from_io(&e);
-                                for (gs, ge, gw) in detached {
-                                    if let Ok(rg) = acquire_guard(&f, gw, gs, ge, false) {
-                                        entry.guards.push((gs, ge, gw, rg));
-                                    }
-                                }
-                                fail(m, code)
-                            }
-                        }
-                    }
-                    _ => fail(m, abi::EINVAL),
-                }
+                record_lock(m, fd, cmd, p).unwrap_or_else(|e| fail(m, e))
             }
             abi::F_GETFL => match m.posix.win_fds.get(&fd) {
                 Some(WinFd::File { writable, append, .. }) => {
@@ -1938,8 +2797,7 @@ mod plat {
             WinPath::VirtualRoot => return fail(m, abi::EISDIR),
             WinPath::Urandom => return fail(m, abi::EACCES),
         };
-        let key = canonical_key(&host);
-        let open_idx = find_open_by_key(m, &key);
+        let open_idx = find_open(m, number_at(&host));
         if open_idx.is_none() {
             match std::fs::remove_file(&host) {
                 Ok(()) => return 0,
@@ -1960,8 +2818,9 @@ mod plat {
             Ok(_) => {}
             Err(e) => return fail(m, errno_of(&e)),
         }
-        m.posix.win_unlink_seq = m.posix.win_unlink_seq.wrapping_add(1);
-        let seq = m.posix.win_unlink_seq;
+        // (the process's: another instance's file may still have its name)
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let name = host.file_name().and_then(|n| n.to_str()).unwrap_or("file");
         let trash = host.with_file_name(format!(".{name}.oxdel.{}.{seq}", std::process::id()));
         if let Err(e) = std::fs::rename(&host, &trash) {
@@ -2147,14 +3006,48 @@ fn file_id(m: &Core, fd: i32) -> Option<(u64, u64)> {
     plat::file_id(m, fd)
 }
 
+/// The database whose log is the file by the database's `name` and `-wal`,
+/// if the instance has it open. Of the files opened by that name it is the
+/// one SQLite asked about last (for its size), else the one that has the name
+/// now, else the one opened last.
+fn database_of_log(m: &Core, name: &[u8]) -> Option<(u64, u64)> {
+    let names = &m.posix.names;
+    let by_name = |fd: &i32| names.iter().any(|(f, n)| f == fd && n == name);
+    if let Some(fd) = m.posix.asked.filter(by_name) {
+        return file_id(m, fd);
+    }
+    let open = |id| names.iter().any(|(fd, _)| file_id(m, *fd) == Some(id));
+    let now = (plat::NAMES.id)(name).filter(|id| open(*id));
+    now.or_else(|| file_id(m, names.iter().rfind(|(_, n)| n == name)?.0))
+}
+
 pub fn open64(mem: &mut [u8], m: &mut Core, p: Ptr, flags: i32, va: Ptr) -> i32 {
+    publish(mem, m);
     let m = &mut M { mem, core: m };
     if m.is_dead() {
         return fail(m, abi::EIO);
     }
-    let fd = plat::open64(m, p, flags, va);
-    if fd >= 0 && m.cstr(p).ends_with(SCRATCH) {
-        m.posix.scratch_fds.insert(fd);
+    let name = path(m, p);
+    let fd = match name.strip_suffix(b"-wal").and_then(|db| Some((db, database_of_log(m, db)?))) {
+        None => plat::open64(m, p, flags, va),
+        Some((name, db)) => {
+            let open = || {
+                let fd = plat::open64(m, p, flags, va);
+                Some((fd, file_id(m, fd)?))
+            };
+            // (after EISDIR SQLite does not try again, to read only)
+            let Some((fd, log)) = shared::Log::open(db, name, &plat::NAMES, open) else { return fail(m, abi::EISDIR) };
+            m.posix.logs.extend(log.map(|l| (fd, l)));
+            fd
+        }
+    };
+    if fd >= 0 {
+        m.posix.names.push((fd, name));
+    }
+    if fd >= 0
+        && let Some(asked) = m.posix.asked
+    {
+        m.posix.opened_after.push((fd, asked));
     }
     fd
 }
@@ -2162,15 +3055,30 @@ pub fn open(mem: &mut [u8], m: &mut Core, p: Ptr, flags: i32, va: Ptr) -> i32 {
     open64(mem, m, p, flags, va)
 }
 pub fn close(mem: &mut [u8], m: &mut Core, fd: i32) -> i32 {
-    m.posix.scratch_fds.remove(&fd);
+    publish(mem, m);
+    m.posix.asked.take_if(|f| *f == fd);
+    m.posix.opened_after.retain(|(f, asked)| *f != fd && *asked != fd);
+    let kept = m.posix.kept_fds.len();
+    m.posix.kept_fds.retain(|f| *f != fd);
+    if m.posix.kept_fds.len() < kept
+        && let Some((used, _)) = plat::in_use(&m.posix, fd)
+        && !m.posix.kept_fds.iter().any(|f| plat::in_use(&m.posix, *f).is_some_and(|(u, _)| u.key == used.key))
+    {
+        used.unkeep();
+    }
     let m = &mut M { mem, core: m };
-    plat::close(m, fd)
+    // (first: a file that is closed gets another id on Windows)
+    m.posix.logs.retain(|(f, _)| *f != fd);
+    let r = plat::close(m, fd);
+    m.posix.names.retain(|(f, _)| *f != fd);
+    r
 }
 pub fn read(mem: &mut [u8], m: &mut Core, fd: i32, buf: Ptr, n: u64) -> i64 {
     let m = &mut M { mem, core: m };
     plat::read(m, fd, buf, n)
 }
 pub fn write(mem: &mut [u8], m: &mut Core, fd: i32, buf: Ptr, n: u64) -> i64 {
+    publish(mem, m);
     let m = &mut M { mem, core: m };
     plat::write(m, fd, buf, n)
 }
@@ -2179,12 +3087,32 @@ pub fn pread64(mem: &mut [u8], m: &mut Core, fd: i32, buf: Ptr, n: u64, off: i64
     plat::pread64(m, fd, buf, n, off)
 }
 pub fn pwrite64(mem: &mut [u8], m: &mut Core, fd: i32, buf: Ptr, n: u64, off: i64) -> i64 {
+    publish(mem, m);
     let m = &mut M { mem, core: m };
     plat::pwrite64(m, fd, buf, n, off)
 }
 pub fn fstat64(mem: &mut [u8], m: &mut Core, fd: i32, st: Ptr) -> i32 {
     let m = &mut M { mem, core: m };
-    plat::fstat64(m, fd, st)
+    if m.posix.keeping {
+        // (SQLite asks for a database's file id by the descriptor it will
+        // lock it by, one just opened or one it had: findInodeInfo)
+        if !m.posix.kept_fds.contains(&fd) {
+            m.posix.kept_fds.push(fd);
+        }
+    }
+    let r = plat::fstat64(m, fd, st);
+    if r == 0 {
+        m.posix.asked = Some(fd);
+    }
+    if r == 0
+        && let Some((used, _)) = plat::in_use(&m.posix, fd)
+        && used.is_index()
+    {
+        let size = used.size() as i64;
+        let at = st.add(STAT_SIZE_AT);
+        m.st(at, m.ld::<i64>(at).max(size));
+    }
+    r
 }
 pub fn stat64(mem: &mut [u8], m: &mut Core, p: Ptr, st: Ptr) -> i32 {
     let m = &mut M { mem, core: m };
@@ -2195,8 +3123,7 @@ pub fn lstat64(mem: &mut [u8], m: &mut Core, p: Ptr, st: Ptr) -> i32 {
     plat::lstat64(m, p, st)
 }
 pub fn fstat(mem: &mut [u8], m: &mut Core, fd: i32, st: Ptr) -> i32 {
-    let m = &mut M { mem, core: m };
-    plat::fstat64(m, fd, st)
+    fstat64(mem, m, fd, st)
 }
 pub fn stat(mem: &mut [u8], m: &mut Core, p: Ptr, st: Ptr) -> i32 {
     let m = &mut M { mem, core: m };
@@ -2207,12 +3134,18 @@ pub fn lstat(mem: &mut [u8], m: &mut Core, p: Ptr, st: Ptr) -> i32 {
     plat::lstat64(m, p, st)
 }
 pub fn ftruncate64(mem: &mut [u8], m: &mut Core, fd: i32, n: i64) -> i32 {
+    publish(mem, m);
     let m = &mut M { mem, core: m };
-    plat::ftruncate64(m, fd, n)
+    let r = plat::ftruncate64(m, fd, n);
+    if r == 0
+        && let Some((u, _)) = plat::in_use(&m.posix, fd)
+    {
+        u.truncated(n.max(0) as usize);
+    }
+    r
 }
 pub fn ftruncate(mem: &mut [u8], m: &mut Core, fd: i32, n: i64) -> i32 {
-    let m = &mut M { mem, core: m };
-    plat::ftruncate64(m, fd, n)
+    ftruncate64(mem, m, fd, n)
 }
 pub fn fsync(mem: &mut [u8], m: &mut Core, fd: i32) -> i32 {
     let m = &mut M { mem, core: m };
@@ -2232,167 +3165,38 @@ pub fn fchown(mem: &mut [u8], m: &mut Core, fd: i32, u: u32, g: u32) -> i32 {
 }
 pub fn fcntl64(mem: &mut [u8], m: &mut Core, fd: i32, cmd: i32, va: Ptr) -> i32 {
     let m = &mut M { mem, core: m };
-    locks(m, fd, cmd, va)
+    plat::fcntl64(m, fd, cmd, va)
 }
 pub fn fcntl(mem: &mut [u8], m: &mut Core, fd: i32, cmd: i32, va: Ptr) -> i32 {
     let m = &mut M { mem, core: m };
-    locks(m, fd, cmd, va)
+    plat::fcntl64(m, fd, cmd, va)
 }
-/// fcntl. An instance's descriptors of a file share its locks, as a
-/// process's do, with two rules of its own:
-///
-/// - A lock asked for through a read-only descriptor never takes away what
-///   the instance has locked for writing through another one: a program
-///   that keeps a file for itself (SQLite's unix-excl) keeps it while it
-///   also reads the file through a read-only descriptor, which has locks of
-///   its own there (D50).
-/// - The locks of a file with a shared map are `own_file`'s.
-fn locks(m: &mut M, fd: i32, cmd: i32, va: Ptr) -> i32 {
-    if !matches!(cmd, abi::F_GETLK | abi::F_SETLK | abi::F_SETLKW) {
-        return plat::fcntl64(m, fd, cmd, va);
-    }
-    let p: Ptr = m.ld(va);
-    let (ty, whence) = (m.ld::<i16>(p) as i32, m.ld::<i16>(p.add(2)) as i32);
-    let (start, len): (i64, i64) = (m.ld(p.add(8)), m.ld(p.add(16)));
-    let key = plat::lock_key(m, fd).filter(|_| whence == abi::SEEK_SET && start >= 0 && len >= 0);
-    let Some(key) = key else { return plat::fcntl64(m, fd, cmd, va) };
-    let end = if len == 0 { i64::MAX } else { start.saturating_add(len) };
-    let set = cmd != abi::F_GETLK;
-    let read_only = plat::is_read_only(m, fd);
-    if set && read_only && ty == abi::F_WRLCK {
-        return fail(m, abi::EBADF);
-    }
-    let r = match m.posix.holds.get(&key) {
-        Some(h) if h.shared_map == SharedMap::Owned => {
-            if !set {
-                m.st(p, abi::F_UNLCK as i16);
-            }
-            return 0;
-        }
-        Some(h) if h.shared_map == SharedMap::Refused && set && ty != abi::F_UNLCK => {
-            if own_file(m, fd, key) != SharedMap::Owned {
-                return fail(m, abi::EAGAIN);
-            }
-            0
-        }
-        Some(h) if set && read_only && h.ranges.iter().any(|&(s, e, write)| write && s < end && e > start) => return 0,
-        _ => plat::fcntl64(m, fd, cmd, va),
-    };
-    // Where a file is only locked whole, an instance that has a scratch file for
-    // itself (`own_file`) is not seen to say by a read lock that it uses it.
-    // So it is said here as Linux has it: the file is in use, not being made
-    // (SQLite waits ten seconds for the one, and is busy at once for the
-    // other), and another one may say so too. It gets nothing by that: every
-    // lock it asks for then is refused until it has the file for itself.
-    let r = if !cfg!(target_os = "linux") && m.posix.scratch_fds.contains(&fd) {
-        let e = m.errno();
-        if !set && r != -1 && m.ld::<i16>(p) as i32 == abi::F_WRLCK {
-            m.st(p, abi::F_RDLCK as i16);
-            r
-        } else if set && r == -1 && ty == abi::F_RDLCK && m.ld::<i32>(e) == abi::EAGAIN {
-            m.posix.holds.entry(key).or_default().shared_map = SharedMap::Refused;
-            0
-        } else {
-            r
-        }
-    } else {
-        r
-    };
-    if r != -1 && set {
-        let h = m.posix.holds.entry(key).or_default();
-        let old = std::mem::take(&mut h.ranges);
-        let rest = |(s, e, w): (i64, i64, bool)| [(s, e.min(start), w), (s.max(end), e, w)];
-        h.ranges.extend(old.into_iter().flat_map(rest).filter(|(s, e, _)| s < e));
-        if ty != abi::F_UNLCK {
-            h.ranges.push((start, end, ty == abi::F_WRLCK));
-        }
-    }
-    r
-}
-
-/// Takes fd's file for the instance, which has a shared map of it: no memory
-/// is shared with another process (D50), so the map is right only while
-/// nobody else uses the file. All of it is locked for writing until it is
-/// closed, except what the program has locked for reading, which stays a
-/// read lock, to tell others that the file is in use. Where another one has
-/// a lock on the file, the instance gives up its read locks (two instances
-/// that wait for each other would never end) and each lock it asks for tries
-/// again: a program that takes a lock before it uses the memory waits as for
-/// any lock.
-///
-/// The memory is not written to the file, whose mapped bytes become zero
-/// here, as in the map: they would grow stale. So only a scratch file is
-/// mapped this way (`SCRATCH`), and only one the program has a lock on.
-fn own_file(m: &mut M, fd: i32, key: (u64, u64)) -> SharedMap {
-    let hold = m.posix.holds.entry(key).or_default();
-    let (was, ranges) = (hold.shared_map, hold.ranges.clone());
-    if was == SharedMap::Owned || plat::is_read_only(m, fd) || was == SharedMap::None && ranges.is_empty() {
-        return was;
-    }
-    // (fcntl's argument, in the program's memory: a pointer to a struct flock)
-    let va = m.try_block(8 + FLOCK_SIZE, Kind::Map);
-    if va.is_null() {
-        return was;
-    }
-    let p = va.add(8);
-    let mut set = |m: &mut M, ty: i32, start: i64, len: i64| {
-        m.bytes_mut(p, FLOCK_SIZE).fill(0);
-        m.st(va, p);
-        m.st(p, ty as i16);
-        m.st(p.add(2), abi::SEEK_SET as i16);
-        m.st(p.add(8), start);
-        m.st(p.add(16), len);
-        plat::fcntl64(m, fd, abi::F_SETLK, va)
-    };
-    let read = ranges.into_iter().filter(|r| !r.2).map(|(start, end, _)| (start, if end == i64::MAX { 0 } else { end - start }));
-    let now = if set(m, abi::F_WRLCK, 0, 0) != -1 {
-        // (elsewhere a part of a lock cannot become a read lock at once, and
-        // a read lock is not told from a write lock)
-        #[cfg(target_os = "linux")]
-        for (start, len) in read {
-            set(m, abi::F_RDLCK, start, len);
-        }
-        SharedMap::Owned
-    } else {
-        let e = m.errno();
-        if matches!(m.ld::<i32>(e), abi::EAGAIN | abi::EACCES) {
-            for (start, len) in read {
-                set(m, abi::F_UNLCK, start, len);
-            }
-            SharedMap::Refused
-        } else {
-            was
-        }
-    };
-    m.release(va);
-    m.posix.holds.entry(key).or_default().shared_map = now;
-    if now == SharedMap::Owned {
-        let maps: Vec<(Ptr, usize, i64)> =
-            m.posix.maps.iter().filter(|e| e.shared && e.id == key).map(|e| (e.at, e.len, e.off)).collect();
-        for (at, len, off) in maps {
-            m.bytes_mut(at, len).fill(0);
-            plat::pwrite64(m, fd, at, len as u64, off);
-        }
-    }
-    now
-}
-
 pub fn unlink(mem: &mut [u8], m: &mut Core, p: Ptr) -> i32 {
+    publish(mem, m);
     let m = &mut M { mem, core: m };
     if m.is_dead() {
         return fail(m, abi::EIO);
     }
-    plat::unlink(m, p)
+    let r = plat::unlink(m, p);
+    if r == 0 {
+        shared::Log::removed(&path(m, p));
+    }
+    r
 }
 pub fn access(mem: &mut [u8], m: &mut Core, p: Ptr, mode: i32) -> i32 {
     let m = &mut M { mem, core: m };
     plat::access(m, p, mode)
 }
 pub fn mkdir(mem: &mut [u8], m: &mut Core, p: Ptr, mode: u32) -> i32 {
+    publish(mem, m);
     let m = &mut M { mem, core: m };
+    if m.is_dead() {   // (a VFS's lock)
+        return fail(m, abi::EIO);
+    }
     plat::mkdir(m, p, mode)
 }
 pub fn rmdir(mem: &mut [u8], m: &mut Core, p: Ptr) -> i32 {
+    publish(mem, m);
     let m = &mut M { mem, core: m };
     plat::rmdir(m, p)
 }
@@ -2705,7 +3509,12 @@ pub fn pthread_mutex_init(_mem: &mut [u8], _m: &mut Core, _mu: Ptr, _a: Ptr) -> 
 pub fn pthread_mutex_destroy(_mem: &mut [u8], _m: &mut Core, _mu: Ptr) -> i32 {
     0
 }
-pub fn pthread_mutex_lock(_mem: &mut [u8], _m: &mut Core, _mu: Ptr) -> i32 {
+/// (Taking a mutex shows what others did to shared memory, here other
+/// instances to shared maps.)
+pub fn pthread_mutex_lock(mem: &mut [u8], m: &mut Core, _mu: Ptr) -> i32 {
+    if !m.posix.indexes.is_empty() {
+        catch_up(mem, m);
+    }
     0
 }
 pub fn pthread_mutex_trylock(_mem: &mut [u8], _m: &mut Core, _mu: Ptr) -> i32 {
@@ -2766,30 +3575,27 @@ pub fn dlclose(_mem: &mut [u8], _m: &mut Core, _h: Ptr) -> i32 {
     0
 }
 
-// ---- memory maps: copies (MapEntry); a MAP_SHARED one is a writable one of
-// a scratch file kept from everyone else (`own_file`), or it is refused (D50)
+// ---- memory maps: private copies (MapEntry), and copies of an index that the
+// process's instances share (IndexCopy); another MAP_SHARED is refused (D50)
 
 pub fn mmap64(mem: &mut [u8], m: &mut Core, _a: Ptr, n: u64, prot: i32, flags: i32, fd: i32, off: i64) -> Ptr {
     let m = &mut M { mem, core: m };
     let failed = Ptr::from_addr(u64::MAX);
-    let shared = flags & abi::MAP_SHARED != 0;
-    if fd < 0 || n == 0 || n > u32::MAX as u64 || shared && (prot & abi::PROT_WRITE == 0 || !m.posix.scratch_fds.contains(&fd)) {
+    if fd < 0 || n == 0 || n > u32::MAX as u64 {
         m.set_errno(abi::ENODEV);
         return failed;
+    }
+    if flags & abi::MAP_SHARED != 0 {
+        return map_index(m, n as usize, prot, fd, off).unwrap_or_else(|e| {
+            m.set_errno(e);
+            failed
+        });
     }
     let Some(id) = file_id(m, fd) else {
         m.set_errno(abi::EBADF);
         return failed;
     };
     let len = n as usize;
-    if shared {
-        // (two maps of the same bytes would each have their own)
-        let overlaps = |e: &MapEntry| e.shared && e.id == id && e.off < off + len as i64 && off < e.off + e.len as i64;
-        if m.posix.maps.iter().any(overlaps) || own_file(m, fd, id) == SharedMap::None {
-            m.set_errno(abi::ENODEV);
-            return failed;
-        }
-    }
     let at = m.try_block(len, super::Kind::Map);
     if at.is_null() {
         m.set_errno(abi::ENOMEM);
@@ -2802,32 +3608,72 @@ pub fn mmap64(mem: &mut [u8], m: &mut Core, _a: Ptr, n: u64, prot: i32, flags: i
         return failed;
     }
     v.resize(len, 0);
-    if shared {
-        m.bytes_mut(at, len).fill(0);
-        if m.posix.holds.get(&id).is_some_and(|h| h.shared_map == SharedMap::Owned) {
-            plat::pwrite64(m, fd, at, n, off);
-        }
-    } else if let Ok(got) = plat::pread_raw(m, fd, &mut v, off.max(0) as u64) {
+    if let Ok(got) = plat::pread_raw(m, fd, &mut v, off.max(0) as u64) {
         m.bytes_mut(at, got).copy_from_slice(&v[..got]);
     }
-    m.posix.maps.push(MapEntry { at, len, id, off, shared });
+    m.posix.maps.push(MapEntry { at, len, id, off });
     at
 }
+
+/// Maps the next parts of an index: writable, whole ones, each once.
+fn map_index(m: &mut M, len: usize, prot: i32, fd: i32, off: i64) -> Result<Ptr, i32> {
+    use shared::{HEAD, PART};
+    let whole = off >= 0 && off as usize % PART == 0 && len % PART == 0;
+    let used = plat::in_use(&m.posix, fd).ok_or(abi::ENODEV)?.0.clone();
+    if !whole || prot & abi::PROT_WRITE == 0 || !used.is_index() {
+        return Err(abi::ENODEV);
+    }
+    let (first, n) = (off as usize / PART, len / PART);
+    let i = m.posix.indexes.iter().position(|c| c.used.key == used.key);
+    if first != i.map_or(0, |i| m.posix.indexes[i].parts.len()) {
+        return Err(abi::ENODEV);
+    }
+    let at = m.try_block(len, super::Kind::Map);
+    if at.is_null() {
+        return Err(abi::ENOMEM);
+    }
+    let part = |k: usize| at.add((k * PART) as i64);
+    // (the count before the bytes: changes between are seen again)
+    let mut seen = used.seen([0; HEAD]);
+    for k in 0..n {
+        if let Err(e) = used.part(first + k, m.bytes_mut(part(k), PART)) {
+            m.release(at);
+            return Err(e);
+        }
+    }
+    let i = i.unwrap_or_else(|| {
+        seen.head = m.ld_rec(at);
+        m.posix.indexes.push(IndexCopy { used, parts: Vec::new(), seen });
+        m.posix.indexes.len() - 1
+    });
+    m.posix.indexes[i].parts.extend((0..n).map(|k| Some(part(k))));
+    Ok(at)
+}
+
 pub fn mmap(mem: &mut [u8], m: &mut Core, a: Ptr, n: u64, p: i32, f: i32, fd: i32, o: i64) -> Ptr {
     let m = &mut M { mem, core: m };
     mmap64(m.mem, m.core, a, n, p, f, fd, o)
 }
-pub fn munmap(mem: &mut [u8], m: &mut Core, a: Ptr, _n: u64) -> i32 {
+pub fn munmap(mem: &mut [u8], m: &mut Core, a: Ptr, n: u64) -> i32 {
     let m = &mut M { mem, core: m };
-    let Some(i) = m.posix.maps.iter().position(|e| e.at == a) else {
+    if let Some(i) = m.posix.maps.iter().position(|e| e.at == a) {
+        m.posix.maps.remove(i);
+    } else if let Some(i) = m.posix.indexes.iter().position(|c| c.parts.contains(&Some(a))) {
+        publish(m.mem, m.core);
+        let parts = &mut m.posix.indexes[i].parts;
+        let first = parts.iter().position(|p| *p == Some(a)).unwrap_or(0);
+        parts.iter_mut().skip(first).take((n as usize).div_ceil(shared::PART)).for_each(|p| *p = None);
+        if parts.iter().all(Option::is_none) {
+            m.posix.indexes.remove(i);
+        }
+    } else {
         m.set_errno(abi::EINVAL);
         return -1;
-    };
-    let e = m.posix.maps.remove(i);
-    m.release(e.at);
+    }
+    m.release(a);
     0
 }
-/// msync: nothing to write back (`mmap64`).
+/// msync: nothing to write back (a private map, or an index).
 pub fn msync(_mem: &mut [u8], _m: &mut Core, _a: Ptr, _n: u64, _f: i32) -> i32 {
     0
 }
