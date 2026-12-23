@@ -581,3 +581,76 @@ fn a_wal_file_opened_read_only_and_by_the_unix_vfs() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Run in another process by the test after it: reads the file and holds its
+/// read lock until its input ends.
+#[test]
+fn child_reader() {
+    let Ok(path) = std::env::var("OX_SQLITE_L1_READER") else { return };
+    let mut l = Library::new();
+    let db = l.sqlite3_open_v2(&CString::new(path).unwrap(), OpenFlags::SQLITE_OPEN_READWRITE, Some("unix")).unwrap();
+    exec(&mut l, db, c"BEGIN; SELECT count(*) FROM t");
+    println!("READING");
+    let _ = std::io::stdin().read_line(&mut String::new());
+}
+
+#[test]
+fn a_crashed_transaction_is_not_read_beside_another_reader() {
+    // A crash leaves a part of a transaction in the file and its journal
+    // beside it. Whoever reads the file next rolls it back; while another
+    // process has a read lock that cannot be done, and the file is not read.
+    // (Where a file is only locked whole, on macOS, the other's read lock
+    // was taken for a live writer's, and the crashed rows were read.)
+    use std::io::{BufRead, BufReader, Write};
+    let dir = std::env::temp_dir().join(format!("ox-sqlite-l1-hot-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (file, journal) = (dir.join("a.db"), dir.join("a.db-journal"));
+    let path = CString::new(file.to_str().unwrap()).unwrap();
+    let rw = OpenFlags(SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
+    let mut l = Library::new();
+    let db = l.sqlite3_open_v2(&path, rw, Some("unix")).unwrap();
+    exec(&mut l, db, c"CREATE TABLE t(b, c); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000) INSERT INTO t SELECT '', randomblob(300) FROM n");
+    // what a crash in the middle of a transaction leaves
+    exec(&mut l, db, c"PRAGMA cache_size = 10; BEGIN; UPDATE t SET b = 'x'");
+    let crashed = (std::fs::read(&file).unwrap(), std::fs::read(&journal).unwrap());
+    exec(&mut l, db, c"ROLLBACK");
+    assert!(!journal.exists());
+    assert_ne!(std::fs::read(&file).unwrap(), crashed.0);
+    assert_eq!(l.sqlite3_close(db), Ok(()));
+
+    // the other reader is there, then the crashed files are
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["child_reader", "--exact", "--nocapture", "--test-threads=1"])
+        .env("OX_SQLITE_L1_READER", &file)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = BufReader::new(child.stdout.take().unwrap()).lines();
+    assert!(said.any(|l| l.unwrap().contains("READING")));
+    std::fs::OpenOptions::new().write(true).open(&file).unwrap().write_all(&crashed.0).unwrap();
+    std::fs::write(&journal, &crashed.1).unwrap();
+
+    let sql = c"SELECT sum(length(b)) FROM t";
+    let db = l.sqlite3_open_v2(&path, rw, Some("unix")).unwrap();
+    let r = l.sqlite3_exec(db, sql, None);
+    assert_eq!(r.expect_err("the crashed rows were read").code & 0xff, SQLITE_BUSY);
+    let ro = l.sqlite3_open_v2(&path, OpenFlags::SQLITE_OPEN_READONLY, None).unwrap();
+    let r = l.sqlite3_exec(ro, sql, None);
+    assert_eq!(r.expect_err("the crashed rows were read").code & 0xff, SQLITE_READONLY);
+    assert_eq!(l.sqlite3_close(ro), Ok(()));
+
+    // the other reader goes: rolled back, nothing of the crashed one is left
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+    let (s, _) = l.sqlite3_prepare_v2(db, Some(b"SELECT count(*), sum(length(b)) FROM t")).unwrap();
+    let s = s.unwrap();
+    assert_eq!(l.sqlite3_step(s), Ok(Step::Row));
+    assert_eq!((l.sqlite3_column_int64(s, 0), l.sqlite3_column_int64(s, 1)), (1000, 0));
+    assert_eq!(l.sqlite3_finalize(s), Ok(()));
+    assert!(!journal.exists());
+    assert_eq!(integrity_ok(&mut l, db), "ok");
+    assert_eq!(l.sqlite3_close(db), Ok(()));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
