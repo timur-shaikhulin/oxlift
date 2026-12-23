@@ -8,7 +8,7 @@ also compiled to ClangIR, and `cir-rust`, which knows C's types, writes
 the API over those functions ("A library", below). The crate is
 `#![forbid(unsafe_code)]` and depends on the runtime `crt`
 (`lang/c/crt`), whose library part has no `unsafe` either: the operating
-system comes through `std`, `jiff`, `nix` on Unix, and `file-guard` on
+system comes through `std`, `nix` on Unix, and `file-guard` and `jiff` on
 Windows. Only crt's module `host`,
 which the test programs alone use (the terminal, resource limits, ...),
 calls C with `unsafe`; a library crate such as `ox-sqlite` holds crt
@@ -51,7 +51,8 @@ double` values (clang is told to make none of the first kind:
 * **The heap.** A block has a 16-byte header before its bytes (its
   length, its serial number, its kind, whether it is live) and a size
   class (16 bytes apart up to 1,024, then eight for each doubling); a
-  freed block is the next block of its class, its bytes zeroed. A heap
+  freed block is the next block of its class, its bytes zeroed (and when
+  the memory is full, chunks whose blocks are all freed serve any size). A heap
   pointer carries its block's serial number in its high 32 bits, which
   an access ignores and `free`, `realloc` and the API's liveness test
   compare with the header: a stale pointer is known from the block now
@@ -112,8 +113,8 @@ double` values (clang is told to make none of the first kind:
   locks through one description per file and `Core`, `F_OFD_*`): two
   instances in one process exclude each other (D31).
 * **The operating system** (D47; 2026-12-20): through
-  `std`, `jiff` (with `tzdb-bundle-platform`), `nix` on Unix, and `file-guard`
-  on Windows, with no `unsafe`. `crt::linux_abi` maps Linux x86-64 guest ABI
+  `std`, `nix` on Unix, and on Windows `file-guard`, `jiff` (the name of the
+  system's time zone) and `jiff-tzdb` (the zones' files), with no `unsafe`. `crt::linux_abi` maps Linux x86-64 guest ABI
   constants and errnos onto every supported host (`x86_64-unknown-linux-gnu`,
   `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`,
   `x86_64-pc-windows-msvc`, and `aarch64-pc-windows-msvc`), rejecting
@@ -122,7 +123,9 @@ double` values (clang is told to make none of the first kind:
   (`flock(2)`) with per-file range tracking; on Windows, byte-range
   `file-guard` (`LockFileEx`/`UnlockFileEx` over `Arc<File>`), a virtual-POSIX
   `/C:/...` path codec, synthetic `WinFd::Dir`/`Urandom`, and rename-aside
-  open-file `unlink`. `stat` is glibc's struct layout; local time is `jiff`'s.
+  open-file `unlink`. `stat` is glibc's struct layout; local time is
+  `crt::zone`'s, a reader of zone files and of TZ's rules that does what glibc
+  does, also where a file or a rule has a flaw.
   What only the safe programs call (the terminal, the user, resource limits,
   `strftime`, `chdir`, ...) is crt's module `host`, behind its feature `host`,
   with `unsafe`; the safe crate is made without it.
@@ -199,9 +202,9 @@ no code for one.
 This is a commitment to the crates' users: with the default features, no
 `unsafe` in the crates **and none in any crate they depend on**. It is kept for
 the crates' own source, which forbids it. It is **not yet kept for what they
-depend on**: the operating system's calls and local time still come through
-crates that use `unsafe` (`nix` with `libc`, `jiff`, `file-guard` with
-`winapi`), and `ox-rusqlite` has two places that `std`'s `thread_local!`
+depend on**: the operating system's calls still come through crates that use
+`unsafe` (`nix` with `libc`; on Windows `file-guard` with `winapi`, and `jiff`
+for the name of the time zone), and `ox-rusqlite` has two places that `std`'s `thread_local!`
 expands to. They are being replaced.
 
 Where it stands is a list, not a promise:

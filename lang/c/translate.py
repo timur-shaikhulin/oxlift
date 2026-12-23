@@ -270,7 +270,7 @@ def run(cmd, code, cwd=None):
 
 def crt_dependencies(crt):
     """The safe runtime's own [dependencies] and [target.'cfg(...)'.dependencies]
-    lines (lang/c/crt/Cargo.toml: jiff, nix on Unix, file-guard on Windows):
+    lines (lang/c/crt/Cargo.toml: nix on Unix, file-guard and jiff on Windows):
     a library crate that folds crt in depends on what crt does.
     Returns (plain_lines, target_sections)."""
     plain, target_blocks = [], []
@@ -703,7 +703,7 @@ def cargo(e, out, name, src, rs, c_objs, a, l2):
         os.makedirs(crt_dst, exist_ok=True)
         for src_name, dst_name in (("lib.rs", "mod.rs"), ("c.rs", "c.rs"), ("fmt.rs", "fmt.rs"),
                                    ("linux_abi.rs", "linux_abi.rs"), ("objects.rs", "objects.rs"),
-                                   ("ops.rs", "ops.rs"), ("posix.rs", "posix.rs")):
+                                   ("ops.rs", "ops.rs"), ("posix.rs", "posix.rs"), ("zone.rs", "zone.rs")):
             # (not host.rs: what only the programs call, with unsafe)
             dst_p = os.path.join(crt_dst, dst_name)
             with open(os.path.join(crt_src, "src", src_name)) as f:

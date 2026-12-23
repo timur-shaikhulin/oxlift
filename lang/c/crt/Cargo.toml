@@ -10,15 +10,18 @@ path = "src/lib.rs"
 
 # (the safe crate takes this section's lines as its own: lang/c/translate.py)
 [dependencies]
-# the operating system: nix on Unix for what std lacks (the file lock on Linux,
-# access, utimes, the effective user, the page size), jiff for local time.
-jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
 
+# the operating system: nix on Unix for what std lacks (the file lock on Linux,
+# access, utimes, the effective user, the page size); on Windows file-guard for
+# the file lock, jiff for the name of the system's time zone, jiff-tzdb for the
+# zones' files, which Windows does not have.
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.32.0", default-features = false, features = ["fs", "user", "feature"] }
 
 [target.'cfg(windows)'.dependencies]
 file-guard = "0.2"
+jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-bundle-platform"] }
+jiff-tzdb = "0.1"
 
 [features]
 default = ["host"]

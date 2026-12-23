@@ -10,7 +10,7 @@
 //! a deterministic stop. An access to another object inside the memory is
 //! what the C program did, and is not detected.
 //!
-//! Safe Rust only: the operating system through `std`, `nix` and `jiff`
+//! Safe Rust only: the operating system through `std` and a few crates
 //! (`posix`); what only the programs call, with `unsafe`, in `host`.
 
 #![deny(unsafe_code)]
@@ -18,6 +18,7 @@
 pub mod c;
 pub mod linux_abi;
 pub mod posix;
+pub mod zone;
 pub mod objects;
 pub use objects::{call_object, call_object_any, object_is};
 // (only the programs': the safe crate is made without it, and without these
@@ -919,31 +920,18 @@ impl M<'_> {
     }
 
     /// `k` chunks in a row for a new block, the first marked `first`: from
-    /// the shortest free run that has them, else at the heap's end; None when
-    /// the memory cannot. The first `zero` bytes of them are zero.
+    /// the shortest free run that has them, else at the heap's end, else from
+    /// the freed small blocks (`gather`); None when the memory cannot. The
+    /// first `zero` bytes of them are zero.
     fn new_chunks(&mut self, k: u32, first: u32, zero: usize) -> Option<u32> {
-        let run = self.runs_by_len.range((k, 0)..).next().copied();
-        let c = match run {
-            Some((len, c)) => {
-                self.runs_by_len.remove(&(len, c));
-                self.runs.remove(&c);
-                if len > k {
-                    self.runs.insert(c + k, len - k);
-                    self.runs_by_len.insert((len - k, c + k));
-                }
-                c
+        let grow_at = self.grow_at;
+        let c = self.find_chunks(k).or_else(|| {
+            if !self.gather(k) {
+                return None;
             }
-            None => {
-                let end = self.brk as usize + k as usize * CHUNK as usize;
-                if !self.reach(end) {
-                    return None;
-                }
-                self.brk = end as u32;
-                let c = self.chunks.len();
-                self.chunks.resize(c + k as usize, 0);
-                c as u32
-            }
-        };
+            self.grow_at = grow_at;
+            self.find_chunks(k)
+        })?;
         self.chunks[c as usize] = first;
         for back in 1..k {
             self.chunks[(c + back) as usize] = if first & LARGE != 0 { LARGE_REST | back } else { first | back << BACK };
@@ -953,6 +941,83 @@ impl M<'_> {
         self.clean = self.clean.max(self.brk);
         self.top = self.top.max(self.brk);
         Some(start)
+    }
+    /// The first of `k` chunks in a row that no block has.
+    fn find_chunks(&mut self, k: u32) -> Option<u32> {
+        let run = self.runs_by_len.range((k, 0)..).next().copied();
+        match run {
+            Some((len, c)) => {
+                self.runs_by_len.remove(&(len, c));
+                self.runs.remove(&c);
+                if len > k {
+                    self.runs.insert(c + k, len - k);
+                    self.runs_by_len.insert((len - k, c + k));
+                }
+                Some(c)
+            }
+            None => {
+                let end = self.brk as usize + k as usize * CHUNK as usize;
+                if !self.reach(end) {
+                    return None;
+                }
+                self.brk = end as u32;
+                let c = self.chunks.len();
+                self.chunks.resize(c + k as usize, 0);
+                Some(c as u32)
+            }
+        }
+    }
+
+    /// When there is no room for `k` chunks: the chunks whose slots are all
+    /// free, of whatever size class, become free runs. (A freed small block
+    /// waits for the next of its class, and its chunk with it: a large
+    /// database in memory leaves gigabytes of them. Here only, so that `free`
+    /// has nothing to count.) False: they are too few to help. Nothing is
+    /// allocated for the search: the lists are sorted where they are.
+    #[cold]
+    #[inline(never)]
+    fn gather(&mut self, k: u32) -> bool {
+        let mark = |s: &Self, a: u32| s.chunks[((a - s.heap_base) / CHUNK) as usize];
+        let slot = |s: &Self, bin: usize| s.bins[bin].first().map_or(0, |&a| mark(s, a) & ((1 << BACK) - 1));
+        let free: usize = (0..BINS).map(|b| self.bins[b].len() * slot(self, b) as usize).sum();
+        if free < k as usize * CHUNK as usize {
+            return false;
+        }
+        let mut found = false;
+        for bin in 0..BINS {
+            let slot = slot(self, bin);
+            if slot == 0 {
+                continue;
+            }
+            let bytes = span(slot) * CHUNK;
+            // (the lowest address last: it is reused first)
+            let mut list = std::mem::take(&mut self.bins[bin]);
+            list.sort_unstable_by(|a, b| b.cmp(a));
+            let (mut from, mut kept) = (0, 0);
+            while from < list.len() {
+                let c = (list[from] - self.heap_base) / CHUNK - (mark(self, list[from]) >> BACK);
+                let start = self.heap_base + c * CHUNK;
+                let n = list[from..].iter().take_while(|&&a| a >= start).count();
+                // (the newest ones of the class may have slots never used)
+                let (next, end) = self.fresh[bin];
+                let newest = end == start + bytes;
+                let used = if newest { next - start } else { bytes } / slot;
+                if n as u32 == used {
+                    if newest {
+                        self.fresh[bin] = (0, 0);
+                    }
+                    self.free_chunks(c, span(slot));
+                    found = true;
+                } else {
+                    list.copy_within(from..from + n, kept);
+                    kept += n;
+                }
+                from += n;
+            }
+            list.truncate(kept);
+            self.bins[bin] = list;
+        }
+        found
     }
 
     /// Makes the n bytes at address `a` zero: those never used are.
@@ -999,11 +1064,11 @@ impl M<'_> {
         true
     }
 
-    /// The `k` chunks from chunk `c`, a freed large block's: a free run, one
+    /// The `k` chunks from chunk `c`, which no block has now: a free run, one
     /// with the free runs beside it, or the heap's end moved down.
     fn free_chunks(&mut self, mut c: u32, mut k: u32) {
-        // (its first keeps its mark: a pointer to the block finds its header,
-        // which says it was freed)
+        // (the first keeps its mark: a pointer to a large block finds its
+        // header, which says it was freed)
         self.chunks[c as usize + 1..(c + k) as usize].fill(0);
         if let Some((&b, &len)) = self.runs.range(..c).next_back() {
             if b + len == c {
@@ -1192,8 +1257,9 @@ impl M<'_> {
     }
 
     /// C's realloc: in place when the new size has the block's size class
-    /// or a large block finds the chunks after it free (the pointer stays),
-    /// else a new block with the bytes copied and p freed. Bytes it adds are zero.
+    /// or a large block finds the chunks after it free, or gives some back (the
+    /// pointer stays), else a new block with the bytes copied and p freed.
+    /// Bytes it adds are zero. To make a block smaller never fails.
     pub fn realloc(&mut self, p: Ptr, n: u64) -> Ptr {
         if p.is_null() {
             return self.malloc(n);
@@ -1220,7 +1286,17 @@ impl M<'_> {
             return p;
         }
         if let (Slot::Large(k), Slot::Large(new_k)) = (slot_of(old), slot_of(new_len)) {
-            if new_k > k && self.more_chunks((p.off() - HDR as u32 - self.heap_base) / CHUNK, k, new_k) {
+            let c = (p.off() - HDR as u32 - self.heap_base) / CHUNK;
+            if new_k < k {
+                self.set_hdr(p.off(), &Block { len: new_len, ..b });
+                self.chunks[c as usize] = LARGE | new_k;
+                // (no longer this block's)
+                self.chunks[(c + new_k) as usize] = 0;
+                self.free_chunks(c + new_k, k - new_k);
+                self.heap_bytes = self.heap_bytes + new_len - old;
+                return p;
+            }
+            if self.more_chunks(c, k, new_k) {
                 self.set_hdr(p.off(), &Block { len: new_len, ..b });
                 self.zero(p.off() + old as u32, new_len - old);
                 self.clean = self.clean.max(self.brk);
@@ -1231,7 +1307,8 @@ impl M<'_> {
         }
         let q = self.try_block(new_len, Kind::Heap);
         if q.is_null() {
-            return Ptr::NULL;
+            // (no place for a smaller one: the block stays as it is)
+            return if new_len < old { p } else { Ptr::NULL };
         }
         let k = old.min(new_len);
         let (from, to) = (at(p), at(q));
@@ -2020,6 +2097,79 @@ mod tests {
             m.free(kept);
         }
         assert!(m.runs.len() == m.runs_by_len.len());
+    }
+
+    /// A large block made smaller stays where it is, and what it had more is
+    /// free for others. Where there is no place for a smaller block, the block
+    /// stays as it is (ox-sqlite#83).
+    #[test]
+    fn a_block_is_made_smaller_in_a_full_memory() {
+        let (mut mem_, mut core_) = Core::new(&[], 64 << 20);
+        let m = &mut M { mem: &mut mem_, core: &mut core_ };
+        let (a, b) = (m.malloc(4_000_000), m.malloc(100_000));
+        m.memset(a, 7, 4_000_000);
+        let tail = a.add(3_900_000);
+        assert!(m.is_live(tail));
+        // the memory full: no block of 16 kB, then none at all
+        let mut full = Vec::new();
+        for n in [1 << 20, 16_000, 100] {
+            full.extend(std::iter::from_fn(|| Some(m.malloc(n)).filter(|p| !p.is_null())));
+        }
+        let bytes = m.heap_bytes;
+        let small = full.iter().copied().find(|&p| m.size_of(p) == 16_000).unwrap();
+        for p in [b, small] {
+            m.memset(p, 9, 16_000);
+            assert_eq!(m.realloc(p, 40), p);
+            assert!(m.bytes(p, 40).iter().all(|&x| x == 9) && m.is_live(p));
+        }
+        assert_eq!(m.heap_bytes, bytes);
+        assert_eq!(m.realloc(a, 1_000_000), a);
+        assert_eq!((m.size_of(a), m.heap_bytes), (1_000_000, bytes - 3_000_000));
+        assert!(m.bytes(a, 1_000_000).iter().all(|&x| x == 7) && !m.is_live(tail));
+        // the rest is one block's, zero
+        let c = m.malloc(2_990_000);
+        assert!(c.off() > a.off() && c.off() < b.off());
+        assert!(m.bytes(c, 2_990_000).iter().all(|&x| x == 0) && !m.is_live(tail));
+        for p in full.into_iter().chain([a, b, c]) {
+            m.free(p);
+        }
+        assert_eq!(m.heap_bytes, 0);
+    }
+
+    /// The chunks of freed small blocks serve any size once there is no other
+    /// room (ox-sqlite#77); what lives in one keeps its chunks, and a pointer
+    /// to a freed block stays dead.
+    #[test]
+    fn freed_small_blocks_serve_other_sizes_in_a_full_memory() {
+        let (mut mem_, mut core_) = Core::new(&[], 64 << 20);
+        let m = &mut M { mem: &mut mem_, core: &mut core_ };
+        let mut kept = Vec::new();
+        for (round, n) in [4000u64, 13_000, 100, 700, 4000].into_iter().enumerate() {
+            let all: Vec<Ptr> = std::iter::from_fn(|| Some(m.malloc(n)).filter(|p| !p.is_null())).collect();
+            assert!(all.len() as u64 * n > 40 << 20, "{n}: {} blocks", all.len());
+            assert!(all.iter().all(|&p| m.bytes(p, n as usize).iter().all(|&b| b == 0)), "{n}: zero");
+            for &p in &all {
+                m.memset(p, round as i32 + 1, n);
+            }
+            // a few live on, here and there
+            for (i, &p) in all.iter().enumerate() {
+                if i % (all.len() / 3) == 1 { kept.push((p, n as usize, round as u8 + 1)) } else { m.free(p) }
+            }
+            let large = m.malloc(9 << 20);
+            assert!(!large.is_null() && m.bytes(large, 9 << 20).iter().all(|&b| b == 0), "{n}: then a large one");
+            m.memset(large, 0xff, 9 << 20);
+            let gone = |p: &Ptr| !m.is_live(*p) || kept.iter().any(|k| k.0 == *p);
+            assert!(all.iter().all(gone), "{n}: a freed one is live");
+            assert!(panics(|| m.free(all[0])).contains("pointer"));
+            m.free(large);
+            for &(p, n, b) in &kept {
+                assert!(m.is_live(p) && m.bytes(p, n).iter().all(|&x| x == b));
+            }
+        }
+        for (p, ..) in kept {
+            m.free(p);
+        }
+        assert_eq!((m.heap_bytes, m.runs.len()), (0, m.runs_by_len.len()));
     }
 
     /// A handle found live is one until its block is freed: whatever is asked
@@ -3023,9 +3173,9 @@ mod tests {
     #[test]
     fn localtime_is_c_s() {
         let _p = processes();
-        // localtime_r through jiff against the system's `date` (C's), for
-        // zones by name, by file and by POSIX rule (with and without the
-        // dates of its summer time), in and out of summer time
+        // localtime_r against the system's `date` (C's), for zones by name,
+        // by file and by rule (without the dates of its summer time, and
+        // with a flaw: ox-sqlite#95), in and out of summer time
         let Ok(probe) = std::process::Command::new("date").arg("-d").arg("@0").output() else { return };
         if !probe.status.success() {
             return;
@@ -3036,7 +3186,11 @@ mod tests {
         let tm = m.malloc(56);
         let key = m.new_cstr(b"TZ");
         for zone in ["UTC", "America/New_York", "Europe/Berlin", "Asia/Kolkata", "EST5EDT", "<+0330>-3:30",
-            "/usr/share/zoneinfo/Europe/Berlin", ":/usr/share/zoneinfo/Asia/Kolkata", "CET-1CEST", "NZST-12NZDT"] {
+            "/usr/share/zoneinfo/Europe/Berlin", ":/usr/share/zoneinfo/Asia/Kolkata", "CET-1CEST", "NZST-12NZDT",
+            "CET-1CEST,M3.5.0,M10.5.0/3 ", "CET-1 ", "MSK-3\r", "EST5EDT,M3.2.0,M11.1.0,", "IST-5.5", "CET- 1",
+            "IST-0530", "BRT+0300", "CET-1CEST-0200,M3.5.0,M10.5.0/3", "XXX-5:3", "XXX-5:99", "XXX-25", "CET-1CEST ",
+            "CET-1CEST,M3.5.0", "CET-1CEST,M3.5.0/2,", "EST5EDT,M3.2.0/170,M11.1.0/50", "CET-1CE",
+            "CET-1CEST;M3.5.0;M10.5.0/3", "<-03>3<-02>,M3.5.0/-2,M10.5.0/-1", "AAA3BBB,J60/0,300/1:2:3"] {
             let v = m.new_cstr(zone.as_bytes());
             assert_eq!(posix::setenv(m.mem, m.core, key, v, 1), 0);
             for secs in [0i64, 1_700_000_000, 1_720_000_000, -86_400 * 365 * 30] {
@@ -3075,18 +3229,22 @@ mod tests {
     /// A zone file (TZif, version 2): its changes (when, to which type), its
     /// types (offset, summer time, name's place in `names`) and the rule after them.
     fn zone_file(changes: &[(i64, u8)], types: &[(i32, u8, u8)], names: &[u8], rule: &str) -> Vec<u8> {
-        let head = |changes: usize, types: usize, names: usize| {
+        zone_file_with(changes, types, names, &[], format!("\n{rule}\n").as_bytes())
+    }
+    /// The same with leap seconds (from when, how many in all), and its end as it is.
+    fn zone_file_with(changes: &[(i64, u8)], types: &[(i32, u8, u8)], names: &[u8], leaps: &[(i64, i32)], end: &[u8]) -> Vec<u8> {
+        let head = |leaps: usize, changes: usize, types: usize, names: usize| {
             let mut h = b"TZif2".to_vec();
             h.resize(20, 0);
-            for n in [0, 0, 0, changes, types, names] {
+            for n in [0, 0, leaps, changes, types, names] {
                 h.extend((n as u32).to_be_bytes());
             }
             h
         };
         // (the part of version 1: one type, no change)
-        let mut f = head(0, 1, 1);
+        let mut f = head(0, 0, 1, 1);
         f.extend([0; 7]);
-        f.extend(head(changes.len(), types.len(), names.len()));
+        f.extend(head(leaps.len(), changes.len(), types.len(), names.len()));
         f.extend(changes.iter().flat_map(|c| c.0.to_be_bytes()));
         f.extend(changes.iter().map(|c| c.1));
         for t in types {
@@ -3094,7 +3252,11 @@ mod tests {
             f.extend([t.1, t.2]);
         }
         f.extend(names);
-        f.extend(format!("\n{rule}\n").bytes());
+        for l in leaps {
+            f.extend(l.0.to_be_bytes());
+            f.extend(l.1.to_be_bytes());
+        }
+        f.extend(end);
         f
     }
     /// The instance's TZ (or another variable) set to a value.
@@ -3151,6 +3313,69 @@ mod tests {
             assert_eq!([start - 1, start, end - 1, end].map(|t| local(m, t).0), [std, dst, dst, std], "{tz}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn localtime_takes_a_zone_file_as_c_does() {
+        // (what glibc 2.39 says of the same files: ox-sqlite#84, #87)
+        let (jan, oct, y2100) = (1_705_320_000, 1_730_203_200, 4_118_126_400);
+        let types = [(3600, 0, 0), (7200, 1, 4)];
+        let changes = [(1_700_000_000, 1), (1_711_846_800, 0)];
+        let file = |leaps: &[(i64, i32)], end: &str| {
+            crate::zone::File::read(&zone_file_with(&changes, &types, b"CET\0CEST\0", leaps, end.as_bytes()))
+        };
+        let offsets = |end: &str| {
+            let z = file(&[], end).unwrap();
+            let z = crate::zone::Zone::File(z);
+            [jan, oct, y2100].map(|t| z.at(t).offset)
+        };
+        // a rule that does not fit the last change, no rule, another zone's rule
+        assert_eq!(offsets("\nCET-1CEST,M3.5.0,M10.5.0/3\n"), [7200, 3600, 7200]);
+        assert_eq!(offsets("\n\n"), [7200, 3600, 3600]);
+        assert_eq!(offsets("\nMSK-3\n"), [7200, 10800, 10800]);
+        // the last byte is the line's end, whatever it is; one date of two
+        assert_eq!(offsets("\nCET-1CEST,M3.5.0,M10.5.0/3"), [7200, 3600, 7200]);
+        assert_eq!(offsets("\nCET-1CEST,M3.5.0\n"), [7200, 7200, 7200]);
+        // without the line it is no zone file
+        assert!(file(&[], "").is_none() && file(&[], "\n").is_none());
+        // leap seconds are taken off, and the clock shows :60 at one
+        let z = crate::zone::Zone::File(file(&[(1_483_228_825, 26), (1_720_000_046, 27)], "\n\n").unwrap());
+        let time = |t: i64| z.at(t).fields(t).unwrap()[..3].to_vec();
+        assert_eq!([1_720_000_045, 1_720_000_046, 1_720_000_047].map(time), [[59, 46, 10], [60, 46, 10], [0, 47, 10]]);
+        // cut anywhere, or with any byte changed, it is refused or read: no panic
+        let whole = zone_file_with(&changes, &types, b"CET\0CEST\0", &[(5, 1)], b"\nCET-1CEST,M3.5.0,M10.5.0/3\n");
+        for i in 0..whole.len() {
+            let mut spoilt = whole.clone();
+            for b in [0, 1, b'-', 127, 255] {
+                spoilt[i] = b;
+                for f in [&whole[..i], &spoilt].into_iter().filter_map(crate::zone::File::read).map(crate::zone::Zone::File) {
+                    for t in [i64::MIN, -1, 0, jan, oct, y2100, i64::MAX] {
+                        f.at(t).fields(t);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inverse_hyperbolics_are_c_s() {
+        // (glibc's digits, with every Rust: ox-sqlite#48, #89, #92; another C
+        // library's logarithm may differ in the last one)
+        let same = |a: f64, b: f64| a == b || a.to_bits().abs_diff(b.to_bits()) <= 2;
+        let (mut mem_, mut core_) = Core::new(&[], 0);
+        let m = &mut M { mem: &mut mem_, core: &mut core_ };
+        for (x, r) in [(1e308, 709.889_355_822_726), (-1e308, -709.889_355_822_726), (0.5, 0.481_211_825_059_603_47), (-1e-9, -1e-9), (f64::INFINITY, f64::INFINITY)] {
+            assert!(same(posix::asinh(m.mem, m.core, x), r), "asinh({x})");
+        }
+        for (x, r) in [(1e308, 709.889_355_822_726), (268_435_456.0, 20.101_268_236_238_41), (1.000_000_000_1, 1.414_213_620_867_586_2e-5), (1.000_001, 0.001_414_213_444_463_82), (2.0, 1.316_957_896_924_816_6), (1.0, 0.0)] {
+            assert!(same(posix::acosh(m.mem, m.core, x), r), "acosh({x})");
+        }
+        assert_eq!([1.85e-9, -2.45e-9].map(|x| posix::atanh(m.mem, m.core, x)), [1.85e-9, -2.45e-9]);
+        for (x, r) in [(0.5, 0.549_306_144_334_054_8), (1.0, f64::INFINITY)] {
+            assert!(same(posix::atanh(m.mem, m.core, x), r), "atanh({x})");
+        }
+        assert!(posix::acosh(m.mem, m.core, 0.5).is_nan() && posix::atanh(m.mem, m.core, 1.5).is_nan());
+        assert!(posix::asinh(m.mem, m.core, -0.0).is_sign_negative());
     }
 
     #[test]

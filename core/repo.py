@@ -69,8 +69,8 @@ def check_deps(pkg, text):
     """An error message if the manifest `text` of the safe package `pkg`
     lacks a required dependency or names one beyond its allowed list."""
     # (a crate the library does not list: the runtime's own, the operating
-    # system through nix and jiff)
-    required, optional = SAFE_DEPS.get(pkg, (("jiff", "nix", "file-guard"), ()))
+    # system's crates)
+    required, optional = SAFE_DEPS.get(pkg, (("jiff", "jiff-tzdb", "nix", "file-guard"), ()))
     deps = manifest_deps(text)
     for dep in required:
         if dep not in deps:

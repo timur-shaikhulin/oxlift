@@ -4,12 +4,12 @@
 //! files and directories, time, the environment, processes, threads (one
 //! thread: mutexes always succeed, pthread_create declines so callers run
 //! the task themselves), dynamic loading (not supported), math, sscanf.
-//! The operating system through `std`, `jiff`, and (on Unix) `nix`, with no
-//! `unsafe`. Guest arguments and return values use Linux
+//! The operating system through `std`, (on Unix) `nix` and (on Windows)
+//! `file-guard` and `jiff`, with no `unsafe`. Guest arguments and return values use Linux
 //! x86-64 ABI constants (`linux_abi`) on every host platform.
 
 use super::linux_abi as abi;
-use super::{Core, Kind, Memory, Ptr, M};
+use super::{zone, Core, Kind, Memory, Ptr, M};
 use std::fs::File;
 #[cfg(unix)]
 use std::io::{Read, Seek, Write};
@@ -2527,17 +2527,8 @@ pub fn localtime_r(mem: &mut [u8], m: &mut Core, t: Ptr, out: Ptr) -> Ptr {
 struct Zone {
     /// what TZ (None: not set) was when the zone was read
     of: Option<Vec<u8>>,
-    tz: jiff::tz::TimeZone,
-    /// for a summer time that TZ names without its dates: the zone of
-    /// glibc's file `posixrules`, whose dates it has, and by how many seconds
-    /// later than there it starts and ends
-    dates: Option<(jiff::tz::TimeZone, i64, i64)>,
+    zone: zone::Zone,
 }
-/// The dates C has for a summer time without any (the United States').
-const DATES: &str = ",M3.2.0,M11.1.0";
-/// A time in January and one in July: with `DATES`, out of summer time and in it.
-const WINTER: jiff::Timestamp = jiff::Timestamp::constant(1_705_276_800, 0);
-const SUMMER: jiff::Timestamp = jiff::Timestamp::constant(1_721_001_600, 0);
 
 /// An environment variable as the instance has it.
 fn env_var(m: &Core, key: &str) -> Option<Vec<u8>> {
@@ -2548,7 +2539,7 @@ fn env_var(m: &Core, key: &str) -> Option<Vec<u8>> {
 }
 /// The time zone file C reads for a name: a path, or a file of the
 /// directory TZDIR.
-fn zone_file(m: &Core, name: &[u8]) -> Option<jiff::tz::TimeZone> {
+fn zone_file(m: &Core, name: &[u8]) -> Option<zone::File> {
     let dir = env_var(m, "TZDIR").filter(|d| !d.is_empty()).unwrap_or_else(|| b"/usr/share/zoneinfo".to_vec());
     #[cfg(unix)]
     let host = |b: &[u8]| Some(std::path::PathBuf::from(bytes_to_os_string(b)));
@@ -2563,39 +2554,37 @@ fn zone_file(m: &Core, name: &[u8]) -> Option<jiff::tz::TimeZone> {
     let mut data = Vec::new();
     // (zone files have some kB: no more is read of what is none, as /dev/zero)
     File::open(path).ok()?.take(1 << 20).read_to_end(&mut data).ok()?;
-    jiff::tz::TimeZone::tzif("", &data).ok()
+    zone::File::read(&data)
 }
-/// The time zone for a value of TZ, as glibc finds it: a zone file, else a
-/// POSIX rule, else UTC. (Windows and Android keep their zones in other
-/// places, which jiff knows.)
-fn read_zone(m: &Core, of: Option<Vec<u8>>) -> Zone {
-    use jiff::tz::TimeZone;
-    let elsewhere = cfg!(any(windows, target_os = "android"));
-    let mut dates = None;
-    let tz = match of.as_deref() {
-        None if elsewhere => TimeZone::try_system().ok(),
-        None => zone_file(m, b"/etc/localtime"),
-        Some(v) => {
-            let v = v.strip_prefix(b":").unwrap_or(v);
-            let rule = std::str::from_utf8(v).unwrap_or("");
-            let known = if elsewhere { TimeZone::get(rule).ok() } else { None };
-            known.or_else(|| zone_file(m, v)).or_else(|| TimeZone::posix(rule).ok()).or_else(|| {
-                let rule = rule.strip_suffix(',').unwrap_or(rule);
-                let tz = TimeZone::posix(&format!("{rule}{DATES}")).ok()?;
-                dates = zone_file(m, b"posixrules").and_then(|file| {
-                    let std = [WINTER, SUMMER].map(|t| file.to_offset_info(t)).into_iter().find(|i| i.dst().is_std())?;
-                    // (glibc's own sums, not the same hour of the day as there; its
-                    // one fault not taken over: after the file's last change, in
-                    // 2037, it has the offsets of the United States)
-                    let start = tz.to_offset(WINTER).seconds() - std.offset().seconds();
-                    let end = tz.to_offset(SUMMER).seconds();
-                    Some((file, start as i64, end as i64))
-                });
-                Some(tz)
-            })
+/// Windows has no zone files: a zone by its name (`Europe/Berlin`), or the
+/// system's own for None, from the data that comes with `jiff`.
+#[cfg(windows)]
+fn windows_zone(name: Option<&[u8]>) -> Option<zone::File> {
+    let system;
+    let name = match name {
+        Some(name) => std::str::from_utf8(name).ok()?,
+        None => {
+            system = jiff::tz::TimeZone::try_system().ok()?;
+            system.iana_name()?
         }
     };
-    Zone { of, tz: tz.unwrap_or(TimeZone::UTC), dates }
+    zone::File::read(jiff_tzdb::get(name)?.1)
+}
+#[cfg(not(windows))]
+fn windows_zone(_: Option<&[u8]>) -> Option<zone::File> {
+    None
+}
+/// The time zone for a value of TZ, as glibc finds it: a zone file, else
+/// a rule, of which holds what can be read.
+fn read_zone(m: &Core, of: Option<Vec<u8>>) -> Zone {
+    let name = of.as_deref().map(|v| v.strip_prefix(b":").unwrap_or(v));
+    let file = windows_zone(name).or_else(|| zone_file(m, name.unwrap_or(b"/etc/localtime")));
+    let zone = match (file, name) {
+        (Some(file), _) => zone::Zone::File(file),
+        (None, None | Some(b"")) => zone::Zone::utc(),
+        (None, Some(rule)) => zone::Zone::rule(rule, || zone_file(m, b"posixrules")),
+    };
+    Zone { of, zone }
 }
 /// The time zone C's localtime would use, read again when TZ changes.
 fn time_zone(m: &mut Core) -> &Zone {
@@ -2609,29 +2598,8 @@ fn time_zone(m: &mut Core) -> &Zone {
 /// localtime's struct tm fields (sec, min, hour, mday, mon, year, wday,
 /// yday, isdst), tm_gmtoff and tm_zone's name, as glibc's.
 fn local_fields(m: &mut Core, secs: i64) -> Option<([i32; 9], i64, Vec<u8>)> {
-    let zone = time_zone(m);
-    let ts = jiff::Timestamp::from_second(secs).ok()?;
-    let mut at = ts;
-    if let Some((file, start, end)) = &zone.dates {
-        // (summer time between a start and an end moved by different times)
-        let dst = |by| Some(file.to_offset_info(jiff::Timestamp::from_second(secs - by).ok()?).dst().is_dst());
-        let (a, b) = (dst(start)?, dst(end)?);
-        at = if a && b || (a || b) && start < end { SUMMER } else { WINTER };
-    }
-    let info = zone.tz.to_offset_info(at);
-    let dt = info.offset().to_datetime(ts);
-    let f = [
-        dt.second() as i32,
-        dt.minute() as i32,
-        dt.hour() as i32,
-        dt.day() as i32,
-        dt.month() as i32 - 1,
-        dt.year() as i32 - 1900,
-        dt.weekday().to_sunday_zero_offset() as i32,
-        dt.day_of_year() as i32 - 1,
-        info.dst().is_dst() as i32,
-    ];
-    Some((f, info.offset().seconds() as i64, info.abbreviation().as_bytes().to_vec()))
+    let local = time_zone(m).zone.at(secs);
+    Some((local.fields(secs)?, local.offset, local.name.to_vec()))
 }
 pub fn setenv(mem: &mut [u8], m: &mut Core, k: Ptr, v: Ptr, over: i32) -> i32 {
     let m = &mut M { mem, core: m };
@@ -2917,10 +2885,41 @@ pub fn qsort(mem: &mut [u8], m: &mut super::Runtime, base: Ptr, n: u64, size: u6
 // ---- math (std's, which calls the system libm)
 
 macro_rules! math1 { ($($f:ident),*) => {$( pub fn $f(_mem: &mut [u8], _m: &mut Core, x: f64) -> f64 { x.$f() } )*}; }
-math1!(acos, acosh, asin, asinh, atan, cos, cosh, exp, sin, sinh, sqrt, tan, tanh, trunc, floor, ceil);
-/// atanh: glibc's formula (std's own loses digits below zero).
+math1!(acos, asin, atan, cos, cosh, exp, sin, sinh, sqrt, tan, tanh, trunc, floor, ceil);
+// asinh, acosh, atanh: glibc's formulas. std's own are others, and not the same
+// in every version of Rust: at 1.93 they overflow, and lose digits.
+/// Where x * x + 1 is x * x to a double, and above it.
+const LARGE: f64 = (1u64 << 28) as f64;
+pub fn asinh(_mem: &mut [u8], _m: &mut Core, x: f64) -> f64 {
+    let a = x.abs();
+    let r = if a < 1.0 / LARGE || !a.is_finite() {
+        return x;
+    } else if a > LARGE {
+        a.ln() + std::f64::consts::LN_2
+    } else if a > 2.0 {
+        (2.0 * a + 1.0 / ((a * a + 1.0).sqrt() + a)).ln()
+    } else {
+        let t = a * a;
+        (a + t / (1.0 + (1.0 + t).sqrt())).ln_1p()
+    };
+    r.copysign(x)
+}
+pub fn acosh(_mem: &mut [u8], _m: &mut Core, x: f64) -> f64 {
+    if x >= LARGE {
+        x.ln() + std::f64::consts::LN_2
+    } else if x > 2.0 {
+        (2.0 * x - 1.0 / (x + (x * x - 1.0).sqrt())).ln()
+    } else {
+        // (below 1 the root is no number)
+        let t = x - 1.0;
+        if t < 0.0 { f64::NAN } else { (t + (2.0 * t + t * t).sqrt()).ln_1p() }
+    }
+}
 pub fn atanh(_mem: &mut [u8], _m: &mut Core, x: f64) -> f64 {
     let a = x.abs();
+    if a < 1.0 / LARGE {
+        return x;
+    }
     let t = a + a;
     let r = if a < 0.5 { t + t * a / (1.0 - a) } else { t / (1.0 - a) };
     (0.5 * r.ln_1p()).copysign(x)
