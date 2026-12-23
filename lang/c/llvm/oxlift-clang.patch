@@ -7516,10 +7516,10 @@ index 0000000000..98fda4d265
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/EmitCapi.cpp b/clang/lib/CIR/Rust/EmitCapi.cpp
 new file mode 100644
-index 0000000000..0b57782ec8
+index 0000000000..0064cbf9f4
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/EmitCapi.cpp
-@@ -0,0 +1,2482 @@
+@@ -0,0 +1,2497 @@
 +//===- EmitCapi.cpp - Level 1: the C API in safe Rust -------------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -9843,6 +9843,21 @@ index 0000000000..0b57782ec8
 +                 "                mem.write(db.ptr, field::autoCommit, 1u8);\n"
 +                 "            });\n"
 +                 "            if let Err(e) = std::panic::catch_unwind(set) { engine_fault(m, \"let_commit\", e) }\n"
++                 "        }\n"
++                 "\n"
++                 "        /// Nothing has changed the schema since the last commit: a call that\n"
++                 "        /// failed while it read the schema leaves it marked as changed, and\n"
++                 "        /// a rollback then ends the queries that are open.\n"
++                 "        #[doc(hidden)]\n"
++                 "        pub fn schema_unchanged(&mut self, db: Handle<sqlite3>) {\n"
++                 "            use crate::engine::ir::{Access as _, sqlite3 as field};\n"
++                 "            let (mem, m) = self.parts();\n"
++                 "            let set = std::panic::AssertUnwindSafe(|| {\n"
++                 "                m.live_handle(mem, db.ptr);\n"
++                 "                let flags: u32 = mem.read(db.ptr, field::mDbFlags);\n"
++                 "                mem.write(db.ptr, field::mDbFlags, flags & !1);\n"
++                 "            });\n"
++                 "            if let Err(e) = std::panic::catch_unwind(set) { engine_fault(m, \"schema_unchanged\", e) }\n"
 +                 "        }\n"
 +                 "\n"
 +                 "        /// Takes back the `n` rows the last write has counted: it is undone.\n"
@@ -12773,10 +12788,10 @@ index 0000000000..ed770db01a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..a7d82f57e1
+index 0000000000..3699fcd0cb
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,9978 @@
+@@ -0,0 +1,9983 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -15299,6 +15314,11 @@ index 0000000000..a7d82f57e1
 +            // (the library asks a handler that has said no again only in a
 +            // step or a prepare)
 +            record_busy(&mut l, self.db, &self.busy_wanted);
++            // (the library, which would have waited in the middle of reading
++            // the schema, takes what it had read for a change of it)
++            if l1::txn_state(&mut l, self.db, None) < 2 {
++                l.schema_unchanged(self.db);
++            }
 +        }
 +        call(&mut l)
 +    }

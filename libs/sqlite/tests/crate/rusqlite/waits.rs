@@ -171,3 +171,35 @@ fn a_write_that_waits_for_a_lock_without_a_reader_runs_once() -> Result<()> {
     let _ = std::fs::remove_dir_all(&d);
     Ok(())
 }
+
+#[test]
+fn a_wait_for_the_schema_does_not_mark_it_as_changed() -> Result<()> {
+    let (d, mut a, b) = two("schema")?;
+    b.execute_batch("BEGIN")?;
+    // (the first thing it prepares: it reads the schema and has to wait)
+    let n = held(&mut a, "BEGIN EXCLUSIVE", || b.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)))?;
+    assert_eq!(n, 2);
+    let mut open = b.prepare("SELECT x FROM t")?;
+    let mut rows = open.query([])?;
+    rows.next()?;
+    // a rollback ends only the queries whose schema it changes
+    b.execute_batch("ROLLBACK")?;
+    assert_eq!(rows.next()?.map(|r| r.get::<_, i64>(0)), Some(Ok(2)));
+    assert!(rows.next()?.is_none());
+    drop(rows);
+    drop(open);
+    // and one that does change it ends them still, after a wait too
+    let r = held(&mut a, "BEGIN IMMEDIATE", || b.execute_batch("BEGIN; CREATE TABLE u(x)"));
+    assert!(r.is_ok(), "{r:?}");
+    let mut s = b.prepare("SELECT x FROM t")?;
+    let mut rows = s.query([])?;
+    rows.next()?;
+    b.execute_batch("ROLLBACK")?;
+    let e = rows.next().err().unwrap();
+    assert!(format!("{e:?}").contains("516"), "{e:?}");
+    drop(rows);
+    drop(s);
+    drop((a, b));
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
