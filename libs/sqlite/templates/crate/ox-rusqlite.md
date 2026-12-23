@@ -122,6 +122,12 @@ waiting for a shared cache's lock (`unlock_notify`); `modern-full` and
 `window`, `extra_check` and `fallible_uint`) are accepted, and change
 nothing: the engine always has what they turn on.
 
+`chrono` is here for programs that already use it with rusqlite. Its authors
+no longer maintain it and recommend `jiff` or `time`
+([RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543.html)),
+so a new program should take one of those. The feature is off unless a program
+asks for it, but `modern-full` and `bundled-full` turn it on.
+
 ## Building
 
 - `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
