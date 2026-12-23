@@ -792,7 +792,11 @@ fn a_library_ends_while_others_have_the_file_and_start() {
                 let n = count(&mut second, db);
                 assert!((seen..=3 * turns).contains(&n), "{mode}: {seen}, then {n}");
                 seen = n;
+                // (Rests as long as it wrote: a connection that waits only asks now
+                // and then, in SQLite too, and never gets a file in use all the time.)
+                let start = std::time::Instant::now();
                 exec(&mut second, db, c"BEGIN IMMEDIATE; UPDATE t SET b = b; COMMIT");
+                std::thread::sleep(start.elapsed());
             }
         });
         assert_eq!(count(&mut second, db), 3 * turns, "{mode}");
