@@ -211,9 +211,11 @@ connection's timeout put there, and what it sets becomes the connection's. A
 `PRAGMA wal_checkpoint` that could not finish says so in its row, not by a
 result code, so it is run again until the time is up. A commit made by a
 reset or a close cannot be made again, because the library has rolled back
-by then: so a write that gives rows (`RETURNING`) outside a transaction is
-run to its end at its first step, its rows kept, and a written blob is closed
-in a transaction that `COMMIT` ends. The same holds for any write whose
+by then: so a written blob is closed in a transaction that `COMMIT` ends, and
+a write that gives rows (`RETURNING`) outside a transaction stays at its row
+as SQLite's does, uncommitted, and where its end may have to wait the library
+is kept from committing there (`Library::hold_commit`) and a `COMMIT` of our
+own, prepared before, is asked for instead. The same holds for any write whose
 commit has to wait for a reader (rollback journal): running it again would
 run its functions and hooks again and let new readers in. So when another
 connection of the instance reads, or the write has waited once, it runs in a
@@ -242,11 +244,9 @@ after the caller's functions and hooks, and every `INTERRUPT_PERIOD` steps in
 the progress handler. So SQLite's own rules hold: it stops what runs, and is
 dropped when nothing does; a statement that waited and has then done its work
 (`COMMIT`), or has just got its lock (`BEGIN IMMEDIATE`), is not stopped. It
-never ends a transaction of our own half way. Left different: rows of a
-`RETURNING` write outside a transaction are given after its commit, so an
-interrupt between them stops nothing; and a query whose single steps are heavy
-(a function that makes 500 KB for each row) notices a cancel later than the
-original, by up to some tenths of a second.
+never ends a transaction of our own half way. Left different: a query whose
+single steps are heavy (a function that makes 500 KB for each row) notices a
+cancel later than the original, by up to some tenths of a second.
 
 Not covered: SQL run on
 the `&Connection` a callback is given neither waits nor changes the timeout

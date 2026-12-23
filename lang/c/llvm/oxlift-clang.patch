@@ -7516,10 +7516,10 @@ index 0000000000..98fda4d265
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/EmitCapi.cpp b/clang/lib/CIR/Rust/EmitCapi.cpp
 new file mode 100644
-index 0000000000..86e346001f
+index 0000000000..0b57782ec8
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/EmitCapi.cpp
-@@ -0,0 +1,2453 @@
+@@ -0,0 +1,2482 @@
 +//===- EmitCapi.cpp - Level 1: the C API in safe Rust -------------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -9814,6 +9814,35 @@ index 0000000000..86e346001f
 +                 "                mem.write(db.ptr, field::nVdbeRead, readers);\n"
 +                 "            });\n"
 +                 "            if let Err(e) = std::panic::catch_unwind(undo) { engine_fault(m, \"undo_write\", e) }\n"
++                 "        }\n"
++                 "\n"
++                 "        /// The end of the one write that runs does not commit, until\n"
++                 "        /// `let_commit`: `false` if it would not commit (a transaction is\n"
++                 "        /// open, or other writes run).\n"
++                 "        #[doc(hidden)]\n"
++                 "        pub fn hold_commit(&mut self, db: Handle<sqlite3>) -> bool {\n"
++                 "            use crate::engine::ir::{Access as _, sqlite3 as field};\n"
++                 "            let (mem, m) = self.parts();\n"
++                 "            let hold = std::panic::AssertUnwindSafe(|| {\n"
++                 "                m.live_handle(mem, db.ptr);\n"
++                 "                let (auto, writes): (u8, u32) = (mem.read(db.ptr, field::autoCommit), mem.read(db.ptr, field::nVdbeWrite));\n"
++                 "                let commits = auto != 0 && writes == 1;\n"
++                 "                if commits { mem.write(db.ptr, field::autoCommit, 0u8); }\n"
++                 "                commits\n"
++                 "            });\n"
++                 "            match std::panic::catch_unwind(hold) { Ok(r) => r, Err(e) => { engine_fault(m, \"hold_commit\", e); false } }\n"
++                 "        }\n"
++                 "\n"
++                 "        /// The end of the last write that runs commits (again).\n"
++                 "        #[doc(hidden)]\n"
++                 "        pub fn let_commit(&mut self, db: Handle<sqlite3>) {\n"
++                 "            use crate::engine::ir::{Access as _, sqlite3 as field};\n"
++                 "            let (mem, m) = self.parts();\n"
++                 "            let set = std::panic::AssertUnwindSafe(|| {\n"
++                 "                m.live_handle(mem, db.ptr);\n"
++                 "                mem.write(db.ptr, field::autoCommit, 1u8);\n"
++                 "            });\n"
++                 "            if let Err(e) = std::panic::catch_unwind(set) { engine_fault(m, \"let_commit\", e) }\n"
 +                 "        }\n"
 +                 "\n"
 +                 "        /// Takes back the `n` rows the last write has counted: it is undone.\n"
@@ -12744,10 +12773,10 @@ index 0000000000..ed770db01a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..de658d2450
+index 0000000000..a7d82f57e1
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,9882 @@
+@@ -0,0 +1,9978 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -14631,14 +14660,6 @@ index 0000000000..de658d2450
 +    })));
 +}
 +
-+/// The rows of a write that has run to its end, not yet given to the caller.
-+struct Written {
-+    /// each row's values and their types, the current one first
-+    rows: std::collections::VecDeque<(Vec<Value>, Vec<i32>)>,
-+    /// the error after the last row
-+    error: Option<Error>,
-+}
-+
 +/// A transaction of our own around a write (`Connection::begin_own`).
 +struct OwnTransaction {
 +    /// its COMMIT
@@ -14733,6 +14754,8 @@ index 0000000000..de658d2450
 +    own: Arc<std::sync::atomic::AtomicBool>,
 +    /// what is known of the statements that wait, or have waited, for a lock
 +    waits: Arc<Waits>,
++    /// how many writes were begun, those with a blob too (from 1)
++    writes_begun: Cell<u64>,
 +    /// the caller's function for a collation no one added
 +    coll_needed: Cell<Option<CollNeeded>>,
 +    /// the statement of the caller's that is being prepared, if there is
@@ -15115,6 +15138,7 @@ index 0000000000..de658d2450
 +            busy_wanted: self.busy_wanted.clone(),
 +            own: self.own.clone(),
 +            waits: self.waits.clone(),
++            writes_begun: Cell::new(1),
 +            coll_needed: self.coll_needed.clone(),
 +            preparing: self.preparing.clone(),
 +            lent_to_callback: self.lent_to_callback,
@@ -15189,7 +15213,7 @@ index 0000000000..de658d2450
 +        lib.dbs().push(db);
 +        // (rusqlite's default: a busy timeout of 5 seconds)
 +        let busy = Arc::new(std::sync::Mutex::new(Busy::Timeout(std::time::Duration::from_secs(5))));
-+        Ok(Connection { lib, busy, busy_wanted, own: Default::default(), waits: Default::default(), coll_needed: Default::default(), preparing: Default::default(), lent_to_callback: false, db, path, transaction_behavior: Cell::new(TransactionBehavior::Deferred),
++        Ok(Connection { lib, busy, busy_wanted, own: Default::default(), waits: Default::default(), writes_begun: Cell::new(1), coll_needed: Default::default(), preparing: Default::default(), lent_to_callback: false, db, path, transaction_behavior: Cell::new(TransactionBehavior::Deferred),
 +            closed: Cell::new(false), cache: RefCell::new(Default::default()), cache_capacity: Cell::new(STATEMENT_CACHE_DEFAULT_CAPACITY),
 +            interrupt: Default::default(),
 +            tracer: RefCell::new(None),
@@ -15310,6 +15334,28 @@ index 0000000000..de658d2450
 +        false
 +    }
 +
++    /// Whether a commit of what the connection has written may have to wait
++    /// for a reader: only a file with a rollback journal makes it, unless the
++    /// connection has it for itself.
++    fn end_may_wait(&self, l: &mut Lib) -> bool {
++        // (SQLITE_LOCK_SHARED and SQLITE_LOCK_EXCLUSIVE)
++        const WAL_WRITER: i32 = 1;
++        const OWN_FILE: i32 = 4;
++        if self.lent_to_callback {
++            return false;
++        }
++        for i in 0.. {
++            let Some(name) = l1::db_name(l, self.db, i).map(CStr::to_owned) else { break };
++            if l1::txn_state(l, self.db, Some(&name)) == l1::TXN_WRITE
++                && !matches!(lock_state(l, self.db, Some(&name)), WAL_WRITER | OWN_FILE)
++                && l1::db_filename(l, self.db, &name).is_some_and(|f| !l.filename_text(f).is_empty())
++            {
++                return true;
++            }
++        }
++        false
++    }
++
 +    /// Makes `call`, which prepares or steps a statement of our own.
 +    fn with_own<R>(&self, l: &mut Lib, call: impl FnOnce(&mut Lib) -> R) -> R {
 +        let before = self.own.swap(true, std::sync::atomic::Ordering::Relaxed);
@@ -15406,6 +15452,27 @@ index 0000000000..de658d2450
 +                && value(l, row, l1::HALT_ACTION) == fail
 +        })
 +        .unwrap_or(true)
++    }
++
++    /// Commits our own transaction, if there is one, and ends it; it is left
++    /// if the COMMIT has to wait, or fails: the library's code.
++    fn commit_own(&self, l: &mut Lib, own: &mut Option<OwnTransaction>) -> i32 {
++        if let Some(o) = own {
++            let r = self.with_own(l, |l| l1::step(l, o.commit));
++            if r != l1::DONE {
++                return r;
++            }
++            o.counted = None;
++        }
++        self.end_own(l, own)
++    }
++
++    /// Leaves our own transaction while a write goes on, whose end commits:
++    /// its COMMIT.
++    fn leave_own(&self, l: &mut Lib, own: &mut Option<OwnTransaction>) -> Option<l1::Stmt> {
++        l.let_commit(self.db);
++        self.interrupt.hold(false);
++        own.take().map(|o| o.commit)
 +    }
 +
 +    /// Ends our own transaction, what is not committed rolled back: the code
@@ -16319,8 +16386,11 @@ index 0000000000..de658d2450
 +    busy_use: BusyUse,
 +    /// it writes (see `step_write`)
 +    writes: bool,
-+    /// the rows of such a statement, run to its end
-+    written: RefCell<Option<Written>>,
++    /// the COMMIT for such a statement that is at a row (`go_on`)
++    commit: Cell<Option<l1::Stmt>>,
++    /// it is at a row: whether its end may have to wait, and how many writes
++    /// the connection had begun when that was asked (0: it was not)
++    going_on: Cell<Option<(u64, bool)>>,
 +    meta: StmtMeta,
 +    /// it is at a row, and `meta` was looked at there: it is not prepared
 +    /// again before the next step
@@ -16351,6 +16421,9 @@ index 0000000000..de658d2450
 +        }
 +        let mut l = self.conn.lib.borrow_mut();
 +        let _ = l1::finalize(&mut l, self.stmt);
++        if let Some(commit) = self.commit.take() {
++            l1::finalize(&mut l, commit);
++        }
 +        self.conn.waits.forget(self.stmt);
 +    }
 +}
@@ -16431,7 +16504,8 @@ index 0000000000..de658d2450
 +            stmt: kept.stmt,
 +            busy_use: kept.busy_use,
 +            writes: kept.writes,
-+            written: RefCell::new(None),
++            commit: Cell::new(None),
++            going_on: Cell::new(None),
 +            meta: kept.meta,
 +            at_row: Cell::new(false),
 +            finalized: false,
@@ -16706,52 +16780,49 @@ index 0000000000..de658d2450
 +        }
 +    }
 +
-+    /// Steps a write. Outside a transaction it is run to its end at once and
-+    /// its rows (`RETURNING`) are kept: the library has made every change
-+    /// before the first row, and commits when the statement ends. If that
-+    /// has to wait for a lock, the library rolls the write back, so waiting
-+    /// would be running it again, its functions and hooks too: a write that
-+    /// may have to is run in a transaction of our own, and the wait is at
-+    /// its COMMIT.
++    /// Steps a write. Outside a transaction the library commits when the
++    /// statement ends. If that has to wait for a lock, the library rolls the
++    /// write back, so waiting would be running it again, its functions and
++    /// hooks too: a write that may have to is run in a transaction of our
++    /// own, and the wait is at its COMMIT. At a row (`RETURNING`), every
++    /// change made, there is none: the write is as the library has it, and
++    /// `go_on` ends it.
 +    fn step_write(&self) -> Result<i32> {
-+        if let Some(w) = &mut *self.written.borrow_mut() {
-+            w.rows.pop_front();
-+            return match w.error.take_if(|_| w.rows.is_empty()) {
-+                Some(e) => Err(e),
-+                None => Ok(if w.rows.is_empty() { l1::DONE } else { l1::ROW }),
-+            };
-+        }
 +        let conn = self.conn;
-+        let mut rows = std::collections::VecDeque::new();
 +        let mut error = None;
 +        let mut own = None;
 +        let mut waited = false;
 +        let done = Cell::new(false);
++        // (one without rows, alone in its instance, is only stepped)
++        let alone = self.meta.columns == 0 && Arc::strong_count(&conn.lib.0) == 1;
++        if self.going_on.get().is_some() {
++            return self.go_on(false);
++        }
++        conn.writes_begun.set(conn.writes_begun.get() + 1);
 +        let end = conn.retrying_start(self.stmt, &done, |l| {
 +            if own.is_none() {
 +                // (before a transaction of our own holds it)
 +                conn.interrupt.give(l, conn.db);
-+                rows.clear();
 +                error = None;
-+                // (one without rows, alone in its instance, is only stepped)
-+                let plain = self.meta.columns == 0 && !waited && Arc::strong_count(&conn.lib.0) == 1;
-+                let whole = !plain && l1::get_autocommit(l, conn.db) != 0 && l1::stmt_busy(l, self.stmt) == 0;
-+                if whole && conn.commit_may_wait(l, waited) {
++                if (!alone || waited) && l1::get_autocommit(l, conn.db) != 0 && conn.commit_may_wait(l, waited) {
 +                    own = conn.begin_own(l, self.stmt);
 +                    if own.is_some() {
 +                        conn.waits.whole();
 +                    }
 +                }
 +                waited = true;
-+                let mut r = self.step_in(l);
-+                while whole && r == l1::ROW {
-+                    rows.push_back((self.row_values_in(l), self.row_types_in(l)));
-+                    r = self.step_in(l);
-+                }
++                let r = self.step_in(l);
 +                if r != l1::ROW && r != l1::DONE {
 +                    error = Some(error_of(l, conn.db, r));
 +                }
++                if r == l1::ROW {
++                    self.going_on.set(Some((0, false)));
++                }
 +                let Some(o) = &mut own else { return r };
++                if r == l1::ROW {
++                    self.commit.set(conn.leave_own(l, &mut own));
++                    return r;
++                }
 +                o.end = r;
 +                if changes_rows(l1::sql(l, self.stmt).map(CStr::to_bytes).unwrap_or_default()) {
 +                    o.counted = Some(l1::changes(l, conn.db));
@@ -16761,37 +16832,98 @@ index 0000000000..de658d2450
 +                }
 +                done.set(true);
 +            }
-+            if let Some(o) = &mut own {
-+                let r = conn.with_own(l, |l| l1::step(l, o.commit));
-+                if r != l1::DONE {
++            conn.commit_own(l, &mut own)
++        });
++        self.ended(end, error, own)
++    }
++
++    /// Steps a write that is at a row on, or resets it (`reset`), the wait at
++    /// its end being at a COMMIT of our own, as in `step_write`; between its
++    /// rows it is in no transaction of ours.
++    fn go_on(&self, reset: bool) -> Result<i32> {
++        let conn = self.conn;
++        let mut error = None;
++        let mut own = None;
++        let done = Cell::new(false);
++        let end = conn.retrying_start(self.stmt, &done, |l| {
++            if !done.get() {
++                let begun = conn.writes_begun.get();
++                let may_wait = match self.going_on.take() {
++                    Some((asked, may_wait)) if asked == begun => may_wait,
++                    _ => conn.end_may_wait(l),
++                };
++                // (a COMMIT that cannot be prepared: the library's own)
++                if may_wait && l.hold_commit(conn.db) {
++                    let commit = self.commit.take().or_else(|| conn.prepare_own(l, l1::COMMIT.as_bytes()));
++                    own = commit.map(|commit| OwnTransaction { commit, changes: 0, counted: None, end: l1::OK });
++                    if own.is_none() {
++                        l.let_commit(conn.db);
++                    }
++                }
++                if own.is_some() && !reset {
++                    conn.waits.whole();
++                }
++                let r = if reset { l1::reset(l, self.stmt) } else { self.step_in(l) };
++                let ended = r == if reset { l1::OK } else { l1::DONE };
++                if r == l1::ROW {
++                    self.going_on.set(Some((begun, may_wait)));
++                    if own.is_some() {
++                        self.commit.set(conn.leave_own(l, &mut own));
++                    }
 +                    return r;
 +                }
-+                o.counted = None;
++                if !ended {
++                    // (it is not run again, whatever it is)
++                    error = Some(error_of(l, conn.db, r));
++                }
++                let Some(o) = &mut own else { return if ended { r } else { l1::ERROR } };
++                o.end = r;
++                if changes_rows(l1::sql(l, self.stmt).map(CStr::to_bytes).unwrap_or_default()) {
++                    o.counted = Some(l1::changes(l, conn.db));
++                }
++                conn.interrupt.hold(true);
++                if !ended {
++                    conn.end_own(l, &mut own);
++                    return l1::ERROR;
++                }
++                done.set(true);
 +            }
-+            conn.end_own(l, &mut own)
++            conn.commit_own(l, &mut own)
 +        });
++        self.ended(end, error, own)
++    }
++
++    /// What a write gives that ended with `end` or `error`; `own` is the
++    /// transaction whose COMMIT failed, or has waited too long.
++    fn ended(&self, end: i32, mut error: Option<Error>, mut own: Option<OwnTransaction>) -> Result<i32> {
 +        if own.is_some() {
-+            // (its COMMIT failed, or has waited too long)
-+            let mut l = conn.lib.borrow_mut();
-+            error = Some(error_of(&mut l, conn.db, end));
-+            conn.end_own(&mut l, &mut own);
++            let mut l = self.conn.lib.borrow_mut();
++            error = Some(error_of(&mut l, self.conn.db, end));
++            self.conn.end_own(&mut l, &mut own);
 +        }
-+        if rows.is_empty() {
-+            return error.map_or(Ok(end), Err);
-+        }
-+        *self.written.borrow_mut() = Some(Written { rows, error });
-+        Ok(l1::ROW)
++        error.map_or(Ok(end), Err)
 +    }
 +
 +    fn step(&self) -> Result<bool> {
 +        Ok(self.step_code()? == l1::ROW)
 +    }
 +
-+    fn reset(&self) -> i32 {
-+        *self.written.borrow_mut() = None;
++    fn reset(&self) -> Result<()> {
 +        self.at_row.set(false);
 +        let mut l = self.conn.lib.borrow_mut();
-+        l1::reset(&mut l, self.stmt)
++        let r = if self.going_on.get().is_some() {
++            drop(l);
++            let r = self.go_on(true);
++            l = self.conn.lib.borrow_mut();
++            r.map(|_| ())
++        } else {
++            let r = l1::reset(&mut l, self.stmt);
++            if r == l1::OK { Ok(()) } else { Err(error_of(&mut l, self.conn.db, r)) }
++        };
++        if let Some(commit) = self.commit.take() {
++            l1::finalize(&mut l, commit);
++        }
++        r
 +    }
 +
 +    fn execute_with_bound_parameters(&mut self) -> Result<usize> {
@@ -16802,22 +16934,16 @@ index 0000000000..de658d2450
 +        let r = self.step_code();
 +        let rr = self.reset();
 +        if r? == l1::ROW {
-+            Err(Error::ExecuteReturnedResults)
-+        } else if rr == l1::OK {
-+            Ok(self.conn.changes() as usize)
-+        } else {
-+            Err(self.conn.error(rr))
++            return Err(Error::ExecuteReturnedResults);
 +        }
++        rr?;
++        Ok(self.conn.changes() as usize)
 +    }
 +
 +    /// The values of the row it was stepped to.
 +    fn row_values(&self) -> RowValues {
 +        let columns = self.current_meta().columns;
 +        self.at_row.set(true);
-+        if let Some(row) = self.written.borrow_mut().as_mut().and_then(|w| w.rows.front_mut()) {
-+            let (values, types) = std::mem::take(row);
-+            return values.into_iter().zip(types).map(OnceCell::from).collect();
-+        }
 +        vec![OnceCell::new(); columns]
 +    }
 +
@@ -16839,16 +16965,6 @@ index 0000000000..de658d2450
 +            Value::Null
 +        };
 +        (v, t)
-+    }
-+
-+    fn row_values_in(&self, l: &mut Lib) -> Vec<Value> {
-+        let n = l1::column_count(l, self.stmt).max(0);
-+        (0..n).map(|i| self.value_in(l, i).0).collect()
-+    }
-+
-+    fn row_types_in(&self, l: &mut Lib) -> Vec<i32> {
-+        let n = l1::column_count(l, self.stmt).max(0);
-+        (0..n).map(|i| l1::column_type(l, self.stmt, i)).collect()
 +    }
 +
 +    fn bind_parameter<P: ?Sized + ToSql>(&self, param: &P, ndx: usize) -> Result<()> {
@@ -17083,13 +17199,7 @@ index 0000000000..de658d2450
 +    }
 +
 +    fn reset(&mut self) -> Result<()> {
-+        if let Some(stmt) = self.stmt.take() {
-+            let r = stmt.reset();
-+            if r != l1::OK {
-+                return Err(stmt.conn.error(r));
-+            }
-+        }
-+        Ok(())
++        self.stmt.take().map_or(Ok(()), Statement::reset)
 +    }
 +
 +    /// The next row, or `None` after the last.
@@ -17408,6 +17518,7 @@ index 0000000000..de658d2450
 +        busy_wanted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
 +        own: Default::default(),
 +        waits: Default::default(),
++        writes_begun: Cell::new(1),
 +        coll_needed: Default::default(),
 +        preparing: Default::default(),
 +        lent_to_callback: true,
@@ -18803,6 +18914,11 @@ index 0000000000..de658d2450
 +                    }
 +                    if let Some(s) = starting.as_mut().filter(|s| s.stmt == stmt) {
 +                        s.ended = busy || s.whole;
++                        // (it may have started steps ago)
++                        let time = Duration::from_nanos(u64::try_from(nanoseconds).unwrap_or_default());
++                        if let Some(since) = std::time::Instant::now().checked_sub(time).filter(|_| s.whole) {
++                            s.since = since;
++                        }
 +                        if s.ended {
 +                            return None;
 +                        }
@@ -19504,6 +19620,7 @@ index 0000000000..de658d2450
 +            self.retrying(|l| {
 +                self.interrupt.give(l, self.db);
 +                r = l1::blob_open(l, self.db, &db, &table, &column, row_id, i32::from(!read_only), &mut blob);
++                self.writes_begun.set(self.writes_begun.get() + 1);
 +                // (a lock that keeps it from reading the schema is another
 +                // code here)
 +                if r != l1::OK && self.busy_wanted.load(std::sync::atomic::Ordering::Relaxed) { l1::BUSY } else { r }
@@ -19573,7 +19690,15 @@ index 0000000000..de658d2450
 +                {
 +                    own = conn.begin_transaction(&mut l);
 +                }
-+                l1::blob_close(&mut l, b)
++                let r = l1::blob_close(&mut l, b);
++                // (the one write that runs was another: this blob could not
++                // be written any more)
++                if own.is_some() && active_writes(&mut l, conn.db) > 0 {
++                    if let Some(commit) = conn.leave_own(&mut l, &mut own) {
++                        l1::finalize(&mut l, commit);
++                    }
++                }
++                r
 +            };
 +            let mut done = conn.decode(r);
 +            if let Some(commit) = own.as_ref().map(|o| o.commit) {
