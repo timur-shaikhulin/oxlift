@@ -137,7 +137,11 @@ double` values (clang is told to make none of the first kind:
   was renamed, or its log removed, while it is open, and the second log is
   refused (SQLITE_CANTOPEN) until the first is closed (the owner's decision,
   2026-12-23: C goes on, and reads one log's frames as the other's, which can
-  damage the file). On Windows two handles are one file's if a lock by
+  damage the file). A log that is left with content when the last connection
+  closes (a read-only one was the last, or somebody else read at that moment)
+  counts until it is gone or empty: a connection by the first name copies it
+  into the database. The process knows of it only if it had the log open. On
+  Windows two handles are one file's if a lock by
   one refuses the other, and a shared lock is exchanged for an exclusive one
   with SQLite's PENDING byte locked, since the system has no such exchange.
 * **The operating system** (D47; 2026-12-20): through

@@ -120,6 +120,8 @@ pub struct State {
     asked: Option<i32>,
     /// the descriptors opened since, each with that one (`index_of`)
     opened_after: Vec<(i32, i32)>,
+    /// the name each open descriptor's file was opened by
+    names: Vec<(i32, Vec<u8>)>,
     /// the descriptors of databases' logs
     logs: Vec<(i32, shared::Log)>,
     /// Per-instance environment overrides (avoids process-global `setenv`/`unsetenv` UB).
@@ -806,10 +808,12 @@ mod shared {
         changes: AtomicU64,
     }
 
-    /// A log some instance has open.
+    /// A database's log that an instance has open, or that was left when the
+    /// last one closed it.
     struct OpenLog {
-        /// its database's file
+        /// its database's file (left: the one that has the name now)
         db: Id,
+        /// (of use only while it is open: a closed file has no id on Windows)
         log: Id,
         /// the name of the database the log is named after
         name: Vec<u8>,
@@ -821,6 +825,16 @@ mod shared {
         locked(&LOGS)
     }
 
+    /// What the system says of files by their names.
+    pub struct Names {
+        /// the id of a file; who has it open knows it by the same
+        pub id: fn(&[u8]) -> Option<Id>,
+        /// (0: there is none)
+        pub size: fn(&[u8]) -> u64,
+        /// whether two names are one file's
+        pub same: fn(&[u8], &[u8]) -> bool,
+    }
+
     /// An instance's descriptor of a database's log: the file by the
     /// database's name and `-wal`.
     pub struct Log {
@@ -828,47 +842,67 @@ mod shared {
     }
 
     impl Log {
-        /// `open`s the log of the database `name`, unless one of its logs is
-        /// open that is another file (None): then the database has a second
-        /// name, a hard link, or was renamed, or its log removed, while it is
-        /// open. A library finds the index by the database, so one index
-        /// would be for both logs: by one log's frames the other's are read,
-        /// and copied into the database, as pages they are not (C does that).
-        /// If the database has not the name any more that the open log is
-        /// named after, its instances write no more either: SQLite does not
-        /// copy that log into the database when they close it.
+        /// `open`s the log of the database `db` by the database's name, unless
+        /// the database has another one (None): then it has a second name, a
+        /// hard link, or was renamed, or its log removed, while it is open. A
+        /// library finds the index by the database, so one index would be for
+        /// both logs: by one log's frames the other's are read, and copied
+        /// into the database, as pages they are not (C does that).
+        ///
+        /// A log may be left when it is closed, with commits the database has
+        /// not got: SQLite copies them only if nobody else reads the
+        /// database. Written by another name meanwhile, the database would be
+        /// damaged when that log is read again. So a log counts until it is
+        /// gone or empty, or its database has lost the name.
+        ///
+        /// Of the logs that were left only `db`'s is looked at: a file that is
+        /// open for a moment, for that, is in the way of who removes it.
         pub fn open(
-            name: &[u8], id_at: impl Fn(&[u8]) -> Option<Id>, open: impl FnOnce() -> Option<(i32, Id)>,
+            db: Id, name: &[u8], names: &Names, open: impl FnOnce() -> Option<(i32, Id)>,
         ) -> Option<(i32, Option<Log>)> {
-            let Some(db) = id_at(name) else { return Some((open().map_or(-1, |(fd, _)| fd), None)) };
+            let log_of = |name: &[u8]| [name, b"-wal"].concat();
             let mut logs = logs();
-            let other = logs.iter().find(|l| l.db == db);
-            if let Some(l) = other
-                && id_at(&[name, b"-wal"].concat()) != Some(l.log)
-            {
-                if id_at(&l.name) != Some(db)
-                    && let Some((f, _)) = all().get(&Key::Index(db))
-                {
-                    locked(&f.state).index.displaced = true;
+            logs.retain_mut(|l| {
+                if l.uses > 0 {
+                    return true;
                 }
-                return None;
+                let Some(now) = (names.id)(&l.name) else { return false };
+                l.db = now;
+                now != db || (names.size)(&log_of(&l.name)) > 0
+            });
+            let known = logs.iter_mut().find(|l| l.db == db);
+            if let Some(l) = &known {
+                let same = match l.uses {
+                    0 => (names.same)(&log_of(&l.name), &log_of(name)),
+                    _ => (names.id)(&log_of(name)) == Some(l.log),
+                };
+                if !same {
+                    return None;
+                }
             }
             let Some((fd, log)) = open() else { return Some((-1, None)) };
-            match logs.iter_mut().find(|l| l.db == db) {
-                Some(l) => l.uses += 1,
-                None => logs.push(OpenLog { db, log, name: name.to_vec(), uses: 1 }),
+            // (the directory may have been renamed)
+            let new = OpenLog { db, log, name: name.to_vec(), uses: 1 };
+            match known {
+                Some(l) => *l = OpenLog { uses: l.uses + 1, ..new },
+                None => logs.push(new),
             }
             Some((fd, Some(Log { db })))
+        }
+
+        /// The file by this name was removed: none is left, if it was a log.
+        pub fn removed(file: &[u8]) {
+            if let Some(name) = file.strip_suffix(b"-wal") {
+                logs().retain(|l| l.uses > 0 || l.name != name);
+            }
         }
     }
 
     impl Drop for Log {
         fn drop(&mut self) {
-            let mut logs = logs();
-            if let Some(l) = logs.iter_mut().find(|l| l.db == self.db) {
+            if let Some(l) = logs().iter_mut().find(|l| l.uses > 0 && l.db == self.db) {
                 l.uses -= 1;
             }
-            logs.retain(|l| l.uses > 0);
         }
     }
 
@@ -1247,6 +1281,8 @@ impl State {
     /// makes it again from the log. (The one place that lets go of them.)
     pub(super) fn abandon(&mut self) {
         self.indexes.drain(..).for_each(|c| c.used.lose());
+        // (first: a file that is closed gets another id on Windows)
+        self.logs.clear();
         plat::close_all(self);
     }
 }
@@ -1553,11 +1589,16 @@ mod plat {
         }
     }
 
-    /// The id of the file by a name.
-    pub fn id_at(p: &[u8]) -> Option<(u64, u64)> {
+    fn id_at(p: &[u8]) -> Option<(u64, u64)> {
         use std::os::unix::fs::MetadataExt;
         std::fs::metadata(os_path_buf(p)).ok().map(|md| (md.dev(), md.ino()))
     }
+
+    pub const NAMES: shared::Names = shared::Names {
+        id: id_at,
+        size: |p| std::fs::metadata(os_path_buf(p)).map_or(0, |md| md.len()),
+        same: |a, b| id_at(a).is_some_and(|id| id_at(b) == Some(id)),
+    };
 
     pub fn file_id(m: &Core, fd: i32) -> Option<(u64, u64)> {
         use std::os::unix::fs::MetadataExt;
@@ -2120,11 +2161,25 @@ mod plat {
         n
     }
 
-    /// The id of the file by a name.
-    pub fn id_at(p: &[u8]) -> Option<(u64, u64)> {
-        let WinPath::Host(p) = to_host_path(p) else { return None };
-        Some((1, number_at(&p))).filter(|id| id.1 != 0)
-    }
+    pub const NAMES: shared::Names = shared::Names {
+        id: |p| {
+            let WinPath::Host(p) = to_host_path(p) else { return None };
+            Some((1, number_at(&p))).filter(|id| id.1 != 0)
+        },
+        size: |p| match to_host_path(p) {
+            WinPath::Host(p) => std::fs::metadata(p).map_or(0, |md| md.len()),
+            _ => 0,
+        },
+        same: |a, b| {
+            let (WinPath::Host(p), WinPath::Host(q)) = (to_host_path(a), to_host_path(b)) else { return false };
+            if p == q {
+                return true;
+            }
+            // (a file has its number while it is open)
+            let open = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_ALL).open(p);
+            open.map(Arc::new).is_ok_and(|f| number(&f, true) == number_at(&q))
+        },
+    };
 
     /// The number of the file at a path (0: it cannot be opened).
     fn number_at(p: &Path) -> u64 {
@@ -2930,6 +2985,21 @@ fn file_id(m: &Core, fd: i32) -> Option<(u64, u64)> {
     plat::file_id(m, fd)
 }
 
+/// The database whose log is the file by the database's `name` and `-wal`,
+/// if the instance has it open. Of the files opened by that name it is the
+/// one SQLite asked about last (for its size), else the one that has the name
+/// now, else the one opened last.
+fn database_of_log(m: &Core, name: &[u8]) -> Option<(u64, u64)> {
+    let names = &m.posix.names;
+    let by_name = |fd: &i32| names.iter().any(|(f, n)| f == fd && n == name);
+    if let Some(fd) = m.posix.asked.filter(by_name) {
+        return file_id(m, fd);
+    }
+    let open = |id| names.iter().any(|(fd, _)| file_id(m, *fd) == Some(id));
+    let now = (plat::NAMES.id)(name).filter(|id| open(*id));
+    now.or_else(|| file_id(m, names.iter().rfind(|(_, n)| n == name)?.0))
+}
+
 pub fn open64(mem: &mut [u8], m: &mut Core, p: Ptr, flags: i32, va: Ptr) -> i32 {
     publish(mem, m);
     let m = &mut M { mem, core: m };
@@ -2937,18 +3007,22 @@ pub fn open64(mem: &mut [u8], m: &mut Core, p: Ptr, flags: i32, va: Ptr) -> i32 
         return fail(m, abi::EIO);
     }
     let name = path(m, p);
-    let fd = match name.strip_suffix(b"-wal") {
+    let fd = match name.strip_suffix(b"-wal").and_then(|db| Some((db, database_of_log(m, db)?))) {
         None => plat::open64(m, p, flags, va),
-        Some(db) => {
+        Some((name, db)) => {
             let open = || {
                 let fd = plat::open64(m, p, flags, va);
                 Some((fd, file_id(m, fd)?))
             };
-            let Some((fd, log)) = shared::Log::open(db, plat::id_at, open) else { return fail(m, abi::EAGAIN) };
+            // (after EISDIR SQLite does not try again, to read only)
+            let Some((fd, log)) = shared::Log::open(db, name, &plat::NAMES, open) else { return fail(m, abi::EISDIR) };
             m.posix.logs.extend(log.map(|l| (fd, l)));
             fd
         }
     };
+    if fd >= 0 {
+        m.posix.names.push((fd, name));
+    }
     if fd >= 0
         && let Some(asked) = m.posix.asked
     {
@@ -2974,6 +3048,7 @@ pub fn close(mem: &mut [u8], m: &mut Core, fd: i32) -> i32 {
     let m = &mut M { mem, core: m };
     let r = plat::close(m, fd);
     m.posix.logs.retain(|(f, _)| *f != fd);
+    m.posix.names.retain(|(f, _)| *f != fd);
     r
 }
 pub fn read(mem: &mut [u8], m: &mut Core, fd: i32, buf: Ptr, n: u64) -> i64 {
@@ -3080,7 +3155,11 @@ pub fn unlink(mem: &mut [u8], m: &mut Core, p: Ptr) -> i32 {
     if m.is_dead() {
         return fail(m, abi::EIO);
     }
-    plat::unlink(m, p)
+    let r = plat::unlink(m, p);
+    if r == 0 {
+        shared::Log::removed(&path(m, p));
+    }
+    r
 }
 pub fn access(mem: &mut [u8], m: &mut Core, p: Ptr, mode: i32) -> i32 {
     let m = &mut M { mem, core: m };

@@ -1721,7 +1721,7 @@ fn a_file_of_two_names_and_an_index_removed() -> Result<()> {
     drop(all);
     assert_eq!(count(&Connection::open(&path)?)?, 5);
     // another name has another log: it is refused while the first is open
-    let (cantopen, busy) = (14, 5);
+    let cantopen = 14;
     for how in ["link", "rename"] {
         let (path, a) = make(&format!("{how}.db"))?;
         assert_eq!(a.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, i64>(0))?, 0);
@@ -1729,14 +1729,40 @@ fn a_file_of_two_names_and_an_index_removed() -> Result<()> {
         if how == "link" { std::fs::hard_link(&path, &new).unwrap() } else { std::fs::rename(&path, &new).unwrap() }
         assert_eq!(code(attached(&new).and_then(|b| count(&b))), cantopen, "{how}");
         assert_eq!(count(&a)?, 1, "{how}");
-        // (what is written to the log of a name that is gone would be lost)
-        let wrote = a.execute("INSERT INTO t VALUES (2)", []);
-        if how == "link" { assert_eq!(wrote?, 1) } else { assert_eq!(code(wrote), busy) }
+        if how == "rename" {
+            // (what is written to the log of a name that is gone is lost)
+            std::fs::rename(&new, &path).unwrap();
+        }
+        // who was refused is in nobody's way
+        for c in [&a, &attached(&path)?] {
+            c.execute("INSERT INTO t VALUES (2)", [])?;
+        }
         drop(a);
+        if how == "rename" {
+            std::fs::rename(&path, &new).unwrap();
+        }
         let b = attached(&new)?;
-        assert_eq!(count(&b)?, if how == "link" { 2 } else { 1 }, "{how}");
+        assert_eq!(count(&b)?, 3, "{how}");
         b.execute("INSERT INTO t VALUES (3)", [])?;
     }
+    // a file put away while it is open, and a new one by its name
+    let (path, a) = make("rotate.db")?;
+    drop(a);
+    let a = Connection::open(&path)?;
+    std::fs::rename(&path, d.join("rotate-old.db")).unwrap();
+    let (_, new) = make("rotate.db")?;
+    let _ = count(&a);
+    drop(new);
+    for n in 1..4 {
+        let new = Connection::open(&path)?;
+        assert_eq!(count(&new)?, n);
+        new.execute("INSERT INTO t VALUES (2)", [])?;
+    }
+    // a database that has the name of another file's log
+    let (path, a) = make("notes-wal")?;
+    std::fs::write(d.join("notes"), "no database").unwrap();
+    assert_eq!(count(&a)?, 1);
+    assert_eq!(count(&Connection::open(&path)?)?, 1);
     let _ = std::fs::remove_dir_all(&d);
     Ok(())
 }
@@ -1804,6 +1830,60 @@ fn a_second_name_does_not_damage_the_file() -> Result<()> {
     assert_eq!(c.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i32>(0))?, 2);
     drop(c);
     std::fs::remove_dir_all(&d).unwrap();
+    Ok(())
+}
+
+/// A log that is left as its last connection closes has commits the database
+/// has not got: the second name is refused until the first has been opened.
+#[test]
+fn a_second_name_and_a_log_that_was_left() -> Result<()> {
+    let d = std::env::temp_dir().join(format!("ox-sqlite-log-left-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let (one, two) = (d.join("one.db"), d.join("two.db"));
+    let c = Connection::open(&one)?;
+    c.pragma_update_and_check(None, "journal_mode", "wal", |_| Ok(()))?;
+    c.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (0)")?;
+    std::fs::hard_link(&one, &two).unwrap();
+    // left by a reader that is closed last
+    let ro = Connection::open_with_flags(&one, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    assert_eq!(count(&ro)?, 1);
+    drop(c);
+    drop(ro);
+    assert!(std::fs::metadata(beside(&one, "-wal")).unwrap().len() > 0);
+    assert_eq!(code(Connection::open(&two).and_then(|c| count(&c))), 14);
+    assert_eq!(count(&Connection::open(&one)?)?, 1);
+    let c = Connection::open(&two)?;
+    c.execute("INSERT INTO t VALUES (0)", [])?;
+    drop(c);
+    // and by one that tries the other name as the last one closes
+    let wrote = std::sync::Mutex::new(2);
+    std::thread::scope(|s| {
+        for path in [&one, &two] {
+            let wrote = &wrote;
+            s.spawn(move || {
+                for _ in 0..200 {
+                    let Ok(c) = Connection::open(path) else { continue };
+                    let _ = c.busy_timeout(Duration::from_millis(1));
+                    if c.execute("INSERT INTO t VALUES (1)", []).is_ok() {
+                        *wrote.lock().unwrap() += 1;
+                    }
+                }
+            });
+        }
+    });
+    let mut opened = 0;
+    for path in [&one, &two, &one] {
+        let c = Connection::open(path)?;
+        // (one of them, where its log was left, first)
+        if let Ok(n) = count(&c) {
+            assert_eq!(n, *wrote.lock().unwrap());
+            assert_eq!(c.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))?, "ok");
+            opened += 1;
+        }
+    }
+    assert!(opened >= 2);
+    let _ = std::fs::remove_dir_all(&d);
     Ok(())
 }
 
