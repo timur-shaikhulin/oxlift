@@ -24,6 +24,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 import tomllib
 import zipfile
 
@@ -605,32 +606,45 @@ def cmd_slt(args):
         print(f"shard {args.shard}/{args.total}: {len(mine)} runs on {jobs} workers", flush=True)
         pat = re.compile(r"(\d+) errors out of (\d+) tests")
 
+        # (against a hang only: index/delete/10000 makes and deletes 20,000 journal
+        # files, 2 s on Linux and minutes on a Windows machine of GitHub)
+        limit = 1200
+
         def run_one(item):
             f, opt = item
+            rel = str(f.relative_to(test_root))
+            start = time.monotonic()
             with tempfile.TemporaryDirectory(prefix="slt-") as run_td:
-                r = subprocess.run(
-                    [exe, "--optimizer", str(opt), "--integrity-check", str(f)],
-                    cwd=run_td,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=300,
-                )
+                try:
+                    r = subprocess.run(
+                        [exe, "--optimizer", str(opt), "--integrity-check", str(f)],
+                        cwd=run_td,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=limit,
+                    )
+                except subprocess.TimeoutExpired:
+                    return "none", -1, 0, rel, opt, f"not finished after {limit} s", time.monotonic() - start
             m = pat.search(r.stdout)
             errs = int(m.group(1)) if m else -1
             ntest = int(m.group(2)) if m else 0
-            return r.returncode, errs, ntest, str(f.relative_to(test_root)), opt, (r.stdout + r.stderr)[-500:]
+            return r.returncode, errs, ntest, rel, opt, (r.stdout + r.stderr)[-500:], time.monotonic() - start
 
         passed = failed = total_tests = 0
+        times = []
         with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
-            for rc, errs, ntest, rel, opt, tail in ex.map(run_one, mine):
+            for rc, errs, ntest, rel, opt, tail, secs in ex.map(run_one, mine):
                 total_tests += ntest
+                times.append((secs, rel, opt))
                 if rc == 0 and errs == 0:
                     passed += 1
                 else:
                     failed += 1
                     print(f"FAIL {rel} [opt={opt}] rc={rc} errs={errs}: {tail}", flush=True)
+        for secs, rel, opt in sorted(times, reverse=True)[:5]:
+            print(f"slowest: {secs:.1f} s {rel} [opt={opt}]", flush=True)
         print(f"SUMMARY shard {args.shard}/{args.total}: {passed} passed, {failed} failed, {total_tests} total queries", flush=True)
         if failed:
             sys.exit(1)
