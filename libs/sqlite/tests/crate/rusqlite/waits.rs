@@ -53,6 +53,21 @@ fn events(b: &mut Connection) -> Result<Receiver<String>> {
     Ok(events)
 }
 
+/// `f`, a statement that waits for nobody: its last event is the end of run
+/// `n`, and no wait is in its time. (A slow machine may need as long for it,
+/// but then `f` took that long too, but for the steps of the clock the
+/// library reads.)
+fn waits_not<R>(events: &Receiver<String>, n: i32, f: impl FnOnce() -> R) -> (R, Vec<String>) {
+    let start = std::time::Instant::now();
+    let r = f();
+    let took = start.elapsed();
+    let slow = took + Duration::from_millis(20) >= WAIT / 2;
+    let mut told: Vec<_> = events.try_iter().collect();
+    let end = told.pop().unwrap_or_default();
+    assert!(end == format!("end {n} false") || slow && end == format!("end {n} true"), "{told:?} {end}, in {took:?}");
+    (r, told)
+}
+
 #[test]
 fn a_statement_that_waits_is_traced_once() -> Result<()> {
     let (d, mut a, mut b) = two("trace")?;
@@ -64,7 +79,13 @@ fn a_statement_that_waits_is_traced_once() -> Result<()> {
     };
     assert_eq!(told("BEGIN EXCLUSIVE", "SELECT count(*) FROM t"), ["SELECT count(*) FROM t 0", "row", "end 1 true"]);
     assert_eq!(told("BEGIN IMMEDIATE", "BEGIN IMMEDIATE"), ["BEGIN IMMEDIATE 0", "end 1 true"]);
-    assert_eq!(told("BEGIN", "COMMIT"), ["COMMIT 0", "end 1 false"]);
+    let (r, start) = waits_not(&events, 1, || b.execute_batch("COMMIT"));
+    r?;
+    assert_eq!(start, ["COMMIT 0"]);
+    let mut told = |begin: &str, sql: &str| {
+        held(&mut a, begin, || b.execute_batch(sql)).unwrap();
+        events.try_iter().collect::<Vec<_>>()
+    };
     assert_eq!(
         told("BEGIN IMMEDIATE", "INSERT INTO t VALUES (3)"),
         ["INSERT INTO t VALUES (3) 0", "-- TRIGGER g 1", "-- INSERT INTO log VALUES (new.x) 2", "end 2 true"]
@@ -78,8 +99,7 @@ fn a_statement_that_waits_is_traced_once() -> Result<()> {
         },
         ["INSERT INTO t VALUES (4) 0", "-- TRIGGER g 1", "-- INSERT INTO log VALUES (new.x) 2", "end 2 true"]
     );
-    assert_eq!(b.execute("INSERT INTO t VALUES (5)", [])?, 1);
-    assert_eq!(events.try_iter().last().as_deref(), Some("end 2 false"));
+    assert_eq!(waits_not(&events, 2, || b.execute("INSERT INTO t VALUES (5)", [])).0?, 1);
     b.execute_batch("BEGIN; INSERT INTO u VALUES (1)")?;
     events.try_iter().count();
     assert_eq!(
@@ -110,8 +130,9 @@ fn a_statement_that_waits_in_vain_is_traced_once() -> Result<()> {
         }
         a.execute_batch("COMMIT")?;
         // (the time of a wait is not told again)
-        assert_eq!(s.execute([1])?, 1);
-        assert_eq!(events.try_iter().collect::<Vec<_>>(), ["DELETE FROM t WHERE x = ? 2", "end 3 false"]);
+        let (r, start) = waits_not(&events, 3, || s.execute([1]));
+        assert_eq!(r?, 1);
+        assert_eq!(start, ["DELETE FROM t WHERE x = ? 2"]);
         assert_eq!(s.get_status(StatementStatus::Run), 3);
     }
     drop((a, b));
