@@ -212,14 +212,15 @@ commit has to wait for a reader (rollback journal): running it again would
 run its functions and hooks again and let new readers in. So when another
 connection of the instance reads, or the write has waited once, it runs in a
 transaction of our own and only its `COMMIT` is asked for again; the caller's
-authorizer, trace and progress callbacks are not told of that. What this
-leaves different from the original:
+authorizer, trace and progress callbacks are told of none of our own
+statements. If that commit fails for good, the write is undone as SQLite
+undoes one that cannot commit (`Library::undo_write`): the connection's open
+queries go on, and its rows are not counted. What this leaves different from
+the original:
 
-- after a write whose commit failed, `changes` and `total_changes` count its
-  rows;
 - a trace's profile event comes before the commit's or rollback's hook;
-- a `CREATE TABLE` whose commit waits too long ends the connection's own open
-  queries (`SQLITE_ABORT_ROLLBACK`);
+- a `CREATE TABLE IF NOT EXISTS` or `DROP TABLE IF EXISTS` that another
+  connection has just made needless waits for the readers all the same;
 - an `OR FAIL` whose commit waits too long says "database is locked", not the
   constraint's text; with a trigger that has `RAISE(FAIL)`, a constraint that
   aborts waits for the reader first;
@@ -231,13 +232,15 @@ The timeout is counted from the first wait.
 
 An interrupt from a handle is given to the library where the library would
 look for one: before a step, a prepare and a blob's opening, after the
-caller's functions, and every `INTERRUPT_PERIOD` steps in the progress
-handler. So SQLite's own rules hold: it stops what runs, and is dropped when
-nothing does. It never ends a transaction of our own half way. Left
-different: rows of a `RETURNING` write outside a transaction are given after
-its commit, so an interrupt between them stops nothing; and a query whose
-single steps are heavy (a function that makes 500 KB for each row) notices a
-cancel later than the original, by up to some tenths of a second.
+caller's functions and hooks, and every `INTERRUPT_PERIOD` steps in the
+progress handler. So SQLite's own rules hold: it stops what runs, and is
+dropped when nothing does; a statement that waited and has then done its work
+(`COMMIT`), or has just got its lock (`BEGIN IMMEDIATE`), is not stopped. It
+never ends a transaction of our own half way. Left different: rows of a
+`RETURNING` write outside a transaction are given after its commit, so an
+interrupt between them stops nothing; and a query whose single steps are heavy
+(a function that makes 500 KB for each row) notices a cancel later than the
+original, by up to some tenths of a second.
 
 Not covered: SQL run on
 the `&Connection` a callback is given neither waits nor changes the timeout

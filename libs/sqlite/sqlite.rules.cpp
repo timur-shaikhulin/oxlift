@@ -409,6 +409,7 @@ OXLIFT_LIBRARY(sqlite) {
        "waits for locks; the pragma that reads and sets the same timeout",
        "rusqlite 0.43 (src/busy.rs); https://sqlite.org/pragma.html#pragma_busy_timeout");
   fact(Rule::ApiLevel2, {"sqlite3_next_stmt"}, "next_stmt", "the connection's statements", rusqlite);
+  fact(Rule::ApiLevel2, {"sqlite3_data_count"}, "data_count", "a statement at a row", rusqlite);
   fact(Rule::ApiLevel2, {"sqlite3_stmt_busy"}, "stmt_busy", "a statement being stepped", rusqlite);
   fact(Rule::ApiLevel2, {"sqlite3_stmt_readonly"}, "stmt_readonly", "read-only", rusqlite);
   fact(Rule::ApiLevel2, {"sqlite3_stmt_isexplain"}, "stmt_isexplain", "an EXPLAIN", rusqlite);
@@ -670,7 +671,7 @@ OXLIFT_LIBRARY(sqlite) {
        "applies a changeset; rusqlite's ConflictType, ConflictAction", rusqliteObj);
   // the core, completed
   fact(Rule::ApiLevel2, {"sqlite3_keyword_check"}, "keyword_check", "a keyword (pragmas' SQL)", rusqliteCb);
-  fact(Rule::ApiLevel2, {"sqlite3_txn_state"}, "txn_state; TXN_WRITE=SQLITE_TXN_WRITE", "a schema's transaction state", rusqliteCb);
+  fact(Rule::ApiLevel2, {"sqlite3_txn_state"}, "txn_state; TXN_READ=SQLITE_TXN_READ; TXN_WRITE=SQLITE_TXN_WRITE", "a schema's transaction state", rusqliteCb);
   fact(Rule::ApiLevel2, {"sqlite3_db_release_memory"}, "db_release_memory", "frees memory", rusqliteCb);
   fact(Rule::ApiLevel2, {"sqlite3_column_database_name"}, "column_database_name", "a column's database", rusqliteCb);
   fact(Rule::ApiLevel2, {"sqlite3_column_table_name"}, "column_table_name", "a column's table", rusqliteCb);

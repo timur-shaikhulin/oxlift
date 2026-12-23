@@ -1021,7 +1021,8 @@ fn batch_prepare_reprepare_bind_and_utf16_value() -> Result<()> {
         Ok(v)
     })?;
     db.execute_batch("SELECT rec(10) UNION ALL SELECT rec(20); CREATE TABLE eb(v INT); INSERT INTO eb VALUES (7);")?;
-    assert_eq!(*seen.lock().unwrap(), vec![10, 20]);
+    // (a query is stepped once, as rusqlite does: its later rows are not computed)
+    assert_eq!(*seen.lock().unwrap(), vec![10]);
     assert_eq!(db.query_row("SELECT v FROM eb", [], |r| r.get::<_, i64>(0))?, 7);
     assert!(matches!(db.execute_batch("SELECT 1;\0CREATE TABLE x(a)"), Err(Error::NulError(_))));
     assert!(matches!(db.prepare("SELECT 1; ; SELECT 2"), Err(Error::MultipleStatement)));
@@ -1242,6 +1243,24 @@ fn a_panic_in_a_hook_changes_nothing() -> Result<()> {
 /// A panic in a virtual table's method is the statement's error, with its
 /// message as in rusqlite, and the table can be used after it.
 #[test]
+fn an_error_of_an_open_has_its_extended_code() {
+    let dir = std::env::temp_dir().join(format!("ox-sqlite-open-code-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // (1550: SQLITE_CANTOPEN_SYMLINK)
+    let code = |path: &std::path::Path, flags| {
+        Connection::open_with_flags(path, OpenFlags::default() | flags).unwrap_err().sqlite_extended_error_code()
+    };
+    assert_eq!(code(&dir.join("no/t.db"), OpenFlags::empty()), Some(14));
+    #[cfg(unix)]
+    {
+        Connection::open(dir.join("t.db")).unwrap().execute_batch("CREATE TABLE t(a)").unwrap();
+        std::os::unix::fs::symlink("t.db", dir.join("l.db")).unwrap();
+        assert_eq!(code(&dir.join("l.db"), OpenFlags::SQLITE_OPEN_NOFOLLOW), Some(1550));
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn a_panic_in_a_virtual_table_is_an_error() -> Result<()> {
     use ::ox_rusqlite::vtab::{
         Context, CreateVTab, Filters, IndexInfo, Inserts, Module, TransactionVTab, UpdateVTab, Updates, VTab, VTabConnection, VTabCursor, VTabKind,
@@ -1349,7 +1368,13 @@ fn a_panic_in_a_virtual_table_is_an_error() -> Result<()> {
         ("destroy", "DROP TABLE v"),
     ] {
         *AT.lock().unwrap() = method;
-        let e = db.execute_batch(sql).expect_err(method);
+        let all = || -> Result<()> {
+            let mut st = db.prepare(sql)?;
+            let mut rows = st.raw_query();
+            while rows.next()?.is_some() {}
+            Ok(())
+        };
+        let e = all().expect_err(method);
         *AT.lock().unwrap() = "";
         // (SQLite does not take the message of a table it could not drop)
         let message = if method == "destroy" { "SQL logic error" } else { "unwinding panic" };
