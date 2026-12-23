@@ -285,6 +285,152 @@ fn interrupt_in_a_wait_for_a_lock() -> Result<()> {
 }
 
 #[test]
+fn interrupt_in_a_wait_of_what_is_done_or_not_begun() -> Result<()> {
+    // SQLite looks for an interrupt while a statement works: not at a COMMIT's
+    // end, and not before a statement that has just got its lock
+    on_file("done", |path| {
+        let mut db = Connection::open(path)?;
+        let other = Other::default();
+        let lock = |sql| {
+            let o = Connection::open(path).unwrap();
+            o.execute_batch(sql).unwrap();
+            *other.lock().unwrap() = Some(o);
+        };
+        assert_eq!(count(&db), 2);
+        db.execute_batch("BEGIN; INSERT INTO t VALUES (3)")?;
+        wait_by(&mut db, &other, true)?;
+        lock("BEGIN; SELECT count(*) FROM t");
+        db.execute_batch("COMMIT")?;
+        assert!(other.lock().unwrap().is_none() && db.is_autocommit());
+        assert_eq!(count(&db), 3);
+
+        db.execute_batch("SAVEPOINT s; INSERT INTO t VALUES (4)")?;
+        wait_by(&mut db, &other, true)?;
+        lock("BEGIN; SELECT count(*) FROM t");
+        db.execute_batch("RELEASE s")?;
+        assert!(other.lock().unwrap().is_none() && db.is_autocommit());
+        assert_eq!(count(&db), 4);
+
+        for begin in ["BEGIN IMMEDIATE", "BEGIN EXCLUSIVE"] {
+            wait_by(&mut db, &other, true)?;
+            lock("BEGIN IMMEDIATE");
+            db.execute_batch(begin)?;
+            assert!(other.lock().unwrap().is_none() && !db.is_autocommit());
+            db.execute_batch("ROLLBACK")?;
+        }
+        wait_by(&mut db, &other, true)?;
+        lock("BEGIN EXCLUSIVE");
+        assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?, 0);
+        // (a query that works is stopped after its wait too)
+        wait_by(&mut db, &other, true)?;
+        lock("BEGIN EXCLUSIVE");
+        assert!(interrupted(db.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0))));
+        assert!(other.lock().unwrap().is_none());
+        assert_eq!(count(&db), 4);
+        Ok(())
+    })
+}
+
+#[test]
+fn interrupt_from_code_of_a_write_beside_a_reader() -> Result<()> {
+    use ::ox_rusqlite::hooks::Action;
+    on_file("beside", |path| {
+        let mut db = Connection::open(path)?;
+        db.busy_timeout(std::time::Duration::from_secs(20))?;
+        let handle = db.get_interrupt_handle();
+        db.create_scalar_function("stop", 0, FunctionFlags::SQLITE_UTF8, move |_| {
+            handle.interrupt();
+            Ok(5)
+        })?;
+        let read = || {
+            let r = Connection::open(path).unwrap();
+            r.execute_batch("BEGIN; SELECT count(*) FROM t").unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                drop(r);
+            })
+        };
+        // (the function is the last thing the write does: it is not stopped,
+        // nor is its commit, which waits)
+        let r = read();
+        assert_eq!(db.execute("INSERT INTO t VALUES (stop())", [])?, 1);
+        r.join().unwrap();
+        assert_eq!(count(&db), 3);
+        // (here it is not the last)
+        let r = read();
+        assert!(interrupted(db.execute("UPDATE t SET a = stop()", [])));
+        r.join().unwrap();
+        assert_eq!(db.query_row("SELECT sum(a) FROM t", [], |r| r.get::<_, i64>(0))?, 8);
+
+        let handle = db.get_interrupt_handle();
+        db.update_hook(Some(move |_: Action, _: &str, _: &str, _: i64| handle.interrupt()))?;
+        let r = read();
+        assert!(interrupted(db.execute("UPDATE t SET a = 0", [])));
+        r.join().unwrap();
+        db.update_hook(None::<fn(Action, &str, &str, i64)>)?;
+        assert_eq!(db.query_row("SELECT sum(a) FROM t", [], |r| r.get::<_, i64>(0))?, 8);
+        assert!(db.is_autocommit());
+        Ok(())
+    })
+}
+
+#[test]
+fn interrupt_before_a_checkpoint() -> Result<()> {
+    use ::ox_rusqlite::wal::CheckpointMode;
+    on_file("checkpoint", |path| {
+        let db = Connection::open(path)?;
+        db.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
+        db.execute("INSERT INTO t VALUES (3)", [])?;
+        db.get_interrupt_handle().interrupt();
+        assert!(interrupted(db.wal_checkpoint_v2(None::<&str>, CheckpointMode::PASSIVE)));
+        assert_eq!(db.wal_checkpoint_v2(None::<&str>, CheckpointMode::PASSIVE)?, (1, 1));
+        Ok(())
+    })
+}
+
+#[test]
+fn interrupt_from_a_hook() -> Result<()> {
+    use ::ox_rusqlite::hooks::{Action, AuthContext, Authorization};
+    use ::ox_rusqlite::trace::{TraceEvent, TraceEventCodes};
+    let mut db = table();
+    let handle = db.get_interrupt_handle();
+    db.update_hook(Some(move |_: Action, _: &str, _: &str, id: i64| {
+        if id == 4 {
+            handle.interrupt();
+        }
+    }))?;
+    assert!(interrupted(db.execute("INSERT INTO t SELECT a FROM t", [])));
+    assert_eq!(count(&db), 2);
+    db.update_hook(None::<fn(Action, &str, &str, i64)>)?;
+
+    let handle = db.get_interrupt_handle();
+    db.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(move |_: TraceEvent<'_>| handle.interrupt()))?;
+    assert!(interrupted(db.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0))));
+    db.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, None::<fn(TraceEvent<'_>)>)?;
+    assert_eq!(count(&db), 2);
+
+    #[cfg(feature = "preupdate_hook")]
+    {
+        use ::ox_rusqlite::hooks::PreUpdateCase;
+        let handle = db.get_interrupt_handle();
+        db.preupdate_hook(Some(move |_: Action, _: &str, _: &str, _: &PreUpdateCase| handle.interrupt()))?;
+        assert!(interrupted(db.execute("INSERT INTO t SELECT a FROM t", [])));
+        db.preupdate_hook(None::<fn(Action, &str, &str, &PreUpdateCase)>)?;
+        assert_eq!(count(&db), 2);
+    }
+
+    let handle = db.get_interrupt_handle();
+    db.authorizer(Some(move |_: AuthContext<'_>| {
+        handle.interrupt();
+        Authorization::Allow
+    }))?;
+    assert!(interrupted(db.execute_batch("CREATE TABLE u(a, b, c)")));
+    db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+    assert_eq!(count(&db), 2);
+    Ok(())
+}
+
+#[test]
 fn interrupt_before_a_blob_is_closed() -> Result<()> {
     on_file("blob", |path| {
         let mut db = Connection::open(path)?;

@@ -1,0 +1,265 @@
+//! The transactions, waits and statements of our own that are not the
+//! caller's: a write that cannot commit leaves what SQLite's own leaves, and
+//! the caller's callbacks are told of none of ours.
+#![forbid(unsafe_code)]
+
+use ::ox_rusqlite::backup::Backup;
+use ::ox_rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use ::ox_rusqlite::trace::{TraceEvent, TraceEventCodes};
+use ::ox_rusqlite::{Connection, Error, ErrorCode, MAIN_DB, Result};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(name: &str) -> Dir {
+        let d = std::env::temp_dir().join(format!("ox-sqlite-unseen-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        Dir(d)
+    }
+    /// A connection that does not wait.
+    fn open(&self, name: &str) -> Connection {
+        let c = Connection::open(self.0.join(name)).unwrap();
+        c.busy_timeout(Duration::ZERO).unwrap();
+        c
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn int(c: &Connection, sql: &str) -> i64 {
+    c.query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+fn code<T: std::fmt::Debug>(r: Result<T>) -> i32 {
+    r.unwrap_err().sqlite_extended_error_code().unwrap()
+}
+
+fn run(c: &Connection, sql: &str) -> Result<()> {
+    let mut st = c.prepare(sql)?;
+    let mut rows = st.raw_query();
+    while rows.next()?.is_some() {}
+    Ok(())
+}
+
+const TABLE: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, x); INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c');
+    CREATE TABLE log(x); CREATE TABLE f(p REFERENCES t(id) DEFERRABLE INITIALLY DEFERRED)";
+const READ: &str = "BEGIN; SELECT count(*) FROM t";
+const BUSY: i32 = 5;
+
+#[test]
+fn a_write_that_cannot_commit_counts_no_rows() -> Result<()> {
+    let d = Dir::new("counts");
+    // (setup, the write, its error, the rows its triggers count)
+    for (i, (setup, sql, error, others)) in [
+        ("", "INSERT INTO t(x) VALUES ('p'), ('q')", BUSY, 0),
+        ("", "INSERT INTO t(x) VALUES ('p'), ('q') RETURNING id", BUSY, 0),
+        ("", "UPDATE t SET x = 'z'", BUSY, 0),
+        ("", "DELETE FROM t WHERE id > 1", BUSY, 0),
+        ("", "DELETE FROM t", BUSY, 0),
+        ("", "REPLACE INTO t VALUES (1, 'n')", BUSY, 0),
+        ("", "INSERT INTO f VALUES (98), (99)", 787, 0),
+        // (a trigger's rows are counted as it ends: they stay)
+        ("CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.x), (1); END", "INSERT INTO t(x) VALUES ('p'), ('q')", BUSY, 4),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (a, b) = (d.open(&format!("{i}.db")), d.open(&format!("{i}.db")));
+        a.execute_batch(TABLE)?;
+        a.execute_batch(setup)?;
+        b.execute_batch("PRAGMA foreign_keys = ON")?;
+        assert_eq!(b.execute("INSERT INTO log VALUES (0)", [])?, 1);
+        a.execute_batch(READ)?;
+        for _ in 0..2 {
+            let before = b.total_changes();
+            assert_eq!(code(run(&b, sql)), error, "{sql}");
+            assert_eq!((b.changes(), b.total_changes() - before), (0, others), "{sql}");
+            assert!(b.is_autocommit());
+        }
+        // (a write that counts no rows leaves what the last one counted)
+        a.execute_batch("COMMIT")?;
+        assert_eq!(b.execute("INSERT INTO log VALUES (1), (2)", [])?, 2);
+        a.execute_batch(READ)?;
+        let before = b.total_changes();
+        assert_eq!(code(b.execute_batch("CREATE TABLE u(y)")), BUSY);
+        assert_eq!((b.changes(), b.total_changes()), (2, before));
+        a.execute_batch("COMMIT")?;
+        assert_eq!((int(&a, "SELECT count(*) FROM t"), int(&a, "SELECT count(*) FROM log")), (3, 3), "{sql}");
+        // ... and with the reader gone it is done
+        if error == BUSY {
+            run(&b, sql)?;
+            assert!(b.changes() > 0, "{sql}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_commit_hook_that_refuses_beside_a_reader() -> Result<()> {
+    let d = Dir::new("hook");
+    let (a, mut b) = (d.open("t.db"), d.open("t.db"));
+    a.execute_batch(TABLE)?;
+    // (the mode changes behind `b`: it takes the write for one that waits)
+    assert_eq!(b.execute("INSERT INTO log VALUES (1)", [])?, 1);
+    a.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
+    a.execute_batch(READ)?;
+    b.commit_hook(Some(|| true))?;
+    let before = b.total_changes();
+    assert_eq!(code(b.execute("INSERT INTO t(x) VALUES ('p'), ('q')", [])), 531);
+    assert_eq!((b.changes(), b.total_changes() - before), (0, 0));
+    b.commit_hook(None::<fn() -> bool>)?;
+    assert_eq!(b.execute("INSERT INTO t(x) VALUES ('p'), ('q')", [])?, 2);
+    Ok(())
+}
+
+#[test]
+fn a_write_that_cannot_commit_leaves_the_open_queries() -> Result<()> {
+    let d = Dir::new("open");
+    let (a, b) = (d.open("t.db"), d.open("t.db"));
+    a.execute_batch(TABLE)?;
+    let mut st = b.prepare("SELECT id FROM t")?;
+    for sql in ["CREATE TABLE u(y)", "CREATE INDEX i ON log(x)", "ALTER TABLE log RENAME TO l", "INSERT INTO t VALUES (9, 'n')"] {
+        let mut rows = st.query([])?;
+        let mut ids = vec![rows.next()?.unwrap().get::<_, i64>(0)?];
+        a.execute_batch(READ)?;
+        assert_eq!(code(b.execute_batch(sql)), BUSY, "{sql}");
+        while let Some(r) = rows.next()? {
+            ids.push(r.get(0)?);
+        }
+        assert_eq!(ids, [1, 2, 3], "{sql}");
+        a.execute_batch("COMMIT")?;
+        assert_eq!(int(&a, "SELECT count(*) FROM log"), 0);
+        // (nothing of it is left: neither a lock nor a change)
+        a.execute_batch("BEGIN EXCLUSIVE; COMMIT")?;
+    }
+    assert_eq!(b.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))?, "ok");
+    Ok(())
+}
+
+type Seen = Arc<Mutex<Vec<String>>>;
+
+fn take(s: &Seen) -> Vec<String> {
+    std::mem::take(&mut s.lock().unwrap())
+}
+
+fn traced(c: &mut Connection) -> Result<Seen> {
+    let seen = Seen::default();
+    let s = seen.clone();
+    c.trace_v2(
+        TraceEventCodes::SQLITE_TRACE_STMT | TraceEventCodes::SQLITE_TRACE_PROFILE,
+        Some(move |e: TraceEvent<'_>| {
+            s.lock().unwrap().push(match e {
+                TraceEvent::Stmt(_, sql) => sql.to_string(),
+                TraceEvent::Profile(..) => "end".to_string(),
+                _ => return,
+            });
+        }),
+    )?;
+    Ok(seen)
+}
+
+/// Every pragma and transaction it is asked for; it answers `with`.
+fn asked(c: &mut Connection, with: Authorization) -> Result<Seen> {
+    let seen = Seen::default();
+    let s = seen.clone();
+    c.authorizer(Some(move |x: AuthContext<'_>| match x.action {
+        AuthAction::Pragma { pragma_name, pragma_value } => {
+            s.lock().unwrap().push(format!("{pragma_name} {pragma_value:?}"));
+            with
+        }
+        AuthAction::Transaction { .. } => {
+            s.lock().unwrap().push("transaction".to_string());
+            with
+        }
+        _ => Authorization::Allow,
+    }))?;
+    Ok(seen)
+}
+
+#[test]
+fn a_blob_beside_another_connection_is_not_traced() -> Result<()> {
+    let d = Dir::new("blob");
+    let (a, mut b) = (d.open("t.db"), d.open("t.db"));
+    a.execute_batch(TABLE)?;
+    let (t, u) = (traced(&mut b)?, asked(&mut b, Authorization::Deny)?);
+    for i in 1..3 {
+        let mut blob = b.blob_open(MAIN_DB, "t", "x", 1, false)?;
+        blob.write_at(&[b'0' + i], 0)?;
+        blob.close()?;
+        assert_eq!((take(&t), take(&u)), (vec![], vec![]));
+        assert_eq!(a.query_row("SELECT x FROM t WHERE id = 1", [], |r| r.get::<_, String>(0))?, i.to_string());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_backup_is_not_traced() -> Result<()> {
+    let d = Dir::new("backup");
+    let (mut from, mut to) = (d.open("a.db"), d.open("b.db"));
+    from.execute_batch(TABLE)?;
+    let (t, u) = (traced(&mut from)?, asked(&mut from, Authorization::Deny)?);
+    let v = traced(&mut to)?;
+    {
+        let b = Backup::new(&from, &mut to)?;
+        b.step(1)?;
+        b.step(-1)?;
+    }
+    assert_eq!((take(&t), take(&u), take(&v)), (vec![], vec![], vec![]));
+    assert_eq!(int(&to, "SELECT count(*) FROM t"), 3);
+    Ok(())
+}
+
+#[test]
+fn the_busy_timeout_pragma_is_seen_once() -> Result<()> {
+    let d = Dir::new("pragma");
+    let mut c = d.open("t.db");
+    let t = traced(&mut c)?;
+    c.execute_batch("PRAGMA busy_timeout = 1234")?;
+    assert_eq!(take(&t), ["PRAGMA busy_timeout = 1234", "end"]);
+    assert_eq!(int(&c, "PRAGMA busy_timeout"), 1234);
+    assert_eq!(take(&t), ["PRAGMA busy_timeout", "end"]);
+    let u = asked(&mut c, Authorization::Allow)?;
+    assert_eq!(int(&c, "PRAGMA busy_timeout = 77"), 77);
+    assert_eq!(take(&u), [r#"busy_timeout Some("77")"#]);
+    assert_eq!(int(&c, "PRAGMA busy_timeout"), 77);
+    assert_eq!(take(&u), ["busy_timeout None"]);
+    // refused, or left out: the timeout stays
+    asked(&mut c, Authorization::Deny)?;
+    let e = c.execute_batch("PRAGMA busy_timeout = 5").unwrap_err();
+    assert_eq!(e.sqlite_error_code(), Some(ErrorCode::AuthorizationForStatementDenied));
+    asked(&mut c, Authorization::Ignore)?;
+    c.execute_batch("PRAGMA busy_timeout = 6")?;
+    assert!(matches!(c.query_row("PRAGMA busy_timeout", [], |_| Ok(())), Err(Error::QueryReturnedNoRows)));
+    c.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+    assert_eq!(int(&c, "PRAGMA busy_timeout"), 77);
+    Ok(())
+}
+
+/// A blob that a ROLLBACK has left open: the library counts it as a write,
+/// and commits nothing while it is one.
+#[test]
+fn a_write_beside_a_blob_that_was_rolled_back() -> Result<()> {
+    let d = Dir::new("left");
+    let (a, b) = (d.open("t.db"), d.open("t.db"));
+    a.execute_batch(TABLE)?;
+    b.execute_batch("BEGIN")?;
+    let blob = b.blob_open(MAIN_DB, "t", "x", 1, false)?;
+    b.execute_batch("ROLLBACK")?;
+    a.execute_batch(READ)?;
+    assert_eq!(b.execute("INSERT INTO log VALUES (1)", [])?, 1);
+    assert!(b.is_autocommit());
+    a.execute_batch("COMMIT")?;
+    assert_eq!(int(&a, "SELECT count(*) FROM log"), 0);
+    blob.close()?;
+    assert!(b.is_autocommit());
+    assert_eq!((int(&a, "SELECT count(*) FROM log"), int(&b, "SELECT count(*) FROM log")), (1, 1));
+    Ok(())
+}
