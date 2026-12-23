@@ -1335,7 +1335,7 @@ fn nobody_has_the_file_as_its_log_is_closed() -> Result<()> {
     make.execute_batch("CREATE TABLE t(x)")?;
     drop(make);
     let (stop, had) = (AtomicBool::new(false), AtomicBool::new(false));
-    let closed = std::thread::scope(|s| {
+    let (closed, failed) = std::thread::scope(|s| {
         for _ in 0..2 {
             s.spawn(|| {
                 let file = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
@@ -1347,25 +1347,29 @@ fn nobody_has_the_file_as_its_log_is_closed() -> Result<()> {
                             had.store(true, SeqCst);
                         }
                         let _ = file.unlock();
+                        // (nobody has it: time for the connection, which asks only
+                        // now and then, to get it)
+                        std::thread::sleep(Duration::from_millis(1));
                     }
                     std::thread::yield_now();
                 }
             });
         }
         let start = std::time::Instant::now();
-        let mut closed = 0;
+        let (mut closed, mut failed) = (0, None);
         while start.elapsed() < Duration::from_secs(3) && !had.load(SeqCst) {
             let row = Connection::open(uri(&path)).and_then(|db| {
                 db.busy_timeout(Duration::from_secs(5))?;
                 db.execute("INSERT INTO t VALUES (1)", [])
             });
             closed += row.is_ok() as u32;
+            failed = row.err().or(failed);
         }
         stop.store(true, SeqCst);
-        closed
+        (closed, failed)
     });
     assert!(!had.load(SeqCst), "the file was somebody else's while it had a log, after {closed} rows");
-    assert!(closed > 0);
+    assert!(closed > 0, "{failed:?}");
     let _ = std::fs::remove_dir_all(&d);
     Ok(())
 }
