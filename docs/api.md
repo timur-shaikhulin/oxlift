@@ -147,8 +147,13 @@ collations, the busy handler, hooks (commit, rollback, update, preupdate,
 progress, authorizer, write-ahead log) and `trace_v2` are Level 1
 closures wrapped in rusqlite's types. A closure is given what it needs
 copied out of the library (a function's arguments, a preupdate's row);
-`collation_needed`'s `&Connection` is a connection holding the library
-lent for the call.
+`collation_needed`'s `&Connection` is the connection itself: the library
+asks for the collation in the middle of preparing a statement, the
+function is called after that, with the instance free, and the statement
+is prepared again (what an authorizer answered the first time is not
+asked again). Only for a statement the library itself prepares again
+while it runs is it a connection holding the library lent for the call,
+which copies the instance's memory.
 
 The core: `Rows` is rusqlite's
 `FallibleStreamingIterator` and `Rows::map` its `FallibleIterator` (the

@@ -12744,10 +12744,10 @@ index 0000000000..ed770db01a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..c7e2605e79
+index 0000000000..de658d2450
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,9778 @@
+@@ -0,0 +1,9882 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -14733,6 +14733,11 @@ index 0000000000..c7e2605e79
 +    own: Arc<std::sync::atomic::AtomicBool>,
 +    /// what is known of the statements that wait, or have waited, for a lock
 +    waits: Arc<Waits>,
++    /// the caller's function for a collation no one added
++    coll_needed: Cell<Option<CollNeeded>>,
++    /// the statement of the caller's that is being prepared, if there is
++    /// such a function
++    preparing: Arc<std::sync::Mutex<Option<Preparing>>>,
 +    /// lent to a closure the library calls (`with_lent_connection`): the
 +    /// library's busy handler is the calling connection's
 +    lent_to_callback: bool,
@@ -14750,6 +14755,56 @@ index 0000000000..c7e2605e79
 +    tracer: RefCell<Option<trace::Tracer>>,
 +    /// the caller's progress handler, preserved across interrupt-handle calls
 +    progress: RefCell<Option<(c_int, Arc<std::sync::Mutex<Box<dyn FnMut() -> bool + Send>>>)>>,
++}
++
++type CollNeeded = fn(&Connection, &str) -> Result<()>;
++
++/// A statement being prepared, which may need a collation no one added. The
++/// library asks for it in the middle; the caller's function is called when
++/// that has ended, with the connection itself and its instance free, and the
++/// statement is prepared again.
++#[derive(Default)]
++struct Preparing {
++    /// the collations asked for, each once
++    asked: Vec<String>,
++    /// the last of them is to be asked of the caller
++    wanted: bool,
++    /// what the caller's authorizer was asked, and its answers: an access is
++    /// not asked again
++    answers: Vec<(Access, i32)>,
++    /// how many of them this time
++    answered: usize,
++}
++
++/// An authorizer's arguments.
++type Access = (i32, [Option<String>; 4]);
++
++impl Preparing {
++    /// The library asks for collation `name`.
++    fn need(&mut self, name: String) {
++        if !self.wanted && !self.asked.contains(&name) {
++            self.asked.push(name);
++            self.wanted = true;
++        }
++    }
++
++    /// The answer about `access`, if it was given the last time.
++    fn answer(&mut self, access: &Access) -> Option<i32> {
++        match self.answers.get(self.answered) {
++            Some((a, answer)) if a == access => {
++                self.answered += 1;
++                Some(*answer)
++            }
++            _ => None,
++        }
++    }
++
++    /// The caller's answer about `access`.
++    fn answered(&mut self, access: Access, answer: i32) {
++        self.answers.truncate(self.answered);
++        self.answers.push((access, answer));
++        self.answered += 1;
++    }
 +}
 +
 +/// The statements of a connection that wait, or have waited, for a lock. The
@@ -15060,6 +15115,8 @@ index 0000000000..c7e2605e79
 +            busy_wanted: self.busy_wanted.clone(),
 +            own: self.own.clone(),
 +            waits: self.waits.clone(),
++            coll_needed: self.coll_needed.clone(),
++            preparing: self.preparing.clone(),
 +            lent_to_callback: self.lent_to_callback,
 +            db: self.db,
 +            path: self.path.clone(),
@@ -15132,7 +15189,7 @@ index 0000000000..c7e2605e79
 +        lib.dbs().push(db);
 +        // (rusqlite's default: a busy timeout of 5 seconds)
 +        let busy = Arc::new(std::sync::Mutex::new(Busy::Timeout(std::time::Duration::from_secs(5))));
-+        Ok(Connection { lib, busy, busy_wanted, own: Default::default(), waits: Default::default(), lent_to_callback: false, db, path, transaction_behavior: Cell::new(TransactionBehavior::Deferred),
++        Ok(Connection { lib, busy, busy_wanted, own: Default::default(), waits: Default::default(), coll_needed: Default::default(), preparing: Default::default(), lent_to_callback: false, db, path, transaction_behavior: Cell::new(TransactionBehavior::Deferred),
 +            closed: Cell::new(false), cache: RefCell::new(Default::default()), cache_capacity: Cell::new(STATEMENT_CACHE_DEFAULT_CAPACITY),
 +            interrupt: Default::default(),
 +            tracer: RefCell::new(None),
@@ -15599,6 +15656,26 @@ index 0000000000..c7e2605e79
 +        Ok(stmt)
 +    }
 +
++    fn preparing(&self) -> std::sync::MutexGuard<'_, Option<Preparing>> {
++        self.preparing.lock().unwrap_or_else(|e| e.into_inner())
++    }
++
++    /// Makes `prepare`, again after each collation the caller's function is
++    /// asked for.
++    fn asking_collations(&self, mut prepare: impl FnMut() -> i32) -> i32 {
++        let Some(needed) = self.coll_needed.get() else { return prepare() };
++        // (the function may prepare statements of its own)
++        let before = self.preparing().replace(Preparing::default());
++        let r = loop {
++            let r = prepare();
++            let name = self.preparing().as_mut().and_then(|p| std::mem::take(&mut p.wanted).then(|| p.asked.last().cloned())?);
++            let Some(name) = name else { break r };
++            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| needed(self, &name)));
++        };
++        *self.preparing() = before;
++        r
++    }
++
 +    /// The first statement of `sql` (none: blanks or comments) and the rest.
 +    fn prepare_part<'s>(&self, sql: &'s [u8], flags: u32) -> Result<(Option<Statement<'_>>, &'s [u8])> {
 +        if i32::try_from(sql.len()).is_err() {
@@ -15607,30 +15684,38 @@ index 0000000000..c7e2605e79
 +        let mut stmt = None;
 +        let mut tail: &[u8] = &[];
 +        let mut busy_use = BusyUse::Plain;
-+        let r = self.retrying(|l| {
-+            self.interrupt.give(l, self.db);
-+            let r = l1::prepare(l, self.db, sql, flags, &mut stmt, &mut tail);
-+            busy_use = BusyUse::of(if r == l1::OK { &sql[..sql.len() - tail.len()] } else { sql });
-+            if busy_use != BusyUse::Timeout {
-+                return r;
-+            }
-+            if r != l1::OK {
-+                // (the pragma may have set it before the error)
-+                if !self.lent_to_callback {
-+                    record_busy(l, self.db, &self.busy_wanted);
-+                }
-+                return r;
-+            }
-+            if stmt.is_none_or(|s| l1::column_count(l, s) == 0) {
-+                // (the authorizer has made nothing of it)
-+                return r;
-+            }
-+            // (the pragma sets the timeout when it is prepared)
-+            self.showing_timeout(l, |l| {
++        let r = self.asking_collations(|| {
++            self.retrying(|l| {
 +                if let Some(s) = stmt.take() {
 +                    l1::finalize(l, s);
 +                }
-+                l1::prepare(l, self.db, sql, flags, &mut stmt, &mut tail)
++                if let Some(p) = &mut *self.preparing() {
++                    p.answered = 0;
++                }
++                self.interrupt.give(l, self.db);
++                let r = l1::prepare(l, self.db, sql, flags, &mut stmt, &mut tail);
++                busy_use = BusyUse::of(if r == l1::OK { &sql[..sql.len() - tail.len()] } else { sql });
++                if busy_use != BusyUse::Timeout {
++                    return r;
++                }
++                if r != l1::OK {
++                    // (the pragma may have set it before the error)
++                    if !self.lent_to_callback {
++                        record_busy(l, self.db, &self.busy_wanted);
++                    }
++                    return r;
++                }
++                if stmt.is_none_or(|s| l1::column_count(l, s) == 0) {
++                    // (the authorizer has made nothing of it)
++                    return r;
++                }
++                // (the pragma sets the timeout when it is prepared)
++                self.showing_timeout(l, |l| {
++                    if let Some(s) = stmt.take() {
++                        l1::finalize(l, s);
++                    }
++                    l1::prepare(l, self.db, sql, flags, &mut stmt, &mut tail)
++                })
 +            })
 +        });
 +        let mut l = self.lib.borrow_mut();
@@ -17323,6 +17408,8 @@ index 0000000000..c7e2605e79
 +        busy_wanted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
 +        own: Default::default(),
 +        waits: Default::default(),
++        coll_needed: Default::default(),
++        preparing: Default::default(),
 +        lent_to_callback: true,
 +        db,
 +        path: None,
@@ -17821,9 +17908,14 @@ index 0000000000..c7e2605e79
 +    /// Calls `x_coll_needed` for a collation a statement needs and no one
 +    /// added.
 +    pub fn collation_needed(&self, x_coll_needed: fn(&Connection, &str) -> Result<()>) -> Result<()> {
++        let preparing = self.preparing.clone();
 +        let f = move |l: &mut Lib, db: Option<l1::Db>, _enc: i32, name: Option<&CStr>| {
 +            let (Some(db), Some(name)) = (db, name) else { return };
 +            let name = name.to_string_lossy().into_owned();
++            if let Some(p) = &mut *preparing.lock().unwrap_or_else(|e| e.into_inner()) {
++                return p.need(name);
++            }
++            // (a statement prepared by the library in one that runs)
 +            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
 +                with_lent_connection(l, db, |c| x_coll_needed(c, &name))
 +            }));
@@ -17832,7 +17924,9 @@ index 0000000000..c7e2605e79
 +            let mut l = self.lib.borrow_mut();
 +            l1::collation_needed(&mut l, self.db, Some(Box::new(f)))
 +        };
-+        self.decode(r)
++        self.decode(r)?;
++        self.coll_needed.set(Some(x_coll_needed));
++        Ok(())
 +    }
 +
 +    /// Removes the collation `collation_name`.
@@ -18490,6 +18584,7 @@ index 0000000000..c7e2605e79
 +        {
 +            type A = Box<dyn Fn(&mut Lib, i32, Option<&CStr>, Option<&CStr>, Option<&CStr>, Option<&CStr>) -> i32 + Send + Sync>;
 +            let (own, interrupt, conn) = (self.own.clone(), self.interrupt.clone(), self.db);
++            let asked = self.preparing.clone();
 +            let cb = hook.map(|f| {
 +                let f = std::sync::Mutex::new(f);
 +                Box::new(
@@ -18499,6 +18594,14 @@ index 0000000000..c7e2605e79
 +                        }
 +                        let s = |x: Option<&CStr>| x.map(|c| c.to_string_lossy().into_owned());
 +                        let (a1, a2, db, acc) = (s(a1), s(a2), s(db), s(acc));
++                        let mut preparing = asked.lock().unwrap_or_else(|e| e.into_inner());
++                        let access = preparing.is_some().then(|| (code, [a1.clone(), a2.clone(), db.clone(), acc.clone()]));
++                        if let (Some(p), Some(access)) = (&mut *preparing, &access) {
++                            if let Some(answer) = p.answer(access) {
++                                return answer;
++                            }
++                        }
++                        drop(preparing);
 +                        let mut g = f.lock().unwrap_or_else(|e| e.into_inner());
 +                        let r = catch_unwind(AssertUnwindSafe(|| {
 +                            g(AuthContext {
@@ -18508,10 +18611,11 @@ index 0000000000..c7e2605e79
 +                            })
 +                        }));
 +                        interrupt.stops(l, conn);
-+                        match r {
-+                            Ok(a) => a.into_raw(),
-+                            Err(_) => l1::ERROR,
++                        let answer = r.map_or(l1::ERROR, Authorization::into_raw);
++                        if let (Some(p), Some(access)) = (&mut *asked.lock().unwrap_or_else(|e| e.into_inner()), access) {
++                            p.answered(access, answer);
 +                        }
++                        answer
 +                    },
 +                ) as A
 +            });
