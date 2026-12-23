@@ -542,6 +542,9 @@ pub struct Core {
     dead: bool,
     /// `live_handle` refused a handle: the program itself did not stop
     refused: bool,
+    /// the handle `live_handle` found live last, until its block is freed
+    /// (`release`): the calls on a statement come one after the other
+    known: Ptr,
 }
 
 static NEXT_CORE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -1129,6 +1132,9 @@ impl M<'_> {
     pub(crate) fn release(&mut self, p: Ptr) {
         let b = self.live(p, "free");
         self.set_hdr(p.off(), &Block { live: false, ..b });
+        if b.serial == self.known.serial() {
+            self.known = Ptr::NULL;
+        }
         match slot_of(b.len) {
             Slot::Small(bin, _) => self.bins[bin].push(p.off()),
             Slot::Large(k) => self.free_chunks((p.off() - HDR as u32 - self.heap_base) / CHUNK, k),
@@ -1343,6 +1349,7 @@ impl Core {
             posix: posix::State::default(),
             dead: false,
             refused: false,
+            known: Ptr::NULL,
         }
     }
 
@@ -1362,12 +1369,14 @@ impl Core {
     /// from its chunk.
     #[inline]
     fn start_of(&self, p: Ptr) -> Option<u32> {
-        // (inline for what nearly every pointer here is, a small block's start)
+        // (inline for what nearly every pointer here is, one into a small block:
+        // its start, or SQLite's handles, 8 bytes past it)
         let at = p.off().wrapping_sub(self.heap_base);
         if let Some(&k) = self.chunks.get((at / CHUNK) as usize).filter(|&&k| k != 0 && k < LARGE) {
             let (slot, i) = (k & ((1 << BACK) - 1), at % CHUNK + (k >> BACK) * CHUNK);
-            if i % slot == HDR as u32 && i - HDR as u32 + slot <= span(slot) * CHUNK {
-                return Some(p.off());
+            let r = i % slot;
+            if r >= HDR as u32 && i - r + slot <= span(slot) * CHUNK {
+                return Some(p.off() - r + HDR as u32);
             }
         }
         self.start_of_any(p)
@@ -1555,10 +1564,20 @@ impl Core {
     pub fn is_live(&mut self, mem: &mut [u8], p: Ptr) -> bool {
         M { mem, core: self }.is_live(p)
     }
+    #[inline]
     pub fn live_handle(&mut self, mem: &mut [u8], p: Ptr) {
+        if p != self.known {
+            self.test_handle(mem, p);
+        }
+    }
+
+    /// `live_handle` for another handle than the last.
+    #[inline(never)]
+    fn test_handle(&mut self, mem: &mut [u8], p: Ptr) {
         self.refused = true;
         M { mem, core: self }.live_handle(p);
         self.refused = false;
+        self.known = p;
     }
 
     /// The program panicked: what it was changing is half changed, in its
@@ -1999,6 +2018,53 @@ mod tests {
             m.free(kept);
         }
         assert!(m.runs.len() == m.runs_by_len.len());
+    }
+
+    /// A handle found live is one until its block is freed: whatever is asked
+    /// between, and whoever has its address after.
+    #[test]
+    fn a_handle_is_tested_until_its_block_is_freed() {
+        let (mut mem, mut core) = Core::new(&[], 64 << 20);
+        let refused = |core: &mut Core, mem: &mut [u8], p: Ptr| {
+            for _ in 0..2 {
+                assert!(panics(|| core.live_handle(mem, p)).contains("dangling"), "{p:?}");
+                // (as after a caught panic: only the handle was refused)
+                core.stopped();
+                assert!(!core.is_dead());
+            }
+        };
+        for n in [24, 300, 100_000] {
+            let p = core.new_bytes(&mut mem, &vec![7; n]);
+            // (SQLite's handles are 8 bytes into their blocks)
+            let (h, q) = (p.add(8), core.new_bytes(&mut mem, &vec![7; n]));
+            for x in [h, h, p, h, q, h, Ptr::NULL, h] {
+                core.live_handle(&mut mem, x);
+            }
+            core.free(&mut mem, p);
+            refused(&mut core, &mut mem, h);
+            // another block at the same address
+            let r = core.new_bytes(&mut mem, &vec![7; n]);
+            assert_eq!(r.off(), p.off());
+            refused(&mut core, &mut mem, h);
+            core.live_handle(&mut mem, r.add(8));
+            refused(&mut core, &mut mem, h);
+            core.live_handle(&mut mem, r.add(8));
+            // freed while another handle is the last one asked for
+            core.live_handle(&mut mem, q);
+            core.free(&mut mem, r);
+            core.live_handle(&mut mem, q);
+            refused(&mut core, &mut mem, r.add(8));
+            // made larger: where it is, then in another place
+            let one = M { mem: &mut mem, core: &mut core }.realloc(q, n as u64 + 1);
+            assert_eq!(one, q);
+            core.live_handle(&mut mem, q);
+            // (r's place, and one behind q)
+            let _full = [(); 2].map(|()| core.new_bytes(&mut mem, &vec![7; n]));
+            let two = M { mem: &mut mem, core: &mut core }.realloc(q, 5 * n as u64);
+            assert_ne!(two, q);
+            refused(&mut core, &mut mem, q);
+            core.live_handle(&mut mem, two);
+        }
     }
 
     /// A pointer to a freed large block stays dead whatever becomes of its
