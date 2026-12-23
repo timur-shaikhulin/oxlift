@@ -85,7 +85,7 @@ double` values (clang is told to make none of the first kind:
 * **The memory of an ended instance serves the next.** A new memory is made of
   zero pages the system gives at the first touch of each, which was most of the
   time an instance took to make. So when a library instance ends, its memory is
-  kept for the next one: one at most, only when no more than 1 MiB of it was
+  kept for the next one: one at most, only when no more than 4 MiB of it was
   used (that is what stays resident), none of an instance that stopped with a
   panic, and none where the process has a limit. **Nothing of the last instance
   is in the next**: what it used is made zero when it ends, and past that the

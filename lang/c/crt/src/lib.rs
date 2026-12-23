@@ -1736,8 +1736,10 @@ fn library_memory(least: usize) -> Option<Vec<u8>> {
 /// instance that stopped with a panic, and none where the system has less
 /// than a whole memory to give (`library_memory`).
 static IDLE: std::sync::Mutex<Option<(Vec<u8>, u32)>> = std::sync::Mutex::new(None);
-/// An instance that used more than this does not leave its memory.
-const IDLE_MAX: usize = 1 << 20;
+/// An instance that used more than this does not leave its memory. (One that
+/// read a WAL database uses more than 1 MiB, one whose page cache is full
+/// about 3.)
+const IDLE_MAX: usize = 4 << 20;
 
 /// An idle memory, else a new one.
 fn idle_or_new(least: usize, core: &mut Core) -> Option<Vec<u8>> {
