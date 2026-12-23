@@ -10,6 +10,11 @@
 #     retry:
 #       uses: timur-shaikhulin/oxlift/.github/workflows/retry.yml@<commit>
 #       permissions: { actions: write, checks: read, issues: write }
+#
+# GitHub starts no `workflow_run` for a run that a workflow started with its
+# own token, as the factory and the release start the CI for their pull
+# requests. Such a CI says itself that it failed: its last job starts the
+# caller by hand with its own number, which arrives here as `run`.
 name: retry
 on:
   workflow_call:
@@ -17,6 +22,10 @@ on:
       attempts:
         type: number
         default: 5
+      run:
+        description: "the number of the run, where no workflow_run says it"
+        type: string
+        default: ""
 permissions:
   actions: write
   checks: read
@@ -24,25 +33,34 @@ permissions:
 jobs:
   retry:
     name: No machine
-    if: github.event.workflow_run.conclusion != 'success' && github.event.workflow_run.run_attempt < inputs.attempts
+    # (a run started by hand or by a workflow comes with its number: not twice)
+    if: inputs.run != '' || (github.event.workflow_run.conclusion != 'success' && github.event.workflow_run.event != 'workflow_dispatch')
     runs-on: ubuntu-24.04
     steps:
       - env:
           GH_TOKEN: ${{ github.token }}
-          RUN: ${{ github.event.workflow_run.id }}
-          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
-          BRANCH: ${{ github.event.workflow_run.head_branch }}
-          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          RUN: ${{ inputs.run || github.event.workflow_run.id }}
+          MOST: ${{ inputs.attempts }}
         shell: bash
         run: |
+          [[ "$RUN" =~ ^[0-9]+$ ]] || { echo "not a run's number: $RUN"; exit 1; }
+          # (the job that says it failed is the run's own: until the run is over)
+          for _ in $(seq 60); do
+            IFS=$'\t' read -r status CONCLUSION ATTEMPT BRANCH < <(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN" --jq '[.status, .conclusion // "none", .run_attempt, .head_branch] | @tsv')
+            [ "$status" = completed ] && break
+            sleep 10
+          done
+          echo "run $RUN of $BRANCH, attempt $ATTEMPT: $status, $CONCLUSION"
+          [ "$status" = completed ] || { echo "it is not over after 10 minutes"; exit 1; }
+          [ "$CONCLUSION" != success ] || exit 0
           jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/attempts/$ATTEMPT/jobs?per_page=100" --paginate --jq '.jobs[] | select(.conclusion == "cancelled" and (.steps | length) == 0) | "\(.id) \(.name)"')
           n=0
           while read -r id name; do
             [ -n "$id" ] || continue
             if gh api "repos/$GITHUB_REPOSITORY/check-runs/$id/annotations" --jq '.[].message' | grep -q "not acquired by Runner"; then echo "no machine: $name"; n=$((n + 1)); fi
           done <<< "$jobs"
-          if [ "$n" = 0 ]; then
-            echo "every job had a machine: a failure is a failure"
+          if [ "$n" = 0 ] || [ "$ATTEMPT" -ge "$MOST" ]; then
+            if [ "$n" = 0 ]; then echo "every job had a machine: a failure is a failure"; else echo "no machine after $ATTEMPT attempts"; fi
             case "$BRANCH $CONCLUSION" in factory/*" failure") ;; *) exit 0 ;; esac
             gh label create factory -R "$GITHUB_REPOSITORY" --color 5319e7 --description "The factory could not make or merge a version" 2> /dev/null || true
             t="The factory's pull request did not pass CI ($BRANCH)"

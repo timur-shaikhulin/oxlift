@@ -227,7 +227,9 @@ What it does not say:
 - The optional features (`chrono`, `time`, `uuid`, ...) bring crates with
   `unsafe`. They are off unless a program asks for them.
 - A program's own `Cargo.lock` may hold other versions than the list. To look at
-  them: `core/no_unsafe.sh check CRATES --newest`.
+  them: `core/no_unsafe.sh check CRATES --newest`. The library's repository does
+  so every night with the newest versions, and asks the RustSec database for
+  known problems (`core/advisories.sh`; [library-repo.md](library-repo.md)).
 - A count is no judgement: it says where `unsafe` is, not that it is wrong.
 
 ## Speed

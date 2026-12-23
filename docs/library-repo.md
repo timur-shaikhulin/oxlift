@@ -124,7 +124,16 @@ the input, translates, runs the gates and the benchmark, writes
 merges by itself when `CI passed` is green. A run that fails opens an
 issue labelled `factory` (or adds to the open one) with a link to its
 logs, and so does a CI that fails on the factory's pull request
-(`retry.yml`).
+(`retry.yml`). GitHub tells no workflow of the end of a CI that a workflow
+started, so that CI's last job starts the library's `retry.yml` itself.
+
+## What the crates stand on
+
+`.github/workflows/dependencies.yml`, called every night, looks at the
+dependencies' newest versions, the ones a user's cargo takes today: more
+`unsafe` than oxlift's list has (`core/no_unsafe.sh check --newest`), and
+known problems in the RustSec database (`core/advisories.sh`). A finding
+opens an issue labelled `dependencies`, once. No pull request waits for it.
 
 ## A release
 
