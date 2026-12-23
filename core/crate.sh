@@ -210,7 +210,7 @@ err = check_deps(pkg, open(os.path.join(out, "Cargo.toml")).read())
 if err:
     sys.exit(f"Cargo.toml: {err}")
 
-# the runtime's OS layer is posix.rs over std, nix and jiff: no
+# the runtime's OS layer is posix.rs over std and a few crates: no
 # module of the programs' (host.rs) or of the old OS calls (sys.rs)
 if crt_files:
     extra = sorted(set(os.listdir(os.path.join(src, rt))) - {f[len(rt) + 1:] for f in crt_files})

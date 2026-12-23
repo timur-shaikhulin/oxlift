@@ -94,9 +94,9 @@ def _read_lock(key, default):
 
 OTHER_TARGET = _read_lock("OTHER_TARGET", "i686-unknown-linux-gnu")
 EXPECTED_MSRV = _read_lock("RUST_MIN_VERSION", "1.93.0")
-CRT_FILES = ("mod.rs", "c.rs", "fmt.rs", "linux_abi.rs", "objects.rs", "ops.rs", "posix.rs")
+CRT_FILES = ("mod.rs", "c.rs", "fmt.rs", "linux_abi.rs", "objects.rs", "ops.rs", "posix.rs", "zone.rs")
 SAFE_DEPS = {
-    "ox-sqlite": ({"jiff", "nix", "file-guard"}, set()),
+    "ox-sqlite": ({"jiff", "jiff-tzdb", "nix", "file-guard"}, set()),
     "ox-rusqlite": (
         {"ox-sqlite"},
         {
