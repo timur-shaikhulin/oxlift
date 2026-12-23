@@ -48,7 +48,7 @@ How each C type is written:
 | the allocator's memory (`sqlite3_malloc`, `sqlite3_serialize`) | `Handle<Alloc>`, its bytes `Library::alloc_bytes(h, n)` (checked) | rule |
 | an input the library keeps after the call | copied into the library's memory, and the copy freed when the library is done with it: a database image (`sqlite3_deserialize`: always told `SQLITE_DESERIALIZE_FREEONCLOSE`, the copy is its own), an array (`sqlite3_carray_bind_v2`: by its destructor), a changeset (`sqlite3changeset_start`: with the iterator). Where C wants a static string (a pointer's type, `SQLITE_DBCONFIG_MAINDBNAME`'s name): one copy for each text, until the `Library` is dropped | rule (kept) |
 | `...`, `va_list` | `&mut [Arg]`: `Int`, `Uint64`, `Double`, `Text` (copied in for the call), `Ptr` (a handle's: `Arg::from(h)`; `Arg::Ptr(None)` for NULL), `OutInt` / `OutInt64` (written back); 8-byte slots in the library's memory, a `va_list` object over them; a wrong one is the function's error or a checked panic | header |
-| function pointer + user data (+ destructor) | `Option<Box<dyn FnMut(&mut Library, ...) -> R + Send>>`: a function pointer of its own in the library (crt's objects table, the last arm of every `call_N`); while it runs it has the `Library` (its memory lent by value, given back on a panic too); what C passes typed by the callback's facts (`Handle`, `Option<&CStr>` copied out, `&[u8]` / `&mut [u8]`, `&[Handle<sqlite3_value>]`, `&[Option<&CStr>]`, `&mut i32`); user data is what it captures; dropped by the library's destructor (a rule names it: `api.kind X=destructor`), held until replaced (the same function, handles, names, numbers) or the `Library` drops, or for the call when not kept | header; facts of the callback's parameters: header, rules (`xCompare.2=param:1`, `cb*`, `cb*void`); kept: body, rule |
+| function pointer + user data (+ destructor) | `Option<Box<dyn FnMut(&mut Library, ...) -> R + Send>>`: a function pointer of its own in the library (crt's objects table, the last arm of every `call_N`); while it runs it has the `Library` (its memory lent by value, given back on a panic too); what C passes typed by the callback's facts (`Handle`, `Option<&CStr>` copied out, `&[u8]` / `&mut [u8]`, `&[Handle<sqlite3_value>]`, `&[Option<&CStr>]`, `&mut i32`); user data is what it captures; dropped by the library's destructor (a rule names it: `api.kind X=destructor`), held until replaced (the same function, handles, names, numbers), until its connection is gone (after `sqlite3_close_v2` with something still open: when the last of it is closed) or the `Library` drops, or for the call when not kept; a call that fails drops the closure, also where C's leaves the data to the caller (`sqlite3_create_collation_v2`) | header; facts of the callback's parameters: header, rules (`xCompare.2=param:1`, `cb*`, `cb*void`); kept: body, rule |
 | `void *` that C code keeps for the user (`sqlite3_bind_pointer`, auxdata, client data) | `Option<Box<dyn Any + Send>>`, dropped through its destructor; the getters `Option<&mut (dyn Any + Send)>` | rule |
 | an argument whose type an op selects and no rule types | `Option<Handle<Void>>`, given its type by `Handle::cast` and read checked (`Library::text`, `Library::get`) | |
 | struct of function pointers (`sqlite3_module`, `sqlite3_vfs`, ...) | C's struct as a Rust struct of closures (D35): `sqlite3_module { iVersion, xCreate: Option<Arc<dyn Fn(...)>>, ... }`, made into C's struct in the library's memory when registered, dropped with the registration; the same `Arc` in two fields is one function in C (an eponymous table's `xCreate = xConnect`); its functions typed by facts of their parameters (rules by the table's name: `xCreate.4=handle_out`) | header, rules |
@@ -147,8 +147,13 @@ collations, the busy handler, hooks (commit, rollback, update, preupdate,
 progress, authorizer, write-ahead log) and `trace_v2` are Level 1
 closures wrapped in rusqlite's types. A closure is given what it needs
 copied out of the library (a function's arguments, a preupdate's row);
-`collation_needed`'s `&Connection` is a connection holding the library
-lent for the call.
+`collation_needed`'s `&Connection` is the connection itself: the library
+asks for the collation in the middle of preparing a statement, the
+function is called after that, with the instance free, and the statement
+is prepared again (what an authorizer answered the first time is not
+asked again). Only for a statement the library itself prepares again
+while it runs is it a connection holding the library lent for the call,
+which copies the instance's memory.
 
 The core: `Rows` is rusqlite's
 `FallibleStreamingIterator` and `Rows::map` its `FallibleIterator` (the
@@ -206,9 +211,11 @@ connection's timeout put there, and what it sets becomes the connection's. A
 `PRAGMA wal_checkpoint` that could not finish says so in its row, not by a
 result code, so it is run again until the time is up. A commit made by a
 reset or a close cannot be made again, because the library has rolled back
-by then: so a write that gives rows (`RETURNING`) outside a transaction is
-run to its end at its first step, its rows kept, and a written blob is closed
-in a transaction that `COMMIT` ends. The same holds for any write whose
+by then: so a written blob is closed in a transaction that `COMMIT` ends, and
+a write that gives rows (`RETURNING`) outside a transaction stays at its row
+as SQLite's does, uncommitted, and where its end may have to wait the library
+is kept from committing there (`Library::hold_commit`) and a `COMMIT` of our
+own, prepared before, is asked for instead. The same holds for any write whose
 commit has to wait for a reader (rollback journal): running it again would
 run its functions and hooks again and let new readers in. So when another
 connection of the instance reads, or the write has waited once, it runs in a
@@ -237,11 +244,9 @@ after the caller's functions and hooks, and every `INTERRUPT_PERIOD` steps in
 the progress handler. So SQLite's own rules hold: it stops what runs, and is
 dropped when nothing does; a statement that waited and has then done its work
 (`COMMIT`), or has just got its lock (`BEGIN IMMEDIATE`), is not stopped. It
-never ends a transaction of our own half way. Left different: rows of a
-`RETURNING` write outside a transaction are given after its commit, so an
-interrupt between them stops nothing; and a query whose single steps are heavy
-(a function that makes 500 KB for each row) notices a cancel later than the
-original, by up to some tenths of a second.
+never ends a transaction of our own half way. Left different: a query whose
+single steps are heavy (a function that makes 500 KB for each row) notices a
+cancel later than the original, by up to some tenths of a second.
 
 Not covered: SQL run on
 the `&Connection` a callback is given neither waits nor changes the timeout
