@@ -293,3 +293,24 @@ fn a_page_cache_in_safe_rust() {
     // every cache destroyed with the connection
     assert!(caches.lock().unwrap().is_empty());
 }
+
+/// A tokenizer FTS5 refuses (a version it does not know) is dropped; one it
+/// takes lives as long as its connection.
+#[test]
+fn a_refused_tokenizer_is_dropped() {
+    let mut l = Library::new();
+    let db = open(&mut l);
+    let api = fts5_api_of(&mut l, db);
+    let held = Arc::new(());
+    for (version, code, left) in [(3, SQLITE_ERROR, 1), (2, OK, 2)] {
+        let h = held.clone();
+        let delete = move |_: &mut Library, _: Option<Handle<Fts5Tokenizer>>| {
+            let _ = &h;
+        };
+        let t = fts5_tokenizer_v2 { iVersion: version, xDelete: Some(Arc::new(delete)), ..Default::default() };
+        assert_eq!(l.fts5_api_xCreateTokenizer_v2(api, api, c"t", t), code);
+        assert_eq!(Arc::strong_count(&held), left);
+    }
+    l.sqlite3_close(db).unwrap();
+    assert_eq!(Arc::strong_count(&held), 1);
+}

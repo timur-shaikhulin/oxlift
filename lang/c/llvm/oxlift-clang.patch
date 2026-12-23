@@ -7516,10 +7516,10 @@ index 0000000000..98fda4d265
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/EmitCapi.cpp b/clang/lib/CIR/Rust/EmitCapi.cpp
 new file mode 100644
-index 0000000000..9086336825
+index 0000000000..86e346001f
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/EmitCapi.cpp
-@@ -0,0 +1,2429 @@
+@@ -0,0 +1,2453 @@
 +//===- EmitCapi.cpp - Level 1: the C API in safe Rust -------------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -7766,7 +7766,7 @@ index 0000000000..9086336825
 +      pre.push_back("let mut s" + js + ": Option<CString> = None;");
 +      args.push_back("&mut s" + js);
 +      post.push_back("if let Some(s) = s" + js + " { let b = s.as_bytes_with_nul(); let p = engine::" + alloc +
-+                     "(mem, m, b.len() as u64); mem.bytes_mut(p, b.len()).copy_from_slice(b); mem.st(" + a + ", p); }");
++                     "(mem, m, b.len() as u64); if !p.is_null() { mem.bytes_mut(p, b.len()).copy_from_slice(b); } mem.st(" + a + ", p); }");
 +    } else if (kd == "bytes_in" && len == "nul") {
 +      l1.push_back("Option<&CStr>");
 +      pre.push_back("let s" + js + " = if " + a + ".is_null() { None } else { Some(mem.c_str(" + a + ").to_owned()) };");
@@ -7964,10 +7964,13 @@ index 0000000000..9086336825
 +/// struct in the library's memory from parameter `pn`, `(Ptr, Vec<Ptr>)`:
 +/// the struct and its closures' objects. Returns why not, or "".
 +std::string Emitter::ckTable(Ty rec, const std::string &pn, std::string &build, std::set<std::string> &handles) {
-+  std::string tn = T.recordName(rec->key), alloc;
-+  for (auto &[n, r] : raw)
++  std::string tn = T.recordName(rec->key), alloc, release;
++  for (auto &[n, r] : raw) {
 +    if (r == "sqlite3_malloc64" && funcOps.count(n))
 +      alloc = n;
++    if (r == "sqlite3_free" && funcOps.count(n))
++      release = n;
++  }
 +  if (alloc.empty())
 +    return "no allocator for a method table";
 +  const auto &members = *T.records.at(rec->key).members;
@@ -8019,7 +8022,9 @@ index 0000000000..9086336825
 +      // memory, which keeps it with the table
 +      fields.push_back("    /// C's `" + f + "` (copied into the library; `None`: NULL).\n    pub " + f + ": Option<CString>,");
 +      sets.push_back("if let Some(s) = &v." + f + " { let b = s.as_bytes_with_nul(); let q = engine::" + alloc +
-+                     "(mem, m, b.len() as u64); mem.bytes_mut(q, b.len()).copy_from_slice(b); mem.view_mut::<engine::" + tn + ">(p)." +
++                     "(mem, m, b.len() as u64); if q.is_null() { " +
++                     (release.empty() ? std::string() : "engine::" + release + "(mem, m, p); ") + "for o in objs { m.free_object(o); } "
++                     "break 't (Ptr::NULL, Vec::new()); } mem.bytes_mut(q, b.len()).copy_from_slice(b); mem.view_mut::<engine::" + tn + ">(p)." +
 +                     set + "(q); }");
 +      continue;
 +    }
@@ -8724,7 +8729,9 @@ index 0000000000..9086336825
 +                               : "its copy lives until the library frees it or the `Library` is dropped."));
 +        ps.push_back(pn + ": " + sigOpt(ty));
 +        if (!out && !sliceLen.count(i)) {
-+          keyParts.push_back(textKey && !opt ? "AsText::text_bytes(&" + pn + ")" : pn);
++          keyParts.push_back(textKey && !opt ? "crt::name_key(&AsText::text_bytes(&" + pn + "))"
++                             : sigOpt(ty) == "Option<&[u16]>" ? pn + ".map(crt::name_key)"
++                                                              : pn);
 +          hasNameKey = true;
 +        }
 +        // (a copy the library frees itself is its own allocator's)
@@ -9006,9 +9013,27 @@ index 0000000000..9086336825
 +      }
 +    }
 +    if (why.empty() && !ownerIn.empty() &&
-+        (cn == "sqlite3_close" || cn == "sqlite3_close_v2" || cn == "sqlite3session_delete" ||
++        (cn == "sqlite3_close" || cn == "sqlite3session_delete" ||
 +         cn == "sqlite3changeset_finalize")) {
 +      post.push_back("let __dead = " + ownerIn + "; if !__dead.is_null() && !m.is_live(mem, __dead) { m.release_held_for(mem, __dead); }");
++    }
++    // a connection closed with something open lives until that is closed
++    if (why.empty() && !ownerIn.empty() && cn == "sqlite3_close_v2")
++      post.push_back("m.owner_closed(mem, " + ownerIn + ");");
++    if (why.empty() && (cn == "sqlite3_finalize" || cn == "sqlite3_blob_close" || cn == "sqlite3_backup_finish" ||
++                        cn == "sqlite3session_delete"))
++      post.insert(post.begin(), "m.release_closed(mem);");
++    // the destructor of a call that failed, where the library does not call
++    // it (its documentation: the caller frees the data) or was not called
++    if (why.empty() && dtorAt >= 0 && keptByDtor.empty()) {
++      bool callers = cn == "sqlite3_create_collation_v2" || cn == "fts5_api_xCreateFunction" ||
++                     cn == "fts5_api_xCreateTokenizer" || cn == "fts5_api_xCreateTokenizer_v2";
++      bool copies = false;
++      for (const std::string &l : pre)
++        copies = copies || StringRef(l).contains("&mut short");
++      if (callers || copies)
++        post.insert(post.begin(), std::string("if ") + (callers ? "r != 0 && !m.is_dead()" : "short") + " { m.destroy(mem, a" +
++                                      std::to_string(dtorAt) + ", " + (valueAt >= 0 ? "a" + std::to_string(valueAt) : "Ptr::NULL") + "); }");
 +    }
 +    std::string ret, wrap = "r", early;
 +    bool shared = !late.empty();
@@ -9320,8 +9345,7 @@ index 0000000000..9086336825
 +      body += cutAt >= 0 ? "        let (mut short, mut cut) = (false, false);\n" : "        let mut short = false;\n";
 +      // No memory for what the call is given: the answer is the engine's
 +      // for no memory, without the call, so what was copied is freed below
-+      // as after any failed call. (A closure given with it is dropped with
-+      // the Library.)
++      // as after any failed call.
 +      int buf = sliceLen.size() == 1 ? sliceLen.begin()->first : -1;
 +      // the call, some arguments others (an argument per parameter, after `mem, m`)
 +      auto callWith = [&](const std::map<int, std::string> &other) {

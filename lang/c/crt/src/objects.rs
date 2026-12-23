@@ -12,6 +12,7 @@
 use super::{Runtime, Ptr};
 use std::any::Any;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// The tag of object pointers (the high 4 bits): the slot's generation is
@@ -49,6 +50,23 @@ pub struct Objects {
     kept: Vec<(Ptr, Ptr)>,
     /// texts the program holds as C's static strings, one block for each
     texts: HashMap<Vec<u8>, Ptr>,
+    /// owners that were closed, but live on until something else is closed
+    /// (`sqlite3_close_v2` with an open statement)
+    closing: Vec<Ptr>,
+}
+
+/// Makes the keys of long names differ (`name_key`).
+static LONG_NAMES: AtomicU64 = AtomicU64::new(0);
+
+/// A name in the key of a held registration. A very long one is not copied:
+/// it gets a key of its own, so what is registered under it is held until
+/// its owner is closed, not until it is replaced.
+pub fn name_key<T: std::fmt::Debug>(name: &[T]) -> String {
+    if name.len() <= 1000 {
+        format!("{name:?}")
+    } else {
+        format!("long {}", LONG_NAMES.fetch_add(1, Ordering::Relaxed))
+    }
 }
 
 impl Ptr {
@@ -211,6 +229,39 @@ impl Runtime {
             self.objects.texts.insert(b.to_vec(), p);
         }
         p
+    }
+
+    /// `owner` was closed: what is held for it is freed, at once or, if it
+    /// lives on until something else is closed, by `release_closed`.
+    pub fn owner_closed(&mut self, mem: &mut [u8], owner: Ptr) {
+        if !self.is_live(mem, owner) {
+            self.release_held_for(mem, owner);
+        } else if !self.objects.closing.contains(&owner) {
+            self.objects.closing.push(owner);
+        }
+    }
+
+    /// Frees what is held for the closed owners that are gone by now.
+    #[inline]
+    pub fn release_closed(&mut self, mem: &mut [u8]) {
+        if !self.objects.closing.is_empty() {
+            self.release_gone(mem);
+        }
+    }
+
+    #[cold]
+    fn release_gone(&mut self, mem: &mut [u8]) {
+        for owner in std::mem::take(&mut self.objects.closing) {
+            self.owner_closed(mem, owner);
+        }
+    }
+
+    /// Calls the destructor `d` (NULL: none) for `p`, where the library was
+    /// not called or does not call it.
+    pub fn destroy(&mut self, mem: &mut [u8], d: Ptr, p: Ptr) {
+        if !d.is_null() {
+            call_object::<dyn FnMut(&mut [u8], &mut Runtime, Ptr) + Send, _>(self, d, |m, c| c(mem, m, p));
+        }
     }
 
     /// Frees every held registration associated with `owner`, and the bytes
