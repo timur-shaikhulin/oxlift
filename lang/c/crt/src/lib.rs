@@ -3322,11 +3322,11 @@ mod tests {
         let types = [(3600, 0, 0), (7200, 1, 4)];
         let changes = [(1_700_000_000, 1), (1_711_846_800, 0)];
         let file = |leaps: &[(i64, i32)], end: &str| {
-            crate::zone::File::read(&zone_file_with(&changes, &types, b"CET\0CEST\0", leaps, end.as_bytes()))
+            zone::File::read(&zone_file_with(&changes, &types, b"CET\0CEST\0", leaps, end.as_bytes()))
         };
         let offsets = |end: &str| {
             let z = file(&[], end).unwrap();
-            let z = crate::zone::Zone::File(z);
+            let z = zone::Zone::File(z);
             [jan, oct, y2100].map(|t| z.at(t).offset)
         };
         // a rule that does not fit the last change, no rule, another zone's rule
@@ -3339,7 +3339,7 @@ mod tests {
         // without the line it is no zone file
         assert!(file(&[], "").is_none() && file(&[], "\n").is_none());
         // leap seconds are taken off, and the clock shows :60 at one
-        let z = crate::zone::Zone::File(file(&[(1_483_228_825, 26), (1_720_000_046, 27)], "\n\n").unwrap());
+        let z = zone::Zone::File(file(&[(1_483_228_825, 26), (1_720_000_046, 27)], "\n\n").unwrap());
         let time = |t: i64| z.at(t).fields(t).unwrap()[..3].to_vec();
         assert_eq!([1_720_000_045, 1_720_000_046, 1_720_000_047].map(time), [[59, 46, 10], [60, 46, 10], [0, 47, 10]]);
         // cut anywhere, or with any byte changed, it is refused or read: no panic
@@ -3348,7 +3348,7 @@ mod tests {
             let mut spoilt = whole.clone();
             for b in [0, 1, b'-', 127, 255] {
                 spoilt[i] = b;
-                for f in [&whole[..i], &spoilt].into_iter().filter_map(crate::zone::File::read).map(crate::zone::Zone::File) {
+                for f in [&whole[..i], &spoilt].into_iter().filter_map(zone::File::read).map(zone::Zone::File) {
                     for t in [i64::MIN, -1, 0, jan, oct, y2100, i64::MAX] {
                         f.at(t).fields(t);
                     }
