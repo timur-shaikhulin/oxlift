@@ -811,7 +811,7 @@ mod shared {
     /// A database's log that an instance has open, or that was left when the
     /// last one closed it.
     struct OpenLog {
-        /// its database's file (left: the one that has the name now)
+        /// its database's file
         db: Id,
         /// (of use only while it is open: a closed file has no id on Windows)
         log: Id,
@@ -829,6 +829,8 @@ mod shared {
     pub struct Names {
         /// the id of a file; who has it open knows it by the same
         pub id: fn(&[u8]) -> Option<Id>,
+        /// whether a file that is closed has the same id when it is open again
+        pub lasting: bool,
         /// (0: there is none)
         pub size: fn(&[u8]) -> u64,
         /// whether two names are one file's
@@ -853,7 +855,8 @@ mod shared {
         /// not got: SQLite copies them only if nobody else reads the
         /// database. Written by another name meanwhile, the database would be
         /// damaged when that log is read again. So a log counts until it is
-        /// gone or empty, or its database has lost the name.
+        /// gone or empty; while its database has not got the name, it is
+        /// nobody's.
         ///
         /// Of the logs that were left only `db`'s is looked at: a file that is
         /// open for a moment, for that, is in the way of who removes it.
@@ -862,30 +865,46 @@ mod shared {
         ) -> Option<(i32, Option<Log>)> {
             let log_of = |name: &[u8]| [name, b"-wal"].concat();
             let mut logs = logs();
-            logs.retain_mut(|l| {
-                if l.uses > 0 {
-                    return true;
+            // the one that is open, else those that were left (another file may
+            // have the name of one by now: its log is none of `db`'s)
+            let known = logs.iter().position(|l| l.uses > 0 && l.db == db);
+            if let Some(l) = known.map(|i| &logs[i]) {
+                if (names.id)(&log_of(name)) != Some(l.log) {
+                    return None;
                 }
-                let Some(now) = (names.id)(&l.name) else { return false };
-                l.db = now;
-                now != db || (names.size)(&log_of(&l.name)) > 0
-            });
-            let known = logs.iter_mut().find(|l| l.db == db);
-            if let Some(l) = &known {
-                let same = match l.uses {
-                    0 => (names.same)(&log_of(&l.name), &log_of(name)),
-                    _ => (names.id)(&log_of(name)) == Some(l.log),
-                };
-                if !same {
+            } else {
+                let mut other = false;
+                logs.retain(|l| {
+                    if l.uses > 0 {
+                        return true;
+                    }
+                    let now = (names.id)(&l.name);
+                    let its = now == Some(db) && (l.db == db || !names.lasting);
+                    if now.is_some() && !its {
+                        return true;
+                    }
+                    // (a name that is gone may come back)
+                    let left = (names.size)(&log_of(&l.name)) > 0;
+                    other |= left && its && !(names.same)(&log_of(&l.name), &log_of(name));
+                    left
+                });
+                if other {
                     return None;
                 }
             }
             let Some((fd, log)) = open() else { return Some((-1, None)) };
-            // (the directory may have been renamed)
-            let new = OpenLog { db, log, name: name.to_vec(), uses: 1 };
-            match known {
-                Some(l) => *l = OpenLog { uses: l.uses + 1, ..new },
-                None => logs.push(new),
+            match known.map(|i| &mut logs[i]) {
+                Some(l) => {
+                    l.uses += 1;
+                    // (the directory was renamed)
+                    if (names.id)(&l.name) != Some(db) {
+                        l.name = name.to_vec();
+                    }
+                }
+                None => {
+                    logs.retain(|l| l.uses > 0 || l.name != name);
+                    logs.push(OpenLog { db, log, name: name.to_vec(), uses: 1 });
+                }
             }
             Some((fd, Some(Log { db })))
         }
@@ -1596,6 +1615,7 @@ mod plat {
 
     pub const NAMES: shared::Names = shared::Names {
         id: id_at,
+        lasting: true,
         size: |p| std::fs::metadata(os_path_buf(p)).map_or(0, |md| md.len()),
         same: |a, b| id_at(a).is_some_and(|id| id_at(b) == Some(id)),
     };
@@ -2166,6 +2186,7 @@ mod plat {
             let WinPath::Host(p) = to_host_path(p) else { return None };
             Some((1, number_at(&p))).filter(|id| id.1 != 0)
         },
+        lasting: false,
         size: |p| match to_host_path(p) {
             WinPath::Host(p) => std::fs::metadata(p).map_or(0, |md| md.len()),
             _ => 0,
@@ -3046,8 +3067,9 @@ pub fn close(mem: &mut [u8], m: &mut Core, fd: i32) -> i32 {
         used.unkeep();
     }
     let m = &mut M { mem, core: m };
-    let r = plat::close(m, fd);
+    // (first: a file that is closed gets another id on Windows)
     m.posix.logs.retain(|(f, _)| *f != fd);
+    let r = plat::close(m, fd);
     m.posix.names.retain(|(f, _)| *f != fd);
     r
 }

@@ -1856,8 +1856,59 @@ fn a_second_name_and_a_log_that_was_left() -> Result<()> {
     let c = Connection::open(&two)?;
     c.execute("INSERT INTO t VALUES (0)", [])?;
     drop(c);
+    // the first name was away for a moment, as another file's log was opened
+    let leave = |path: &Path| -> Result<()> {
+        let ro = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        count(&ro)?;
+        Connection::open(path)?.execute("INSERT INTO t VALUES (0)", []).map(drop)
+    };
+    let other = d.join("other.db");
+    let wal = |path: &Path| -> Result<()> {
+        let c = Connection::open(path)?;
+        c.pragma_update_and_check(None, "journal_mode", "wal", |_| Ok(()))?;
+        c.execute_batch("CREATE TABLE IF NOT EXISTS t(x)")
+    };
+    wal(&other)?;
+    leave(&one)?;
+    std::fs::rename(&one, d.join("away")).unwrap();
+    leave(&other)?;
+    std::fs::rename(d.join("away"), &one).unwrap();
+    assert_eq!(code(Connection::open(&two).and_then(|c| count(&c))), 14);
+    assert_eq!(count(&Connection::open(&one)?)?, 3);
+    // a copy of links, of the log too: the first name's stays when the copy's
+    // is removed
+    let links = d.join("links");
+    std::fs::create_dir(&links).unwrap();
+    let c = Connection::open(&one)?;
+    c.execute("INSERT INTO t VALUES (0)", [])?;
+    for f in ["one.db", "one.db-wal"] {
+        std::fs::hard_link(d.join(f), links.join(f)).unwrap();
+    }
+    let copy = Connection::open(links.join("one.db"))?;
+    assert_eq!(count(&copy)?, 4);
+    drop(c);
+    drop(copy);
+    let insert = || Connection::open(&two).and_then(|c| c.execute("INSERT INTO t VALUES (0)", []));
+    assert_eq!(code(insert()), 14);
+    assert_eq!(count(&Connection::open(&one)?)?, 4);
+    assert_eq!(insert()?, 1);
+    assert_eq!(count(&Connection::open(&one)?)?, 5);
+    // a link by the name of another database whose log was left: the log of
+    // that one does not become this one's
+    leave(&other)?;
+    let c = Connection::open(&one)?;
+    let rows = count(&c)? + 1;
+    c.execute("INSERT INTO t VALUES (0)", [])?;
+    std::fs::remove_file(&other).unwrap();
+    std::fs::hard_link(&one, &other).unwrap();
+    assert_eq!(code(Connection::open(&other).and_then(|c| count(&c))), 14);
+    assert_eq!(count(&Connection::open(&one)?)?, rows);
+    drop(c);
+    std::fs::remove_file(beside(&other, "-wal")).unwrap();
+    assert_eq!(count(&Connection::open(&one)?)?, rows);
+
     // and by one that tries the other name as the last one closes
-    let wrote = std::sync::Mutex::new(2);
+    let wrote = std::sync::Mutex::new(rows);
     std::thread::scope(|s| {
         for path in [&one, &two] {
             let wrote = &wrote;
