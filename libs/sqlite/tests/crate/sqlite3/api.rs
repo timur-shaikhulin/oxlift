@@ -405,6 +405,111 @@ fn free(l: &mut Library, held: Vec<Handle<Alloc>>) {
     }
 }
 
+/// The copy of an input that the library keeps is freed when it is done
+/// with it, however the call and the object end (ox-sqlite issue 70): there
+/// is memory for 4 to 12 MiB here, and each kind of call copies 16 MiB.
+#[test]
+fn a_kept_input_is_freed_with_what_keeps_it() {
+    let mut l = Library::new();
+    let db = open(&mut l);
+    exec(&mut l, db, "CREATE TABLE t(a INTEGER PRIMARY KEY, b); INSERT INTO t VALUES (42, zeroblob(140000))");
+    let (image, size) = l.sqlite3_serialize(db, Some("main"), SerializeFlags(0));
+    let image = image.expect("a copy");
+    let mut bytes = l.alloc_bytes(image, size as usize).to_vec();
+    l.sqlite3_free(image);
+    assert!(bytes.len() >= 1 << 17);
+    let session = l.sqlite3session_create(db, c"main").unwrap();
+    assert_eq!(l.sqlite3session_attach(session, Some("t")), Ok(()));
+    exec(&mut l, db, "INSERT INTO t VALUES (43, zeroblob(130000))");
+    let mut changeset = l.sqlite3session_changeset(session).unwrap().expect("a changeset");
+    l.sqlite3session_delete(session);
+    changeset.resize(changeset.len().max(1 << 17), 0);
+    let all = (16 << 20) / (1 << 17);
+
+    let room = l.sqlite3_malloc64(4 << 20).expect("a block");
+    let held = fill(&mut l);
+    l.sqlite3_free(room);
+
+    // a database: closed, replaced by the next, and refused
+    for flags in [0, SQLITE_DESERIALIZE_RESIZEABLE, SQLITE_DESERIALIZE_FREEONCLOSE] {
+        for i in 0..all {
+            let db2 = open(&mut l);
+            for _ in 0..2 {
+                assert_eq!(l.sqlite3_deserialize(db2, None, Some(&mut bytes), size, DeserializeFlags(flags as u32)), Ok(()), "{flags} {i}");
+                let stmt = prepare(&mut l, db2, "SELECT a FROM t");
+                assert_eq!(l.sqlite3_step(stmt), Ok(Step::Row));
+                assert_eq!(l.sqlite3_column_int(stmt, 0), 42);
+                assert_eq!(l.sqlite3_finalize(stmt), Ok(()));
+            }
+            for (schema, size, code) in [("none", size, SQLITE_ERROR), ("main", size * 2, SQLITE_MISUSE)] {
+                let e = l.sqlite3_deserialize(db2, Some(schema), Some(&mut bytes), size, DeserializeFlags(flags as u32));
+                assert_eq!(e.unwrap_err().code, code, "{flags} {i}");
+            }
+            assert_eq!(l.sqlite3_close(db2), Ok(()));
+        }
+    }
+    // changesets, two at a time: each iterator reads its own to its end
+    for i in 0..all {
+        let one = l.sqlite3changeset_start(&mut changeset).unwrap_or_else(|e| panic!("{i}: {e}"));
+        let two = l.sqlite3changeset_start_v2(&mut changeset, ChangesetStartFlags(0)).unwrap_or_else(|e| panic!("{i}: {e}"));
+        assert_eq!(l.sqlite3changeset_next(one), Ok(Step::Row));
+        assert_eq!(l.sqlite3changeset_finalize(one), Ok(()));
+        assert_eq!(l.sqlite3changeset_next(two), Ok(Step::Row));
+        let v = l.sqlite3changeset_new(two, 1).unwrap().unwrap();
+        assert_eq!(l.sqlite3_value_bytes(v), 130000);
+        assert_eq!(l.sqlite3changeset_finalize(two), Ok(()));
+    }
+    // arrays: with a value dropped at the same time and without, bound
+    // again and again, and refused
+    let dropped = std::sync::Arc::new(());
+    let stmt = prepare(&mut l, db, "SELECT sum(value) FROM carray(?1)");
+    let mut data = [1i32.to_le_bytes(); 1 << 15].concat();
+    for i in 0..all {
+        for value in [None, Some(Box::new(dropped.clone()) as Box<dyn std::any::Any + Send>)] {
+            assert_eq!(l.sqlite3_carray_bind_v2(stmt, 1, &mut data, 100, CarrayType::SQLITE_CARRAY_INT32, value), Ok(()), "{i}");
+            assert_eq!(l.sqlite3_step(stmt), Ok(Step::Row));
+            assert_eq!(l.sqlite3_column_int(stmt, 0), 100);
+            assert_eq!(l.sqlite3_reset(stmt), Ok(()));
+        }
+        assert_eq!(std::sync::Arc::strong_count(&dropped), 2);
+        let value = Some(Box::new(dropped.clone()) as Box<dyn std::any::Any + Send>);
+        assert!(l.sqlite3_carray_bind_v2(stmt, 1, &mut data, 100, CarrayType(99), value).is_err());
+        assert_eq!(std::sync::Arc::strong_count(&dropped), 2);
+    }
+    assert_eq!(l.sqlite3_finalize(stmt), Ok(()));
+    assert_eq!(std::sync::Arc::strong_count(&dropped), 1);
+    // the names of types, bound and returned: C's static strings
+    let name = "n".repeat(1 << 14);
+    let result = name.clone();
+    let f = move |l: &mut Library, ctx: Option<Handle<sqlite3_context>>, _: &[Handle<sqlite3_value>]| {
+        l.sqlite3_result_pointer(ctx.unwrap(), Some(Box::new(7i32)), &result)
+    };
+    assert_eq!(l.sqlite3_create_function(db, "p", 0, FunctionFlags::SQLITE_UTF8, Some(Box::new(f)), None, None), Ok(()));
+    let expected = name.clone();
+    let g = move |l: &mut Library, ctx: Option<Handle<sqlite3_context>>, args: &[Handle<sqlite3_value>]| {
+        let other = l.sqlite3_value_pointer(args[0], "n").is_some();
+        let v = l.sqlite3_value_pointer(args[0], &expected).and_then(|v| v.downcast_ref::<i32>().copied());
+        l.sqlite3_result_int(ctx.unwrap(), if other { -1 } else { v.unwrap_or(0) })
+    };
+    assert_eq!(l.sqlite3_create_function(db, "v", 1, FunctionFlags::SQLITE_UTF8, Some(Box::new(g)), None, None), Ok(()));
+    let stmt = prepare(&mut l, db, "SELECT v(?1), v(p())");
+    for i in 0..(16 << 20) / (1 << 14) {
+        assert_eq!(l.sqlite3_bind_pointer(stmt, 1, Some(Box::new(i)), &name), Ok(()));
+        assert_eq!(l.sqlite3_step(stmt), Ok(Step::Row), "{i}");
+        assert_eq!((l.sqlite3_column_int(stmt, 0), l.sqlite3_column_int(stmt, 1)), (i, 7));
+        assert_eq!(l.sqlite3_reset(stmt), Ok(()));
+    }
+    assert_eq!(l.sqlite3_finalize(stmt), Ok(()));
+    // the main database's name
+    for i in 0..(16 << 20) / (1 << 14) {
+        let c = std::ffi::CString::new(name.as_str()).unwrap();
+        assert!(l.sqlite3_db_config(db, DbConfig::SQLITE_DBCONFIG_MAINDBNAME, &mut [Arg::Text(&c)]).is_ok(), "{i}");
+    }
+    assert_eq!(l.sqlite3_db_name(db, 0).map(|n| n.to_str().unwrap()), Some(&*name));
+    free(&mut l, held);
+    assert_eq!(l.sqlite3_close(db), Ok(()));
+}
+
 /// The connection's error: code and message.
 fn error(l: &mut Library, db: Handle<sqlite3>) -> (i32, String) {
     (l.sqlite3_errcode(db).0, l.sqlite3_errmsg(db).expect("a message").to_string_lossy().into_owned())

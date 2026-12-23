@@ -38,7 +38,7 @@ groups:
 | `api.length` | what bounds a buffer | `sqlite3_bind_blob`'s data is `nData` bytes long |
 | `api.owner` | who frees a result or out-parameter | `sqlite3_get_table`'s result is freed by `sqlite3_free_table` |
 | `api.kind` | what a pointer is when its type does not say | the last argument of `sqlite3_bind_text` is a destructor for the text |
-| `api.kept` | whether the library keeps a pointer after the call | `sqlite3_bind_pointer` keeps its type name, which must be a static string |
+| `api.kept` | whether the library keeps a pointer after the call, and what ends its copy | `sqlite3_bind_pointer` keeps its type name, which must be a static string |
 | `api.reach` | records the API reaches outside its functions' types | `fts5_api`, which is obtained through SQL |
 | `api.level2` | which C function plays which part in the rusqlite-shaped API | `sqlite3_prepare_v3` prepares a `Statement` |
 | `api.result` | what an int result is: a result code (Level 1's `Result`), its codes of success, the message's source | `sqlite3_step`'s `SQLITE_ROW` and `SQLITE_DONE` are `Step::Row`, `Step::Done` |
