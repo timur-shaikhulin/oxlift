@@ -94,6 +94,10 @@ Each runs with `cargo run --example NAME` in the crate's folder.
   by SQLite's own locks, where it is opened read-only or with the `unix` VFS
   (`file:PATH?vfs=unix`) and no other connection of the process has it open
   in the default way.
+  Unlike in SQLite, a file in WAL mode that is open is refused by another
+  name (a hard link; a symbolic link is the same name), or once it was
+  renamed: "unable to open database file" (`SQLITE_CANTOPEN`). SQLite accepts
+  it, but two names have two logs, by which it can damage the file.
   As in SQLite, a file in WAL mode has a `-shm` file beside it: where that
   cannot be made, in a directory that cannot be written, even a read fails
   (`SQLITE_READONLY`, or `SQLITE_CANTOPEN` if a log was left there).

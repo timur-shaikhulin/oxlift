@@ -131,7 +131,13 @@ double` values (clang is told to make none of the first kind:
   SQLITE_IOERR_LOCK): so when a database was moved without its `-shm` file,
   a new one under its name waits until the connections to the old one are
   closed, and these read on but write no more (SQLITE_BUSY), where C goes on
-  with one index for both. On Windows two handles are one file's if a lock by
+  with one index for both. An index is of one log too, the file by the
+  database's name and `-wal` as it is opened: where another log of a
+  database would be opened, the database has a second name (a hard link), or
+  was renamed, or its log removed, while it is open, and the second log is
+  refused (SQLITE_CANTOPEN) until the first is closed (the owner's decision,
+  2026-12-23: C goes on, and reads one log's frames as the other's, which can
+  damage the file). On Windows two handles are one file's if a lock by
   one refuses the other, and a shared lock is exchanged for an exclusive one
   with SQLite's PENDING byte locked, since the system has no such exchange.
 * **The operating system** (D47; 2026-12-20): through

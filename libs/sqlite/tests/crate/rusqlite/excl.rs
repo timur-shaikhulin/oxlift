@@ -1710,26 +1710,90 @@ fn a_file_of_two_names_and_an_index_removed() -> Result<()> {
     }
     drop(all);
     assert_eq!(count(&Connection::open(&path)?)?, 5);
-    // another name has another log: an error, as in SQLite, and no loss
-    let ioerr_short_read = 522;
+    // another name has another log: it is refused while the first is open
+    let (cantopen, busy) = (14, 5);
     for how in ["link", "rename"] {
         let (path, a) = make(&format!("{how}.db"))?;
         assert_eq!(a.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, i64>(0))?, 0);
         let new = d.join(format!("{how}-new.db"));
         if how == "link" { std::fs::hard_link(&path, &new).unwrap() } else { std::fs::rename(&path, &new).unwrap() }
-        let b = attached(&new)?;
-        assert_eq!(count(&b)?, 1, "{how}");
-        b.execute("INSERT INTO t VALUES (2)", [])?;
-        b.execute("INSERT INTO t VALUES (3)", [])?;
-        assert_eq!(code(count(&a)), ioerr_short_read, "{how}");
-        assert_eq!(code(a.execute("INSERT INTO t VALUES (4)", [])), ioerr_short_read, "{how}");
-        assert_eq!(count(&b)?, 3, "{how}");
+        assert_eq!(code(attached(&new).and_then(|b| count(&b))), cantopen, "{how}");
+        assert_eq!(count(&a)?, 1, "{how}");
+        // (what is written to the log of a name that is gone would be lost)
+        let wrote = a.execute("INSERT INTO t VALUES (2)", []);
+        if how == "link" { assert_eq!(wrote?, 1) } else { assert_eq!(code(wrote), busy) }
         drop(a);
-        assert_eq!(count(&b)?, 3, "{how}");
-        drop(b);
-        assert_eq!(count(&Connection::open(&new)?)?, 3, "{how}");
+        let b = attached(&new)?;
+        assert_eq!(count(&b)?, if how == "link" { 2 } else { 1 }, "{how}");
+        b.execute("INSERT INTO t VALUES (3)", [])?;
     }
     let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+/// Two names of one database, used in turn: in SQLite each writes by its own
+/// log and the index of both, and in some of these orders the file is damaged.
+/// Whatever was written without an error is there, by both names.
+#[test]
+fn a_second_name_does_not_damage_the_file() -> Result<()> {
+    let d = std::env::temp_dir().join(format!("ox-sqlite-second-name-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    for case in 0..16 {
+        let (first, three, order, attach) = (case & 1, case & 2 != 0, case & 4 != 0, case & 8 != 0);
+        std::fs::create_dir_all(&d).unwrap();
+        let (one, two) = (d.join("one.db"), d.join("two.db"));
+        let open = |p: &Path| -> Result<Connection> {
+            let c = Connection::open(if attach { Path::new(":memory:") } else { p })?;
+            if attach {
+                c.execute("ATTACH ? AS x", [p.to_str()])?;
+            }
+            c.busy_timeout(Duration::ZERO)?;
+            Ok(c)
+        };
+        let a = open(&one)?;
+        let x = if attach { "x" } else { "main" };
+        a.pragma_update_and_check(Some(x), "journal_mode", "wal", |_| Ok(()))?;
+        a.execute_batch(&format!(
+            "CREATE TABLE {x}.t(v INTEGER, p TEXT); CREATE INDEX {x}.i ON t(p, v); INSERT INTO t VALUES (1, 'a');
+             CREATE TABLE {x}.u(v); CREATE TABLE {x}.w(v)"
+        ))?;
+        a.query_row(&format!("PRAGMA {x}.wal_checkpoint(TRUNCATE)"), [], |_| Ok(()))?;
+        std::fs::hard_link(&one, &two).unwrap();
+        let mut c = [Some(a), open(&two).ok()];
+        let mut wrote = [1, 0];
+        for (who, table) in [(first, 0), (1 - first, 1)] {
+            for v in 0..if three { 3 } else { 1 } {
+                let sql = ["INSERT INTO t VALUES (?1, printf('%0*d', 10 + 97 * (?1 % 7), ?1))", "INSERT INTO u VALUES (?1)"][table];
+                if c[who].as_ref().is_some_and(|c| c.execute(sql, [v + 7]).is_ok()) {
+                    wrote[table] += 1;
+                }
+            }
+        }
+        c[usize::from(order)] = None;
+        c[usize::from(!order)] = None;
+        for p in [&two, &one] {
+            let c = Connection::open(p)?;
+            let n = |t: &str| c.query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get::<_, i32>(0));
+            let whole: String = c.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+            assert_eq!((whole.as_str(), n("t")?, n("u")?), ("ok", wrote[0], wrote[1]), "case {case}, {p:?}");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+    // both names in one connection
+    std::fs::create_dir_all(&d).unwrap();
+    let (one, two) = (d.join("one.db"), d.join("two.db"));
+    let c = Connection::open(&one)?;
+    c.pragma_update_and_check(None, "journal_mode", "wal", |_| Ok(()))?;
+    c.execute_batch("CREATE TABLE t(v); INSERT INTO t VALUES (1)")?;
+    std::fs::hard_link(&one, &two).unwrap();
+    let r = c.execute("ATTACH ? AS x", [two.to_str()]);
+    assert_eq!(r.unwrap_err().sqlite_error().map(|e| e.extended_code), Some(14));
+    c.execute("INSERT INTO t VALUES (2)", [])?;
+    drop(c);
+    let c = Connection::open(&two)?;
+    assert_eq!(c.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i32>(0))?, 2);
+    drop(c);
+    std::fs::remove_dir_all(&d).unwrap();
     Ok(())
 }
 
