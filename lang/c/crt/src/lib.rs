@@ -19,7 +19,7 @@ pub mod c;
 pub mod linux_abi;
 pub mod posix;
 pub mod objects;
-pub use objects::{call_object, call_object_any, object_is};
+pub use objects::{call_object, call_object_any, name_key, object_is};
 // (only the programs': the safe crate is made without it, and without these
 // two lines: lang/c/translate.py)
 #[cfg(feature = "host")]

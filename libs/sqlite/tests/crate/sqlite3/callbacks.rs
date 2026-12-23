@@ -676,3 +676,185 @@ fn reentrant_callbacks_and_self_unregister() {
     drop(l);
     assert_eq!(boom_drops.load(Ordering::SeqCst), 1);
 }
+
+/// `sqlite3_close_v2` with something still open: the closures registered on
+/// the connection are dropped when the last of it is closed (ox-sqlite issue
+/// 80).
+#[test]
+fn closures_go_with_a_connection_closed_early() {
+    for last in ["statement", "blob", "backup"] {
+        let mut l = Library::new();
+        let other = open(&mut l);
+        let held = Arc::new(());
+        for round in 0..3 {
+            let db = open(&mut l);
+            exec(&mut l, db, c"CREATE TABLE t(a); INSERT INTO t VALUES (x'01')");
+            let (h1, h2, h3, h4, h5) = (held.clone(), held.clone(), held.clone(), held.clone(), held.clone());
+            let f = Box::new(move |l: &mut Library, c: Option<Handle<sqlite3_context>>, _: &[Handle<sqlite3_value>]| {
+                let _ = &h1;
+                l.sqlite3_result_int(c.unwrap(), 7)
+            });
+            l.sqlite3_create_function(db, c"f", 0, FunctionFlags::SQLITE_UTF8, Some(f), None, None).unwrap();
+            let c = move |_: &mut Library, a: &[u8], b: &[u8]| (&h2, b.cmp(a) as i32).1;
+            l.sqlite3_create_collation(db, c"c", TextEncoding::SQLITE_UTF8, Some(Box::new(c))).unwrap();
+            l.sqlite3_commit_hook(db, Some(Box::new(move |_: &mut Library| (&h3, 0).1)));
+            l.sqlite3_busy_handler(db, Some(Box::new(move |_: &mut Library, _| (&h4, 0).1))).unwrap();
+            l.sqlite3_progress_handler(db, 1000, Some(Box::new(move |_: &mut Library| (&h5, 0).1)));
+            // (another statement, finalized while the connection still lives)
+            let (first, _) = l.sqlite3_prepare_v2(db, Some(&b"SELECT 1"[..])).unwrap();
+            let close: Box<dyn Fn(&mut Library)> = match last {
+                "statement" => {
+                    let (s, _) = l.sqlite3_prepare_v2(db, Some(&b"SELECT f() FROM t"[..])).unwrap();
+                    assert_eq!(l.sqlite3_step(s.unwrap()), Ok(Step::Row));
+                    Box::new(move |l| l.sqlite3_finalize(s.unwrap()).unwrap())
+                }
+                "blob" => {
+                    let b = l.sqlite3_blob_open(db, c"main", c"t", c"a", 1, 0).unwrap();
+                    Box::new(move |l| l.sqlite3_blob_close(b).unwrap())
+                }
+                _ => {
+                    let b = l.sqlite3_backup_init(other, c"main", db, c"main").unwrap();
+                    Box::new(move |l| l.sqlite3_backup_finish(b).unwrap())
+                }
+            };
+            l.sqlite3_close_v2(db).unwrap();
+            l.sqlite3_finalize(first.unwrap()).unwrap();
+            assert_eq!(Arc::strong_count(&held), 6, "{last}, round {round}: still in use");
+            close(&mut l);
+            assert_eq!(Arc::strong_count(&held), 1, "{last}, round {round}: dropped");
+        }
+        assert_eq!(one(&mut l, other, c"SELECT 1"), "1");
+    }
+
+    // the statement that ends the connection also reports its error
+    let mut l = Library::new();
+    let db = open(&mut l);
+    exec(&mut l, db, c"CREATE TABLE t(a NOT NULL)");
+    let (s, _) = l.sqlite3_prepare_v2(db, Some(&b"INSERT INTO t VALUES (NULL)"[..])).unwrap();
+    assert!(l.sqlite3_step(s.unwrap()).is_err());
+    l.sqlite3_close_v2(db).unwrap();
+    assert_eq!(l.sqlite3_finalize(s.unwrap()).unwrap_err().code, SQLITE_CONSTRAINT);
+    assert!(l.sqlite3_open(c":memory:").is_ok());
+}
+
+/// A closure given to a call that fails is dropped, also where C's function
+/// leaves the caller's data to the caller (ox-sqlite issue 81).
+#[test]
+fn a_refused_closure_is_dropped() {
+    let mut l = Library::new();
+    let db = open(&mut l);
+    exec(&mut l, db, c"CREATE TABLE t(a); INSERT INTO t VALUES ('a'), ('b')");
+    let held = Arc::new(());
+    let c = |h: &Arc<()>| {
+        let h = h.clone();
+        Some(Box::new(move |_: &mut Library, a: &[u8], b: &[u8]| (&h, b.cmp(a) as i32).1) as Box<dyn Fn(&mut Library, &[u8], &[u8]) -> i32 + Send + Sync>)
+    };
+    // an encoding there is not
+    assert_eq!(l.sqlite3_create_collation_v2(db, c"r", TextEncoding(99), c(&held)).unwrap_err().code, SQLITE_MISUSE);
+    assert_eq!(Arc::strong_count(&held), 1);
+    // one in use is not replaced: it goes on, the other is dropped
+    l.sqlite3_create_collation_v2(db, c"r", TextEncoding::SQLITE_UTF8, c(&held)).unwrap();
+    let (s, _) = l.sqlite3_prepare_v2(db, Some(&b"SELECT a FROM t ORDER BY a COLLATE r"[..])).unwrap();
+    let s = s.unwrap();
+    assert_eq!(l.sqlite3_step(s), Ok(Step::Row));
+    assert_eq!(l.sqlite3_create_collation_v2(db, c"r", TextEncoding::SQLITE_UTF8, c(&held)).unwrap_err().code, SQLITE_BUSY);
+    assert_eq!(Arc::strong_count(&held), 2);
+    assert_eq!(l.sqlite3_step(s), Ok(Step::Row));
+    assert_eq!(l.sqlite3_column_text(s, 0), Some(c"a"));
+    l.sqlite3_finalize(s).unwrap();
+    l.sqlite3_create_collation_v2(db, c"r", TextEncoding::SQLITE_UTF8, c(&held)).unwrap();
+    assert_eq!(Arc::strong_count(&held), 2);
+    // a name there is no memory for
+    let used = l.sqlite3_memory_used();
+    l.sqlite3_hard_heap_limit64(used + (1 << 20));
+    let long = "n".repeat(4 << 20);
+    assert!(l.sqlite3_create_collation_v2(db, long.as_str(), TextEncoding::SQLITE_UTF8, c(&held)).is_err());
+    assert_eq!(Arc::strong_count(&held), 2);
+    l.sqlite3_close(db).unwrap();
+    assert_eq!(Arc::strong_count(&held), 1);
+}
+
+/// An error text there is no memory for: the call fails without it (ox-sqlite
+/// issue 78).
+#[test]
+fn an_error_text_over_the_heap_limit() {
+    fn refuses(_: &mut Library, _: Option<Handle<sqlite3>>, err: &mut Option<std::ffi::CString>) -> i32 {
+        *err = Some(std::ffi::CString::new("a".repeat(4 << 20)).unwrap());
+        SQLITE_ERROR
+    }
+    let mut l = Library::new();
+    let db = open(&mut l);
+    exec(&mut l, db, c"CREATE TABLE t(a); INSERT INTO t VALUES (1)");
+    let connect = |l: &mut Library, db: Option<Handle<sqlite3>>, _: &[Option<&CStr>], _: &mut Option<Handle<sqlite3_vtab>>, err: &mut Option<std::ffi::CString>| refuses(l, db, err);
+    let destroy = |_: &mut Library, _: Option<Handle<sqlite3_vtab>>| OK;
+    let module = sqlite3_module { xCreate: Some(Arc::new(connect)), xConnect: Some(Arc::new(connect)), xDestroy: Some(Arc::new(destroy)), ..Default::default() };
+    l.sqlite3_create_module_v2(db, c"m", module).unwrap();
+    l.sqlite3_auto_extension(Some(refuses)).unwrap();
+    let used = l.sqlite3_memory_used();
+    l.sqlite3_hard_heap_limit64(used + (1 << 20));
+
+    let e = l.sqlite3_open(c":memory:").unwrap_err();
+    assert_eq!((e.code, e.message.as_deref()), (SQLITE_ERROR, Some("automatic extension loading failed: ")));
+    let e = l.sqlite3_exec(db, c"CREATE VIRTUAL TABLE v USING m", None).unwrap_err();
+    assert_eq!((e.code, e.message.as_deref()), (SQLITE_ERROR, Some("vtable constructor failed: v")));
+
+    l.sqlite3_hard_heap_limit64(0);
+    l.sqlite3_reset_auto_extension();
+    assert_eq!(one(&mut l, db, c"SELECT a FROM t"), "1");
+    let again = open(&mut l);
+    assert_eq!(one(&mut l, again, c"SELECT 2"), "2");
+}
+
+/// A name of 100 MiB where the process has little memory: refused, as SQLite
+/// refuses it, and the process goes on (ox-sqlite issue 79). The test runs
+/// the next one in a process of its own, under `ulimit -v`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_very_long_function_name() {
+    let run = std::process::Command::new("sh")
+        .args(["-c", "ulimit -v 600000 && exec \"$0\" \"$@\""])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", "a_very_long_function_name_child", "--ignored", "--test-threads=1"])
+        .env("RUST_MIN_STACK", "8388608")
+        .env("MALLOC_ARENA_MAX", "1")
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{:?}\n{}\n{}", run.status, String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr));
+}
+
+#[test]
+#[ignore = "run by a_very_long_function_name"]
+fn a_very_long_function_name_child() {
+    let mut l = Library::new();
+    let db = open(&mut l);
+    let name = "a".repeat(100 << 20);
+    let held = Arc::new(());
+    let h = held.clone();
+    let f = Box::new(move |l: &mut Library, c: Option<Handle<sqlite3_context>>, _: &[Handle<sqlite3_value>]| {
+        let _ = &h;
+        l.sqlite3_result_int(c.unwrap(), 7)
+    });
+    let r = l.sqlite3_create_function(db, name.as_str(), 0, FunctionFlags::SQLITE_UTF8, Some(f), None, None);
+    assert_eq!(r.unwrap_err().code, SQLITE_MISUSE);
+    assert_eq!(Arc::strong_count(&held), 1);
+    assert_eq!(one(&mut l, db, c"SELECT 1"), "1");
+}
+
+/// Collations with long names, which SQLite takes: each works, and is dropped
+/// with its connection.
+#[test]
+fn collations_with_long_names() {
+    let mut l = Library::new();
+    let db = open(&mut l);
+    let held = Arc::new(());
+    for n in [1000usize, 1001, 1001, 5000] {
+        let h = held.clone();
+        let name = "n".repeat(n);
+        l.sqlite3_create_collation(db, name.as_str(), TextEncoding::SQLITE_UTF8, Some(Box::new(move |_: &mut Library, a: &[u8], b: &[u8]| (&h, b.cmp(a) as i32).1)))
+            .unwrap();
+        let sql = std::ffi::CString::new(format!("SELECT 'a' < 'b' COLLATE {name}")).unwrap();
+        assert_eq!(one(&mut l, db, &sql), "0");
+    }
+    l.sqlite3_close(db).unwrap();
+    assert_eq!(Arc::strong_count(&held), 1);
+}
