@@ -259,3 +259,29 @@ fn backups_both_ways_while_writing() -> Result<()> {
     let _ = std::fs::remove_dir_all(&d);
     Ok(())
 }
+
+#[test]
+fn the_source_is_in_use_from_the_first_step_to_the_end() -> Result<()> {
+    let d = dir("in-use");
+    let from = open(&d.join("main.db"));
+    from.execute_batch(&format!(
+        "ATTACH '{}' AS \"a \"\"b\"; CREATE TABLE \"a \"\"b\".u(x); INSERT INTO u VALUES (zeroblob(20000))",
+        d.join("other.db").display()
+    ))?;
+    let detach = || from.execute_batch("DETACH \"a \"\"b\"");
+    let mut to = Connection::open_in_memory()?;
+    {
+        let b = Backup::new_with_names(&from, "a \"b", &mut to, "main")?;
+        assert_eq!(b.step(1)?, StepResult::More);
+        assert!(detach().unwrap_err().to_string().contains("is locked"));
+        // (the steps go on after a commit)
+        from.execute_batch("INSERT INTO u VALUES (zeroblob(20000)); CREATE TABLE \"a \"\"b\".v(x)")?;
+        assert_eq!(b.step(-1)?, StepResult::Done);
+        assert!(detach().unwrap_err().to_string().contains("is locked"));
+    }
+    detach()?;
+    assert_eq!(to.query_row("SELECT count(*) + (SELECT count(*) FROM v) FROM u", [], |r| r.get::<_, i64>(0))?, 2);
+    drop((from, to));
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}

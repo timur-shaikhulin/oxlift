@@ -9975,7 +9975,7 @@ index 0000000000..86e346001f
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/EmitLevel2.cpp b/clang/lib/CIR/Rust/EmitLevel2.cpp
 new file mode 100644
-index 0000000000..46be86aca3
+index 0000000000..fd0f77c409
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/EmitLevel2.cpp
 @@ -0,0 +1,616 @@
@@ -10219,7 +10219,7 @@ index 0000000000..46be86aca3
 +                       "BEGIN_IMMEDIATE",    "BEGIN_EXCLUSIVE", "COMMIT",         "ROLLBACK",        "SAVEPOINT",
 +                       "RELEASE", "ROLLBACK_TO", "UTF8",  "ERROR",           "CONSTRAINT_FUNCTION", "CONSTRAINT",
 +                       "BUSY",    "BUSY_TIMEOUT_PRAGMA", "BUSY_TIMEOUT_GET",
-+                       "SHARED_CACHE", "SHARED_MEMORY_VFS", "CHECKPOINT_PRAGMA", "INTERRUPT", "EXPLAIN", "CHANGES_ROWS", "NOT_IN_TRANSACTION", "OPCODE", "HALTS", "HALT_CODE", "HALT_ACTION", "VIRTUAL_UPDATE", "VIRTUAL_UPDATE_ACTION", "TXN_READ", "TXN_WRITE", "DATA_VERSION_PRAGMA", "PAGE_COUNT_PRAGMA", "LOCK_EXCLUSIVE"};
++                       "SHARED_CACHE", "SHARED_MEMORY_VFS", "CHECKPOINT_PRAGMA", "INTERRUPT", "EXPLAIN", "CHANGES_ROWS", "NOT_IN_TRANSACTION", "OPCODE", "HALTS", "HALT_CODE", "HALT_ACTION", "VIRTUAL_UPDATE", "VIRTUAL_UPDATE_ACTION", "TXN_READ", "TXN_WRITE", "DATA_VERSION_PRAGMA", "LOCK_EXCLUSIVE"};
 +
 +/// A comma list at depth 0 (types contain `<a, b>`).
 +std::vector<std::string> splitTypes(StringRef s) {
@@ -12744,10 +12744,10 @@ index 0000000000..ed770db01a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..2cc3a3508e
+index 0000000000..c7e2605e79
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,9725 @@
+@@ -0,0 +1,9778 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -19791,6 +19791,12 @@ index 0000000000..2cc3a3508e
 +        to: &'b Connection,
 +        to_name: CString,
 +        state: RefCell<State>,
++        /// a backup of the library's, of no page, from the source to an
++        /// empty memory database beside it: it says whether the source can
++        /// be read
++        probe: Cell<Option<(l1::Db, l1::Backup)>>,
++        /// the statement that reads the source during a step, once made
++        reader: Cell<Option<l1::Stmt>>,
 +    }
 +
 +    /// Where a backup is.
@@ -19829,16 +19835,15 @@ index 0000000000..2cc3a3508e
 +        stale: bool,
 +        /// its bytes, if the step has to copy from a new image
 +        bytes: Option<Vec<u8>>,
-+        reading: l1::Stmt,
 +    }
 +
-+    /// A statement that keeps the source read, its instance free, until
++    /// The statement that keeps the source read, its instance free, until
 +    /// this is dropped.
 +    struct Reading<'a>(&'a Connection, l1::Stmt);
 +
 +    impl Drop for Reading<'_> {
 +        fn drop(&mut self) {
-+            self.0.with_own(&mut self.0.lib.borrow_mut(), |l| l1::finalize(l, self.1));
++            self.0.with_own(&mut self.0.lib.borrow_mut(), |l| l1::reset(l, self.1));
 +        }
 +    }
 +
@@ -19914,50 +19919,89 @@ index 0000000000..2cc3a3508e
 +            // the destination can be one)
 +            let image = open_image(&mut to.lib.borrow_mut(), to.db, &to_name, Vec::new())?;
 +            let state = State { image: Some(image), locked: false, stale: false, version: None, done: 0, pages: 0, ended: None };
-+            let b = Backup { from, from_name, to, to_name, state: RefCell::new(state) };
-+            b.probe(&mut from.lib.borrow_mut(), |_, _| ())?;
++            let b = Backup { from, from_name, to, to_name, state: RefCell::new(state), probe: Cell::new(None), reader: Cell::new(None) };
++            b.open_probe(&mut from.lib.borrow_mut())?;
 +            Ok(b)
 +        }
 +
-+        /// `f` on a backup of the library's from the source to an empty
-+        /// memory database beside it.
-+        fn probe<T>(&self, l: &mut Lib, f: impl FnOnce(&mut Lib, l1::Backup) -> T) -> Result<T> {
++        fn open_probe(&self, l: &mut Lib) -> Result<l1::Backup> {
 +            let beside = open_in(l, l1::MEMORY_DB, OpenFlags::default().bits(), None)?;
-+            let r = match l1::backup_init(l, beside, MAIN_DB, self.from.db, &self.from_name) {
-+                Some(b) => {
-+                    let r = f(l, b);
-+                    l1::backup_finish(l, b);
-+                    Ok(r)
-+                }
-+                None => {
-+                    let code = l1::errcode(l, beside);
-+                    Err(error_of(l, beside, code))
-+                }
++            let Some(b) = l1::backup_init(l, beside, MAIN_DB, self.from.db, &self.from_name) else {
++                let code = l1::errcode(l, beside);
++                let e = error_of(l, beside, code);
++                l1::close(l, beside);
++                return Err(e);
 +            };
-+            l1::close(l, beside);
-+            r
++            self.probe.set(Some((beside, b)));
++            Ok(b)
 +        }
 +
-+        /// Looks at the source for a step of `num_pages`, or gives the
-+        /// library's result (it is locked, or being written).
-+        fn look(&self, l: &mut Lib, s: &State, num_pages: i32) -> std::result::Result<Source, i32> {
-+            // the library's own backup says whether it can be read now
-+            let r = self.probe(l, |l, b| l1::backup_step(l, b, 0)).map_err(code_of)?;
-+            if r != l1::OK && r != l1::DONE {
-+                return Err(r);
++        fn close_probe(&self, l: &mut Lib) {
++            if let Some((beside, b)) = self.probe.take() {
++                l1::backup_finish(l, b);
++                l1::close(l, beside);
 +            }
-+            // (reading until this statement is finalized, once the
++        }
++
++        /// The source's number of pages, or why it cannot be read now.
++        fn count_pages(&self, l: &mut Lib) -> std::result::Result<i32, i32> {
++            if let Some((_, b)) = self.probe.get() {
++                match l1::backup_step(l, b, 0) {
++                    l1::OK => return Ok(l1::backup_pagecount(l, b)),
++                    r @ (l1::backup::BUSY | l1::backup::LOCKED) => return Err(r),
++                    // (at its end, or of another page size: no more use)
++                    _ => self.close_probe(l),
++                }
++            }
++            let b = self.open_probe(l).map_err(code_of)?;
++            let r = l1::backup_step(l, b, 0);
++            if r == l1::OK || r == l1::DONE { Ok(l1::backup_pagecount(l, b)) } else { Err(r) }
++        }
++
++        /// Looks at the source for a step of `num_pages`, and leaves it
++        /// read by the statement given back; or gives the library's result
++        /// (it is locked, or being written).
++        fn look(&self, l: &mut Lib, s: &State, num_pages: i32) -> std::result::Result<(Source, l1::Stmt), i32> {
++            // (reading until this statement is reset, once the
 +            // destination is locked: two backups each way cannot each lock
 +            // the other's source, and wait for ever)
-+            let reading = row_of(l, self.from.db, &self.pragma_of_source(l1::PAGE_COUNT_PRAGMA))?;
-+            self.look_reading(l, s, num_pages, reading).inspect_err(|_| {
-+                l1::finalize(l, reading);
-+            })
++            let mut reading = None;
++            if let Some(reader) = self.reader.get() {
++                match l1::step(l, reader) {
++                    l1::ROW => reading = Some(reader),
++                    r => {
++                        l1::reset(l, reader);
++                        if r == l1::backup::BUSY || r == l1::backup::LOCKED {
++                            return Err(r);
++                        }
++                    }
++                }
++            }
++            let source = self.count_pages(l).and_then(|pages| {
++                if reading.is_none() {
++                    if let Some(reader) = self.reader.take() {
++                        l1::finalize(l, reader);
++                    }
++                    reading = Some(row_of(l, self.from.db, &self.of_source("SELECT EXISTS (SELECT 1 FROM ", "sqlite_schema)"))?);
++                    self.reader.set(reading);
++                }
++                self.look_reading(l, s, num_pages, pages)
++            });
++            match (source, reading) {
++                (Ok(source), Some(reading)) => Ok((source, reading)),
++                (r, reading) => {
++                    if let Some(reading) = reading {
++                        l1::reset(l, reading);
++                    }
++                    Err(r.err().unwrap_or(l1::ERROR))
++                }
++            }
 +        }
 +
-+        /// "PRAGMA source.name".
-+        fn pragma_of_source(&self, name: &str) -> Vec<u8> {
-+            let mut sql = b"PRAGMA \"".to_vec();
++        /// "`before` source.name".
++        fn of_source(&self, before: &str, name: &str) -> Vec<u8> {
++            let mut sql = before.as_bytes().to_vec();
++            sql.push(b'"');
 +            for &c in self.from_name.to_bytes() {
 +                sql.extend_from_slice(if c == b'"' { b"\"\"" } else { std::slice::from_ref(&c) });
 +            }
@@ -19966,15 +20010,19 @@ index 0000000000..2cc3a3508e
 +            sql
 +        }
 +
-+        /// `look`, the source being read by `reading`, whose row is its
-+        /// number of pages.
-+        fn look_reading(&self, l: &mut Lib, s: &State, num_pages: i32, reading: l1::Stmt) -> std::result::Result<Source, i32> {
-+            let pages = i32::try_from(l1::column_int64(l, reading, 0)).unwrap_or(i32::MAX);
-+            let version = row_of(l, self.from.db, &self.pragma_of_source(l1::DATA_VERSION_PRAGMA))?;
-+            let others = l1::column_int64(l, version, 0);
-+            l1::finalize(l, version);
++        /// `look`, the source, of `pages` pages, being read.
++        fn look_reading(&self, l: &mut Lib, s: &State, num_pages: i32, pages: i32) -> std::result::Result<Source, i32> {
 +            let mut all = [0; 4];
 +            l1::file_control(l, self.from.db, Some(&self.from_name), l1::fcntl::DataVersion, &mut all);
++            let others = match s.version {
++                Some(v) if v.all == all => v.others,
++                _ => {
++                    let version = row_of(l, self.from.db, &self.of_source("PRAGMA ", l1::DATA_VERSION_PRAGMA))?;
++                    let others = l1::column_int64(l, version, 0);
++                    l1::finalize(l, version);
++                    others
++                }
++            };
 +            let version = Version { others, all };
 +
 +            let (mut done, mut stale) = (s.done, s.stale);
@@ -19999,7 +20047,7 @@ index 0000000000..2cc3a3508e
 +            } else {
 +                Some(serialize::serialize_of(l, self.from.db, &self.from_name).map_err(code_of)?)
 +            };
-+            Ok(Source { version, pages, done, stale, bytes, reading })
++            Ok(Source { version, pages, done, stale, bytes })
 +        }
 +
 +        /// How far it is.
@@ -20039,8 +20087,8 @@ index 0000000000..2cc3a3508e
 +                    }
 +                    Err(r) => r,
 +                });
-+                let Some(source) = found else { return r };
-+                let reading = Reading(self.from, source.reading);
++                let Some((source, reading)) = found else { return r };
++                let reading = Reading(self.from, reading);
 +                let r = self.copy_from(s, source, num_pages, count > 0);
 +                drop(reading);
 +                // (the wait for the destination, with the source's lock
@@ -20054,7 +20102,7 @@ index 0000000000..2cc3a3508e
 +
 +        /// The destination's part of a step, `source` being read.
 +        fn copy_from(&self, s: &mut State, source: Source, num_pages: i32, again: bool) -> i32 {
-+            let Source { version, pages, done, stale, bytes, .. } = source;
++            let Source { version, pages, done, stale, bytes } = source;
 +            s.version = Some(version);
 +            s.stale = stale;
 +            if stale && bytes.is_none() {
@@ -20103,6 +20151,11 @@ index 0000000000..2cc3a3508e
 +    impl Drop for Backup<'_, '_> {
 +        fn drop(&mut self) {
 +            self.state.get_mut().close_image(&mut self.to.lib.borrow_mut());
++            let l = &mut self.from.lib.borrow_mut();
++            if let Some(reader) = self.reader.take() {
++                l1::finalize(l, reader);
++            }
++            self.close_probe(l);
 +        }
 +    }
 +
