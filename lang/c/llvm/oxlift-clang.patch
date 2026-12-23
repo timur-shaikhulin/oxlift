@@ -12719,10 +12719,10 @@ index 0000000000..ed770db01a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..82dc0cb631
+index 0000000000..f612f9b27b
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,9508 @@
+@@ -0,0 +1,9521 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -14741,9 +14741,14 @@ index 0000000000..82dc0cb631
 +
 +    /// `give` after code of the caller's, which may have taken long or have
 +    /// raised it: whether that code must end the statement with INTERRUPT,
-+    /// as it is held.
++    /// as it is held. (If only the statement that called the code runs, it
++    /// alone is stopped, and not what it is held for: the library drops it
++    /// when the next one starts.)
 +    fn stops(&self, l: &mut Lib, db: l1::Db) -> bool {
-+        self.give(l, db);
++        if self.is_raised() && (!self.is_held() || running(l, db, |_, _| true) <= 1) {
++            self.raised.store(false, std::sync::atomic::Ordering::SeqCst);
++            l1::interrupt(l, db);
++        }
 +        self.is_raised()
 +    }
 +
@@ -15760,10 +15765,15 @@ index 0000000000..82dc0cb631
 +/// How many statements that write are being stepped (an open blob that
 +/// can be written is one).
 +fn active_writes(l: &mut Lib, db: l1::Db) -> usize {
++    running(l, db, |l, s| l1::stmt_readonly(l, s) == 0)
++}
++
++/// How many statements that `is` says yes to are being stepped.
++fn running(l: &mut Lib, db: l1::Db, is: impl Fn(&mut Lib, l1::Stmt) -> bool) -> usize {
 +    let mut n = 0;
 +    let mut s = l1::next_stmt(l, db, None);
 +    while let Some(h) = s {
-+        n += usize::from(l1::stmt_busy(l, h) != 0 && l1::stmt_readonly(l, h) == 0);
++        n += usize::from(l1::stmt_busy(l, h) != 0 && is(l, h));
 +        s = l1::next_stmt(l, db, Some(h));
 +    }
 +    n
@@ -17707,7 +17717,10 @@ index 0000000000..82dc0cb631
 +        /// Checkpoints the database `db_name` (`None`: every attached one).
 +        pub fn wal_checkpoint_v2<N: Name>(&self, db_name: Option<N>, mode: CheckpointMode) -> Result<(i32, i32)> {
 +            let cs = db_name.as_ref().map(N::as_cstr).transpose()?;
-+            self.retrying_result(|l| checkpoint(l, self.db, cs.as_deref(), mode))
++            self.retrying_result(|l| {
++                self.interrupt.give(l, self.db);
++                checkpoint(l, self.db, cs.as_deref(), mode)
++            })
 +        }
 +    }
 +}
@@ -18238,7 +18251,7 @@ index 0000000000..82dc0cb631
 +                    let tbl = tbl.map(|s| s.to_string_lossy()).unwrap_or_default();
 +                    let mut g = f.lock().unwrap_or_else(|e| e.into_inner());
 +                    let _ = catch_unwind(AssertUnwindSafe(|| g(Action::from(op), &db, &tbl, row_id)));
-+                    interrupt.give(l, conn);
++                    interrupt.stops(l, conn);
 +                }) as Box<dyn Fn(&mut Lib, i32, Option<&CStr>, Option<&CStr>, i64) + Send + Sync>
 +            });
 +            let mut l = self.lib.borrow_mut();
@@ -18273,7 +18286,7 @@ index 0000000000..82dc0cb631
 +                        let tbl = tbl.map(|s| s.to_string_lossy()).unwrap_or_default();
 +                        let mut g = f.lock().unwrap_or_else(|e| e.into_inner());
 +                        let _ = catch_unwind(AssertUnwindSafe(|| g(action, &dbn, &tbl, &case)));
-+                        interrupt.give(l, db);
++                        interrupt.stops(l, db);
 +                    },
 +                ) as P
 +            });
@@ -18320,7 +18333,7 @@ index 0000000000..82dc0cb631
 +                                accessor: acc.as_deref(),
 +                            })
 +                        }));
-+                        interrupt.give(l, conn);
++                        interrupt.stops(l, conn);
 +                        match r {
 +                            Ok(a) => a.into_raw(),
 +                            Err(_) => l1::ERROR,
@@ -18518,7 +18531,7 @@ index 0000000000..82dc0cb631
 +                            capi::TraceEvent::Other(_) => {}
 +                        }
 +                    }));
-+                    interrupt.give(l, conn);
++                    interrupt.stops(l, conn);
 +                    l1::OK
 +                }) as Box<dyn Fn(&mut Lib, capi::TraceEvent) -> i32 + Send + Sync>
 +            });

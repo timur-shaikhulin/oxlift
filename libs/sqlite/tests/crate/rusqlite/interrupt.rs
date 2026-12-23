@@ -332,6 +332,63 @@ fn interrupt_in_a_wait_of_what_is_done_or_not_begun() -> Result<()> {
 }
 
 #[test]
+fn interrupt_from_code_of_a_write_beside_a_reader() -> Result<()> {
+    use ::ox_rusqlite::hooks::Action;
+    on_file("beside", |path| {
+        let mut db = Connection::open(path)?;
+        db.busy_timeout(std::time::Duration::from_secs(20))?;
+        let handle = db.get_interrupt_handle();
+        db.create_scalar_function("stop", 0, FunctionFlags::SQLITE_UTF8, move |_| {
+            handle.interrupt();
+            Ok(5)
+        })?;
+        let read = || {
+            let r = Connection::open(path).unwrap();
+            r.execute_batch("BEGIN; SELECT count(*) FROM t").unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                drop(r);
+            })
+        };
+        // (the function is the last thing the write does: it is not stopped,
+        // nor is its commit, which waits)
+        let r = read();
+        assert_eq!(db.execute("INSERT INTO t VALUES (stop())", [])?, 1);
+        r.join().unwrap();
+        assert_eq!(count(&db), 3);
+        // (here it is not the last)
+        let r = read();
+        assert!(interrupted(db.execute("UPDATE t SET a = stop()", [])));
+        r.join().unwrap();
+        assert_eq!(db.query_row("SELECT sum(a) FROM t", [], |r| r.get::<_, i64>(0))?, 8);
+
+        let handle = db.get_interrupt_handle();
+        db.update_hook(Some(move |_: Action, _: &str, _: &str, _: i64| handle.interrupt()))?;
+        let r = read();
+        assert!(interrupted(db.execute("UPDATE t SET a = 0", [])));
+        r.join().unwrap();
+        db.update_hook(None::<fn(Action, &str, &str, i64)>)?;
+        assert_eq!(db.query_row("SELECT sum(a) FROM t", [], |r| r.get::<_, i64>(0))?, 8);
+        assert!(db.is_autocommit());
+        Ok(())
+    })
+}
+
+#[test]
+fn interrupt_before_a_checkpoint() -> Result<()> {
+    use ::ox_rusqlite::wal::CheckpointMode;
+    on_file("checkpoint", |path| {
+        let db = Connection::open(path)?;
+        db.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
+        db.execute("INSERT INTO t VALUES (3)", [])?;
+        db.get_interrupt_handle().interrupt();
+        assert!(interrupted(db.wal_checkpoint_v2(None::<&str>, CheckpointMode::PASSIVE)));
+        assert_eq!(db.wal_checkpoint_v2(None::<&str>, CheckpointMode::PASSIVE)?, (1, 1));
+        Ok(())
+    })
+}
+
+#[test]
 fn interrupt_from_a_hook() -> Result<()> {
     use ::ox_rusqlite::hooks::{Action, AuthContext, Authorization};
     use ::ox_rusqlite::trace::{TraceEvent, TraceEventCodes};

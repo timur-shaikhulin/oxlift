@@ -231,9 +231,9 @@ the original:
 The timeout is counted from the first wait.
 
 An interrupt from a handle is given to the library where the library would
-look for one: before a step, a prepare and a blob's opening, after the
-caller's functions and hooks, and every `INTERRUPT_PERIOD` steps in the
-progress handler. So SQLite's own rules hold: it stops what runs, and is
+look for one: before a step, a prepare, a blob's opening and a checkpoint,
+after the caller's functions and hooks, and every `INTERRUPT_PERIOD` steps in
+the progress handler. So SQLite's own rules hold: it stops what runs, and is
 dropped when nothing does; a statement that waited and has then done its work
 (`COMMIT`), or has just got its lock (`BEGIN IMMEDIATE`), is not stopped. It
 never ends a transaction of our own half way. Left different: rows of a
