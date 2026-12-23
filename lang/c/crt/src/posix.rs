@@ -717,6 +717,10 @@ mod shared {
                 if index && self.kept.is_empty() && (start, end) != MARK {
                     self.own()?;
                 }
+                // To read on what it reads already, as after a transaction,
+                // is never refused: the file is the process's the next time.
+                let reads = |r: &Range| r.owner == owner && !r.alone && r.start <= start && end <= r.end;
+                let keep = keep && !(ty == abi::F_RDLCK && self.locks.iter().any(reads));
                 if !self.is_kept(start, end) {
                     self.take(start, end, ty, keep || !self.keepers.is_empty())?;
                 }

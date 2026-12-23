@@ -1199,7 +1199,7 @@ fn child_reader() {
     println!("READER wrote {:?}", db.execute("INSERT INTO t VALUES (2)", []).map_err(|e| e.sqlite_error_code()));
 }
 
-/// Run in another process by `processes_that_share_a_log_lose_nothing`: two
+/// Run in another process by `processes_that_share_a_file_lose_nothing`: two
 /// threads, each with connections of its own, which are closed again after a
 /// few rows. Says how many rows of each are committed.
 #[test]
@@ -1224,7 +1224,9 @@ fn child_writer() {
             Err(e) if matches!(e.sqlite_error_code(), Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)) => false,
             r => r.map(|()| true).unwrap(),
         };
-        while std::time::Instant::now() < end {
+        // (each gets its turn, if only when the others have ended)
+        let late = end + Duration::from_secs(60);
+        while std::time::Instant::now() < if rows == 0 { late } else { end } {
             let mut few = || -> Result<()> {
                 let db = Connection::open(path)?;
                 db.busy_timeout(Duration::from_millis([0, 5, 2000][rnd(3) as usize]))?;
@@ -1249,21 +1251,29 @@ fn child_writer() {
     });
 }
 
-/// How long the processes write: `OX_SQLITE_EXCL_SECS`, or three seconds.
+/// How long the processes write: `OX_SQLITE_EXCL_SECS`, or two seconds, in
+/// each journal mode.
 fn writers_time() -> Duration {
-    Duration::from_secs(std::env::var("OX_SQLITE_EXCL_SECS").map_or(3, |s| s.parse().unwrap()))
+    Duration::from_secs(std::env::var("OX_SQLITE_EXCL_SECS").map_or(2, |s| s.parse().unwrap()))
 }
 
 #[test]
-fn processes_that_share_a_log_lose_nothing() -> Result<()> {
+fn processes_that_share_a_file_lose_nothing() -> Result<()> {
     // Opened by `vfs=unix`, a database in WAL mode is one process's at a
     // time, until its connections are closed. Whoever closes the last one
     // copies the log into the database and removes it, which nobody else may
     // be in the middle of using.
-    let d = dir("writers");
+    for mode in ["WAL", "DELETE"] {
+        writers(mode)?;
+    }
+    Ok(())
+}
+
+fn writers(mode: &str) -> Result<()> {
+    let d = dir(&format!("writers-{mode}"));
     let path = d.join("a.db");
     let db = Connection::open(&path)?;
-    db.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0))?;
+    db.pragma_update_and_check(None, "journal_mode", mode, |r| r.get::<_, String>(0))?;
     db.execute_batch("CREATE TABLE t(w, n, pad); CREATE INDEX i ON t(w, n)")?;
     drop(db);
     let children: Vec<_> = (0..2)
@@ -1289,11 +1299,11 @@ fn processes_that_share_a_log_lose_nothing() -> Result<()> {
     said.sort();
     let db = Connection::open(&path)?;
     assert_eq!(db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))?, "ok");
-    println!("rows of each writer: {said:?}");
-    assert_eq!(said.len(), 4);
+    println!("{mode}: rows of each writer: {said:?}");
+    assert!(said.len() == 4 && said.iter().all(|w| w[1] > 0), "{mode} {said:?}");
     for w in said {
         let (n, last) = db.query_row("SELECT count(*), max(n) FROM t WHERE w = ?1", [w[0]], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?)))?;
-        assert_eq!((n, last.map_or(0, |n| n + 1)), (w[1], w[1]), "writer {}", w[0]);
+        assert_eq!((n, last.map_or(0, |n| n + 1)), (w[1], w[1]), "{mode} writer {}", w[0]);
     }
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
@@ -1346,6 +1356,68 @@ fn nobody_has_the_file_as_its_log_is_closed() -> Result<()> {
     });
     assert!(!had.load(SeqCst), "the file was somebody else's while it had a log, after {closed} rows");
     assert!(closed > 0);
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+/// A connection that would keep the file reads it beside another one that
+/// shares it and beside another process: it writes nothing then, but reads on
+/// after its transaction, and leaves the others reading when it is closed.
+#[test]
+fn a_transaction_ends_beside_other_readers() -> Result<()> {
+    use std::io::{BufRead, Write};
+    let d = dir("reads-on");
+    let path = d.join("a.db");
+    let make = Connection::open(&path)?;
+    make.execute_batch(
+        "CREATE TABLE t(x); WITH n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000)
+         INSERT INTO t SELECT zeroblob(100) FROM n",
+    )?;
+    drop(make);
+    let shares = Connection::open(uri(&path))?;
+    shares.execute_batch("BEGIN")?;
+    assert_eq!(count(&shares)?, 3000);
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["child_reader", "--exact", "--nocapture", "--test-threads=1"])
+        .env("OX_SQLITE_EXCL_READER", uri(&path))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines().map(|l| l.unwrap());
+    assert!(lines.any(|l| l.contains("READER reads")));
+    let db = Connection::open(&path)?;
+    db.busy_timeout(Duration::ZERO)?;
+    // (macOS: a lock is the whole file's, and to write needs all of it)
+    let writes = |r: Result<()>| assert!(r.is_ok() || !cfg!(target_os = "linux") && code(r) & 0xff == 5);
+    for end in ["ROLLBACK", "COMMIT", "INSERT INTO t VALUES (1); COMMIT"] {
+        writes(db.execute_batch("BEGIN IMMEDIATE"));
+        let mut s = db.prepare("SELECT x FROM t")?;
+        let mut rows = s.query([])?;
+        let mut n = rows.next()?.is_some() as u32;
+        if !db.is_autocommit() && db.execute_batch(end).is_err() {
+            db.execute_batch("ROLLBACK")?;
+        }
+        while rows.next()?.is_some() {
+            n += 1;
+        }
+        assert_eq!(n, 3000, "{end}");
+    }
+    child.stdin.take().unwrap().write_all(b"go\n").unwrap();
+    assert!(child.wait().unwrap().success());
+    // its next own read keeps the file from others, until it is closed: then
+    // they read again, though a library of this process still does
+    let apart = Connection::open_in_memory()?;
+    apart.execute("ATTACH ?1 AS x", [uri(&path)])?;
+    apart.execute_batch("BEGIN")?;
+    assert_eq!(count(&apart)?, 3000);
+    shares.execute_batch("COMMIT")?;
+    assert_eq!(count(&db)?, 3000);
+    assert_eq!(probe(Path::new(&uri(&path))), "err Some(DatabaseBusy)");
+    drop((db, shares));
+    assert_eq!(probe(Path::new(&uri(&path))), "ok 3000");
+    assert_eq!(count(&apart)?, 3000);
+    drop(apart);
     let _ = std::fs::remove_dir_all(&d);
     Ok(())
 }
