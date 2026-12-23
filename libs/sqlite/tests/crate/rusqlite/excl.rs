@@ -366,6 +366,16 @@ fn a_file_it_cannot_write_is_opened_read_only() -> Result<()> {
         let rw = Connection::open(&path)?;
         assert!(rw.is_readonly("main")?);
         assert_eq!(count(&rw)?, 1);
+        // made writable meanwhile, it can be written by who opens it now
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(false);
+        std::fs::set_permissions(&path, perm.clone()).unwrap();
+        let new = Connection::open(&path)?;
+        assert_eq!(count(&new)?, 1);
+        new.execute("INSERT INTO t VALUES (2)", [])?;
+        for c in [&ro, &rw, &new] {
+            assert_eq!(count(c)?, 2);
+        }
     }
     #[allow(clippy::permissions_set_readonly_false)]
     perm.set_readonly(false);
