@@ -264,6 +264,9 @@ const STACK_SIZE: u32 = 8 << 20;
 /// is inside the memory, however short the block: C allocates a record
 /// shorter than its type, SQLite's reduced Expr).
 const HEAP_FIRST: usize = 7 << 18;
+/// So much an instance may keep from the system beside twice what it uses
+/// (`Core::too_few`).
+const LITTLE: usize = 4 << 20;
 const SLACK: usize = 1 << 16;
 /// The memory's end at most: addresses have 32 bits. (With `SLACK` past
 /// it the memory still ends 64 KiB below 4 GiB: an index made from a null
@@ -512,6 +515,9 @@ pub struct Core {
     /// the memory is made larger once more than this much of it is in use
     /// (`grown`)
     grow_at: usize,
+    /// that, or 0 while the memory has something to give up: what is compared
+    /// at every call
+    look_at: usize,
     /// that there is this memory (none of an empty state)
     _live: Option<Live>,
     /// by size class: its freed blocks (their addresses), reused last freed
@@ -536,8 +542,19 @@ pub struct Core {
     globals: std::borrow::Cow<'static, [Ptr]>,
     pub(crate) errno: Ptr,
     pub(crate) files: c::Files,
-    /// bytes allocated by malloc/realloc and not freed (for statistics)
+    /// bytes allocated by malloc/realloc and not freed
     pub heap_bytes: usize,
+    /// how many of the heap's chunks the system has given pages for, at most:
+    /// those taken since the memory was made, or made anew (`give_up`)
+    touched: u32,
+    /// with fewer `heap_bytes` than this the rest of what is `touched` is
+    /// given up at a next call (0 while that waits)
+    few: usize,
+    /// it waits: so many calls until the clock is read (again)
+    giving_up: Option<u32>,
+    /// until then the program makes up for what that cost (`give_up`); not
+    /// again while this is more than a second away
+    owed: Option<std::time::Instant>,
     pub(crate) posix: posix::State,
     /// the program stopped in the middle of something (`stopped`)
     dead: bool,
@@ -929,7 +946,7 @@ impl M<'_> {
             if !self.gather(k) {
                 return None;
             }
-            self.grow_at = grow_at;
+            self.set_grow_at(grow_at);
             self.find_chunks(k)
         })?;
         self.chunks[c as usize] = first;
@@ -940,6 +957,7 @@ impl M<'_> {
         self.zero(start, zero);
         self.clean = self.clean.max(self.brk);
         self.top = self.top.max(self.brk);
+        self.touch(k);
         Some(start)
     }
     /// The first of `k` chunks in a row that no block has.
@@ -1061,6 +1079,8 @@ impl M<'_> {
         for back in k..new_k {
             self.chunks[(c + back) as usize] = LARGE_REST | back;
         }
+        self.top = self.top.max(self.brk);
+        self.touch(more);
         true
     }
 
@@ -1129,7 +1149,7 @@ impl M<'_> {
         let fits = end - BASE as usize + SLACK <= self.mem.len();
         if !fits {
             // (the next call finds more, if the system has it)
-            self.grow_at = 0;
+            self.set_grow_at(0);
         }
         fits
     }
@@ -1254,6 +1274,10 @@ impl M<'_> {
         }
         self.heap_bytes -= b.len;
         self.release(p);
+        if self.heap_bytes < self.few {
+            // (at the next call: the memory is lent now)
+            (self.few, self.look_at, self.giving_up) = (0, 0, Some(0));
+        }
     }
 
     /// C's realloc: in place when the new size has the block's size class
@@ -1300,7 +1324,6 @@ impl M<'_> {
                 self.set_hdr(p.off(), &Block { len: new_len, ..b });
                 self.zero(p.off() + old as u32, new_len - old);
                 self.clean = self.clean.max(self.brk);
-                self.top = self.top.max(self.brk);
                 self.heap_bytes = self.heap_bytes + new_len - old;
                 return p;
             }
@@ -1410,6 +1433,7 @@ impl Core {
             brk: 0,
             chunks: Vec::new(),
             grow_at: 0,
+            look_at: 0,
             _live: None,
             bins: Vec::new(),
             fresh: Vec::new(),
@@ -1423,6 +1447,10 @@ impl Core {
             errno: Ptr::NULL,
             files: c::Files::default(),
             heap_bytes: 0,
+            touched: 0,
+            few: 0,
+            giving_up: None,
+            owed: None,
             posix: posix::State::default(),
             dead: false,
             refused: false,
@@ -1553,7 +1581,7 @@ impl Core {
         core.bins = vec![Vec::new(); BINS];
         core.fresh = vec![(0, 0); BINS];
         let mut mem = memory((core.brk - BASE) as usize + HEAP_FIRST + SLACK, &mut core)?;
-        core.grow_at = mem.len() / 2;
+        core.set_grow_at(mem.len() / 2);
         core._live = Some(Live::new());
         mem.bytes_mut(Ptr::global(G_BASE), image.bytes.len()).copy_from_slice(&image.bytes);
         let mut m = M { mem: &mut mem, core: &mut core };
@@ -1568,9 +1596,88 @@ impl Core {
     /// between calls: a memory lent as a slice does not grow.
     #[inline]
     pub fn grown(&mut self, mem: &mut Vec<u8>) {
+        if self.in_use() > self.look_at {
+            self.resize(mem);
+        }
+    }
+
+    fn set_grow_at(&mut self, at: usize) {
+        self.grow_at = at;
+        self.look_at = if self.giving_up.is_some() { 0 } else { at };
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resize(&mut self, mem: &mut Vec<u8>) {
+        if let Some(calls) = self.giving_up {
+            let early = |t: std::time::Instant| t.saturating_duration_since(std::time::Instant::now()).as_secs() > 0;
+            self.giving_up = if calls > 0 {
+                Some(calls - 1)
+            } else if self.heap_bytes >= self.too_few() {
+                None
+            } else if self.owed.is_some_and(early) {
+                Some(64)
+            } else {
+                self.give_up(mem);
+                None
+            };
+            if self.giving_up.is_none() {
+                self.few = self.too_few();
+            }
+            self.set_grow_at(self.grow_at);
+        }
         if self.in_use() > self.grow_at {
             self.grow(mem);
         }
+    }
+
+    /// `k` more chunks are taken.
+    fn touch(&mut self, k: u32) {
+        self.touched = (self.touched + k).min((self.top - self.heap_base) / CHUNK);
+        if self.giving_up.is_none() {
+            self.few = self.too_few();
+        }
+    }
+
+    /// Fewer bytes in use than this leave more unused of what the system has
+    /// given pages for, and `LITTLE` more: then less is copied than given up.
+    fn too_few(&self) -> usize {
+        (self.touched as usize * CHUNK as usize).saturating_sub(LITTLE) / 2
+    }
+
+    /// The pages of freed blocks go back to the system (ox-sqlite issue 109):
+    /// what the heap has in use moves to a new memory of the same size, at
+    /// the same addresses, and the old one is freed. Between calls, as `grow`.
+    /// Not where the process has a limit that two memories do not fit.
+    fn give_up(&mut self, mem: &mut Vec<u8>) {
+        let start = std::time::Instant::now();
+        M { mem, core: self }.gather(0);
+        self.bins.iter_mut().for_each(|b| b.shrink_to(2 * b.len()));
+        let free: u32 = self.runs.values().sum();
+        let used = self.chunks.len() as u32 - free;
+        let fits = || limits().is_none_or(|left| left >= (mem.len() + 2 * KEEP) as u64);
+        if !self.dead && (used as usize * CHUNK as usize) < self.too_few() && fits() {
+            let one = one_at_a_time();
+            if let Some(mut new) = zeroed(mem.len(), &one) {
+                let at = |c: u32| (self.heap_base - BASE + c * CHUNK) as usize;
+                let mut from = 0;
+                for (&c, &k) in &self.runs {
+                    new[from..at(c)].copy_from_slice(&mem[from..at(c)]);
+                    from = at(c + k);
+                }
+                let end = self.in_use();
+                new[from..end].copy_from_slice(&mem[from..end]);
+                *mem = new;
+                (self.clean, self.cleared, self.top) = (self.brk, u32::MAX, self.brk);
+                self.touched = used;
+                self.grow_at = mem.len() / 2;
+            }
+        }
+        // (a program that needs as much again and again takes the pages anew
+        // each time, which costs a few times what this did: a few hundredths
+        // of its time at most, but the first ones at once)
+        let now = std::time::Instant::now();
+        self.owed = Some(self.owed.map_or(now, |t| t.max(now)) + 100 * (now - start));
     }
 
     #[cold]
@@ -1588,12 +1695,13 @@ impl Core {
                 *mem = m;
                 // (what is past the bytes in use was not copied: zero)
                 (self.clean, self.cleared) = (self.brk, u32::MAX);
-                self.grow_at = to / 2;
+                self.touched = self.chunks.len() as u32;
+                self.set_grow_at(to / 2);
                 return;
             }
         }
         // not now: again when half of what is left is used
-        self.grow_at = if len < LEN_MAX { used + (len - used) / 2 } else { usize::MAX };
+        self.set_grow_at(if len < LEN_MAX { used + (len - used) / 2 } else { usize::MAX });
     }
 
     /// A copy of the memory for a while (`Library::detach`): of its length,
@@ -2733,6 +2841,65 @@ mod tests {
         m.st(p.add(8), start);
         m.st(p.add(16), len);
         if posix::fcntl(m.mem, m.core, fd, linux_abi::F_SETLK, va) == 0 { 0 } else { m.ld::<i32>(m.errno()) }
+    }
+
+    /// What a heap had in use for a while goes back to the system at a next
+    /// call, from its end and from between what lives (ox-sqlite issue 109):
+    /// the memory is a new one, what lives has its bytes and its address, what
+    /// was freed is still found to be, and new blocks are zero.
+    #[test]
+    fn a_heap_gives_up_what_it_does_not_use() {
+        let (mut mem, mut a) = Core::new(&[], 256 << 20);
+        let own: Vec<(Ptr, u64)> = (1..400u64).map(|i| (a.malloc(&mut mem, i * 37), i * 37)).collect();
+        for &(p, n) in &own {
+            mem.memset(p, (n % 251) as i32 + 1, n);
+        }
+        for (large, small) in [(20 << 20, 0), (0, 5000), (3 << 20, 1000)] {
+            let sizes = std::iter::repeat_n(4400, small).chain(std::iter::repeat_n(large, if large > 0 { 4 } else { 0 }));
+            let freed: Vec<Ptr> = sizes
+                .map(|n| {
+                    let p = a.malloc(&mut mem, n);
+                    mem.memset(p, 0xff, n)
+                })
+                .collect();
+            // (one that lives, behind them: the heap's end stays)
+            let last = a.malloc(&mut mem, 100_000);
+            mem.memset(last, 9, 100_000);
+            let at = mem.as_ptr();
+            a.grown(&mut mem);
+            assert_eq!(mem.as_ptr(), at, "in use");
+            freed.iter().for_each(|&p| a.free(&mut mem, p));
+            a.owed = None;
+            // (it may wait for the clock)
+            (0..200).for_each(|_| a.grown(&mut mem));
+            assert_ne!(mem.as_ptr(), at, "{large} {small}: nothing was given up");
+            assert!(a.touched as usize * (CHUNK as usize) < 6 << 20 && a.giving_up.is_none());
+            assert!(own.iter().all(|&(p, n)| a.is_live(&mut mem, p) && mem.bytes(p, n as usize).iter().all(|&b| b as u64 == n % 251 + 1)));
+            assert!(a.is_live(&mut mem, last) && mem.bytes(last, 100_000).iter().all(|&b| b == 9));
+            assert!(freed.iter().all(|&p| !a.is_live(&mut mem, p)));
+            for n in [300u64, 4400, 70_000, 9 << 20] {
+                let p = a.malloc(&mut mem, n);
+                assert!(mem.bytes(p, n as usize).iter().all(|&b| b == 0), "{n}");
+                mem.memset(p, 0xee, n);
+                a.free(&mut mem, p);
+            }
+            a.free(&mut mem, last);
+        }
+        // again at once: not before some time has passed
+        let p = a.malloc(&mut mem, 60 << 20);
+        a.owed = Some(std::time::Instant::now() + std::time::Duration::from_secs(3600));
+        a.free(&mut mem, p);
+        let at = mem.as_ptr();
+        (0..1000).for_each(|_| a.grown(&mut mem));
+        assert!(mem.as_ptr() == at && a.giving_up.is_some());
+        // and not when it is in use again
+        let p = a.malloc(&mut mem, 60 << 20);
+        a.owed = None;
+        (0..200).for_each(|_| a.grown(&mut mem));
+        assert!(mem.as_ptr() == at && a.giving_up.is_none() && a.look_at == a.grow_at);
+        a.free(&mut mem, p);
+        a.grown(&mut mem);
+        assert_ne!(mem.as_ptr(), at);
     }
 
     #[test]

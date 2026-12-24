@@ -154,6 +154,76 @@ fn dropped_at_a_row_it_is_undone_beside_a_reader_that_stays() -> Result<()> {
     ends_beside_a_reader(false, false)
 }
 
+/// So does one whose statement is finalized at a row, or dropped there by
+/// `execute_batch`, which steps it once (ox-sqlite issue 116: it was undone,
+/// and `execute_batch` said nothing).
+#[test]
+fn finalized_at_a_row_it_waits_for_a_reader() -> Result<()> {
+    let d = Dir::new("finalized");
+    let b = d.filled()?;
+    b.busy_timeout(Duration::from_secs(20))?;
+    let beside_a_reader = |run: &dyn Fn() -> Result<()>| -> Result<()> {
+        let c = d.open()?;
+        c.execute_batch("BEGIN; SELECT * FROM t")?;
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            c.execute_batch("COMMIT")
+        });
+        run()?;
+        assert!(b.is_autocommit() && !b.is_busy());
+        reader.join().unwrap()
+    };
+    beside_a_reader(&|| b.execute_batch("INSERT INTO t(x) VALUES('n') RETURNING id"))?;
+    assert_eq!(count(&d.open()?)?, 4);
+    beside_a_reader(&|| b.execute_batch("INSERT INTO t(x) VALUES('n') RETURNING id; INSERT INTO t(x) VALUES('m')"))?;
+    assert_eq!(count(&d.open()?)?, 6);
+    beside_a_reader(&|| b.execute_batch("UPDATE t SET x='z' RETURNING id"))?;
+    assert_eq!(d.open()?.query_row("SELECT count(*) FROM t WHERE x='z'", [], |r| r.get::<_, i64>(0))?, 6);
+    let finalize = || {
+        let mut s = b.prepare(INSERT)?;
+        let mut rows = s.query([])?;
+        rows.next()?;
+        std::mem::forget(rows);
+        s.finalize()
+    };
+    beside_a_reader(&finalize)?;
+    assert_eq!(count(&d.open()?)?, 8);
+    // a reader that stays: the error, and the write is undone
+    b.busy_timeout(Duration::from_millis(20))?;
+    let c = d.open()?;
+    c.execute_batch("BEGIN; SELECT * FROM t")?;
+    assert_eq!(finalize().unwrap_err().sqlite_error_code(), Some(ErrorCode::DatabaseBusy));
+    c.execute_batch("COMMIT")?;
+    assert_eq!((count(&c)?, b.is_autocommit()), (8, true));
+    Ok(())
+}
+
+/// Threads that write so while others read: no row is lost.
+#[test]
+fn batches_beside_readers_lose_nothing() -> Result<()> {
+    let d = Dir::new("batches");
+    d.filled()?;
+    std::thread::scope(|s| {
+        for i in 0..6 {
+            let c = d.open().unwrap();
+            c.busy_timeout(Duration::from_secs(60)).unwrap();
+            s.spawn(move || {
+                for _ in 0..25 {
+                    if i % 2 == 0 {
+                        c.execute_batch("INSERT INTO t(x) VALUES('n') RETURNING id").unwrap();
+                    } else {
+                        c.execute_batch("BEGIN; SELECT count(*) FROM t").unwrap();
+                        std::thread::sleep(Duration::from_millis(1));
+                        c.execute_batch("COMMIT").unwrap();
+                    }
+                }
+            });
+        }
+    });
+    assert_eq!(count(&d.open()?)?, 3 + 75);
+    Ok(())
+}
+
 #[test]
 fn other_statements_run_between_its_rows() -> Result<()> {
     let d = Dir::new("others");

@@ -1,0 +1,118 @@
+//! What a program with many databases open for a long time has to give for
+//! them: memory (ox-sqlite issue 109) and descriptors (issue 110). As Linux
+//! counts it, for the whole process, so each test is a part of this program
+//! run again.
+#![cfg(target_os = "linux")]
+
+use ox_rusqlite::{Connection, Result};
+
+fn child(name: &str, limits: &str) -> String {
+    let out = std::process::Command::new("sh")
+        .args(["-c", &format!("{limits} exec \"$0\" \"$@\"")])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--ignored", "--nocapture", "--test-threads=1"])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{name}: {:?}\n{said}", out.status);
+    said
+}
+
+/// A folder of this process's own, removed at the end.
+struct Dir(std::path::PathBuf);
+impl Dir {
+    fn new() -> Dir {
+        let dir = std::env::temp_dir().join(format!("ox-rusqlite-resident-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Dir(dir)
+    }
+}
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The process's own memory that is resident, in MiB.
+fn resident() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let kib = status.split("RssAnon:").nth(1).unwrap().split_whitespace().next().unwrap();
+    kib.parse::<u64>().unwrap() >> 10
+}
+
+fn small(all: &[Connection]) -> Result<()> {
+    for db in all {
+        for i in 0..100 {
+            assert_eq!(db.query_row("SELECT ?1 + count(*) FROM t WHERE a = 5", [i], |r| r.get::<_, i64>(0))?, i);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_large_statement_leaves_no_memory_behind() {
+    child("child_large_statements", "");
+}
+/// Ten databases, each with one large value written and read, then with
+/// small statements: they keep little more than their page caches.
+#[test]
+#[ignore = "run by a_large_statement_leaves_no_memory_behind"]
+fn child_large_statements() {
+    let dir = Dir::new();
+    let all: Vec<Connection> = (0..10).map(|i| Connection::open(dir.0.join(format!("{i}.db"))).unwrap()).collect();
+    let before = resident();
+    let mut most = 0;
+    for (i, db) in all.iter().enumerate() {
+        db.execute_batch("CREATE TABLE t(a INTEGER PRIMARY KEY, b)").unwrap();
+        db.execute("INSERT INTO t VALUES (1, ?1)", [vec![i as u8 + 1; 20_000_000]]).unwrap();
+        let sum = db.query_row("SELECT b FROM t", [], |r| Ok(r.get_ref(0)?.as_blob()?.iter().map(|&b| b as usize).sum::<usize>())).unwrap();
+        assert_eq!(sum, 20_000_000 * (i + 1));
+        most = most.max(resident());
+    }
+    small(&all).unwrap();
+    let after = resident();
+    // (kept, it was 20 MiB and more for each)
+    assert!(after < before + 100, "{before} MiB, at most {most}, then {after}");
+    for db in &all {
+        assert_eq!(db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)).unwrap(), "ok");
+        assert_eq!(db.query_row("SELECT length(b) FROM t", [], |r| r.get::<_, i64>(0)).unwrap(), 20_000_000);
+    }
+}
+
+#[test]
+fn a_database_holds_three_descriptors() {
+    child("child_opens_until_there_is_no_descriptor", "ulimit -n 200 &&");
+}
+/// In WAL mode the database, its log and its index, one each, as SQLite;
+/// where there is none left, SQLite's error. Those that are open go on, and
+/// one is opened again when another is closed.
+#[test]
+#[ignore = "run by a_database_holds_three_descriptors"]
+fn child_opens_until_there_is_no_descriptor() {
+    let dir = Dir::new();
+    let open = |i: usize| -> Result<Connection> {
+        let db = Connection::open(dir.0.join(format!("{i}.db")))?;
+        db.query_row("PRAGMA journal_mode = wal", [], |_| Ok(()))?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS t(a); INSERT INTO t VALUES (1)")?;
+        Ok(db)
+    };
+    let descriptors = || std::fs::read_dir("/proc/self/fd").unwrap().count();
+    let before = descriptors();
+    let mut all = vec![open(0).unwrap()];
+    assert_eq!(descriptors(), before + 3);
+    let e = loop {
+        match open(all.len()) {
+            Ok(db) => all.push(db),
+            Err(e) => break e,
+        }
+    };
+    assert!(all.len() > 55, "{} databases", all.len());
+    assert_eq!(e.sqlite_error_code(), Some(ox_rusqlite::ErrorCode::CannotOpen), "{e}");
+    for db in &all {
+        assert_eq!(db.execute("INSERT INTO t VALUES (2)", []).unwrap(), 1);
+    }
+    let n = all.len();
+    all.truncate(n - 2);
+    let again = open(n).unwrap();
+    assert_eq!(again.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+}
