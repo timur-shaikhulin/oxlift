@@ -716,8 +716,16 @@ pub(super) mod shared {
             if had == LockMode::Exclusive || (had == LockMode::Shared && (ty == abi::F_RDLCK || !index)) {
                 return Ok(abi::F_UNLCK);
             }
-            if cfg!(windows) && had == LockMode::Shared {
-                return Ok(abi::F_RDLCK); // (to try would give up what it has)
+            // (Windows has to give up what there is to try for more. This is
+            // an index's, by one who only reads it: what keeps others from
+            // writing is the lock of the database)
+            #[cfg(windows)]
+            if had == LockMode::Shared {
+                let _ = self.os.unlock();
+                let free = self.os.try_lock().is_ok();
+                let _ = self.os.unlock();
+                self.mode = if self.os.try_lock_shared().is_ok() { had } else { LockMode::None };
+                return Ok(if free && self.mode == had { abi::F_UNLCK } else { abi::F_RDLCK });
             }
             let want = if ty == abi::F_RDLCK { LockMode::Shared } else { LockMode::Exclusive };
             #[cfg(target_os = "linux")]

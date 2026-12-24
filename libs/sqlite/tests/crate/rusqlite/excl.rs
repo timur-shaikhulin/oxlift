@@ -2201,6 +2201,8 @@ fn a_database_with_the_name_of_an_index() -> Result<()> {
     let e = Connection::open(d.join("notes"))?;
     let r = e.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0)).and_then(|_| e.execute_batch("CREATE TABLE t(x)"));
     assert_eq!(code(r), IOERR_LOCK);
+    // (Windows lets nobody read a file that is locked whole)
+    #[cfg(any(not(windows), feature = "byte_range_locks"))]
     assert!(std::fs::read(&path).unwrap() == bytes);
     c.execute("INSERT INTO t VALUES (0)", [])?;
     assert_eq!(count(&c)?, 1001);

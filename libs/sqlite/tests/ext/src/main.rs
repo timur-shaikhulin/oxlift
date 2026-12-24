@@ -428,9 +428,15 @@ fn cmd_c_beside(dir: &Path, c_shell: &Path) {
         // both read at once, C first
         let mut c = CShell::open(c_shell, &db);
         assert_eq!(c.run("BEGIN; SELECT count(*) FROM t;"), n.to_string());
-        assert_eq!(count().unwrap(), n, "{shares}");
+        if WHOLE && shares == "vfs=unix" {
+            // (who can write needs the file for itself, also to read)
+            assert!(count().is_err_and(|e| e.sqlite_error_code() == Some(ox_rusqlite::ErrorCode::DatabaseBusy)));
+        } else {
+            assert_eq!(count().unwrap(), n, "{shares}");
+        }
         c.run("COMMIT;");
         c.end();
+        assert_eq!(count().unwrap(), n, "{shares}");
     }
 
     // killed in the middle of a transaction whose pages are in the file: C gets
