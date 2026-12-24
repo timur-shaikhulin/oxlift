@@ -26542,10 +26542,10 @@ index 0000000000..0e83849880
 +  )
 diff --git a/clang/tools/ir-rust/ir-rust.cpp b/clang/tools/ir-rust/ir-rust.cpp
 new file mode 100644
-index 0000000000..8b85e7f92c
+index 0000000000..431dcc5cea
 --- /dev/null
 +++ b/clang/tools/ir-rust/ir-rust.cpp
-@@ -0,0 +1,2883 @@
+@@ -0,0 +1,2911 @@
 +//===- ir-rust.cpp - the optimized program to safe Rust over crt ----------===//
 +//
 +// oxlift (its docs/safe.md): the C program as
@@ -29371,6 +29371,33 @@ index 0000000000..8b85e7f92c
 +
 +} // namespace
 +
++/// A struct a function gets by value in memory is a pointer marked `byval`:
++/// the bytes behind it are the function's own, a copy nobody else sees, that
++/// a target's calling convention makes. Here the function makes it before
++/// anything else, also where it only reads it, since the caller's struct may
++/// change meanwhile (oxlift issue 53).
++static void copyByVal(Module &M) {
++  for (Function &F : M)
++    for (Argument &A : F.args()) {
++      if (A.hasInAllocaAttr() || A.hasPreallocatedAttr() || (A.hasByValAttr() && F.isDeclaration())) {
++        errs() << "ir-rust: " << F.getName() << ": a parameter passed in memory in a way that is not supported\n";
++        ++Errors;
++        continue;
++      }
++      if (!A.hasByValAttr() || A.use_empty())
++        continue;
++      const DataLayout &DL = M.getDataLayout();
++      Type *T = A.getParamByValType();
++      Align Al = A.getParamAlign().value_or(DL.getABITypeAlign(T));
++      BasicBlock &Entry = F.getEntryBlock();
++      IRBuilder<> B(&Entry, Entry.begin());
++      AllocaInst *Copy = B.CreateAlloca(T, nullptr, A.getName());
++      Copy->setAlignment(Al);
++      A.replaceAllUsesWith(Copy);
++      B.CreateMemCpy(Copy, Al, &A, Al, DL.getTypeAllocSize(T));
++    }
++}
++
 +int main(int argc, char **argv) {
 +  InitLLVM X(argc, argv);
 +  cl::ParseCommandLineOptions(argc, argv, "optimized LLVM IR to safe Rust over crt\n");
@@ -29390,6 +29417,7 @@ index 0000000000..8b85e7f92c
 +      return 1;
 +    }
 +  }
++  copyByVal(*M);
 +  Emitter E(*M);
 +  E.run();
 +  // the functions in parts (the dispatch and what follows stay in main.rs)

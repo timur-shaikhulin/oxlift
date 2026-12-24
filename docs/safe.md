@@ -239,6 +239,8 @@ thing is written) reads the program as LLVM IR after `clang -O2`:
   phi and the values that flow into it share a variable where they are
   never alive at once); a block that only returns is written at each
   branch to it.
+- A struct that C passes by value in memory (`byval` in the IR) is copied by the
+  function that gets it, into its own frame, before anything else.
 - Control flow is structured from the dominator tree (labelled blocks and
   loops, `break` and `continue`), so rustc sees the control flow graph
   clang made. One shape is written as the C has it: clang turns
