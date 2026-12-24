@@ -608,6 +608,8 @@ fn journal_of(db: &std::path::Path) -> std::path::PathBuf {
     named(if link { "-journal-ox" } else { "-journal" })
 }
 
+// (Windows lets nobody copy a file that is locked whole)
+#[cfg(any(not(windows), feature = "byte_range_locks"))]
 #[test]
 fn a_crashed_transaction_is_not_read_beside_another_reader() {
     // A crash leaves a part of a transaction in the file and its journal

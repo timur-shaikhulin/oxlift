@@ -11,16 +11,23 @@ gates. Keep it plain: it is the first thing a new user reads.
 SQLite @SQLITE_VERSION@, translated to safe Rust, with SQLite's own API. The
 database engine and its C API are Rust code, and the crate's root says
 `#![forbid(unsafe_code)]`: no `unsafe` anywhere in it. The operating system
-is reached through `std`, and on Windows also `file-guard` and `jiff`.
+is reached through `std`.
 
 **On Linux, a database your program is using cannot be opened by another
 SQLite program** (the `sqlite3` tool, Python) until your program closes it:
 it says "unable to open database file". Opened read-only, it is kept from them
 only while your program reads. The crate has no `unsafe` code under
 it, so it locks files with what Rust's standard library has, which SQLite in C
-does not see; it keeps such programs out in another way ("Files", below). To
-share files with them by SQLite's own locks, turn on the feature
-`byte_range_locks`; it brings in the crate `nix`, which has `unsafe` code.
+does not see; it keeps such programs out in another way ("Files", below).
+
+**On Windows, nothing else can read or copy a database your program is using**
+until your program closes it: the `sqlite3` tool says "disk I/O error", a copy
+fails. Opened read-only, it is so only while your program reads. To copy a
+database that is in use, use SQLite's backup functions or `VACUUM INTO`.
+
+To share files with other programs by SQLite's own locks, on both, turn on the
+feature `byte_range_locks`; it brings in the crate `nix` on Linux and
+`file-guard` with `winapi` on Windows, which have `unsafe` code.
 
 For rusqlite's API over the same engine, use
 [ox-rusqlite](@REPO_URL@/tree/main/ox-rusqlite), which is built on this
@@ -88,11 +95,12 @@ access outside that memory and a handle used after its object was freed
 stop with a panic; a bug that stays inside the engine's memory can spoil
 the engine's own data, as it would in C, and nothing else.
 There is no `unsafe` code in the crate, the runtime included: files and
-locks go through `std` (its lock is `flock`), and `file-guard` byte-range
-locking on Windows; with the feature `byte_range_locks`, on Linux, through `nix`
-(`F_OFD_*` locks). Local time is the
-runtime's own; on Windows `jiff` and `jiff-tzdb` name the system's zone and
-bring the zones' data. Those are its only dependencies.
+locks go through `std`; with the feature `byte_range_locks` the locks are
+`nix`'s on Linux and `file-guard`'s on Windows. Local time is the runtime's own;
+on Windows `jiff-tzdb`, which has no `unsafe` either, brings the zones' data, and
+the system's zone is asked for once, by starting Windows' program `tzutil`
+(missing, local time is an error unless `TZ` names a zone).
+`jiff-tzdb` is the only dependency, on Windows alone.
 Nothing in the crate is written by hand. A new SQLite release is a new run
 of the translator.
 
@@ -151,6 +159,12 @@ file open first. The lock is on the whole file, and a connection that can
 write takes it for itself even to read: processes with this crate read a file at
 the same time only if they opened it read-only.
 
+On Windows, without the feature, the whole file is locked too, and Windows then
+lets no other program read a byte of it: the `sqlite3` tool says "disk I/O
+error". A connection that can write takes the file for itself even to read. When
+a program that only read a file begins to write it while another program does the
+same, reads in progress may end with SQLITE_IOERR.
+
 ## Tested
 
 The safe engine gives the same results as the C build of the same
@@ -183,7 +197,7 @@ an FTS5 tokenizer and a page cache written in safe Rust.
   the engine with `opt-level = 1` (`[profile.dev.package.ox-sqlite]`).
 - Self-contained: the safe runtime (`crt`) is folded inside `src/crt/` (with
   its Linux x86-64 guest ABI mapping in `src/crt/linux_abi.rs`). Only
-  `file-guard`, `jiff` and `jiff-tzdb` (local time) on Windows are required.
+  `jiff-tzdb` (local time) on Windows is required.
 
 ## Configuration
 

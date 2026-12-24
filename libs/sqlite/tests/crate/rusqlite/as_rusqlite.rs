@@ -211,6 +211,8 @@ fn journal_of(db: &std::path::Path) -> std::path::PathBuf {
 
 /// `restore` reads a file whose last transaction a crash cut off, as `open`
 /// does, and one whose address asks for more than reading.
+// (Windows lets nobody copy a file that is locked whole)
+#[cfg(any(not(windows), feature = "byte_range_locks"))]
 #[test]
 fn restore_from_a_file_a_crash_left() {
     let d = Folder::new("restore");

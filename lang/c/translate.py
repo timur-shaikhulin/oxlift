@@ -270,8 +270,8 @@ def run(cmd, code, cwd=None):
 
 def crt_dependencies(crt):
     """The safe runtime's own [dependencies], [target.'cfg(...)'.dependencies]
-    and [features] lines (lang/c/crt/Cargo.toml: on Windows file-guard and
-    jiff, nix by a feature): a library crate that folds crt in depends on what
+    and [features] lines (lang/c/crt/Cargo.toml: on Windows jiff-tzdb,
+    nix and file-guard by a feature): a library crate that folds crt in depends on what
     crt does and has its features, but for `host`, which is not in it.
     Returns (plain_lines, target_sections, features: {name: its line})."""
     plain, target_blocks, features = [], [], {}

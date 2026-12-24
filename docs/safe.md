@@ -8,7 +8,7 @@ also compiled to ClangIR, and `cir-rust`, which knows C's types, writes
 the API over those functions ("A library", below). The crate is
 `#![forbid(unsafe_code)]` and depends on the runtime `crt`
 (`lang/c/crt`), whose library part has no `unsafe` either: the operating
-system comes through `std`, and on Windows also `file-guard` and `jiff`. Only crt's module `host`,
+system comes through `std`. Only crt's module `host`,
 which the test programs alone use (the terminal, resource limits, ...),
 calls C with `unsafe`; a library crate such as `ox-sqlite` holds crt
 without `host` (as `src/crt/`) and forbids `unsafe_code` at its root.
@@ -154,9 +154,8 @@ double` values (clang is told to make none of the first kind:
   closes (a read-only one was the last, or somebody else read at that moment)
   counts until it is gone or empty: a connection by the first name copies it
   into the database. The process knows of it only if it had the log open. On
-  Windows two handles are one file's if a lock by
-  one refuses the other, and a shared lock is exchanged for an exclusive one
-  with SQLite's PENDING byte locked, since the system has no such exchange.
+  Windows with `byte_range_locks` a shared lock is exchanged for an exclusive
+  one with SQLite's PENDING byte locked, since the system has no such exchange.
 * **A child made by `fork` is another process** to the files its parent has
   open (ox-sqlite issue 111), though it has a copy of what crt knows of them,
   and the parent's open files, by which a lock would count as the parent's. So
@@ -169,9 +168,9 @@ double` values (clang is told to make none of the first kind:
   keeps the file to it: a connection the child opens beside it is refused until
   the copy is closed. A daemon opens its databases after the `fork`.
 * **The operating system** (D47; 2026-12-20): through
-  `std`, and on Windows `file-guard`, `jiff` (the
-  name of the system's time zone) and `jiff-tzdb` (the zones' files), with no
-  `unsafe`. What `std` has no function for is found out in another way: the
+  `std`, with no `unsafe`, and on Windows `jiff-tzdb` (the zones' files), which
+  has none either; the name of the system's time zone is asked for once, by
+  starting `tzutil /g`. What `std` has no function for is found out in another way: the
   user is who owns a pipe just made, and whether a file may be written is
   tried. crt's tests compare that with the system's own calls. `crt::linux_abi` maps Linux x86-64 guest ABI
   constants and errnos onto every supported host (`x86_64-unknown-linux-gnu`,
@@ -187,8 +186,15 @@ double` values (clang is told to make none of the first kind:
   symbolic link, which C takes for a journal left by a crash and refuses to
   open, in every journal mode, while the library's own journal has another name
   (`posix::foreign`); with the feature `byte_range_locks` the lock
-  is `nix`'s `F_OFD_*` there, for the range; on Windows, byte-range
-  `file-guard` (`LockFileEx`/`UnlockFileEx` over `Arc<File>`), a virtual-POSIX
+  is `nix`'s `F_OFD_*` there, for the range. On Windows `std`'s lock is
+  `LockFileEx`, of the whole file too, and keeps every other handle from its
+  bytes, the process's own ones too. So a process has one handle for a file
+  (`posix::Open`), whichever instances use it; that two handles are one file's
+  is told by a time of access set through one and seen through the other. Windows
+  exchanges no shared lock for an exclusive one, so who can write a file has it
+  exclusively from the start, and where one that only reads was first, its file
+  is looked at again after the change (`State::alone`). With `byte_range_locks`
+  the locks are `file-guard`'s, of ranges. Windows has besides a virtual-POSIX
   `/C:/...` path codec, synthetic `WinFd::Dir`/`Urandom`, and rename-aside
   open-file `unlink`. `stat` is glibc's struct layout; local time is
   `crt::zone`'s, a reader of zone files and of TZ's rules that does what glibc
@@ -268,10 +274,8 @@ no code for one.
 
 This is a commitment to the crates' users: with the default features, no
 `unsafe` in the crates **and none in any crate they depend on**. It is kept for
-the crates' own source, which forbids it. It is **not yet kept for what they
-depend on**: the operating system's calls still come through crates that use
-`unsafe` on Windows (`file-guard` with `winapi`, and `jiff` for the name of the
-time zone). They are being replaced. On Linux and macOS it is kept.
+the crates' own source, which forbids it, and for all they depend on, on Linux,
+macOS and Windows.
 
 Where it stands is a list, not a promise:
 [libs/sqlite/unsafe.txt](../libs/sqlite/unsafe.txt) names every crate of the

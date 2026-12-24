@@ -293,8 +293,15 @@ fn cmd_mp_wal_crash(dir: &Path) {
 /// Whether the locks are ones C's SQLite sees: not `std`'s on Linux.
 const SEEN_BY_C: bool = cfg!(not(target_os = "linux")) || cfg!(feature = "byte_range_locks");
 /// What C says of a file that ox-sqlite uses. (Its locks not seen, C finds a
-/// guard in the place of the journal.)
-const C_REFUSED: &str = if SEEN_BY_C { "database is locked" } else { "unable to open database file" };
+/// guard in the place of the journal. On Windows it cannot read a byte of a file
+/// that is locked whole, and tries that before it asks for a lock.)
+const C_REFUSED: &str = match (SEEN_BY_C, WHOLE) {
+    (false, _) => "unable to open database file",
+    (_, true) => "disk I/O error",
+    _ => "database is locked",
+};
+/// Whether a lock is Windows' of the whole file.
+const WHOLE: bool = cfg!(all(windows, not(feature = "byte_range_locks")));
 
 /// C's shell, which goes on until it is told to end.
 struct CShell(std::process::Child, BufReader<std::process::ChildStdout>);
@@ -413,7 +420,8 @@ fn cmd_c_beside(dir: &Path, c_shell: &Path) {
         ox.execute_batch("BEGIN").unwrap();
         let n = count().unwrap();
         let said = run_c_shell_err(c_shell, &db, "INSERT INTO t VALUES ('c');");
-        assert!(said.contains(if SEEN_BY_C { "database is locked" } else { C_REFUSED }), "{shares}: {said:?}");
+        // (who only reads a file has its lock with others that read)
+        assert!(said.contains(if WHOLE && shares == "mode=ro" { "database is locked" } else { C_REFUSED }), "{shares}: {said:?}");
         assert_eq!(count().unwrap(), n, "{shares}");
         ox.execute_batch("COMMIT").unwrap();
         assert!(fs::symlink_metadata(dir.join("delete.db-journal")).is_err(), "{shares}");

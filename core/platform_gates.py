@@ -96,7 +96,7 @@ OTHER_TARGET = _read_lock("OTHER_TARGET", "i686-unknown-linux-gnu")
 EXPECTED_MSRV = _read_lock("RUST_MIN_VERSION", "1.93.0")
 CRT_FILES = ("mod.rs", "c.rs", "fmt.rs", "linux_abi.rs", "objects.rs", "ops.rs", "posix.rs", "zone.rs")
 SAFE_DEPS = {
-    "ox-sqlite": ({"jiff", "jiff-tzdb", "file-guard"}, {"nix"}),
+    "ox-sqlite": ({"jiff-tzdb"}, {"nix", "file-guard"}),
     "ox-rusqlite": (
         {"ox-sqlite"},
         {
@@ -264,6 +264,10 @@ def cmd_crate(_args):
     for pkg in ("ox-sqlite", "ox-rusqlite"):
         d = CRATES_ROOT / pkg
         run(["cargo", "test", "--release", "--no-fail-fast"], cwd=d)
+        if os.name == "nt":
+            # (its locks are others then, and a locked file can be copied, which
+            # some of the tests do; for Linux the gate `crate` has it)
+            run(["cargo", "test", "--release", "--no-fail-fast", "--features", "byte_range_locks"], cwd=d)
         examples_dir = d / "examples"
         if examples_dir.is_dir():
             for ex in sorted(examples_dir.glob("*.rs")):
@@ -573,7 +577,7 @@ def cmd_safe_ext(_args):
         run([safe_ext_bin, "c-interop", "--dir", td_path / "c_interop", "--c-shell", cshell])
         print("pass safe_ext c_interop", flush=True)
         run([safe_ext_bin, "c-beside", "--dir", td_path / "c_beside", "--c-shell", cshell])
-        if sys.platform == "linux":
+        if sys.platform in ("linux", "win32"):
             run(["cargo", "build", "--release", "--features", "byte_range_locks", "--manifest-path", runner_dir / "Cargo.toml"])
             run([safe_ext_bin, "c-beside", "--dir", td_path / "c_beside_fcntl", "--c-shell", cshell])
         print("pass safe_ext c_beside", flush=True)

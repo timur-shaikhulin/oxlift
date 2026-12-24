@@ -29,28 +29,14 @@ ox-sqlite own crate 0
 bitflags 2.13.2 crate 0
 fallible-iterator 0.3.0 crate 0
 fallible-streaming-iterator 0.1.9 crate 0
-file-guard 0.2.0 crate 8
-jiff 0.2.46 crate 136
-jiff-core 0.1.8 crate 1
 jiff-tzdb 0.1.10 crate 0
-jiff-tzdb-platform 0.1.3 crate 0
 ox-rusqlite own crate 0
 ox-sqlite own crate 0
-winapi 0.3.9 build 0
-winapi 0.3.9 crate 309
-windows-link 0.2.1 crate 0
 
 [aarch64-pc-windows-msvc]
 bitflags 2.13.2 crate 0
 fallible-iterator 0.3.0 crate 0
 fallible-streaming-iterator 0.1.9 crate 0
-file-guard 0.2.0 crate 8
-jiff 0.2.46 crate 136
-jiff-core 0.1.8 crate 1
 jiff-tzdb 0.1.10 crate 0
-jiff-tzdb-platform 0.1.3 crate 0
 ox-rusqlite own crate 0
 ox-sqlite own crate 0
-winapi 0.3.9 build 0
-winapi 0.3.9 crate 307
-windows-link 0.2.1 crate 0
