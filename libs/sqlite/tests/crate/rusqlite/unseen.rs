@@ -344,3 +344,52 @@ fn a_query_of_the_busy_timeout_waits_for_its_lock() -> Result<()> {
     assert_eq!(s.get_status(StatementStatus::Run), 1);
     Ok(())
 }
+
+/// An SQL function's name is the authorizer's second argument, with no first.
+#[test]
+fn the_authorizer_is_asked_about_functions() -> Result<()> {
+    let mut c = Connection::open_in_memory()?;
+    let seen = Seen::default();
+    let s = seen.clone();
+    c.authorizer(Some(move |x: AuthContext<'_>| match x.action {
+        AuthAction::Function { function_name } => {
+            s.lock().unwrap().push(function_name.to_string());
+            if function_name == "upper" { Authorization::Deny } else { Authorization::Allow }
+        }
+        AuthAction::Unknown { code, .. } => panic!("action {code}"),
+        _ => Authorization::Allow,
+    }))?;
+    assert_eq!(int(&c, "SELECT abs(-3)"), 3);
+    let e = c.query_row("SELECT upper('a')", [], |_| Ok(())).unwrap_err();
+    assert!(e.to_string().contains("not authorized to use function: upper"), "{e}");
+    assert_eq!(take(&seen), ["abs", "upper"]);
+    Ok(())
+}
+
+/// A wait for a shared cache's table that would never end: `SQLITE_LOCKED`.
+#[cfg(feature = "unlock_notify")]
+#[test]
+fn a_shared_caches_deadlock_is_told() -> Result<()> {
+    let open = || Connection::open("file:ox-sqlite-unseen-deadlock?mode=memory&cache=shared");
+    let (a, b) = (open()?, open()?);
+    a.execute_batch("CREATE TABLE t(x); CREATE TABLE u(x); INSERT INTO t VALUES (1); INSERT INTO u VALUES (1); BEGIN; SELECT * FROM t")?;
+    b.execute_batch("BEGIN; SELECT * FROM u")?;
+    let waits = std::thread::spawn(move || {
+        let r = a.execute("INSERT INTO u VALUES (2)", []);
+        (a, r)
+    });
+    let e = loop {
+        // (a waits, or will)
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        match b.execute("INSERT INTO t VALUES (2)", []) {
+            Err(e) => break e,
+            Ok(_) => panic!("t is read"),
+        }
+    };
+    assert_eq!(e.sqlite_error().map(|e| e.extended_code), Some(6), "{e}");
+    assert_eq!(e.to_string(), "database table is locked");
+    b.execute_batch("ROLLBACK")?;
+    let (a, r) = waits.join().unwrap();
+    assert_eq!(r, Ok(1));
+    a.execute_batch("COMMIT")
+}

@@ -12879,10 +12879,10 @@ index 0000000000..ed770db01a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..5f432f03ff
+index 0000000000..6aac8bf28d
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,10570 @@
+@@ -0,0 +1,10650 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -15687,8 +15687,11 @@ index 0000000000..5f432f03ff
 +            // waited for as rusqlite's `unlock_notify` waits, the instance
 +            // released; a statement halted by it starts again on the retry
 +            #[cfg(feature = "unlock_notify")]
-+            if r == l1::notify::LOCKED_SHAREDCACHE && self.wait_unlock() {
-+                continue;
++            if r == l1::notify::LOCKED_SHAREDCACHE {
++                match self.wait_unlock() {
++                    l1::OK => continue,
++                    r => return r,
++                }
 +            }
 +            if r & 0xff != l1::BUSY {
 +                return r;
@@ -16041,6 +16044,50 @@ index 0000000000..5f432f03ff
 +        end
 +    }
 +
++    /// Makes `call` once, which reads the databases `names`, with their locks
++    /// to read taken before: a wait is for these, since a session is of no
++    /// use any more once a call of it was refused one.
++    fn reading(&self, names: &[&CStr], call: impl FnOnce(&mut Lib) -> i32) -> i32 {
++        let (mut own, mut call) = (None, Some(call));
++        let mut result = l1::OK;
++        let r = self.retrying(|l| {
++            let l = &mut **l;
++            if own.is_none() && self.own_may_begin(l) {
++                own = self.begin_transaction(l);
++            }
++            for name in names {
++                let name = name.to_bytes().iter().flat_map(|&b| std::iter::repeat_n(b, if b == b'"' { 2 } else { 1 }));
++                let sql: Vec<u8> = b"PRAGMA \"".iter().copied().chain(name).chain(*b"\".schema_version").collect();
++                let r = self.with_own(l, |l| {
++                    let (mut stmt, mut tail) = (None, &[][..]);
++                    let r = l1::prepare(l, self.db, &sql, 0, &mut stmt, &mut tail);
++                    let Some(stmt) = stmt else { return r };
++                    l1::step(l, stmt);
++                    l1::finalize(l, stmt)
++                });
++                if r & 0xff == l1::BUSY {
++                    return r;
++                }
++            }
++            if let Some(call) = call.take() {
++                result = call(l);
++            }
++            l1::OK
++        });
++        if own.is_some() {
++            self.end_own(&mut self.lib.borrow_mut(), &mut own);
++        }
++        if r == l1::OK { result } else { r }
++    }
++
++    /// Whether a transaction of our own can be begun, and ended after a call.
++    fn own_may_begin(&self, l: &mut Lib) -> bool {
++        !self.lent_to_callback
++            && l1::get_autocommit(l, self.db) != 0
++            && l1::txn_state(l, self.db, None) != l1::TXN_WRITE
++            && active_writes(l, self.db) == 0
++    }
++
 +    /// `retrying` for a call that gives a `Result`.
 +    fn retrying_result<T>(&self, mut call: impl FnMut(&mut LibraryGuard<'_>) -> Result<T>) -> Result<T> {
 +        let mut out = None;
@@ -16129,9 +16176,10 @@ index 0000000000..5f432f03ff
 +
 +    /// Waits, the instance released, until the connection that holds a
 +    /// shared cache's table ends its transaction (`sqlite3_unlock_notify`);
-+    /// `false` when waiting would never end (a deadlock).
++    /// the library's code, `SQLITE_LOCKED` when waiting would never end (a
++    /// deadlock).
 +    #[cfg(feature = "unlock_notify")]
-+    fn wait_unlock(&self) -> bool {
++    fn wait_unlock(&self) -> i32 {
 +        let fired = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
 +        let f = fired.clone();
 +        let r = {
@@ -16147,14 +16195,14 @@ index 0000000000..5f432f03ff
 +            )
 +        };
 +        if r != l1::OK {
-+            return false;
++            return r;
 +        }
 +        let (m, c) = &*fired;
 +        let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
 +        while !*g {
 +            g = c.wait(g).unwrap_or_else(|e| e.into_inner());
 +        }
-+        true
++        l1::OK
 +    }
 +
 +    /// Level 1 (`capi`): the library of this connection's instance, held
@@ -17506,6 +17554,14 @@ index 0000000000..5f432f03ff
 +            let mut l = self.conn.lib.borrow_mut();
 +            error = Some(error_of(&mut l, self.conn.db, end));
 +            self.conn.end_own(&mut l, &mut own);
++        }
++        // (a wait for a shared cache's table would never end, which is known
++        // after the step: the code says so)
++        #[cfg(feature = "unlock_notify")]
++        if let Some(Error::SqliteFailure(e, _)) = &mut error {
++            if e.extended_code == l1::notify::LOCKED_SHAREDCACHE {
++                *e = ffi::Error::new(end);
++            }
 +        }
 +        error.map_or(Ok(end), Err)
 +    }
@@ -19003,7 +19059,7 @@ index 0000000000..5f432f03ff
 +                (c, Some(table_name), _) if c == a::Analyze => Self::Analyze { table_name },
 +                (c, Some(table_name), Some(module_name)) if c == a::CreateVtable => Self::CreateVtable { table_name, module_name },
 +                (c, Some(table_name), Some(module_name)) if c == a::DropVtable => Self::DropVtable { table_name, module_name },
-+                (c, Some(function_name), _) if c == a::Function => Self::Function { function_name },
++                (c, _, Some(function_name)) if c == a::Function => Self::Function { function_name },
 +                (c, Some(operation_str), Some(savepoint_name)) if c == a::Savepoint => {
 +                    Self::Savepoint { operation: TransactionOperation::from_str(operation_str), savepoint_name }
 +                }
@@ -21169,6 +21225,8 @@ index 0000000000..5f432f03ff
 +    pub struct Session<'conn> {
 +        conn: &'conn Connection,
 +        s: l1::Session,
++        /// the database it watches
++        name: std::ffi::CString,
 +    }
 +
 +    impl Session<'_> {
@@ -21186,7 +21244,7 @@ index 0000000000..5f432f03ff
 +                l1::session_create(&mut l, db.db, &name, &mut s)
 +            };
 +            check(r)?;
-+            Ok(Session { conn: db, s: s.expect("a session") })
++            Ok(Session { conn: db, name: (*name).to_owned(), s: s.expect("a session") })
 +        }
 +
 +        /// Records only the tables `filter` accepts.
@@ -21216,8 +21274,7 @@ index 0000000000..5f432f03ff
 +        /// The changes recorded.
 +        pub fn changeset(&mut self) -> Result<Changeset> {
 +            let mut out = None;
-+            let mut l = self.conn.lib.borrow_mut();
-+            check(l1::session_changeset(&mut l, self.s, Some(&mut out)))?;
++            check(self.conn.reading(&[&self.name], |l| l1::session_changeset(l, self.s, Some(&mut out))))?;
 +            Ok(Changeset { cs: out.unwrap_or_default() })
 +        }
 +
@@ -21230,8 +21287,7 @@ index 0000000000..5f432f03ff
 +        /// The changes recorded, as a patchset.
 +        pub fn patchset(&mut self) -> Result<Changeset> {
 +            let mut out = None;
-+            let mut l = self.conn.lib.borrow_mut();
-+            check(l1::session_patchset(&mut l, self.s, Some(&mut out)))?;
++            check(self.conn.reading(&[&self.name], |l| l1::session_patchset(l, self.s, Some(&mut out))))?;
 +            Ok(Changeset { cs: out.unwrap_or_default() })
 +        }
 +
@@ -21245,8 +21301,7 @@ index 0000000000..5f432f03ff
 +        pub fn diff<F: Name, T: Name>(&mut self, from: F, table: T) -> Result<()> {
 +            let (from, table) = (from.as_cstr()?, table.as_cstr()?);
 +            let mut err = None;
-+            let mut l = self.conn.lib.borrow_mut();
-+            let r = l1::session_diff(&mut l, self.s, Some(&from), Some(&table), Some(&mut err));
++            let r = self.conn.reading(&[&self.name, &from], |l| l1::session_diff(l, self.s, Some(&from), Some(&table), Some(&mut err)));
 +            if r == l1::OK {
 +                Ok(())
 +            } else {
@@ -21583,29 +21638,54 @@ index 0000000000..5f432f03ff
 +            F: Fn(&str) -> bool + Send + 'static,
 +            C: Fn(ConflictType, &ChangesetItem) -> ConflictAction + Send + 'static,
 +        {
-+            let mut v = cs.cs.clone();
-+            let fcb = filter.map(|f| {
-+                let f = std::sync::Mutex::new(f);
-+                Box::new(move |_l: &mut Lib, t: Option<&CStr>| -> i32 {
-+                    let t = t.map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-+                    let g = f.lock().unwrap_or_else(|e| e.into_inner());
-+                    i32::from(catch_unwind(AssertUnwindSafe(|| g(&t))).unwrap_or_default())
-+                }) as Box<dyn Fn(&mut Lib, Option<&CStr>) -> i32 + Send + Sync>
-+            });
-+            let conflict = std::sync::Mutex::new(conflict);
-+            let ccb = Box::new(move |l: &mut Lib, e: i32, it: Option<l1::Iter>| -> i32 {
-+                let Some(it) = it else { return l1::cs::SQLITE_CHANGESET_ABORT };
-+                let item = ChangesetItem::of(l, it, true);
-+                let g = conflict.lock().unwrap_or_else(|e| e.into_inner());
-+                match catch_unwind(AssertUnwindSafe(|| g(ConflictType::from(e), &item))) {
-+                    Ok(a) => a as i32,
-+                    Err(_) => l1::cs::SQLITE_CHANGESET_ABORT,
++            // (what the filter said, which a call made again is told: it is
++            // asked once about a table)
++            let filter = filter.map(|f| Arc::new(std::sync::Mutex::new((f, Vec::<bool>::new()))));
++            let conflict = Arc::new(std::sync::Mutex::new(conflict));
++            let (mut own, mut applied) = (None, false);
++            let r = self.retrying(|l| {
++                let l = &mut **l;
++                if !applied {
++                    // The library commits as it ends, and undoes what it
++                    // cannot commit at once: so in a transaction of our own.
++                    if own.is_none() && self.own_may_begin(l) {
++                        own = self.begin_transaction(l);
++                    }
++                    let fcb = filter.clone().map(|f| {
++                        let asked = std::sync::atomic::AtomicUsize::new(0);
++                        Box::new(move |_l: &mut Lib, t: Option<&CStr>| -> i32 {
++                            let n = asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                            let mut g = f.lock().unwrap_or_else(|e| e.into_inner());
++                            let (f, said) = &mut *g;
++                            if said.len() <= n {
++                                let t = t.map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
++                                let yes = catch_unwind(AssertUnwindSafe(|| f(&t))).unwrap_or_default();
++                                said.push(yes);
++                            }
++                            i32::from(said[n])
++                        }) as Box<dyn Fn(&mut Lib, Option<&CStr>) -> i32 + Send + Sync>
++                    });
++                    let conflict = conflict.clone();
++                    let ccb = Box::new(move |l: &mut Lib, e: i32, it: Option<l1::Iter>| -> i32 {
++                        let Some(it) = it else { return l1::cs::SQLITE_CHANGESET_ABORT };
++                        let item = ChangesetItem::of(l, it, true);
++                        let g = conflict.lock().unwrap_or_else(|e| e.into_inner());
++                        match catch_unwind(AssertUnwindSafe(|| g(ConflictType::from(e), &item))) {
++                            Ok(a) => a as i32,
++                            Err(_) => l1::cs::SQLITE_CHANGESET_ABORT,
++                        }
++                    }) as Box<dyn Fn(&mut Lib, i32, Option<l1::Iter>) -> i32 + Send + Sync>;
++                    let r = l1::changeset_apply(l, self.db, &mut cs.cs.clone(), fcb, Some(ccb));
++                    if r != l1::OK {
++                        return r;
++                    }
++                    applied = true;
 +                }
-+            }) as Box<dyn Fn(&mut Lib, i32, Option<l1::Iter>) -> i32 + Send + Sync>;
-+            let r = {
-+                let mut l = self.lib.borrow_mut();
-+                l1::changeset_apply(&mut l, self.db, &mut v, fcb, Some(ccb))
-+            };
++                self.commit_own(l, &mut own)
++            });
++            if own.is_some() {
++                self.end_own(&mut self.lib.borrow_mut(), &mut own);
++            }
 +            check(r)
 +        }
 +

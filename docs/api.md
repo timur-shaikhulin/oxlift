@@ -206,7 +206,9 @@ could not go on. Its busy handler only records that it would wait;
 `Connection::retrying` then waits with the instance free and makes the call
 again. Every call that can meet a lock goes through it: a step, a prepare,
 `blob_open`, `serialize`, both sides of a backup, `wal_checkpoint_v2`, a
-table's metadata. Two pragmas need more. `PRAGMA busy_timeout` reads and sets
+table's metadata, a changeset's `apply` (the caller's filter is asked once
+about a table). A session keeps the first error it is given, so the locks its
+calls read under are waited for before the call. Two pragmas need more. `PRAGMA busy_timeout` reads and sets
 the timeout inside the library, so it runs with the connection's timeout put
 there, and what it sets becomes the connection's; a query of its table
 (`pragma_busy_timeout`) does so too, once the databases it reads can be read,
@@ -243,6 +245,8 @@ the original:
   constraint's text; with a trigger that has `RAISE(FAIL)`, a constraint that
   aborts waits for the reader first;
 - `VACUUM` and `PRAGMA journal_mode` are run again as they wait;
+- an `apply` whose commit waits too long leaves no transaction open (SQLite
+  leaves one, with nothing in it);
 - the progress handler counts the steps of each try of a statement that waits.
 
 The timeout is counted from the first wait.
