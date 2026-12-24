@@ -123,12 +123,14 @@ Each runs with `cargo run --example NAME` in the crate's folder.
 - **Connections are `Send`**, so values held by a virtual table must be
   `Send` too. The `array` module's `Rc` stays with the statement; SQLite
   gets a copy of its values.
-- **Stricter or milder in two places.** A NUL byte in the SQL of
+- **Stricter or milder in a few places.** A NUL byte in the SQL of
   `execute_batch`, or in the name of a savepoint, a schema or a parameter,
   is `Error::NulError`: SQLite would ignore the text after it. A transaction
   or savepoint with `DropBehavior::Panic` panics when it is dropped open, but
   not when its `commit` fails (that is the error, and it is rolled back), and
-  not during another panic, where rusqlite ends the process.
+  not during another panic, where rusqlite ends the process. `restore` from a
+  file that does not exist is an error, where rusqlite makes the file and
+  empties the destination.
 
 Every one of rusqlite's tests that safe Rust can express passes
 (@RUSQLITE_PASS@ of @RUSQLITE_APPLICABLE@). Two cannot: SQLite writing
