@@ -207,6 +207,16 @@ pub(super) mod foreign {
         found(&all, md.dev(), md.ino(), std::process::id(), any)
     }
 
+    /// Whether another process of this library's has a lock on the file, of
+    /// which this one has one to read. (Not known: it has.)
+    #[cold]
+    pub fn shares(f: &File) -> bool {
+        let (Ok(md), Ok(all)) = (f.metadata(), std::fs::read_to_string("/proc/locks")) else { return true };
+        let own = format!(" {} ", std::process::id());
+        let ours = |l: &&str| l.contains(" FLOCK ") && l.contains(&format!(":{} ", md.ino()));
+        all.lines().filter(ours).any(|l| !l.contains(&own))
+    }
+
     /// `locks` in the text of /proc/locks, whose lines are
     /// `1: POSIX  ADVISORY  WRITE 3204234 08:01:26275 0 EOF`.
     pub fn found(all: &str, dev: u64, ino: u64, process: u32, any: bool) -> bool {
@@ -292,18 +302,18 @@ pub(super) mod foreign {
                 std::os::unix::fs::symlink(GUARD, p)
             };
             match made {
-                // (on the disk before anything is written to the database: after
-                // a loss of power it must be there if the journal is)
-                Ok(()) => {
-                    let dir = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-                    let _ = File::open(dir).and_then(|d| d.sync_all());
-                    return Ok(true);
-                }
+                Ok(()) => return Ok(true),
                 Err(e) if matches!(e.kind(), ErrorKind::AlreadyExists | ErrorKind::NotFound) => {}
                 Err(e) => return Err(e),
             }
         }
         Err(ErrorKind::AlreadyExists.into())
+    }
+
+    /// The folder's names are on the disk.
+    pub fn sync(p: &Path) {
+        let dir = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let _ = File::open(dir).and_then(|d| d.sync_all());
     }
 
     /// Takes the guard away: the library's journal, if there is one, gets its
@@ -492,13 +502,23 @@ pub(super) mod shared {
         /// it may have others from the system, only while an instance has them
         lent: bool,
         index: Index,
+        /// a database's file, not an index's
+        #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+        database: bool,
+        /// the lock the instances' ones come to (`mode`: what the process has
+        /// for it)
+        #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+        needs: super::LockMode,
         /// where the guard of the database is (`foreign`)
         #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
         guard: Option<std::path::PathBuf>,
-        /// it is there: seen since this process has had a lock on the file,
-        /// without which nobody of this library's takes it away
+        /// it is there: put or seen since this process has had a lock on the
+        /// file, without which nobody of this library's takes it away
         #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
         guarded: bool,
+        /// it is there after a loss of power too (`keep_out`)
+        #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+        lasting: bool,
         /// the database has pages (`keep_out`)
         #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
         begun: bool,
@@ -569,17 +589,33 @@ pub(super) mod shared {
             } else {
                 LockMode::None
             };
+            #[cfg(target_os = "linux")]
+            let (needs, want) = {
+                // Linux gives a shared lock up when it refuses to make it an
+                // exclusive one, and another process could write what this one
+                // is in the middle of reading. So who can write a database has
+                // it for itself from the start, also to read; and one that a
+                // reader has is asked for only if nobody else has it.
+                if self.mode == LockMode::Shared && want == LockMode::Exclusive && super::foreign::shares(&self.os) {
+                    return Err(abi::EAGAIN);
+                }
+                if want == LockMode::None {
+                    self.let_in();
+                }
+                (want, if self.database && self.writable && want == LockMode::Shared { LockMode::Exclusive } else { want })
+            };
             super::apply_std_lock(&self.os, self.mode, want)?;
             #[cfg(target_os = "linux")]
-            if want > self.mode && super::foreign::locks(&self.os, want == LockMode::Exclusive) {
-                let _ = super::apply_std_lock(&self.os, want, self.mode);
-                return Err(abi::EAGAIN);
+            {
+                // (what is asked for, not what is had for it, is in the way of
+                // another program that reads)
+                if needs > self.needs && super::foreign::locks(&self.os, needs == LockMode::Exclusive) {
+                    let _ = super::apply_std_lock(&self.os, want, self.mode);
+                    return Err(abi::EAGAIN);
+                }
+                self.needs = needs;
             }
             self.mode = want;
-            #[cfg(target_os = "linux")]
-            if want == LockMode::None {
-                self.unsure();
-            }
             Ok(())
         }
         #[cfg(all(unix, not(all(target_os = "linux", feature = "byte_range_locks"))))]
@@ -927,29 +963,42 @@ pub(super) mod shared {
             Ok(())
         }
 
-        /// Other programs than this library's are kept from the database, of
-        /// which `owner` just got `[start, end)`, to write or not. Else it has
-        /// not got it. Asked for once while this process has a lock, but where
-        /// the database has no pages yet: a program that finds it so removes
-        /// what it takes for a journal.
+        /// Other programs than this library's are kept from the database as
+        /// long as this process has a lock on it, which `owner` just got:
+        /// `[start, end)`, to write or not. Else it has not got it. Asked for
+        /// once in that time, but where the database has no pages yet: a
+        /// program that finds it so removes what it takes for a journal.
         #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
         #[inline]
         fn keep_out(&mut self, owner: u64, start: i64, end: i64, write: bool) -> Result<(), i32> {
-            if self.guarded && (self.begun || !write) { Ok(()) } else { self.guard(owner, start, end) }
+            if self.guarded && (!write || self.begun && self.lasting) { Ok(()) } else { self.guard(owner, start, end, write) }
         }
         #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
         #[cold]
-        fn guard(&mut self, owner: u64, start: i64, end: i64) -> Result<(), i32> {
+        fn guard(&mut self, owner: u64, start: i64, end: i64, write: bool) -> Result<(), i32> {
             use super::{foreign, LockMode};
             self.begun = self.os.metadata().is_ok_and(|md| md.len() > 0);
-            let Some(p) = self.guard.clone().or_else(|| foreign::place(&self.os)) else { return Ok(()) };
-            let Ok(new) = foreign::guard(&p) else { return Ok(()) };
+            let known = self.guard.clone().filter(|_| self.guarded);
+            let Some(p) = known.or_else(|| foreign::place(&self.os)) else { return Ok(()) };
+            let Ok(new) = foreign::guard(&p) else {
+                self.unsure();
+                return Ok(());
+            };
             if !self.guarded {
                 locked(&tables().guards).push(p.clone());
             }
+            if new || !self.guarded {
+                self.lasting = false;
+            }
+            // (before anything is written to the database: after a loss of
+            // power the guard must be there if the library's journal is)
+            if write && !self.lasting {
+                foreign::sync(&p);
+                self.lasting = true;
+            }
             (self.guard, self.guarded) = (Some(p), true);
             // (one that began before the guard was there is seen now)
-            if new && foreign::locks(&self.os, self.mode == LockMode::Exclusive) {
+            if new && foreign::locks(&self.os, self.needs == LockMode::Exclusive) {
                 self.set(owner, start, end, abi::F_UNLCK, false);
                 self.lent = true;
                 self.settle(start, end, true);
@@ -958,8 +1007,7 @@ pub(super) mod shared {
             Ok(())
         }
 
-        /// This process has no lock on the file any more: another one may take
-        /// the guard away.
+        /// The guard is not known to be there any more.
         #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
         fn unsure(&mut self) {
             if std::mem::take(&mut self.guarded) {
@@ -970,19 +1018,25 @@ pub(super) mod shared {
             }
         }
 
-        /// This process uses the database no more, and no other of this
-        /// library's does: the guard goes.
+        /// This process gives its lock back: the guard goes, if no other
+        /// process of this library's has one.
         #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
-        #[cold]
         fn let_in(&mut self) {
+            use super::LockMode;
+            if !self.guarded {
+                return;
+            }
             self.unsure();
-            if let Some(p) = self.guard.take() {
-                // (its own lock is given back by now)
-                if self.os.try_lock().is_ok() {
-                    super::foreign::unguard(&p);
-                    let _ = self.os.unlock();
-                }
-                self.mode = super::LockMode::None;
+            let Some(p) = self.guard.take() else { return };
+            // (one that reads asks for the file for itself, and has nothing if
+            // that is refused; std gives both up at once)
+            let alone = self.mode == LockMode::Exclusive || {
+                let _ = self.os.unlock();
+                self.mode = LockMode::None;
+                self.os.try_lock().inspect(|()| self.mode = LockMode::Exclusive).is_ok()
+            };
+            if alone {
+                super::foreign::unguard(&p);
             }
         }
 
@@ -994,6 +1048,8 @@ pub(super) mod shared {
             let old = std::mem::replace(&mut self.os, os);
             #[cfg(all(unix, not(all(target_os = "linux", feature = "byte_range_locks"))))]
             let mode = std::mem::take(&mut self.mode);
+            #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+            let needs = std::mem::take(&mut self.needs);
             #[cfg(windows)]
             let guards = std::mem::take(&mut self.guards);
             let all: Vec<_> = self.locks.iter().map(|r| (r.start, r.end)).collect();
@@ -1006,6 +1062,10 @@ pub(super) mod shared {
             {
                 let _ = other.unlock();
                 self.mode = if r.is_ok() { self.mode } else { mode };
+                #[cfg(target_os = "linux")]
+                {
+                    self.needs = if r.is_ok() { self.needs } else { needs };
+                }
             }
             #[cfg(windows)]
             {
@@ -1292,9 +1352,15 @@ pub(super) mod shared {
                 lent: false,
                 index: Index::default(),
                 #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+                database: matches!(key, Key::File(_)),
+                #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+                needs: super::LockMode::None,
+                #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
                 guard: None,
                 #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
                 guarded: false,
+                #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+                lasting: false,
                 #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
                 begun: false,
                 #[cfg(all(unix, not(all(target_os = "linux", feature = "byte_range_locks"))))]

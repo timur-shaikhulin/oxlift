@@ -652,7 +652,9 @@ fn a_crashed_transaction_is_not_read_beside_another_reader() {
     assert_eq!(r.expect_err("the crashed rows were read").code & 0xff, SQLITE_BUSY);
     let ro = l.sqlite3_open_v2(&path, OpenFlags::SQLITE_OPEN_READONLY, None).unwrap();
     let r = l.sqlite3_exec(ro, sql, None);
-    assert_eq!(r.expect_err("the crashed rows were read").code & 0xff, SQLITE_READONLY);
+    // (on Linux without `byte_range_locks` who can write has the file for itself)
+    let code = r.expect_err("the crashed rows were read").code & 0xff;
+    assert!(code == SQLITE_READONLY || cfg!(target_os = "linux") && code == SQLITE_BUSY, "{code}");
     assert_eq!(l.sqlite3_close(ro), Ok(()));
 
     // the other reader goes: rolled back, nothing of the crashed one is left

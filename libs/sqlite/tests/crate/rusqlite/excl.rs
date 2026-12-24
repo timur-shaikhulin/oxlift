@@ -1577,6 +1577,8 @@ fn nobody_has_the_file_as_its_log_is_closed() -> Result<()> {
 /// A connection that would keep the file reads it beside another one that
 /// shares it and beside another process: it writes nothing then, but reads on
 /// after its transaction, and leaves the others reading when it is closed.
+/// (On Linux without `byte_range_locks` who can write has the file for itself.)
+#[cfg(any(not(target_os = "linux"), feature = "byte_range_locks"))]
 #[test]
 fn a_transaction_ends_beside_other_readers() -> Result<()> {
     use std::io::{BufRead, Write};

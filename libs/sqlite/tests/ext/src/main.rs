@@ -394,6 +394,37 @@ fn cmd_c_beside(dir: &Path, c_shell: &Path) {
             assert_eq!(run_c_shell(c_shell, &db, "SELECT count(*) - 1 FROM t; PRAGMA integrity_check;"), format!("{n}\nok"));
         }
     }
+    // a connection that shares the file, a database without a log: C reads and
+    // writes between its reads, and not in the middle of one
+    let db = dir.join("delete.db");
+    let rows = || run_c_shell(c_shell, &db, "SELECT count(*) FROM t;").parse::<i64>().unwrap();
+    let uri = format!("file:{}?vfs=unix", db.display());
+    for shares in ["mode=ro", "vfs=unix"] {
+        let flags = if shares == "mode=ro" { ox_rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY } else { Default::default() };
+        let ox = Connection::open_with_flags(&uri, flags | ox_rusqlite::OpenFlags::SQLITE_OPEN_URI).unwrap();
+        ox.busy_timeout(Duration::ZERO).unwrap();
+        let count = || ox.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0));
+        let n = count().unwrap();
+        for i in 1..20 {
+            assert_eq!(rows(), n + i - 1, "{shares}");
+            assert_eq!(run_c_shell_err(c_shell, &db, "INSERT INTO t VALUES ('c');"), "", "{shares}");
+            assert_eq!(count().unwrap(), n + i, "{shares}");
+        }
+        ox.execute_batch("BEGIN").unwrap();
+        let n = count().unwrap();
+        let said = run_c_shell_err(c_shell, &db, "INSERT INTO t VALUES ('c');");
+        assert!(said.contains(if SEEN_BY_C { "database is locked" } else { C_REFUSED }), "{shares}: {said:?}");
+        assert_eq!(count().unwrap(), n, "{shares}");
+        ox.execute_batch("COMMIT").unwrap();
+        assert!(fs::symlink_metadata(dir.join("delete.db-journal")).is_err(), "{shares}");
+        // both read at once, C first
+        let mut c = CShell::open(c_shell, &db);
+        assert_eq!(c.run("BEGIN; SELECT count(*) FROM t;"), n.to_string());
+        assert_eq!(count().unwrap(), n, "{shares}");
+        c.run("COMMIT;");
+        c.end();
+    }
+
     // killed in the middle of a transaction whose pages are in the file: C gets
     // the file as it was before, when ox-sqlite has rolled it back, or the
     // journal has been given its name

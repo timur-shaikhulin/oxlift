@@ -15,7 +15,8 @@ is reached through `std`, and on Windows also `file-guard` and `jiff`.
 
 **On Linux, a database your program is using cannot be opened by another
 SQLite program** (the `sqlite3` tool, Python) until your program closes it:
-it says "unable to open database file". The crate has no `unsafe` code under
+it says "unable to open database file". Opened read-only, it is kept from them
+only while your program reads. The crate has no `unsafe` code under
 it, so it locks files with what Rust's standard library has, which SQLite in C
 does not see; it keeps such programs out in another way ("Files", below). To
 share files with them by SQLite's own locks, turn on the feature
@@ -139,14 +140,16 @@ out by a link: while a library uses a database, the name of its journal
 (`app.db-journal`) is a symbolic link, at which they give up with "unable to
 open database file", and the library's own journal is `app.db-journal-ox`. A
 file that another program has locked when a library asks for it is refused
-(SQLITE_BUSY). If the program is killed, the link stays, until this crate opens
+(SQLITE_BUSY). For a file opened read-only or with the `unix` VFS the link is
+there only while it is read or written. If the program is killed, the link stays, until this crate opens
 the file and closes it again. To use the file with another program first: rename
 `app.db-journal-ox` to `app.db-journal` if it is there, else delete
 `app.db-journal`. Do not delete an `app.db-journal-ox`: it may be needed to
 repair the file, as any SQLite journal. The link does not work in a folder the
 program may not write to, nor against a program in another container that has the
-file open first. The lock is on the whole file: of processes with this crate
-that share one, one writes only while no other reads.
+file open first. The lock is on the whole file, and a connection that can
+write takes it for itself even to read: processes with this crate read a file at
+the same time only if they opened it read-only.
 
 ## Tested
 

@@ -807,7 +807,8 @@ def cargo(e, out, name, src, rs, c_objs, a, l2):
             if features:
                 target_sec += "[features]\n" + "".join(x + "\n" for x in features.values()) + "\n"
         else:
-            crt_dep, target_sec = f'crt = {{ path = "{crt_path}" }}', ""
+            # (a program locks files as its C build does, beside which it is run)
+            crt_dep, target_sec = f'crt = {{ path = "{crt_path}", features = ["byte_range_locks"] }}', ""
         docs_rs = docs_rs_meta(target) if a.lib and target else ""
         f.write(f"""[package]
 name = "{pkg}"

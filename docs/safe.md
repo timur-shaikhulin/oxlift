@@ -179,7 +179,9 @@ double` values (clang is told to make none of the first kind:
   `x86_64-pc-windows-msvc`, and `aarch64-pc-windows-msvc`), rejecting
   `O_TMPFILE` off Linux with `EOPNOTSUPP`. On Unix a file is locked by `File::try_lock*`
   (`flock(2)`, on the instance's own descriptor, so a database takes as many as
-  in C), the whole of it, with a table of which instance has which range. On
+  in C), the whole of it, with a table of which instance has which range (on
+  Linux exclusively from the start by who can write a database: a shared lock is
+  lost there where it cannot be made exclusive). On
   Linux SQLite in C does not see such a lock, nor this one C's. So `/proc/locks`
   is asked for C's; and while a database is used, the name of its journal is a
   symbolic link, which C takes for a journal left by a crash and refuses to
