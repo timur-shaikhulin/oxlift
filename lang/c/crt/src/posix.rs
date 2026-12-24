@@ -4,8 +4,8 @@
 //! files and directories, time, the environment, processes, threads (one
 //! thread: mutexes always succeed, pthread_create declines so callers run
 //! the task themselves), dynamic loading (not supported), math, sscanf.
-//! The operating system through `std`, (on Unix) `nix` and (on Windows)
-//! `file-guard` and `jiff`, with no `unsafe`. Guest arguments and return values use Linux
+//! The operating system through `std`, for the file lock on Linux `nix`, and
+//! on Windows `file-guard` and `jiff`, with no `unsafe`. Guest arguments and return values use Linux
 //! x86-64 ABI constants (`linux_abi`) on every host platform.
 
 use super::linux_abi as abi;
@@ -58,6 +58,8 @@ struct FdFile {
     /// what the instance shares of it (an index: by its database)
     key: shared::Key,
     writable: bool,
+    /// what `F_GETFL` says of it (nothing changes it later)
+    flags: i32,
     /// the process that opened it, as `State::apart` was
     apart: u64,
     /// the instance's use of its locks and shared memory: every descriptor
@@ -389,14 +391,14 @@ pub(super) mod shared {
         #[cfg(target_os = "linux")]
         fn os_lock(&mut self, start: i64, end: i64, ty: i32) -> Result<(), i32> {
             use nix::fcntl::{FcntlArg, fcntl};
-            fcntl(&self.os, FcntlArg::F_OFD_SETLK(&flock(start, end, ty))).map(|_| ()).map_err(abi::errno_from_nix)
+            fcntl(&self.os, FcntlArg::F_OFD_SETLK(&flock(start, end, ty))).map(|_| ()).map_err(|e| abi::errno_from_host(e as i32))
         }
         /// The type of another process's lock in the way (`F_UNLCK`: none).
         #[cfg(target_os = "linux")]
         fn os_test(&mut self, start: i64, end: i64, ty: i32, _index: bool) -> Result<i32, i32> {
             use nix::{fcntl::{FcntlArg, fcntl}, libc};
             let mut fl = flock(start, end, ty);
-            fcntl(&self.os, FcntlArg::F_OFD_GETLK(&mut fl)).map_err(abi::errno_from_nix)?;
+            fcntl(&self.os, FcntlArg::F_OFD_GETLK(&mut fl)).map_err(|e| abi::errno_from_host(e as i32))?;
             Ok(match fl.l_type as i32 {
                 libc::F_RDLCK => abi::F_RDLCK,
                 libc::F_WRLCK => abi::F_WRLCK,
@@ -1680,7 +1682,7 @@ pub const FLOCK_SIZE: usize = 32;
 #[cfg(unix)]
 mod plat {
     use super::*;
-    use nix::libc;
+    use super::abi::host;
     use std::sync::Arc;
 
     /// One of the standard streams as a file of its own (a duplicate of its
@@ -1707,17 +1709,6 @@ mod plat {
             },
         };
         r.map_err(|e| errno_of(&e))
-    }
-
-    /// `op` on the instance's file fd, with nix's errors converted to Linux errno.
-    fn with_fd(m: &Core, fd: i32, op: impl FnOnce(&File) -> nix::Result<i32>) -> nix::Result<i32> {
-        match m.posix.files.get(&fd) {
-            Some(f) => op(f),
-            None => match std_stream(fd) {
-                Some(f) => op(&f),
-                None => Err(nix::errno::Errno::EBADF),
-            },
-        }
     }
 
     fn id_at(p: &[u8]) -> Option<(u64, u64)> {
@@ -1777,7 +1768,7 @@ mod plat {
         if is_tmpfile {
             #[cfg(target_os = "linux")]
             {
-                custom |= libc::O_TMPFILE;
+                custom |= host::O_TMPFILE;
             }
         } else {
             if flags & abi::O_CREAT != 0 && flags & abi::O_EXCL != 0 {
@@ -1786,7 +1777,7 @@ mod plat {
                 o.create(true);
             }
             if flags & abi::O_DIRECTORY != 0 {
-                custom |= libc::O_DIRECTORY;
+                custom |= host::O_DIRECTORY;
             }
         }
         if flags & abi::O_TRUNC != 0 {
@@ -1796,18 +1787,18 @@ mod plat {
             o.append(true);
         }
         if flags & abi::O_NONBLOCK != 0 {
-            custom |= libc::O_NONBLOCK;
+            custom |= host::O_NONBLOCK;
         }
         if flags & abi::O_NOFOLLOW != 0 {
-            custom |= libc::O_NOFOLLOW;
+            custom |= host::O_NOFOLLOW;
         }
         if flags & abi::O_CLOEXEC != 0 {
-            custom |= libc::O_CLOEXEC;
+            custom |= host::O_CLOEXEC;
         }
         if flags & abi::O_SYNC == abi::O_SYNC {
-            custom |= libc::O_SYNC;
+            custom |= host::O_SYNC;
         } else if flags & abi::O_DSYNC != 0 {
-            custom |= libc::O_DSYNC;
+            custom |= host::O_DSYNC;
         }
         o.custom_flags(custom);
         if flags & abi::O_CREAT != 0 || is_tmpfile {
@@ -1824,7 +1815,8 @@ mod plat {
                     let same = |f: &FdFile| f.key == key && f.apart == apart;
                     let used = files.iter().find(|(_, f)| same(f)).and_then(|(_, f)| f.used.clone());
                     let writable = flags & abi::O_ACCMODE != abi::O_RDONLY;
-                    files.push((fd, FdFile { id, key, writable, apart, used }));
+                    let flags = flags & (abi::O_ACCMODE | abi::O_APPEND | abi::O_NONBLOCK);
+                    files.push((fd, FdFile { id, key, writable, flags, apart, used }));
                 }
                 fd
             }
@@ -2043,54 +2035,31 @@ mod plat {
         ret0(m, r)
     }
 
-    fn host_flags_to_linux_fl(host: i32) -> i32 {
-        let mut out = match host & libc::O_ACCMODE {
-            libc::O_RDONLY => abi::O_RDONLY,
-            libc::O_WRONLY => abi::O_WRONLY,
-            _ => abi::O_RDWR,
-        };
-        if host & libc::O_APPEND != 0 {
-            out |= abi::O_APPEND;
-        }
-        if host & libc::O_NONBLOCK != 0 {
-            out |= abi::O_NONBLOCK;
-        }
-        out
-    }
-
     pub fn fcntl64(m: &mut M, fd: i32, cmd: i32, va: Ptr) -> i32 {
-        use nix::fcntl::{FcntlArg, FdFlag, fcntl as nix_fcntl};
         match cmd {
             abi::F_GETLK | abi::F_SETLK | abi::F_SETLKW => {
                 let p: Ptr = m.ld(va);
                 record_lock(m, fd, cmd, p).unwrap_or_else(|e| fail(m, e))
             }
-            abi::F_GETFL => match with_fd(m, fd, |f| nix_fcntl(f, FcntlArg::F_GETFL)) {
-                Ok(v) => host_flags_to_linux_fl(v),
-                Err(e) => fail(m, abi::errno_from_nix(e)),
+            // What the runtime knows of its files: how it opened them, and that
+            // `std` opens each so that a program started later has it not.
+            // Of the standard streams, which it did not open, what they are for.
+            abi::F_GETFL => match m.posix.fd_files.iter().find(|(n, _)| *n == fd) {
+                Some((_, f)) => f.flags,
+                None => match fd {
+                    0 => abi::O_RDONLY,
+                    1 | 2 => abi::O_WRONLY,
+                    _ => fail(m, abi::EBADF),
+                },
             },
-            abi::F_GETFD => match with_fd(m, fd, |f| nix_fcntl(f, FcntlArg::F_GETFD)) {
-                Ok(v) => {
-                    if v & libc::FD_CLOEXEC != 0 {
-                        abi::FD_CLOEXEC
-                    } else {
-                        0
-                    }
-                }
-                Err(e) => fail(m, abi::errno_from_nix(e)),
-            },
-            abi::F_SETFD => {
-                let a: i64 = m.ld(va);
-                let host_fd = if (a as i32) & abi::FD_CLOEXEC != 0 {
-                    FdFlag::FD_CLOEXEC
-                } else {
-                    FdFlag::empty()
-                };
-                match with_fd(m, fd, |f| nix_fcntl(f, FcntlArg::F_SETFD(host_fd))) {
-                    Ok(v) => v,
-                    Err(e) => fail(m, abi::errno_from_nix(e)),
-                }
+            abi::F_GETFD if m.posix.files.contains_key(&fd) => abi::FD_CLOEXEC,
+            abi::F_GETFD if (0..=2).contains(&fd) => 0,
+            // (`std` cannot change it: only what is so already is done)
+            abi::F_SETFD if m.posix.files.contains_key(&fd) || (0..=2).contains(&fd) => {
+                let is = if m.posix.files.contains_key(&fd) { abi::FD_CLOEXEC } else { 0 };
+                if m.ld::<i64>(va) as i32 & abi::FD_CLOEXEC == is { 0 } else { fail(m, abi::EINVAL) }
             }
+            abi::F_GETFD | abi::F_SETFD => fail(m, abi::EBADF),
             _ => fail(m, abi::EINVAL),
         }
     }
@@ -2101,22 +2070,75 @@ mod plat {
         ret_io(m, r)
     }
 
+    /// Whether the process may do with a path what `mode` says. `std` does not
+    /// ask the system that, so it is tried: the answer then holds for groups,
+    /// access lists and file systems that only read as well. (By the user the
+    /// process acts as, where access(2) takes the one who started it: they
+    /// differ in a set-user-id program only.)
     pub fn access(m: &mut M, p: Ptr, mode: i32) -> i32 {
-        use nix::unistd::AccessFlags;
         let b = path(m, p);
-        let mut flags = AccessFlags::empty();
+        match may(&os_path_buf(&b), mode) {
+            Ok(()) => 0,
+            Err(e) => fail(m, errno_of(&e)),
+        }
+    }
+
+    pub fn may(p: &std::path::Path, mode: i32) -> std::io::Result<()> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let md = std::fs::metadata(p)?;
+        let denied = || Err(std::io::ErrorKind::PermissionDenied.into());
+        if md.is_dir() {
+            if mode & abi::R_OK != 0 {
+                std::fs::read_dir(p)?;
+            }
+            if mode & abi::X_OK != 0 {
+                std::fs::metadata(p.join("."))?;
+            }
+            return if mode & abi::W_OK != 0 { makes_files(p) } else { Ok(()) };
+        }
+        // (nothing that is no file is opened: that may do something)
+        let bits = md.permissions().mode();
+        if mode & abi::X_OK != 0 && bits & 0o111 == 0 {
+            return denied();
+        }
+        if !md.is_file() {
+            let ok = |bit: i32, all: u32| mode & bit == 0 || bits & all != 0;
+            return if ok(abi::R_OK, 0o444) && ok(abi::W_OK, 0o222) { Ok(()) } else { denied() };
+        }
+        let mut o = std::fs::OpenOptions::new();
+        o.custom_flags(host::O_NONBLOCK);
         if mode & abi::R_OK != 0 {
-            flags |= AccessFlags::R_OK;
+            o.clone().read(true).open(p)?;
         }
         if mode & abi::W_OK != 0 {
-            flags |= AccessFlags::W_OK;
+            o.write(true).open(p)?;
         }
-        if mode & abi::X_OK != 0 {
-            flags |= AccessFlags::X_OK;
+        Ok(())
+    }
+
+    /// Whether files can be made in the directory: one without a name, which
+    /// nobody sees, where the system has them, else one that is removed.
+    fn makes_files(dir: &std::path::Path) -> std::io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let r = std::fs::OpenOptions::new().write(true).mode(0o600).custom_flags(host::O_TMPFILE).open(dir);
+            // (EISDIR: a kernel without them; EOPNOTSUPP: a file system)
+            match r.map_err(|e| (errno_of(&e), e)) {
+                Ok(_) => return Ok(()),
+                Err((abi::EISDIR | abi::EOPNOTSUPP | abi::ENOENT, _)) => {}
+                Err((_, e)) => return Err(e),
+            }
         }
-        match nix::unistd::access(os_path_buf(&b).as_path(), flags) {
-            Ok(()) => 0,
-            Err(e) => fail(m, abi::errno_from_nix(e)),
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        loop {
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let p = dir.join(format!(".oxlift-{}-{n}", std::process::id()));
+            match File::create_new(&p) {
+                Ok(_) => return std::fs::remove_file(&p),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
         }
     }
 
@@ -2133,20 +2155,30 @@ mod plat {
         ret_io(m, r)
     }
 
+    /// (Through a descriptor, so the file has to be one the process can read
+    /// or write; utimes(2) asks only that it owns the file.)
     pub fn utimes(m: &mut M, p: Ptr, t: Ptr) -> i32 {
-        use nix::sys::time::TimeVal;
+        use std::os::unix::fs::OpenOptionsExt;
         let b = path(m, p);
-        let (a, w) = if t.is_null() {
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-            let tv = TimeVal::new(now.as_secs() as _, now.subsec_micros() as _);
-            (tv, tv)
-        } else {
-            (TimeVal::new(m.ld(t), m.ld(t.add(8))), TimeVal::new(m.ld(t.add(16)), m.ld(t.add(24))))
+        let p = os_path_buf(&b);
+        let at = |s: i64, us: i64| {
+            let d = std::time::Duration::from_secs(s.unsigned_abs());
+            let t = if s < 0 { std::time::UNIX_EPOCH.checked_sub(d) } else { std::time::UNIX_EPOCH.checked_add(d) };
+            let us = u32::try_from(us).ok().filter(|us| *us < 1_000_000)?;
+            t?.checked_add(std::time::Duration::from_micros(us as u64))
         };
-        match nix::sys::stat::utimes(os_path_buf(&b).as_path(), &a, &w) {
-            Ok(()) => 0,
-            Err(e) => fail(m, abi::errno_from_nix(e)),
-        }
+        let times = if t.is_null() {
+            let now = std::time::SystemTime::now();
+            Some((now, now))
+        } else {
+            at(m.ld(t), m.ld(t.add(8))).zip(at(m.ld(t.add(16)), m.ld(t.add(24))))
+        };
+        let Some((a, w)) = times else { return fail(m, abi::EINVAL) };
+        let mut o = std::fs::OpenOptions::new();
+        o.custom_flags(host::O_NONBLOCK);
+        let f = o.clone().read(true).open(&p).or_else(|e| o.write(true).open(&p).map_err(|_| e));
+        let r = f.and_then(|f| f.set_times(std::fs::FileTimes::new().set_accessed(a).set_modified(w)));
+        ret_io(m, r)
     }
 
     pub fn readlink(m: &mut M, p: Ptr, buf: Ptr, n: u64) -> i64 {
@@ -2218,14 +2250,18 @@ mod plat {
         }
     }
 
+    /// The user the process acts as: who owns a pipe it makes. (65534,
+    /// nobody, where it can make none.)
     pub fn geteuid(_m: &mut M) -> u32 {
-        nix::unistd::geteuid().as_raw()
+        use std::os::unix::fs::MetadataExt;
+        let pipe = std::io::pipe().map(|(r, _)| File::from(std::os::fd::OwnedFd::from(r)));
+        pipe.and_then(|f| f.metadata()).map_or(65534, |md| md.uid())
     }
 
     pub fn sysconf(m: &mut M, n: i32) -> i64 {
-        use nix::unistd::{SysconfVar, sysconf as nix_sysconf};
         match n {
-            abi::_SC_PAGESIZE => nix_sysconf(SysconfVar::PAGE_SIZE).ok().flatten().unwrap_or(4096) as i64,
+            // (no file is mapped, so the system's own is of no use)
+            abi::_SC_PAGESIZE => 4096,
             abi::_SC_NPROCESSORS_ONLN | abi::_SC_NPROCESSORS_CONF => {
                 std::thread::available_parallelism().map_or(1, |k| k.get()) as i64
             }
@@ -2242,6 +2278,8 @@ mod plat {
 // Windows backend (pure std, zero nix, zero unsafe)
 // =========================================================================
 
+#[cfg(feature = "host")]
+#[cfg(test)] pub(super) use plat::may;
 #[cfg(all(windows, test))]
 pub(super) use plat::open_files;
 #[cfg(windows)]

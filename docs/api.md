@@ -177,7 +177,7 @@ behind rusqlite's feature names (`chrono`, `time`, `jiff`, `url`, `uuid`,
 `serde_json`, `i128_blob`: the safe crate's optional dependencies, D34).
 
 The safe crate's dependencies are these and nothing else:
-`nix`, and on Windows `file-guard`, `jiff` and `jiff-tzdb` (the operating
+on Linux `nix`, and on Windows `file-guard`, `jiff` and `jiff-tzdb` (the operating
 system), the two `fallible-*` iterator
 crates, and the optional conversions; gate `crate` checks the manifest
 against that list (`SAFE_DEPS`, core/repo.py) and that no Rust

@@ -112,53 +112,49 @@ pub const ELOOP: i32 = 40;
 pub const EOVERFLOW: i32 = 75;
 pub const EOPNOTSUPP: i32 = 95;
 
-#[cfg(unix)]
-pub fn errno_from_nix(e: nix::errno::Errno) -> i32 {
-    errno_from_host(e as i32)
+/// The flags of open(2) that `std` has no name for, as this system has them.
+/// They are part of the system's binary interface, so they never change; a
+/// build for each system compares them with `libc`'s (`host::same_numbers`).
+#[cfg(target_os = "linux")]
+pub mod host {
+    pub const O_NONBLOCK: i32 = super::O_NONBLOCK;
+    pub const O_DSYNC: i32 = super::O_DSYNC;
+    pub const O_SYNC: i32 = super::O_SYNC;
+    pub const O_CLOEXEC: i32 = super::O_CLOEXEC;
+    // (ARM64 has numbers of its own for these two)
+    pub const O_DIRECTORY: i32 = if cfg!(target_arch = "aarch64") { 0o40000 } else { super::O_DIRECTORY };
+    pub const O_NOFOLLOW: i32 = if cfg!(target_arch = "aarch64") { 0o100000 } else { super::O_NOFOLLOW };
+    pub const O_TMPFILE: i32 = 0o20000000 | O_DIRECTORY;
+}
+#[cfg(target_os = "macos")]
+pub mod host {
+    pub const O_NONBLOCK: i32 = 0x4;
+    pub const O_DSYNC: i32 = 0x40_0000;
+    pub const O_SYNC: i32 = 0x80;
+    pub const O_CLOEXEC: i32 = 0x100_0000;
+    pub const O_DIRECTORY: i32 = 0x10_0000;
+    pub const O_NOFOLLOW: i32 = 0x100;
 }
 
-#[cfg(unix)]
-pub fn errno_from_host(raw: i32) -> i32 {
-    use nix::libc;
-    if raw == libc::EWOULDBLOCK {
-        return EAGAIN;
-    }
+/// This system's error number as Linux has it. (Linux's own are the same on
+/// x86-64 and ARM64.)
+#[cfg(target_os = "linux")]
+pub const fn errno_from_host(raw: i32) -> i32 {
+    raw
+}
+#[cfg(target_os = "macos")]
+pub const fn errno_from_host(raw: i32) -> i32 {
+    // (to 34 the two agree but for 11)
     match raw {
-        libc::EPERM => EPERM,
-        libc::ENOENT => ENOENT,
-        libc::ESRCH => ESRCH,
-        libc::EINTR => EINTR,
-        libc::EIO => EIO,
-        libc::ENXIO => ENXIO,
-        libc::EBADF => EBADF,
-        libc::EAGAIN => EAGAIN,
-        libc::ENOMEM => ENOMEM,
-        libc::EACCES => EACCES,
-        libc::EFAULT => EFAULT,
-        libc::EBUSY => EBUSY,
-        libc::EEXIST => EEXIST,
-        libc::EXDEV => EXDEV,
-        libc::ENODEV => ENODEV,
-        libc::ENOTDIR => ENOTDIR,
-        libc::EISDIR => EISDIR,
-        libc::EINVAL => EINVAL,
-        libc::ENFILE => ENFILE,
-        libc::EMFILE => EMFILE,
-        libc::ENOTTY => ENOTTY,
-        libc::EFBIG => EFBIG,
-        libc::ENOSPC => ENOSPC,
-        libc::ESPIPE => ESPIPE,
-        libc::EROFS => EROFS,
-        libc::EPIPE => EPIPE,
-        libc::ERANGE => ERANGE,
-        libc::EDEADLK => EDEADLK,
-        libc::ENAMETOOLONG => ENAMETOOLONG,
-        libc::ENOLCK => ENOLCK,
-        libc::ENOSYS => ENOSYS,
-        libc::ENOTEMPTY => ENOTEMPTY,
-        libc::ELOOP => ELOOP,
-        libc::EOVERFLOW => EOVERFLOW,
-        libc::EOPNOTSUPP => EOPNOTSUPP,
+        11 => EDEADLK,
+        35 => EAGAIN,
+        45 | 102 => EOPNOTSUPP,
+        62 => ELOOP,
+        63 => ENAMETOOLONG,
+        66 => ENOTEMPTY,
+        77 => ENOLCK,
+        78 => ENOSYS,
+        84 => EOVERFLOW,
         other => other,
     }
 }

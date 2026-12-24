@@ -7,7 +7,9 @@
         LIB_CRATE) is checked by cargo with its default features and every
         crate of its tree is counted (core/no_unsafe: after macro expansion);
         what is found must be the library's list to the letter. Then the
-        packages themselves with all their features.
+        packages themselves with all their features, on each target. The
+        first look is at the debug build and at the release build: code can
+        be in one of them only.
         --write   the list as found (to be read before it is committed)
         --newest  the dependencies' newest versions, not the list's: more
                   `unsafe` than the list has, or a new crate with some, fails
@@ -129,9 +131,12 @@ def look(wrapper, dirs, target, pins, every=False):
         os.makedirs(log)
         run(["cargo", "generate-lockfile", "--quiet", *offline()], cwd=t)
         what = ["-p", own[-1], "--target", target]
-        run(["cargo", "check", "--quiet", "--locked", *offline(), *what], cwd=t,
-            env={"RUSTC_WRAPPER": wrapper, "NO_UNSAFE_LOG": log, "CARGO_TARGET_DIR": os.path.join(t, "target"),
-                 "RUSTFLAGS": "", "CARGO_ENCODED_RUSTFLAGS": "", "CARGO_INCREMENTAL": "0"})
+        # (with every feature only our own packages are judged, so only they
+        # are expanded, once: what of them is in one build only has been seen)
+        for profile in ([],) if every else ([], ["--release"]):
+            run(["cargo", "check", "--quiet", "--locked", *offline(), *what, *profile], cwd=t,
+                env={"RUSTC_WRAPPER": wrapper, "NO_UNSAFE_LOG": log, "NO_UNSAFE_ONLY": " ".join(own) if every else "", "CARGO_TARGET_DIR": os.path.join(t, "target"),
+                     "RUSTFLAGS": "", "CARGO_ENCODED_RUSTFLAGS": "", "CARGO_INCREMENTAL": "0"})
         found = {}
         for name in os.listdir(log):
             with open(os.path.join(log, name)) as f:
@@ -141,11 +146,17 @@ def look(wrapper, dirs, target, pins, every=False):
         # nothing passes unseen: cargo's own word on what is in the tree
         tree = run(["cargo", "tree", "--quiet", "--locked", *offline(), *what, "-e", "normal", "--prefix", "none",
                     "--format", "{p}"], cwd=t)
-        want = {l.split()[0] for l in tree.splitlines() if l.strip()}
+        want = set(own) if every else {l.split()[0] for l in tree.splitlines() if l.strip()}
         # (a procedural macro is in the tree and runs while the crate is built)
         missed = want - {k[0] for k in found}
         if missed or not want:
             raise Failed(f"{target}: not looked at: {', '.join(sorted(missed)) or 'anything'}")
+        # a native library is code nobody here has looked at
+        meta = json.loads(run(["cargo", "metadata", "--quiet", "--format-version", "1", "--locked", *offline(),
+                               "--filter-platform", target], cwd=t))
+        native = {p["name"]: p["links"] for p in meta["packages"] if p.get("links") and p["name"] in want}
+        for (p, v, kind) in [k for k in found if k[0] in native and k[2] == "crate"]:
+            found[p, v, kind] += 1
     return found
 
 
@@ -204,10 +215,12 @@ def check(dirs, listfile, targets, write=False, newest=False, wrapper=None):
     if not newest:
         bad += [f"{t}: in the list, and not a target of toolchain.lock" for t in listed if t not in targets]
     # our own packages: every feature, and nothing the default ones do not have
-    every = look(wrapper, dirs, targets[0], {}, every=True)
-    for (p, v, kind), n in sorted(every.items()):
-        if p in own and n > found[targets[0]].get((p, v, kind), 0):
-            bad.append(f"{targets[0]}, all features: {p} {kind}: {n}")
+    with ThreadPoolExecutor(max(1, int(os.environ.get("JOBS") or 2) // 2)) as pool:
+        every = dict(zip(targets, pool.map(lambda t: look(wrapper, dirs, t, {}, every=True), targets)))
+    for t, crates in every.items():
+        for (p, v, kind), n in sorted(crates.items()):
+            if p in own and n > found[t].get((p, v, kind), 0):
+                bad.append(f"{t}, all features: {p} {kind}: {n}")
     return bad
 
 
@@ -217,9 +230,10 @@ def test():
     n = bad = 0
 
     def crate(d, name, text, deps="", more=()):
+        links = 'links = "z"\n' if any(rel == "build.rs" and "link-lib" in s for rel, s in more) else ""
         os.makedirs(os.path.join(d, name, "src"))
         with open(os.path.join(d, name, "Cargo.toml"), "w") as f:
-            f.write(f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2021"\n[features]\nmore = []\n[dependencies]\n{deps}')
+            f.write(f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2021"\n{links}[features]\nmore = []\n[dependencies]\n{deps}')
         for rel, s in (("src/lib.rs", text), *more):
             with open(os.path.join(d, name, rel), "w") as f:
                 f.write(s)
@@ -234,6 +248,10 @@ def test():
         ("unsafe by std's macro, under forbid", CLEAN + "thread_local!(static T: String = String::new());", "", (), "top"),
         ("a foreign block of an older edition", CLEAN, "extern \"C\" { pub fn abs(x: i32) -> i32; }", (), "under"),
         ("unsafe in a build script", CLEAN, "", (("build.rs", "fn main() { unsafe { std::hint::assert_unchecked(true) } }"),), "under"),
+        ("a native library", CLEAN, "", (("build.rs", "fn main() { println!(\"cargo:rustc-link-lib=z\") }"),), "under own crate"),
+        ("unsafe in the release build only", CLEAN, "#[cfg(not(debug_assertions))] pub fn f() { unsafe { std::hint::assert_unchecked(true) } }", (), "under"),
+        ("unsafe in the debug build only", CLEAN, "#[cfg(debug_assertions)] pub fn f() { unsafe { std::hint::assert_unchecked(true) } }", (), "under"),
+        ("the process's own memory written as a file", CLEAN + "pub fn f() { let _ = std::fs::write(\"/proc/self/mem\", [0]); }", "", (), "top"),
         ("unsafe behind a feature of our own", "#[cfg(feature = \"more\")] pub fn f() { unsafe { std::hint::assert_unchecked(true) } }", "", (), "top"),
     ]
     for what, top, under, more, where in cases:

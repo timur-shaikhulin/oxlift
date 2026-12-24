@@ -17,7 +17,9 @@ def jobs(J, SMOKE, S, END):
     builds, and their Rust the committed one: a test of the translator)."""
     return [
         J("lit", "./oxlift run lit", 1, 0.5, 5, tiers=SMOKE),
-        J("crt", '(cd "$G/snap/runtime" && CARGO_TARGET_DIR=$G/crt-target cargo test --release)', 1, 1, 15,
+        J("crt", '. ./toolchain.lock; (cd "$G/snap/runtime" && export CARGO_TARGET_DIR=$G/crt-target; cargo test --release '
+          # (its own numbers for the system are the system's: host.rs, same_numbers)
+          '&& for t in $CRATE_TARGETS; do case $t in *windows*) ;; *) cargo check --tests --target $t || exit 1;; esac; done)', 1, 1, 25,
           tiers=SMOKE, jobs=2),
         J("safe", "./oxlift run c-tests", 2, 3, 40, tiers=SMOKE, jobs=4, inputs=("lang/c/tests",)),
         J("examples", "EXAMPLES_OUT=$G/examples ./oxlift run examples", 2, 3, 40, tiers=SMOKE, jobs=4,

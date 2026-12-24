@@ -12887,10 +12887,10 @@ index 0000000000..ed770db01a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..9a16da86cb
+index 0000000000..4eb2bd558c
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,10736 @@
+@@ -0,0 +1,10754 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -13017,23 +13017,24 @@ index 0000000000..9a16da86cb
 +}
 +
 +/// The library's description of a result code (its errstr), from an
-+/// instance made for the purpose; each thread keeps what was said.
++/// instance made for the purpose; what was said is kept.
 +fn code_to_string(code: i32) -> String {
-+    thread_local!(static SAID: RefCell<std::collections::BTreeMap<i32, String>> = const { RefCell::new(std::collections::BTreeMap::new()) });
-+    SAID.with(|c| {
-+        if let Some(s) = c.borrow().get(&code) {
-+            return s.clone();
-+        }
-+        let Some(mut l) = capi::Library::try_new() else {
-+            return if code & 0xff == l1::NOMEM { "out of memory" } else { "Unknown error code" }.to_owned();
-+        };
-+        let s = match l1::errstr(&mut l, code) {
-+            Some(s) => s.to_string_lossy().into_owned(),
-+            None => "Unknown error code".to_owned(),
-+        };
-+        c.borrow_mut().insert(code, s.clone());
-+        s
-+    })
++    static SAID: std::sync::Mutex<std::collections::BTreeMap<i32, String>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
++    // (never waited for: a child made by `fork` may have it locked for ever)
++    if let Some(s) = SAID.try_lock().ok().and_then(|said| said.get(&code).cloned()) {
++        return s;
++    }
++    let Some(mut l) = capi::Library::try_new() else {
++        return if code & 0xff == l1::NOMEM { "out of memory" } else { "Unknown error code" }.to_owned();
++    };
++    let s = match l1::errstr(&mut l, code) {
++        Some(s) => s.to_string_lossy().into_owned(),
++        None => "Unknown error code".to_owned(),
++    };
++    if let Ok(mut said) = SAID.try_lock() {
++        said.insert(code, s.clone());
++    }
++    s
 +}
 +
 +/// A new instance of the library, or the library's own error when there is
@@ -14763,11 +14764,28 @@ index 0000000000..9a16da86cb
 +    }
 +}
 +
-+/// This thread's token (never 0).
++/// This thread's token (never 0): the number in its `ThreadId`, which is not
++/// 0 and no other thread's, as it gives it to who hashes it. (`thread_local!`
++/// is `unsafe` once expanded.)
 +fn thread_token() -> u64 {
-+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-+    thread_local!(static TOKEN: u64 = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-+    TOKEN.with(|t| *t)
++    use std::hash::{Hash, Hasher};
++    struct Number(u64);
++    impl Hasher for Number {
++        fn write(&mut self, bytes: &[u8]) {
++            for b in bytes {
++                self.0 = (self.0 ^ *b as u64).wrapping_mul(0x100_0000_01b3);
++            }
++        }
++        fn write_u64(&mut self, n: u64) {
++            self.0 = n;
++        }
++        fn finish(&self) -> u64 {
++            self.0.max(1)
++        }
++    }
++    let mut n = Number(0xcbf2_9ce4_8422_2325);
++    std::thread::current().id().hash(&mut n);
++    n.finish()
 +}
 +
 +impl LibCell {
