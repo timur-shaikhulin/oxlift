@@ -1323,14 +1323,16 @@ pub(super) mod shared {
         /// what is still added to it is in no file when it is closed. (It
         /// can still copy its log into the database by a checkpoint, which
         /// keeps what it had. In C the new one cuts the index, and the first
-        /// gets errors, for that too.)
+        /// gets errors, for that too.) But it writes on if it is this one that
+        /// has the name no more (`named`): a connection to a file that was
+        /// replaced, which had no log and finds the new one's by the name.
         pub fn new(
-            key: Key, file: Id, owner: u64, os: impl FnOnce() -> Result<(OsFile, bool, Option<OsFile>), i32>,
+            key: Key, file: Id, owner: u64, named: bool, os: impl FnOnce() -> Result<(OsFile, bool, Option<OsFile>), i32>,
         ) -> Result<Use, i32> {
             let mut all = all();
             let others = all.iter().filter(|(k, _)| **k != key).filter_map(|(k, (f, _))| Some((k, f.upgrade()?)));
             if let Some((other, f)) = others.into_iter().find(|(_, f)| f.file == file) {
-                if let (Key::Index(_), Key::Index(_)) = (other, key) {
+                if let (Key::Index(_), Key::Index(_), true) = (other, key, named) {
                     locked(&f.state).index.displaced = true;
                 }
                 return Err(abi::EAGAIN);
@@ -1509,8 +1511,19 @@ pub(super) mod shared {
         /// has a lock on the file, and only what this process can own.
         pub fn part(&self, i: usize, to: &mut [u8]) -> Result<(), i32> {
             let st = &mut *locked(&self.file.state);
-            if !st.writable || !st.locks.iter().any(|r| r.owner == self.owner) {
+            if !st.locks.iter().any(|r| r.owner == self.owner) {
                 return Err(abi::ENODEV);
+            }
+            if !st.writable {
+                // (another process has the index: SQLite is to ask for a lock
+                // on it, which a header of zeros, that is none, makes it do.
+                // It is refused that and says "busy", not an I/O error:
+                // ox-sqlite issue 170)
+                if st.os_test(WRITER, WRITER + 1, abi::F_RDLCK, true)? == abi::F_UNLCK {
+                    return Err(abi::ENODEV);
+                }
+                to.fill(0);
+                return Ok(());
             }
             if st.index.parts.is_empty() && !st.kept.is_empty() {
                 st.zeros()?;
@@ -1754,6 +1767,12 @@ fn index_of(m: &Core, fd: i32) -> Option<i32> {
     plat::in_use(&m.posix, *db)?.0.has_database().then_some(*db)
 }
 
+/// Whether the file of `fd` still has the name it was opened by.
+fn is_named(m: &Core, fd: i32) -> bool {
+    let name = m.posix.names.iter().find(|(f, _)| *f == fd);
+    name.is_none_or(|(_, n)| (plat::NAMES.id)(n) == file_id(m, fd))
+}
+
 /// `fcntl`'s record locks: the instance's among this process's
 /// (`shared`), this process's among the system's.
 fn record_lock(m: &mut M, fd: i32, cmd: i32, p: Ptr) -> Result<i32, i32> {
@@ -1832,7 +1851,8 @@ pub(super) fn exit_status_raw(s: std::process::ExitStatus) -> i32 {
 
 /// Convert a host filesystem path to the guest POSIX representation used by
 /// the translated Unix VFS. On Unix this is the raw byte string; on Windows
-/// drive letters become `/C:/...` and UNC paths `//server/share/...`.
+/// drive letters become `/C:/...`, and a share `/\\server\share/...`: SQLite's
+/// `unixFullPathname` makes one of two slashes (ox-sqlite issue 178).
 #[cfg(unix)]
 pub(super) fn from_host_path(p: &std::path::Path) -> Vec<u8> {
     os_str_to_bytes(p.as_os_str())
@@ -1848,6 +1868,9 @@ pub(super) fn from_host_path(p: &Path) -> Vec<u8> {
     } else {
         s
     };
+    if let Some(rest) = s.strip_prefix("//") {
+        return format!(r"/\\{}", rest.replacen('/', "\\", 1)).into_bytes();
+    }
     let b = s.as_bytes();
     if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
         let mut out = Vec::with_capacity(b.len() + 1);
@@ -1878,6 +1901,26 @@ pub(super) fn to_host_path(raw: &[u8]) -> WinPath {
         return WinPath::VirtualRoot;
     }
     let s = String::from_utf8_lossy(raw);
+    // A share, or a name from the drive's root, with the directory before it
+    // that `unixFullPathname` puts there.
+    if let Some(at) = s.rfind("/\\") {
+        let name = s[at + 1..].replace('/', "\\");
+        let name = name.strip_prefix(r"\\?\UNC\").map_or_else(|| name.clone(), |n| format!(r"\\{n}"));
+        let share = name.strip_prefix(r"\\").is_some_and(|n| !n.starts_with(['?', '.', '\\']));
+        if share {
+            return WinPath::Host(PathBuf::from(name));
+        }
+        if !name.starts_with(r"\\") {
+            let before = &s.as_bytes()[..at];
+            let is = |d: &PathBuf| {
+                let d = from_host_path(d);
+                d == before || d.strip_suffix(b"/") == Some(before)
+            };
+            if let Some(dir) = std::env::current_dir().ok().filter(is) {
+                return WinPath::Host(dir.join(name));
+            }
+        }
+    }
     let b = s.as_bytes();
     // Find the last absolute Windows root marker in `s` so `/D:/cwd/C:\foo.db`
     // and `/D:/cwd/C:/foo.db` resolve to `C:\foo.db`.
@@ -2191,7 +2234,7 @@ mod plat {
             Some(db) => shared::Key::Index(file(db)?.id),
             None => f.key,
         };
-        let u = Arc::new(shared::Use::new(key, id, m.id, || {
+        let u = Arc::new(shared::Use::new(key, id, m.id, db.is_none_or(|db| super::is_named(m, db)), || {
             Ok((lock_file(m, fd)?, writable, db.map(|db| lock_file(m, db)).transpose()?))
         })?);
         for (_, f) in m.posix.fd_files.iter_mut().filter(|(n, f)| *n == fd || f.key == key && f.apart == apart) {
@@ -2621,7 +2664,7 @@ pub(super) use plat::open_files;
 mod plat {
     use super::*;
     use std::os::windows::fs::FileExt;
-    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::sync::Arc;
 
     const FILE_SHARE_ALL: u32 = 1 | 2 | 4; // FILE_SHARE_READ | WRITE | DELETE
@@ -2657,8 +2700,15 @@ mod plat {
         *all.entry(key.to_owned()).or_insert(next)
     }
 
-    /// The files the instances have open, by their numbers, and the last number.
-    type Numbers = (u64, Vec<(u64, std::sync::Weak<File>)>);
+    /// A handle of a file an instance has open, and the file's number.
+    pub struct Numbered {
+        pub number: u64,
+        /// when the file was made, as it was said then
+        created: Option<u64>,
+        pub file: std::sync::Weak<File>,
+    }
+    /// The last number, and the files the instances have open.
+    type Numbers = (u64, Vec<Numbered>);
     pub fn open_files() -> std::sync::MutexGuard<'static, Numbers> {
         static OPEN: std::sync::Mutex<Numbers> = std::sync::Mutex::new((0, Vec::new()));
         OPEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2674,26 +2724,62 @@ mod plat {
     /// which would have got none; and none can be locked whole meanwhile.)
     /// `stays`: an instance has the handle from now on.
     fn number(f: &Arc<File>, stays: bool) -> u64 {
-        let (last, open) = &mut *open_files();
-        open.retain(|(_, f)| f.strong_count() > 0);
+        let numbers = &mut *open_files();
+        let created = created(f);
+        let known = known(&numbers.1, f, created);
+        add(numbers, f, created, known, stays)
+    }
+
+    /// When a file was made, as the system says now: two files may say the
+    /// same, and one file another time later (on a share).
+    fn created(f: &File) -> Option<u64> {
+        f.metadata().ok().map(|md| md.creation_time())
+    }
+
+    /// The number `f`'s file has. Each other file costs a lock, much with
+    /// many of them (ox-sqlite issue 181): those made at the same time first,
+    /// then those opened last, as a journal is.
+    fn known(open: &[Numbered], f: &Arc<File>, created: Option<u64>) -> Option<u64> {
         let at = (1 << 62) + 2 * std::process::id() as i64;
         let lock = |f: &Arc<File>, at| shared::guard(f, at, at + 1, true);
-        let mine = lock(f, at);
         // (refused, `f` has a number of its own: to an instance that has the
         // file by another one it is another process, by the system's locks)
-        let same = |o: &Arc<File>| {
-            let second = lock(o, at + 1);
-            mine.is_ok() && second.is_ok() && matches!(lock(o, at), Err(abi::EAGAIN))
+        let _mine = lock(f, at).ok()?;
+        let taken = |o: &Arc<File>| matches!(lock(o, at), Err(abi::EAGAIN));
+        let same = |o: &&Numbered| {
+            o.file.upgrade().is_some_and(|o| {
+                taken(&o) && {
+                    let second = lock(&o, at + 1);
+                    second.is_ok() && taken(&o)
+                }
+            })
         };
-        let known = open.iter().find(|(_, o)| o.upgrade().is_some_and(|o| same(&o))).map(|(n, _)| *n);
-        let n = known.unwrap_or_else(|| {
+        let likely = |o: &&Numbered| o.created == created;
+        let last_first = || open.iter().rev();
+        last_first().filter(likely).find(same).or_else(|| last_first().filter(|o| !likely(o)).find(same)).map(|o| o.number)
+    }
+
+    /// Gives `f` the number `known`, or a new one.
+    fn add((last, open): &mut Numbers, f: &Arc<File>, created: Option<u64>, known: Option<u64>, stays: bool) -> u64 {
+        let number = known.unwrap_or_else(|| {
             *last += 1;
             *last
         });
         if stays {
-            open.push((n, Arc::downgrade(f)));
+            open.retain(|o| o.file.strong_count() > 0);
+            open.push(Numbered { number, created, file: Arc::downgrade(f) });
         }
-        n
+        number
+    }
+
+    /// The file `o` makes at `host`, with its number, if there was none: no
+    /// handle can be another one of it, so none is asked.
+    fn new_file(o: &std::fs::OpenOptions, host: &Path) -> Option<(Arc<File>, u64)> {
+        // (who opens it from now on gets its number after this one)
+        let numbers = &mut *open_files();
+        let f = Arc::new(o.clone().create_new(true).open(host).ok()?);
+        let n = add(numbers, &f, created(&f), None, true);
+        Some((f, n))
     }
 
     pub const NAMES: shared::Names = shared::Names {
@@ -2716,6 +2802,22 @@ mod plat {
             open.map(Arc::new).is_ok_and(|f| number(&f, true) == number_at(&q))
         },
     };
+
+    /// Makes `call` again while another program has the file for a moment (a
+    /// virus scanner, a backup), as SQLite does on Windows (`winRetryIoerr`):
+    /// for 1.4 seconds in all (ox-sqlite issue 179).
+    fn patiently<T>(codes: &[i32], mut call: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+        for n in 1..=10 {
+            match call() {
+                Err(e) if e.raw_os_error().is_some_and(|c| codes.contains(&c)) => std::thread::sleep(std::time::Duration::from_millis(25 * n)),
+                r => return r,
+            }
+        }
+        call()
+    }
+    const ACCESS_DENIED: i32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
+    const LOCK_VIOLATION: i32 = 33;
 
     /// The number of the file at a path (0: it cannot be opened).
     fn number_at(p: &Path) -> u64 {
@@ -2749,7 +2851,7 @@ mod plat {
             Some(db) => entry(&m.posix, db).map(|(db, ..)| shared::Key::Index((1, db.ino))).ok_or(abi::EBADF)?,
             None => shared::Key::File(id),
         };
-        let u = Arc::new(shared::Use::new(key, id, m.id, || {
+        let u = Arc::new(shared::Use::new(key, id, m.id, db.is_none_or(|db| super::is_named(m, db)), || {
             Ok((lock_file(m, fd)?, e.writable, db.map(|db| lock_file(m, db)).transpose()?))
         })?);
         if let Some(Some(e)) = m.posix.win_files.get_mut(idx) {
@@ -2953,10 +3055,19 @@ mod plat {
         if is_trunc && !is_excl {
             o.truncate(true);
         }
-        match both.map_or_else(|| o.open(&host), Ok) {
-            Ok(f) => {
-                let file = std::sync::Arc::new(f);
+        // (not for a refused access: a file that is only to read says so at once)
+        let new = if is_creat && both.is_none() { new_file(&o, &host) } else { None };
+        let opened = new.map_or_else(
+            || {
+                let f = both.map_or_else(|| patiently(&[SHARING_VIOLATION, LOCK_VIOLATION], || o.open(&host)), Ok)?;
+                let file = Arc::new(f);
                 let ino = number(&file, true);
+                Ok((file, ino))
+            },
+            Ok::<_, std::io::Error>,
+        );
+        match opened {
+            Ok((file, ino)) => {
                 // One shared OS handle inside this Core, so mandatory
                 // LockFileEx never blocks another logical fd of the instance.
                 let idx = match find_open(m, ino) {
@@ -3318,42 +3429,42 @@ mod plat {
             WinPath::Urandom => return fail(m, abi::EACCES),
         };
         let open_idx = find_open(m, number_at(&host));
-        if open_idx.is_none() {
-            match std::fs::remove_file(&host) {
-                Ok(()) => return 0,
-                Err(e) => {
-                    // If missing, return ENOENT immediately; if sharing violation (another handle),
-                    // fall through to rename-aside so recreating `-journal`/`-wal` does not hit DELETE_PENDING.
-                    let raw = e.raw_os_error();
-                    if raw != Some(5) && raw != Some(32) && raw != Some(33) {
-                        return fail(m, errno_of(&e));
-                    }
+        match patiently(&[ACCESS_DENIED, SHARING_VIOLATION, LOCK_VIOLATION], || remove(&host, open_idx.is_some())) {
+            Ok(None) => {}
+            Ok(Some(trash)) => {
+                if let Some(Some(entry)) = open_idx.and_then(|idx| m.posix.win_files.get_mut(idx)) {
+                    entry.pending_unlink.push(trash);
                 }
+            }
+            // (a directory is refused as a file that is held is)
+            Err(_) if host.is_dir() => return fail(m, abi::EISDIR),
+            Err(e) => return fail(m, errno_of(&e)),
+        }
+        0
+    }
+
+    /// Removes a file, which the instance has `open` or not. What is left of
+    /// one that is open: under which name.
+    fn remove(host: &Path, open: bool) -> std::io::Result<Option<PathBuf>> {
+        if !open {
+            match std::fs::remove_file(host) {
+                // (another handle has it)
+                Err(e) if matches!(e.raw_os_error(), Some(ACCESS_DENIED | SHARING_VIOLATION | LOCK_VIOLATION)) => {}
+                r => return r.map(|()| None),
             }
         }
         // Rename the open file out of the way in the same directory so Windows
         // STATUS_DELETE_PENDING never blocks recreating the same filename.
-        match std::fs::metadata(&host) {
-            Ok(md) if md.is_dir() => return fail(m, abi::EISDIR),
-            Ok(_) => {}
-            Err(e) => return fail(m, errno_of(&e)),
+        if std::fs::metadata(host)?.is_dir() {
+            return Err(std::io::ErrorKind::IsADirectory.into());
         }
         // (the process's: another instance's file may still have its name)
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let name = host.file_name().and_then(|n| n.to_str()).unwrap_or("file");
         let trash = host.with_file_name(format!(".{name}.oxdel.{}.{seq}", std::process::id()));
-        if let Err(e) = std::fs::rename(&host, &trash) {
-            return fail(m, errno_of(&e));
-        }
-        if std::fs::remove_file(&trash).is_err() {
-            if let Some(idx) = open_idx {
-                if let Some(Some(entry)) = m.posix.win_files.get_mut(idx) {
-                    entry.pending_unlink.push(trash);
-                }
-            }
-        }
-        0
+        std::fs::rename(host, &trash)?;
+        Ok(std::fs::remove_file(&trash).is_err().then_some(trash))
     }
 
     pub fn access(m: &mut M, p: Ptr, mode: i32) -> i32 {

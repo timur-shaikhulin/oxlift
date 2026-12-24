@@ -168,6 +168,9 @@ Each runs with `cargo run --example NAME` in the crate's folder.
   Linux, a change while the program runs has no effect.
 - **A statement that waits for a lock** is tried again after each wait, and a
   progress handler is called for the steps of each try.
+- **An aggregate's state is `'static`.** `Aggregate<A, T>` needs an `A`
+  that borrows nothing (rusqlite's may), as safe Rust cannot keep another
+  between the calls for two rows.
 - **`ffi`.** `code_to_str` gives SQLite's own text for a code, which is worded
   otherwise than rusqlite's. The constants `SQLITE_TRACE_*`,
   `SQLITE_PREPARE_*`, `SQLITE_DESERIALIZE_*` and `SQLITE_SERIALIZE_NOCOPY` are
@@ -189,8 +192,10 @@ query of the database before each. rusqlite's other features
 (`bundled`, `modern_sqlite`, `functions`, `vtab`, `backup`, `blob`,
 `session`, `preupdate_hook`, `hooks`, `trace`, `limits`, `serialize`,
 `column_metadata`, `column_decltype`, `collation`, `cache`, `wal`,
-`window` and `fallible_uint`) are accepted, and change
-nothing: the engine always has what they turn on.
+`window`, `fallible_uint`, and those that say how SQLite's C is built or
+bound) are accepted, and change nothing: the engine always has what they
+turn on. Cargo refuses the ones for what is not available: `load_extension`,
+`loadable_extension`, `pointer` and SQLCipher's.
 
 `chrono` is here for programs that already use it with rusqlite. Its authors
 no longer maintain it and recommend `jiff` or `time`

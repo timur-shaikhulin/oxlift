@@ -70,10 +70,12 @@ double` values (clang is told to make none of the first kind:
   `crt::c::malloc(mem, rt, n)`). A slice cannot grow while it is lent: a
   program's memory is made once (2 GiB of zero pages, used as touched);
   a library instance's is made once too, all the 4 GiB an address can name
-  (on Windows, which sets memory aside when it is asked for, it starts at
-  64 MiB) and its owner doubles it between
-  calls when more than half is in use (`Core::grown`), so one call can
-  use at least as much again as is in use. Where the process has a limit
+  (on Windows, which sets memory aside when it is asked for, the first one
+  starts at 512 MiB and further ones at less, 64 MiB at least; not at more
+  than an eighth of what the system has left, if that is more) and its owner
+  doubles it between calls when more than half is in use or a block was
+  refused (`Core::grown`), so one call can use at least as much again as is
+  in use, and one that ran out of memory has more when it is tried again. Where the process has a limit
   (`ulimit -v`, `ulimit -d`), the first instance takes about half of what
   is left and later ones a share of the rest, down to 2.3 MiB, so one call
   can use a part of the limit, not all of it. When there is not even that,
@@ -155,7 +157,7 @@ double` values (clang is told to make none of the first kind:
   counts until it is gone or empty: a connection by the first name copies it
   into the database. The process knows of it only if it had the log open. On
   Windows two handles are one file's if a lock by
-  one refuses the other, and a shared lock is exchanged for an exclusive one
+  one refuses the other (a file the call itself made is a new one), and a shared lock is exchanged for an exclusive one
   with SQLite's PENDING byte locked, since the system has no such exchange.
 * **A child made by `fork` is another process** to the files its parent has
   open (ox-sqlite issue 111), though it has a copy of what crt knows of them,

@@ -104,6 +104,48 @@ fn a_write_that_cannot_commit_counts_no_rows() -> Result<()> {
     Ok(())
 }
 
+/// A full-text table writes its index at the COMMIT, by statements that count
+/// rows of their own (ox-sqlite issue 186).
+#[test]
+fn a_write_to_a_full_text_table_counts_its_own_rows() -> Result<()> {
+    let d = Dir::new("fts");
+    for mode in ["delete", "wal"] {
+        let c = d.open(&format!("{mode}.db"));
+        let _: String = c.query_row(&format!("PRAGMA journal_mode = {mode}"), [], |r| r.get(0))?;
+        c.execute_batch("CREATE VIRTUAL TABLE f USING fts5(t)")?;
+        c.busy_timeout(Duration::from_secs(5))?;
+        for (sql, n) in [
+            ("INSERT INTO f VALUES ('a'), ('b'), ('c'), ('d'), ('e')", 5),
+            ("UPDATE f SET t = 'z' WHERE rowid < 4", 3),
+            ("DELETE FROM f WHERE rowid > 1", 4),
+            ("DELETE FROM f WHERE rowid > 1", 0),
+        ] {
+            assert_eq!((c.execute(sql, [])?, c.changes()), (n, n as u64), "{mode}: {sql}");
+        }
+    }
+    Ok(())
+}
+
+/// The rows a DROP deletes for a foreign key's sake are not counted if the
+/// key then refuses it (ox-sqlite issue 188).
+#[test]
+fn a_refused_drop_counts_no_rows() -> Result<()> {
+    let d = Dir::new("drop");
+    for defer in ["", "DEFERRABLE INITIALLY DEFERRED"] {
+        let c = d.open(&format!("{}.db", defer.len()));
+        c.execute_batch(&format!(
+            "PRAGMA foreign_keys = ON; CREATE TABLE par(id INTEGER PRIMARY KEY); CREATE TABLE kid(p REFERENCES par {defer});
+             INSERT INTO par VALUES (1), (2), (3); INSERT INTO kid VALUES (1)"
+        ))?;
+        c.busy_timeout(Duration::from_secs(5))?;
+        let before = (c.changes(), c.total_changes());
+        assert!(c.execute_batch("DROP TABLE par").is_err());
+        assert_eq!(c.total_changes(), before.1, "{defer}");
+        assert_eq!(int(&c, "SELECT count(*) FROM par"), 3);
+    }
+    Ok(())
+}
+
 #[test]
 fn a_commit_hook_that_refuses_beside_a_reader() -> Result<()> {
     let d = Dir::new("hook");

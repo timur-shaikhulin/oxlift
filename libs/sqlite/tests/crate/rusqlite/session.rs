@@ -5,7 +5,7 @@
 
 use ::ox_rusqlite::fallible_streaming_iterator::FallibleStreamingIterator;
 use ::ox_rusqlite::session::{Changeset, ConflictAction, ConflictType, Session};
-use ::ox_rusqlite::{Connection, ErrorCode, Result};
+use ::ox_rusqlite::{Connection, ErrorCode, InterruptHandle, Result};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::sync::Arc;
@@ -139,6 +139,136 @@ fn a_session_waits_to_read() -> Result<()> {
     assert_eq!(s.changeset()?.iter()?.count()?, 1);
     drop(s);
     drop((a, b));
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+/// Rows enough for the library to look for an interrupt.
+const MANY: &str = "INSERT INTO t WITH RECURSIVE n(i) AS (SELECT 10 UNION ALL SELECT i + 1 FROM n WHERE i < 3000) SELECT i, i FROM n";
+
+fn interrupted<T>(r: Result<T>) -> bool {
+    r.err().and_then(|e| e.sqlite_error_code()) == Some(ErrorCode::OperationInterrupted)
+}
+
+/// An interrupt that comes while nothing runs stops nothing, a session's call
+/// as little as a statement (ox-sqlite issue 173).
+#[test]
+fn an_interrupt_before_the_call_is_not_for_it() -> Result<()> {
+    let (d, a, b) = two("idle")?;
+    let handle = b.get_interrupt_handle();
+    b.execute_batch("ATTACH ':memory:' AS m; CREATE TABLE m.t(id INTEGER PRIMARY KEY, x)")?;
+    for begin in ["", "BEGIN"] {
+        b.execute_batch(begin)?;
+        let mut s = Session::new(&b)?;
+        s.attach(None::<&str>)?;
+        b.execute_batch(MANY)?;
+        handle.interrupt();
+        assert_eq!(s.changeset()?.iter()?.count()?, 2991, "{begin}");
+        handle.interrupt();
+        let cs = s.patchset()?;
+        assert_eq!(cs.iter()?.count()?, 2991, "{begin}");
+        drop(s);
+        let mut s = Session::new(&b)?;
+        handle.interrupt();
+        s.diff("m", "t")?;
+        assert_eq!(s.changeset()?.iter()?.count()?, 2991, "{begin}");
+        drop(s);
+        b.execute_batch("DELETE FROM t")?;
+        handle.interrupt();
+        b.apply(&cs, None::<fn(&str) -> bool>, |_, _| ConflictAction::SQLITE_CHANGESET_ABORT)?;
+        assert_eq!(b.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0))?, 2991, "{begin}");
+        b.execute_batch("DELETE FROM t")?;
+    }
+    b.execute_batch("COMMIT")?;
+    drop((a, b));
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+thread_local! {
+    // (rusqlite's `busy_handler` takes a plain function)
+    static OTHER: std::cell::RefCell<Option<(InterruptHandle, Connection)>> = const { std::cell::RefCell::new(None) };
+}
+
+fn interrupts(n: i32) -> bool {
+    if let Some((handle, other)) = OTHER.take() {
+        handle.interrupt();
+        other.execute_batch("COMMIT").unwrap();
+    }
+    n < 5
+}
+
+/// `f` while another connection of `d` has the database for itself, which
+/// interrupts `b` and lets go as it is waited for (`interrupts`).
+fn interrupted_as_it_waits<R>(d: &std::path::Path, b: &Connection, f: impl FnOnce() -> R) -> R {
+    let other = Connection::open(d.join("s.db")).unwrap();
+    other.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    OTHER.set(Some((b.get_interrupt_handle(), other)));
+    let r = f();
+    assert!(OTHER.take().is_none(), "it did not wait");
+    r
+}
+
+/// One that comes while the call waits ends it, however little it has to do,
+/// and nothing after it; the session is of no use any more, as in SQLite
+/// (ox-sqlite issue 173).
+#[test]
+fn an_interrupt_ends_a_waiting_call() -> Result<()> {
+    let (d, a, mut b) = two("intr")?;
+    b.busy_handler(Some(interrupts))?;
+    b.execute_batch("ATTACH ':memory:' AS m; CREATE TABLE m.t(id INTEGER PRIMARY KEY, x)")?;
+    let works = |begin: &str| -> Result<()> {
+        assert_eq!(b.is_autocommit(), begin.is_empty());
+        assert_eq!(rows(&b)?, "five,old", "{begin}");
+        b.execute_batch(if begin.is_empty() { "" } else { "COMMIT" })
+    };
+    b.execute_batch("INSERT INTO t VALUES (5, 'five')")?;
+    for begin in ["", "BEGIN"] {
+        for patch in [false, true] {
+            let mut s = Session::new(&b)?;
+            s.attach(None::<&str>)?;
+            b.execute_batch("UPDATE t SET x = 5; UPDATE t SET x = 'five'; UPDATE u SET x = 'old'")?;
+            b.execute_batch(begin)?;
+            let mut make = || if patch { s.patchset() } else { s.changeset() };
+            assert!(interrupted(interrupted_as_it_waits(&d, &b, &mut make)), "{begin} {patch}");
+            assert!(interrupted(make()), "{begin} {patch}");
+            drop(s);
+            works(begin)?;
+        }
+        let mut s = Session::new(&b)?;
+        b.execute_batch(begin)?;
+        assert!(interrupted(interrupted_as_it_waits(&d, &b, || s.diff("m", "t"))), "{begin}");
+        works(begin)?;
+        b.execute_batch(begin)?;
+        let r = interrupted_as_it_waits(&d, &b, || apply(&b).0);
+        assert!(interrupted(r), "{begin}");
+        works(begin)?;
+        // (the session is made anew, the interrupt gone)
+        drop(s);
+        let mut s = Session::new(&b)?;
+        s.diff("m", "t")?;
+        assert_eq!(s.changeset()?.iter()?.count()?, 1);
+    }
+    drop((a, b));
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+/// A reader that the filter closes is not waited for (ox-sqlite issue 171).
+#[test]
+fn apply_does_not_wait_for_a_reader_its_filter_drops() -> Result<()> {
+    let (d, a, b) = two("dropped")?;
+    b.busy_timeout(Duration::ZERO)?;
+    a.execute_batch("BEGIN; SELECT * FROM t")?;
+    assert_eq!(rows(&a)?, "old");
+    let reader = std::sync::Mutex::new(Some(a));
+    let filter = move |_: &str| {
+        drop(reader.lock().unwrap().take());
+        true
+    };
+    b.apply(&changes()?, Some(filter), |_, _| ConflictAction::SQLITE_CHANGESET_REPLACE)?;
+    assert_eq!(rows(&b)?, "new,new");
+    drop(b);
     let _ = std::fs::remove_dir_all(&d);
     Ok(())
 }

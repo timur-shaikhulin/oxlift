@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 use ::ox_rusqlite::trace::{TraceEvent, TraceEventCodes};
-use ::ox_rusqlite::{Connection, ErrorCode, Result, StatementStatus};
+use ::ox_rusqlite::{Connection, Error, ErrorCode, Result, StatementStatus};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::Duration;
 
@@ -655,6 +655,193 @@ fn a_writer_with_the_file_attached_has_its_turn() -> Result<()> {
         Ok(())
     })?;
     drop(a);
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+/// What an old schema has no name for may be in the new one: a prepare waits
+/// to see it, and fails only if it is not, or when the time is over.
+#[test]
+fn a_name_the_old_schema_has_not_is_waited_for() -> Result<()> {
+    let (d, mut a, b) = two("old-schema")?;
+    let text = |e: ::ox_rusqlite::Error| e.to_string();
+    for (ddl, sql) in [
+        ("CREATE TABLE u(a)", "SELECT * FROM u"),
+        ("ALTER TABLE t ADD COLUMN c", "SELECT c FROM t"),
+        ("CREATE INDEX i ON t(x)", "SELECT x FROM t INDEXED BY i"),
+        ("CREATE VIEW v AS SELECT 7", "SELECT * FROM v"),
+    ] {
+        b.query_row("SELECT count(*) FROM t", [], |_| Ok(()))?;
+        a.execute_batch(ddl)?;
+        a.execute_batch("BEGIN EXCLUSIVE")?;
+        b.busy_timeout(Duration::from_millis(20))?;
+        let e = b.prepare(sql).map(|_| ()).unwrap_err();
+        assert!(text(e).starts_with("no such"), "{sql}");
+        a.execute_batch("COMMIT")?;
+        b.busy_timeout(Duration::from_secs(20))?;
+        held(&mut a, "BEGIN EXCLUSIVE", || b.prepare(sql).map(|_| ()))?;
+    }
+    let e = held(&mut a, "BEGIN EXCLUSIVE", || b.prepare("SELECT * FROM nowhere").map(|_| ())).unwrap_err();
+    let e = text(e);
+    assert!(e.starts_with("no such table: nowhere"), "{e}");
+    drop((a, b));
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+/// A statement that has nothing to do in the new schema waits for nobody,
+/// though in the old one it was a write.
+#[test]
+fn a_write_of_the_old_schema_only_does_not_wait() -> Result<()> {
+    let (d, a, b) = two("nothing-to-do")?;
+    b.busy_timeout(Duration::from_millis(20))?;
+    for (make, gone) in [
+        ("CREATE TABLE u(a)", "DROP TABLE IF EXISTS u"),
+        ("CREATE INDEX i ON t(x)", "DROP INDEX IF EXISTS i"),
+        ("CREATE VIEW v AS SELECT 1", "DROP VIEW IF EXISTS v"),
+        ("CREATE INDEX i ON t(x)", "REINDEX"),
+    ] {
+        a.execute_batch(make)?;
+        b.query_row("SELECT count(*) FROM t", [], |_| Ok(()))?;
+        a.execute_batch(if gone == "REINDEX" { "DROP INDEX i" } else { gone })?;
+        let mut reads = a.prepare("SELECT x FROM t")?;
+        let mut rows = reads.query([])?;
+        rows.next()?;
+        assert!(b.execute_batch(gone).is_ok(), "{gone}");
+        // (one that has something to do does)
+        assert_eq!(b.execute("INSERT INTO t VALUES (3)", []).unwrap_err().sqlite_error_code(), Some(ErrorCode::DatabaseBusy), "{gone}");
+        drop(rows);
+        assert_eq!(b.execute("INSERT INTO t VALUES (3)", [])?, 1, "{gone}");
+    }
+    drop((a, b));
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+/// A connection that reads the file and is closed by a function or a hook of
+/// a write is gone when that commits: nobody is waited for (ox-sqlite issue
+/// 171).
+#[test]
+fn a_reader_dropped_during_the_write_is_not_waited_for() -> Result<()> {
+    use ::ox_rusqlite::functions::FunctionFlags;
+    use std::sync::{Arc, Mutex};
+    for how in ["f", "hook", "returning", "handler"] {
+        let (d, mut a, b) = two(&format!("dropped-{how}"))?;
+        a.busy_timeout(Duration::ZERO)?;
+        b.execute_batch("BEGIN")?;
+        assert_eq!(b.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0))?, 2);
+        // (it keeps a statement, to be finalized too)
+        b.prepare_cached("SELECT x FROM t")?.query_row([], |_| Ok(()))?;
+        let reader = Arc::new(Mutex::new(Some(b)));
+        let of = reader.clone();
+        let mut sql = "INSERT INTO t VALUES (f())";
+        match how {
+            "hook" => {
+                a.update_hook(Some(move |_, _: &str, _: &str, _| drop(of.lock().unwrap().take())))?;
+                sql = "INSERT INTO t VALUES (7)";
+            }
+            _ => a.create_scalar_function("f", 0, FunctionFlags::default(), move |_| {
+                drop(of.lock().unwrap().take());
+                Ok(7)
+            })?,
+        }
+        match how {
+            "returning" => assert_eq!(a.query_row("INSERT INTO t VALUES (f()) RETURNING x", [], |r| r.get::<_, i64>(0))?, 7),
+            "handler" => {
+                a.busy_handler(Some(|_| panic!("it waits")))?;
+                a.execute_batch(sql)?;
+            }
+            _ => assert_eq!(a.execute(sql, [])?, 1, "{how}"),
+        }
+        assert!(reader.lock().unwrap().is_none());
+        assert!(a.is_autocommit());
+        assert_eq!(a.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0))?, 3, "{how}");
+        drop(a);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    Ok(())
+}
+
+/// A write that finds nobody else at the file does not ask the same ones again
+/// (ox-sqlite issue 189), but knows who reads by then, whatever began that: it
+/// runs once and waits at its end, with the others free to end theirs.
+#[test]
+fn a_reader_that_was_idle_at_the_last_write_is_waited_for() -> Result<()> {
+    use ::ox_rusqlite::functions::FunctionFlags;
+    use std::sync::{Arc, atomic::{AtomicU32, Ordering::SeqCst}};
+    let (d, mut a, b) = two("idle")?;
+    let runs = Arc::new(AtomicU32::new(0));
+    let n = runs.clone();
+    b.create_scalar_function("f", 0, FunctionFlags::default(), move |_| Ok(n.fetch_add(1, SeqCst)))?;
+    a.execute_batch("ATTACH ':memory:' AS m; CREATE TABLE m.t(x)")?;
+    let mut writes = 0;
+    let mut write = |b: &Connection| {
+        b.execute("INSERT INTO t VALUES (f())", [])?;
+        writes += 1;
+        assert_eq!(runs.load(SeqCst), writes);
+        Ok::<_, Error>(())
+    };
+    for begin in ["BEGIN; SELECT * FROM t", "BEGIN; INSERT INTO m.t SELECT x FROM t"] {
+        // (twice: the first may still ask)
+        write(&b)?;
+        write(&b)?;
+        held(&mut a, begin, || write(&b))?;
+    }
+    write(&b)?;
+    // a statement at a row, begun again
+    let rows = |a: &Connection| a.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0));
+    b.busy_timeout(Duration::ZERO)?;
+    let busy = |r: Result<()>| assert_eq!(r.unwrap_err().sqlite_error_code(), Some(ErrorCode::DatabaseBusy));
+    let mut st = a.prepare("SELECT x FROM t")?;
+    let mut at = st.query([])?;
+    assert!(at.next()?.is_some());
+    let refused = |b: &Connection| b.execute("INSERT INTO t VALUES (0)", []).map(|_| ());
+    busy(refused(&b));
+    drop(at);
+    write(&b)?;
+    let before = rows(&a)?;
+    write(&b)?;
+    let mut at = st.query([])?;
+    assert!(at.next()?.is_some());
+    busy(refused(&b));
+    drop(at);
+    drop(st);
+    write(&b)?;
+    assert_eq!(rows(&a)?, before + 2);
+    drop((a, b));
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+/// So is one that reads by its raw handle, in a call of another connection's
+/// (ox-sqlite issue 189).
+#[test]
+fn a_reader_by_a_raw_handle_is_waited_for() -> Result<()> {
+    use ::ox_rusqlite::functions::FunctionFlags;
+    use std::sync::{Arc, atomic::{AtomicU32, Ordering::SeqCst}};
+    let (d, a, b) = two("raw")?;
+    let runs = Arc::new(AtomicU32::new(0));
+    let n = runs.clone();
+    b.create_scalar_function("f", 0, FunctionFlags::default(), move |_| Ok(n.fetch_add(1, SeqCst)))?;
+    let raw = a.capi().1;
+    for _ in 0..2 {
+        b.execute("INSERT INTO t VALUES (f())", [])?;
+    }
+    let stmt = {
+        let (mut l, _) = b.capi();
+        let stmt = l.sqlite3_prepare_v2(raw, Some(b"SELECT x FROM t")).unwrap().0.unwrap();
+        l.sqlite3_step(stmt).unwrap();
+        stmt
+    };
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            std::thread::sleep(WAIT);
+            a.capi().0.sqlite3_finalize(stmt).unwrap();
+        });
+        b.execute("INSERT INTO t VALUES (f())", [])
+    })?;
+    assert_eq!(runs.load(SeqCst), 3);
+    drop(b);
     let _ = std::fs::remove_dir_all(&d);
     Ok(())
 }

@@ -7518,10 +7518,10 @@ index 0000000000..98fda4d265
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/EmitCapi.cpp b/clang/lib/CIR/Rust/EmitCapi.cpp
 new file mode 100644
-index 0000000000..abdf196438
+index 0000000000..1285b76368
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/EmitCapi.cpp
-@@ -0,0 +1,2586 @@
+@@ -0,0 +1,2619 @@
 +//===- EmitCapi.cpp - Level 1: the C API in safe Rust -------------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -7719,7 +7719,7 @@ index 0000000000..abdf196438
 +      code = "std::sync::Arc::new(Box::new(move |" + join(eps2, ", ") + "|" + ret + " { " + build +
 +             "let __id = m.id(); let mut lib = Library::lent(&mut *mem, &mut *m); "
 +             "let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| c(&mut lib, ev))); "
-+             "assert_eq!(lib.m.id(), __id, \"callback replaced the Library\"); lib.given_back(&mut *m); "
++             "assert_eq!(lib.m.id(), __id, \"callback replaced the Library\"); drop(lib); "
 +             "match r { Ok(r) => r, Err(e) => std::panic::resume_unwind(Box::new(CallerPanic(e))) } }) as Box<" + ckSharedClosureType(cb) + ">)";
 +      return "";
 +    }
@@ -7833,7 +7833,7 @@ index 0000000000..abdf196438
 +          "let mut lib = Library::lent(&mut *mem, &mut *m); "
 +          "let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| c(&mut lib" +
 +          (args.empty() ? std::string() : ", " + join(args, ", ")) +
-+          "))); assert_eq!(lib.m.id(), __id, \"callback replaced the Library\"); lib.given_back(&mut *m); "
++          "))); assert_eq!(lib.m.id(), __id, \"callback replaced the Library\"); drop(lib); "
 +          "let r = match r { Ok(r) => r, Err(e) => std::panic::resume_unwind(Box::new(CallerPanic(e))) }; ";
 +  for (const std::string &l : post)
 +    body += l + " ";
@@ -9901,6 +9901,29 @@ index 0000000000..abdf196438
 +                 "            if let Err(e) = std::panic::catch_unwind(undo) { engine_fault(m, \"undo_write\", e) }\n"
 +                 "        }\n"
 +                 "\n"
++                 "        /// Whether the open transaction has changed no page of any database.\n"
++                 "        #[doc(hidden)]\n"
++                 "        pub fn wrote_nothing(&mut self, db: Handle<sqlite3>) -> bool {\n"
++                 "            use crate::engine::ir::{Access as _, BtShared, Btree, Db, Pager, sqlite3 as field};\n"
++                 "            // (the size of a `Db`, and `PAGER_WRITER_CACHEMOD`)\n"
++                 "            const DB: i64 = 32;\n"
++                 "            const CHANGED: u8 = 3;\n"
++                 "            let (mem, m) = self.parts();\n"
++                 "            let looked = std::panic::AssertUnwindSafe(|| {\n"
++                 "                m.live_handle(mem, db.ptr);\n"
++                 "                let (dbs, n): (Ptr, i32) = (mem.read(db.ptr, field::aDb), mem.read(db.ptr, field::nDb));\n"
++                 "                (0..i64::from(n)).all(|i| {\n"
++                 "                    let tree: Ptr = mem.read(dbs.add(i * DB), Db::pBt);\n"
++                 "                    if tree.is_null() { return true; }\n"
++                 "                    let shared: Ptr = mem.read(tree, Btree::pBt);\n"
++                 "                    let pager: Ptr = mem.read(shared, BtShared::pPager);\n"
++                 "                    let state: u8 = mem.read(pager, Pager::eState);\n"
++                 "                    state < CHANGED\n"
++                 "                })\n"
++                 "            });\n"
++                 "            match std::panic::catch_unwind(looked) { Ok(r) => r, Err(e) => { engine_fault(m, \"wrote_nothing\", e); false } }\n"
++                 "        }\n"
++                 "\n"
 +                 "        /// The end of the one write that runs does not commit, until\n"
 +                 "        /// `let_commit`: `false` if it would not commit (a transaction is\n"
 +                 "        /// open, or other writes run).\n"
@@ -9950,18 +9973,19 @@ index 0000000000..abdf196438
 +                 "            if let Err(e) = std::panic::catch_unwind(set) { engine_fault(m, \"schema_unchanged\", e) }\n"
 +                 "        }\n"
 +                 "\n"
-+                 "        /// Takes back the `n` rows the last write has counted: it is undone.\n"
++                 "        /// The last write changed `n` rows, whatever statements after it have\n"
++                 "        /// counted; `undone` of what is counted in all are undone.\n"
 +                 "        #[doc(hidden)]\n"
-+                 "        pub fn uncount_changes(&mut self, db: Handle<sqlite3>, n: i64) {\n"
++                 "        pub fn count_changes(&mut self, db: Handle<sqlite3>, n: i64, undone: i64) {\n"
 +                 "            use crate::engine::ir::{Access as _, sqlite3 as field};\n"
 +                 "            let (mem, m) = self.parts();\n"
-+                 "            let undo = std::panic::AssertUnwindSafe(|| {\n"
++                 "            let count = std::panic::AssertUnwindSafe(|| {\n"
 +                 "                m.live_handle(mem, db.ptr);\n"
 +                 "                let total: i64 = mem.read(db.ptr, field::nTotalChange);\n"
-+                 "                mem.write(db.ptr, field::nTotalChange, total - n);\n"
-+                 "                mem.write(db.ptr, field::nChange, 0i64);\n"
++                 "                mem.write(db.ptr, field::nTotalChange, total - undone);\n"
++                 "                mem.write(db.ptr, field::nChange, n);\n"
 +                 "            });\n"
-+                 "            if let Err(e) = std::panic::catch_unwind(undo) { engine_fault(m, \"uncount_changes\", e) }\n"
++                 "            if let Err(e) = std::panic::catch_unwind(count) { engine_fault(m, \"count_changes\", e) }\n"
 +                 "        }\n"
 +                 "\n";
 +  if (handles.count("sqlite3_filename"))
@@ -10029,12 +10053,23 @@ index 0000000000..abdf196438
 +         "    /// The library: its memory, its globals and the C library's state. (Its\n"
 +         "    /// lifetime is `'static` for one a program makes; a closure the library\n"
 +         "    /// calls is given one that borrows.)\n"
-+         "    pub struct Library<'m> { pub(crate) buf: Buf<'m>, pub(crate) m: Runtime }\n\n"
++         "    pub struct Library<'m> { pub(crate) buf: Buf<'m>, pub(crate) m: State<'m> }\n\n"
++         "    /// The library's state: its own, or the caller's, as with `Buf`.\n"
++         "    pub(crate) enum State<'m> { Own(Box<Runtime>), Lent(&'m mut Runtime) }\n"
++         "    impl std::ops::Deref for State<'_> {\n"
++         "        type Target = Runtime;\n"
++         "        #[inline]\n"
++         "        fn deref(&self) -> &Runtime { match self { State::Own(m) => m, State::Lent(m) => m } }\n"
++         "    }\n"
++         "    impl std::ops::DerefMut for State<'_> {\n"
++         "        #[inline]\n"
++         "        fn deref_mut(&mut self) -> &mut Runtime { match self { State::Own(m) => m, State::Lent(m) => m } }\n"
++         "    }\n"
++         "\n"
 +         "    /// A library lent on (`Library::relend`).\n"
-+         "    pub struct Relent<'a> { lib: Library<'a>, home: &'a mut Runtime }\n"
++         "    pub struct Relent<'a> { lib: Library<'a> }\n"
 +         "    impl<'a> std::ops::Deref for Relent<'a> { type Target = Library<'a>; fn deref(&self) -> &Library<'a> { &self.lib } }\n"
-+         "    impl<'a> std::ops::DerefMut for Relent<'a> { fn deref_mut(&mut self) -> &mut Library<'a> { &mut self.lib } }\n"
-+         "    impl Drop for Relent<'_> { fn drop(&mut self) { std::mem::swap(self.home, &mut self.lib.m); } }\n\n"
++         "    impl<'a> std::ops::DerefMut for Relent<'a> { fn deref_mut(&mut self) -> &mut Library<'a> { &mut self.lib } }\n\n"
 +         "    impl Drop for Library<'_> {\n"
 +         "        /// Its own memory serves the next library (`Runtime::retire`).\n"
 +         "        fn drop(&mut self) { if let Buf::Own(v) = &mut self.buf { let v = std::mem::take(v); self.m.retire(v); } }\n"
@@ -10048,7 +10083,7 @@ index 0000000000..abdf196438
 +         "        /// A new library, or None when the system has no memory for one (what\n"
 +         "        /// Level 2 makes an error of).\n"
 +         "        #[doc(hidden)]\n"
-+         "        pub fn try_new() -> Option<Library<'static>> { let (mem, m) = engine::new_mem()?; Some(Library { buf: Buf::Own(mem), m }) }\n"
++         "        pub fn try_new() -> Option<Library<'static>> { let (mem, m) = engine::new_mem()?; Some(Library { buf: Buf::Own(mem), m: State::Own(Box::new(m)) }) }\n"
 +         "    }\n"
 +         "\n"
 +         "    impl<'m> Library<'m> {\n"
@@ -10069,10 +10104,9 @@ index 0000000000..abdf196438
 +         "        /// The memory, to read.\n"
 +         "        #[inline]\n"
 +         "        pub(crate) fn mem(&self) -> &[u8] { match &self.buf { Buf::Own(v) | Buf::Fixed(v) => v, Buf::Lent(s) => s } }\n\n"
-+         "        /// The library over the memory and state a closure of it is called with\n"
-+         "        /// (the state is taken, and given back by `given_back`).\n"
-+         "        pub(crate) fn lent(mem: &'m mut [u8], m: &mut Runtime) -> Library<'m> { Library { buf: Buf::Lent(mem), m: std::mem::replace(m, Runtime::empty()) } }\n\n"
-+         "        pub(crate) fn given_back(mut self, m: &mut Runtime) { std::mem::swap(m, &mut self.m); }\n\n" +
++         "        /// The library over the memory and state a closure of it is called with.\n"
++         "        #[inline]\n"
++         "        pub(crate) fn lent(mem: &'m mut [u8], m: &'m mut Runtime) -> Library<'m> { Library { buf: Buf::Lent(mem), m: State::Lent(m) } }\n\n" +
 +         keptFiles +
 +         "        /// A library of its own with this one's memory copied and its state taken:\n"
 +         "        /// what stands for this one where a library that owns its memory is\n"
@@ -10081,26 +10115,25 @@ index 0000000000..abdf196438
 +         "        pub fn detach(&mut self) -> Library<'static> {\n"
 +         "            // (what is in use: the rest is zero pages, touched by neither side)\n"
 +         "            let v = self.m.copied(self.mem());\n"
-+         "            Library { buf: Buf::Fixed(v), m: std::mem::replace(&mut self.m, Runtime::empty()) }\n"
++         "            Library { buf: Buf::Fixed(v), m: State::Own(Box::new(std::mem::replace(&mut *self.m, Runtime::empty()))) }\n"
 +         "        }\n\n"
 +         "        /// The memory and the state of `d`, which `detach` gave, back in this library.\n"
 +         "        pub fn rejoin(&mut self, mut d: Library<'static>) {\n"
-+         "            let m = std::mem::replace(&mut d.m, Runtime::empty());\n"
++         "            let m = std::mem::replace(&mut *d.m, Runtime::empty());\n"
 +         "            let v = match &d.buf { Buf::Own(v) | Buf::Fixed(v) => v, Buf::Lent(_) => unreachable!() };\n"
 +         "            let mem: &mut [u8] = match &mut self.buf { Buf::Own(o) | Buf::Fixed(o) => &mut o[..], Buf::Lent(s) => &mut **s };\n"
 +         "            assert!(v.len() <= mem.len(), \"rejoin: not the library detach gave\");\n"
 +         "            let n = m.in_use();\n"
 +         "            mem[..n].copy_from_slice(&v[..n]);\n"
-+         "            self.m = m;\n"
++         "            *self.m = m;\n"
 +         "        }\n\n"
 +         "        /// This library lent on: a library over its memory and state for as long\n"
 +         "        /// as it is borrowed (what a closure keeps the library it is given\n"
-+         "        /// as, beside the call's arguments). The state comes back when it is\n"
-+         "        /// dropped.\n"
++         "        /// as, beside the call's arguments).\n"
 +         "        pub fn relend(&mut self) -> Relent<'_> {\n"
 +         "            let Library { buf, m } = self;\n"
 +         "            let mem: &mut [u8] = match buf { Buf::Own(v) | Buf::Fixed(v) => &mut v[..], Buf::Lent(s) => &mut **s };\n"
-+         "            Relent { lib: Library { buf: Buf::Lent(mem), m: std::mem::replace(m, Runtime::empty()) }, home: m }\n"
++         "            Relent { lib: Library { buf: Buf::Lent(mem), m: State::Lent(&mut **m) } }\n"
 +         "        }\n\n" +
 +         accessors + join(methods, "\n") + "\n" + join(skipped, "\n") + "\n    }\n}\n"
 +         "// Level 1 is the crate's root\npub use capi::*;\n";
@@ -12887,10 +12920,10 @@ index 0000000000..ed770db01a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..4eb2bd558c
+index 0000000000..38b7592969
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,10754 @@
+@@ -0,0 +1,10948 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -12939,6 +12972,15 @@ index 0000000000..4eb2bd558c
 +// accepted: u64, usize and their NonZero convert always (fallibly)
 +// oxlift:feature fallible_uint = []
 +// oxlift:feature unlock_notify = []
++// accepted: how rusqlite's own C library is built, which there is none of
++// oxlift:feature buildtime_bindgen = []
++// oxlift:feature bundled-windows = []
++// oxlift:feature csv = []
++// oxlift:feature ffi-sqlite-wasm-rs = []
++// oxlift:feature hashlink = []
++// oxlift:feature in_gecko = ["modern_sqlite"]
++// oxlift:feature wasm32-wasi-vfs = []
++// oxlift:feature with-asan = []
 +pub use fallible_iterator;
 +pub use fallible_streaming_iterator;
 +use fallible_iterator::FallibleIterator;
@@ -14339,20 +14381,18 @@ index 0000000000..4eb2bd558c
 +        Rc::new(RefCell::new(l.relend()))
 +    }
 +
-+    /// An argument as rusqlite's `RawValue`: its value copied out of the
-+    /// library when the call began, its handle for what the library says
-+    /// of it (its subtype, its numeric type).
++    /// An argument as rusqlite's `RawValue`: its value, copied out of the
++    /// library when it is first asked for, its handle for what the library
++    /// says of it (its subtype, its numeric type).
 +    pub struct RawValue<'a> {
 +        lib: LentLib<'a>,
 +        v: l1::Val,
-+        value: Value,
-+        t: i32,
++        value: std::cell::OnceCell<(Value, i32)>,
 +    }
 +
 +    impl<'a> RawValue<'a> {
 +        pub(crate) fn new(lib: &LentLib<'a>, v: l1::Val) -> RawValue<'a> {
-+            let (value, t) = value_of(&mut lib.borrow_mut(), v);
-+            RawValue { lib: lib.clone(), v, value, t }
++            RawValue { lib: lib.clone(), v, value: Default::default() }
 +        }
 +
 +        /// Its type.
@@ -14365,8 +14405,7 @@ index 0000000000..4eb2bd558c
 +        /// reads as a number becomes one).
 +        pub fn numeric_type(&mut self) -> Type {
 +            let t = l1::value_numeric_type(&mut self.lib.borrow_mut(), self.v);
-+            let (value, vt) = value_of(&mut self.lib.borrow_mut(), self.v);
-+            (self.value, self.t) = (value, vt);
++            self.value = Default::default();
 +            if t == l1::INTEGER {
 +                Type::Integer
 +            } else if t == l1::FLOAT {
@@ -14400,7 +14439,8 @@ index 0000000000..4eb2bd558c
 +        /// Its value.
 +        #[must_use]
 +        pub fn get_raw(&self) -> ValueRef<'_> {
-+            value_ref_of(&self.value, self.t)
++            let (value, t) = self.value.get_or_init(|| value_of(&mut self.lib.borrow_mut(), self.v));
++            value_ref_of(value, *t)
 +        }
 +    }
 +
@@ -14603,8 +14643,12 @@ index 0000000000..4eb2bd558c
 +/// has an instance of its own.
 +struct Instance {
 +    lib: std::sync::Mutex<capi::Library<'static>>,
-+    /// the connections open in it
-+    dbs: std::sync::Mutex<Vec<l1::Db>>,
++    /// the connections open in it, each with whether it was called since it
++    /// was last found to hold no lock (`others_hold`)
++    dbs: std::sync::Mutex<Vec<(l1::Db, Arc<std::sync::atomic::AtomicBool>)>>,
++    /// a handle was given out (`Connection::capi`): any connection may be
++    /// called by it
++    by_handle: std::sync::atomic::AtomicBool,
 +    /// the thread whose call holds `lib` (0: none), to refuse a call that
 +    /// would wait for itself
 +    holder: std::sync::atomic::AtomicU64,
@@ -14625,8 +14669,9 @@ index 0000000000..4eb2bd558c
 +    overdue: std::sync::atomic::AtomicBool,
 +}
 +
-+/// The instance a connection uses.
-+struct LibCell(Arc<Instance>);
++/// The instance a connection uses, and whether the connection was called
++/// (`Instance::dbs`).
++struct LibCell(Arc<Instance>, Arc<std::sync::atomic::AtomicBool>);
 +
 +/// The library of a connection's instance, held for a call
 +/// (`Connection::capi`).
@@ -14649,11 +14694,12 @@ index 0000000000..4eb2bd558c
 +    }
 +}
 +
-+impl LibraryGuard<'_> {
-+    /// Closes the connections dropped during the call.
++impl Instance {
++    /// Closes the connections dropped during the call; no callback of the
++    /// library `l` may be running.
 +    #[cold]
-+    fn close_put_off(&mut self) {
-+        let of = self.of.0;
++    fn close_put_off(&self, l: &mut Lib) {
++        let of = self;
 +        let next = || of.put_off.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pop();
 +        // (closing one can drop another, which a closure of it owned)
 +        while let Some((db, kept)) = next() {
@@ -14661,11 +14707,11 @@ index 0000000000..4eb2bd558c
 +            // matter of the call that ends here)
 +            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
 +                for stmt in kept {
-+                    l1::finalize(&mut self.g, stmt);
++                    l1::finalize(l, stmt);
 +                }
-+                l1::close(&mut self.g, db);
++                l1::close(l, db);
 +            }));
-+            of.dbs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|d| *d != db);
++            of.dbs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|(d, _)| *d != db);
 +        }
 +        of.any_put_off.store(false, std::sync::atomic::Ordering::Relaxed);
 +    }
@@ -14676,7 +14722,7 @@ index 0000000000..4eb2bd558c
 +    fn drop(&mut self) {
 +        // (only this thread sets it while it holds the library)
 +        if self.of.0.any_put_off.load(std::sync::atomic::Ordering::Relaxed) {
-+            self.close_put_off();
++            self.of.0.close_put_off(&mut self.g);
 +        }
 +        if self.g.is_dead() {
 +            self.of.0.dead.store(true, std::sync::atomic::Ordering::Release);
@@ -14790,9 +14836,10 @@ index 0000000000..4eb2bd558c
 +
 +impl LibCell {
 +    fn new(lib: capi::Library<'static>) -> LibCell {
-+        LibCell(Arc::new(Instance {
++        LibCell::of(Arc::new(Instance {
 +            lib: std::sync::Mutex::new(lib),
 +            dbs: Default::default(),
++            by_handle: std::sync::atomic::AtomicBool::new(false),
 +            holder: std::sync::atomic::AtomicU64::new(0),
 +            dead: std::sync::atomic::AtomicBool::new(false),
 +            put_off: Default::default(),
@@ -14803,13 +14850,18 @@ index 0000000000..4eb2bd558c
 +        }))
 +    }
 +
++    /// Of a new connection.
++    fn of(instance: Arc<Instance>) -> LibCell {
++        LibCell(instance, Default::default())
++    }
++
 +    /// The instance, by its address.
 +    fn id(&self) -> usize {
 +        Arc::as_ptr(&self.0) as usize
 +    }
 +
 +    /// The connections open in the instance.
-+    fn dbs(&self) -> std::sync::MutexGuard<'_, Vec<l1::Db>> {
++    fn dbs(&self) -> std::sync::MutexGuard<'_, Vec<(l1::Db, Arc<std::sync::atomic::AtomicBool>)>> {
 +        self.0.dbs.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 +    }
 +
@@ -14835,6 +14887,8 @@ index 0000000000..4eb2bd558c
 +            self.0.wait_in_line()
 +        });
 +        self.0.holder.store(me, Ordering::Release);
++        // (read and reset only by who holds the library)
++        self.1.store(true, Ordering::Relaxed);
 +        LibraryGuard { g, of: WakeFirst(&self.0) }
 +    }
 +
@@ -14853,9 +14907,31 @@ index 0000000000..4eb2bd558c
 +/// the file's full path as the library gives it, or a shared memory
 +/// database's name (`shared_memory_name`).
 +fn instances() -> &'static std::sync::Mutex<std::collections::HashMap<Vec<u8>, std::sync::Weak<Instance>>> {
-+    static ALL: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<Vec<u8>, std::sync::Weak<Instance>>>> =
-+        std::sync::OnceLock::new();
-+    ALL.get_or_init(Default::default)
++    static ALL: OfProcess<std::sync::Mutex<std::collections::HashMap<Vec<u8>, std::sync::Weak<Instance>>>> = OfProcess::new();
++    ALL.get()
++}
++
++/// What each process has one of. A child made by `fork` never touches its copy
++/// of the parent's: a thread that is not in the child may have had it, or an
++/// instance in it, locked at the fork, for ever then (ox-sqlite issue 167).
++struct OfProcess<T>(std::sync::OnceLock<(u32, T, Box<OfProcess<T>>)>);
++
++impl<T: Default> OfProcess<T> {
++    const fn new() -> OfProcess<T> {
++        OfProcess(std::sync::OnceLock::new())
++    }
++
++    fn get(&self) -> &T {
++        let process = std::process::id();
++        let mut of = self;
++        loop {
++            let (whose, it, child) = of.0.get_or_init(|| (process, T::default(), Box::new(OfProcess::new())));
++            if *whose == process {
++                return it;
++            }
++            of = child;
++        }
++    }
 +}
 +
 +/// By what a database file is told from others: its name in the library. On
@@ -14973,12 +15049,13 @@ index 0000000000..4eb2bd558c
 +/// lock for one more reader, and does not see another instance's
 +/// (ox-sqlite issue 133).
 +struct Writers {
-+    /// how many there are, which each start of a statement looks at
++    /// how many there are, which each start of a statement looks at (in a
++    /// child made by `fork` maybe the parent's)
 +    count: std::sync::atomic::AtomicUsize,
-+    files: std::sync::Mutex<Vec<(usize, Vec<u8>)>>,
++    files: OfProcess<std::sync::Mutex<Vec<(usize, Vec<u8>)>>>,
 +}
 +
-+static WRITERS: Writers = Writers { count: std::sync::atomic::AtomicUsize::new(0), files: std::sync::Mutex::new(Vec::new()) };
++static WRITERS: Writers = Writers { count: std::sync::atomic::AtomicUsize::new(0), files: OfProcess::new() };
 +
 +impl Writers {
 +    fn any(&self) -> bool {
@@ -14986,14 +15063,14 @@ index 0000000000..4eb2bd558c
 +    }
 +
 +    fn change(&self, f: impl FnOnce(&mut Vec<(usize, Vec<u8>)>)) {
-+        let mut files = self.files.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
++        let mut files = self.files.get().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
 +        f(&mut files);
 +        self.count.store(files.len(), std::sync::atomic::Ordering::Relaxed);
 +    }
 +
 +    /// Whether another instance than `lib` has one for `file`.
 +    fn has(&self, lib: usize, file: &[u8]) -> bool {
-+        self.files.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().any(|(l, f)| *l != lib && f == file)
++        self.files.get().lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().any(|(l, f)| *l != lib && f == file)
 +    }
 +}
 +
@@ -15050,8 +15127,7 @@ index 0000000000..4eb2bd558c
 +    commit: l1::Stmt,
 +    /// `total_changes` before the write
 +    changes: i64,
-+    /// what the library counted at the write's end, if it counts its rows,
-+    /// until they are committed
++    /// what the library counted at the write's end, if it counts its rows
 +    counted: Option<i64>,
 +    /// the library's code at the write's end
 +    end: i32,
@@ -15107,30 +15183,44 @@ index 0000000000..4eb2bd558c
 +/// The end of the first statement of `sql`, after its `;`, or of a later one.
 +/// `None`: not found, or not sure. Never too early, by SQLite's tokenizer and
 +/// grammar: a `;` that is a token ends every statement but a trigger's
-+/// (`CREATE TRIGGER`) and a module's arguments (`CREATE VIRTUAL TABLE`), and
-+/// one before a statement ends none.
++/// (`CREATE TRIGGER`, which one after `; END` ends) and a module's arguments
++/// (`CREATE VIRTUAL TABLE`), and one before a statement ends none.
 +fn statement_end(sql: &[u8]) -> Option<usize> {
-+    let (mut i, mut begun) = (0, false);
++    let is_word = |c: &u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$' | 0x80..);
++    let (mut i, mut begun, mut creates, mut trigger) = (0, false, false, false);
++    // of a trigger: how much of `; END` the last tokens are
++    let mut ending = 0;
 +    loop {
 +        let rest = &sql[i..];
 +        let past = |end: &[u8], from: usize| Some(rest.get(from..)?.windows(end.len()).position(|w| w == end)? + from + end.len());
-+        i += match rest {
-+            [b';', ..] if begun => return Some(i + 1),
-+            [b'-', b'-', ..] => past(b"\n", 2)?,
-+            [b'/', b'*', ..] => past(b"*/", 2)?,
++        let (len, now) = match rest {
++            [b';', ..] if begun && (!trigger || ending == 2) => return Some(i + 1),
++            [b';', ..] => (1, 1),
++            [b'-', b'-', ..] => (past(b"\n", 2)?, ending),
++            [b'/', b'*', ..] => (past(b"*/", 2)?, ending),
 +            // (a doubled quote: two texts side by side)
-+            [q @ (b'\'' | b'"' | b'`'), ..] => past(&[*q], 1)?,
-+            [b'[', ..] => past(b"]", 1)?,
++            [q @ (b'\'' | b'"' | b'`'), ..] => (past(&[*q], 1)?, 0),
++            [b'[', ..] => (past(b"]", 1)?, 0),
 +            // (a variable's name can have any character in parentheses)
 +            [b'$' | b'@' | b'#' | b':', ..] => return None,
-+            [b't' | b'T', ..] if rest.get(..7).is_some_and(|w| w.eq_ignore_ascii_case(b"trigger")) => return None,
-+            [b'v' | b'V', ..] if rest.get(..7).is_some_and(|w| w.eq_ignore_ascii_case(b"virtual")) => return None,
-+            [c, ..] => {
-+                begun |= c.is_ascii_alphanumeric();
-+                1
++            // (a byte order mark, a blank)
++            [0xef, 0xbb, 0xbf, ..] => (3, ending),
++            [c, ..] if is_word(c) => {
++                let word = &rest[..rest.iter().position(|c| !is_word(c)).unwrap_or(rest.len())];
++                let is = |w: &[u8]| word.eq_ignore_ascii_case(w);
++                if !begun {
++                    (begun, creates) = (true, is(b"create") || is(b"explain"));
++                }
++                if creates && is(b"virtual") {
++                    return None;
++                }
++                trigger |= creates && is(b"trigger");
++                (word.len(), if ending == 1 && is(b"end") { 2 } else { 0 })
 +            }
++            [c, ..] => (1, if c.is_ascii_whitespace() { ending } else { 0 }),
 +            [] => return None,
 +        };
++        (i, ending) = (i + len, now);
 +    }
 +}
 +
@@ -15225,7 +15315,7 @@ index 0000000000..4eb2bd558c
 +    closed: Cell<bool>,
 +    /// prepared statements kept for `prepare_cached`: by their SQL, the
 +    /// most recently used last
-+    cache: RefCell<std::collections::VecDeque<(String, KeptStmt)>>,
++    cache: RefCell<StatementCache>,
 +    cache_capacity: Cell<usize>,
 +    /// the interrupt its handles raise
 +    interrupt: Arc<Interrupt>,
@@ -15545,7 +15635,7 @@ index 0000000000..4eb2bd558c
 +            // (it cannot be closed now, and a panic here would go through
 +            // the engine, ox-sqlite issue 135)
 +            let of = &self.lib.0;
-+            let kept = self.cache.get_mut().drain(..).map(|(_, kept)| kept.stmt).collect();
++            let kept = self.cache.take().statements().map(|kept| kept.stmt).collect();
 +            of.put_off.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((self.db, kept));
 +            of.any_put_off.store(true, std::sync::atomic::Ordering::Relaxed);
 +            return;
@@ -15553,7 +15643,17 @@ index 0000000000..4eb2bd558c
 +        self.flush_prepared_statement_cache();
 +        let mut l = self.lib.borrow_mut();
 +        let _ = l1::close(&mut l, self.db);
-+        self.lib.dbs().retain(|db| *db != self.db);
++        self.lib.dbs().retain(|(db, _)| *db != self.db);
++    }
++}
++
++/// The path of a file the library gives, as the system writes it: on Windows
++/// the library has `/C:/dir/a.db` and `/\\server\share/a.db` (ox-sqlite issue
++/// 183).
++fn file_path(name: &str) -> String {
++    match name.strip_prefix('/') {
++        Some(path) if cfg!(windows) && (path.starts_with(r"\\") || path.as_bytes().get(1) == Some(&b':')) => path.replace('/', "\\"),
++        _ => name.to_owned(),
 +    }
 +}
 +
@@ -15570,7 +15670,10 @@ index 0000000000..4eb2bd558c
 +            s
 +        };
 +        let b = s.as_bytes();
-+        let norm = if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
++        // (a share: SQLite's Unix code makes one of two slashes)
++        let norm = if let Some(rest) = s.strip_prefix("//") {
++            format!(r"/\\{}", rest.replacen('/', "\\", 1))
++        } else if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
 +            format!("/{s}")
 +        } else {
 +            s
@@ -15629,7 +15732,7 @@ index 0000000000..4eb2bd558c
 +    /// extension's).
 +    fn lent(&self) -> Connection {
 +        Connection {
-+            lib: LibCell(self.lib.0.clone()),
++            lib: LibCell(self.lib.0.clone(), self.lib.1.clone()),
 +            busy: self.busy.clone(),
 +            busy_wanted: self.busy_wanted.clone(),
 +            in_call: self.in_call.clone(),
@@ -15673,7 +15776,7 @@ index 0000000000..4eb2bd558c
 +            all.retain(|_, w| w.strong_count() > 0);
 +            let there = all.get(&key).and_then(std::sync::Weak::upgrade);
 +            match there.filter(|i| !i.dead.load(std::sync::atomic::Ordering::Acquire)) {
-+                Some(i) => LibCell(i),
++                Some(i) => LibCell::of(i),
 +                None => {
 +                    let c = LibCell::new(mine.take().expect("the library"));
 +                    all.insert(key, Arc::downgrade(&c.0));
@@ -15697,10 +15800,10 @@ index 0000000000..4eb2bd558c
 +            let mut l = lib.borrow_mut();
 +            l1::extended_result_codes(&mut l, db, 1);
 +            // (as rusqlite: no path when it is not UTF-8)
-+            l1::db_filename(&mut l, db, l1::MAIN_DB).and_then(|f| l.filename_text(f).to_str().ok().map(str::to_owned))
++            l1::db_filename(&mut l, db, l1::MAIN_DB).and_then(|f| l.filename_text(f).to_str().ok().map(file_path))
 +        };
 +        let busy_wanted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-+        lib.dbs().push(db);
++        lib.dbs().push((db, lib.1.clone()));
 +        // (as the library opens one: `open_c` sets rusqlite's default)
 +        let busy = Arc::new(std::sync::Mutex::new(Busy::No));
 +        let conn = Connection { lib, busy, busy_wanted, in_call: Default::default(), tries: Cell::new((0, None)), own: Default::default(), waits: Default::default(), writes_begun: Cell::new(1), coll_needed: Default::default(), preparing: Default::default(), lent_to_callback: false, db, path, transaction_behavior: Cell::new(TransactionBehavior::Deferred),
@@ -15889,10 +15992,23 @@ index 0000000000..4eb2bd558c
 +    }
 +
 +    /// Whether another connection of the instance reads, or holds a lock
-+    /// without reading (`locking_mode=EXCLUSIVE`).
++    /// without reading (`locking_mode=EXCLUSIVE`). One that held none and was
++    /// not called since holds none now, and is not asked: there may be
++    /// thousands (ox-sqlite issue 189).
 +    fn others_hold(&self, l: &mut Lib) -> bool {
-+        Arc::strong_count(&self.lib.0) > 1
-+            && self.lib.dbs().iter().any(|db| *db != self.db && (l1::txn_state(l, *db, None) > 0 || holds_lock(l, *db)))
++        use std::sync::atomic::Ordering::Relaxed;
++        if Arc::strong_count(&self.lib.0) <= 1 {
++            return false;
++        }
++        let by_handle = self.lib.0.by_handle.load(Relaxed);
++        self.lib.dbs().iter().any(|(db, called)| {
++            if *db == self.db || !(by_handle || called.load(Relaxed)) {
++                return false;
++            }
++            let holds = l1::txn_state(l, *db, None) > 0 || holds_lock(l, *db);
++            called.store(holds, Relaxed);
++            holds
++        })
 +    }
 +
 +    /// Whether a write outside a transaction may have to wait at its commit
@@ -16045,15 +16161,34 @@ index 0000000000..4eb2bd558c
 +        .unwrap_or(true)
 +    }
 +
++    /// What the library counted for `stmt`, a write that ended, if it counts
++    /// its rows; `before` is `total_changes` then.
++    fn counted(&self, l: &mut Lib, stmt: l1::Stmt, before: i64) -> Option<i64> {
++        let sql = l1::sql(l, stmt).map(|s| s.to_bytes().to_vec()).unwrap_or_default();
++        // (a DROP deletes the rows first where a foreign key refers to them)
++        let drops = first_name(&sql).0.eq_ignore_ascii_case(b"drop") && l1::total_changes(l, self.db) > before;
++        (drops || changes_rows(&sql)).then(|| l1::changes(l, self.db))
++    }
++
 +    /// Commits our own transaction, if there is one, and ends it; it is left
 +    /// if the COMMIT has to wait, or fails: the library's code.
 +    fn commit_own(&self, l: &mut Lib, own: &mut Option<OwnTransaction>) -> i32 {
 +        if let Some(o) = own {
++            // (a function or a hook of the write may have dropped the reader
++            // it would wait for, ox-sqlite issue 171. The write is over: a
++            // transaction of our own is none of a callback's)
++            if self.lib.0.any_put_off.load(std::sync::atomic::Ordering::Relaxed) {
++                self.lib.0.close_put_off(l);
++            }
 +            let r = self.with_own(l, |l| l1::step(l, o.commit));
 +            if r != l1::DONE {
 +                return r;
 +            }
-+            o.counted = None;
++            // (a full-text table writes its index at the COMMIT, by statements
++            // that count their own rows (ox-sqlite issue 186))
++            if let Some(n) = o.counted.take() {
++                l.count_changes(self.db, n, 0);
++            }
 +        }
 +        self.end_own(l, own)
 +    }
@@ -16083,7 +16218,7 @@ index 0000000000..4eb2bd558c
 +                l1::step(l, commit);
 +            }
 +            if let Some(n) = counted {
-+                l.uncount_changes(self.db, n);
++                l.count_changes(self.db, 0, n);
 +            }
 +            l1::finalize(l, commit);
 +        });
@@ -16096,9 +16231,15 @@ index 0000000000..4eb2bd558c
 +    /// use any more once a call of it was refused one.
 +    fn reading(&self, names: &[&CStr], call: impl FnOnce(&mut Lib) -> i32) -> i32 {
 +        let (mut own, mut call) = (None, Some(call));
++        let mut again = false;
 +        let mut result = l1::OK;
 +        let r = self.retrying(|l| {
 +            let l = &mut **l;
++            if !again {
++                // (one raised before the call is not for it, ox-sqlite
++                // issue 173)
++                self.interrupt.give(l, self.db);
++            }
 +            if own.is_none() && self.own_may_begin(l) {
 +                own = self.begin_transaction(l);
 +            }
@@ -16113,11 +16254,12 @@ index 0000000000..4eb2bd558c
 +                    l1::finalize(l, stmt)
 +                });
 +                if r & 0xff == l1::BUSY {
++                    again = true;
 +                    return r;
 +                }
 +            }
 +            if let Some(call) = call.take() {
-+                result = call(l);
++                result = self.after_wait(l, again, call);
 +            }
 +            l1::OK
 +        });
@@ -16125,6 +16267,29 @@ index 0000000000..4eb2bd558c
 +            self.end_own(&mut self.lib.borrow_mut(), &mut own);
 +        }
 +        if r == l1::OK { result } else { r }
++    }
++
++    /// Makes `call`, of the session module. If it has `waited`, and an
++    /// interrupt is raised, that stops its first query, as in SQLite the one
++    /// that waited. (Not the savepoint around it, which is ended after that.)
++    fn after_wait(&self, l: &mut Lib, waited: bool, call: impl FnOnce(&mut Lib) -> i32) -> i32 {
++        if !waited || !self.interrupt.is_raised() {
++            return call(l);
++        }
++        let queries = |l: &mut Lib, db| running(l, db, |l, s| l1::column_count(l, s) > 0);
++        let (interrupt, own, db) = (self.interrupt.clone(), self.own.clone(), self.db);
++        let before = queries(l, db);
++        let stop = move |l: &mut Lib| {
++            if own.load(std::sync::atomic::Ordering::Relaxed) || !interrupt.is_raised() || queries(l, db) <= before {
++                return 0;
++            }
++            interrupt.give(l, db);
++            1
++        };
++        l1::progress_handler(l, self.db, 1, Some(Box::new(stop)));
++        let r = call(l);
++        self.sync_progress(l, INTERRUPT_PERIOD, None);
++        r
 +    }
 +
 +    /// Whether a transaction of our own can be begun, and ended after a call.
@@ -16256,6 +16421,7 @@ index 0000000000..4eb2bd558c
 +    /// (the other connections of its database file wait meanwhile), and
 +    /// the connection's handle in it.
 +    pub fn capi(&self) -> (LibraryGuard<'_>, l1::Db) {
++        self.lib.0.by_handle.store(true, std::sync::atomic::Ordering::Relaxed);
 +        (self.lib.borrow_mut(), self.db)
 +    }
 +
@@ -16420,7 +16586,9 @@ index 0000000000..4eb2bd558c
 +        let mut tail: &[u8] = &[];
 +        let mut busy_use = BusyUse::Plain;
 +        let r = self.asking_collations(|| {
-+            self.retrying(|l| {
++            let mut error = None;
++            let r = self.retrying(|l| {
++                error = None;
 +                if let Some(s) = stmt.take() {
 +                    l1::finalize(l, s);
 +                }
@@ -16430,15 +16598,25 @@ index 0000000000..4eb2bd558c
 +                self.interrupt.give(l, self.db);
 +                let r = prepare(l, &mut stmt, &mut tail);
 +                busy_use = BusyUse::of(if r == l1::OK { &sql[..sql.len() - tail.len()] } else { sql });
++                // (an error, "no such table" say, for which the library would
++                // have waited to see whether the schema has changed: it is
++                // not known to be one before that)
++                let mut unsure = |r: i32| {
++                    if r == l1::OK || r & 0xff == l1::BUSY || !self.busy_wanted.load(std::sync::atomic::Ordering::Relaxed) {
++                        return r;
++                    }
++                    error = Some(r);
++                    l1::BUSY
++                };
 +                if busy_use != BusyUse::Timeout {
-+                    return r;
++                    return unsure(r);
 +                }
 +                if r != l1::OK {
 +                    // (the pragma may have set it before the error)
 +                    if !self.lent_to_callback {
 +                        self.record_busy(l);
 +                    }
-+                    return r;
++                    return unsure(r);
 +                }
 +                if stmt.is_none_or(|s| l1::column_count(l, s) == 0) {
 +                    // (the authorizer has made nothing of it)
@@ -16452,7 +16630,8 @@ index 0000000000..4eb2bd558c
 +                    // (the caller's authorizer has been asked)
 +                    self.with_own(l, |l| prepare(l, &mut stmt, &mut tail))
 +                })
-+            })
++            });
++            error.unwrap_or(r)
 +        });
 +        let mut l = self.lib.borrow_mut();
 +        if r != l1::OK {
@@ -16492,7 +16671,7 @@ index 0000000000..4eb2bd558c
 +            let r = l1::close(&mut l, self.db);
 +            if r == l1::OK {
 +                // (with the instance held: nobody asks for a closed one)
-+                self.lib.dbs().retain(|db| *db != self.db);
++                self.lib.dbs().retain(|(db, _)| *db != self.db);
 +            }
 +            r
 +        };
@@ -16860,9 +17039,6 @@ index 0000000000..4eb2bd558c
 +
 +    /// Commits.
 +    pub fn commit(mut self) -> Result<()> {
-+        if self.drop_behavior == DropBehavior::Panic {
-+            self.drop_behavior = DropBehavior::Rollback;
-+        }
 +        self.commit_()
 +    }
 +
@@ -16872,9 +17048,6 @@ index 0000000000..4eb2bd558c
 +
 +    /// Rolls back.
 +    pub fn rollback(mut self) -> Result<()> {
-+        if self.drop_behavior == DropBehavior::Panic {
-+            self.drop_behavior = DropBehavior::Rollback;
-+        }
 +        self.rollback_()
 +    }
 +
@@ -16981,9 +17154,6 @@ index 0000000000..4eb2bd558c
 +
 +    /// Releases it (its changes stay).
 +    pub fn commit(mut self) -> Result<()> {
-+        if self.drop_behavior == DropBehavior::Panic {
-+            self.drop_behavior = DropBehavior::Rollback;
-+        }
 +        self.commit_()
 +    }
 +
@@ -17064,6 +17234,51 @@ index 0000000000..4eb2bd558c
 +    meta: StmtMeta,
 +}
 +
++/// The statements `prepare_cached` keeps, one of each text; found by it, and
++/// the one put back longest ago goes first.
++#[derive(Default)]
++struct StatementCache {
++    of: std::collections::HashMap<Arc<str>, (u64, KeptStmt)>,
++    /// the texts in the order they were put back, each with the number it has
++    /// in `of` then: one that has another there, or none, was taken since
++    order: std::collections::VecDeque<(u64, Arc<str>)>,
++    last: u64,
++}
++
++impl StatementCache {
++    fn len(&self) -> usize {
++        self.of.len()
++    }
++
++    fn take(&mut self, sql: &str) -> Option<(Arc<str>, KeptStmt)> {
++        self.of.remove_entry(sql).map(|(key, (_, kept))| (key, kept))
++    }
++
++    /// Keeps `kept`; the one of the same text that was there.
++    fn put(&mut self, sql: Arc<str>, kept: KeptStmt) -> Option<KeptStmt> {
++        self.last += 1;
++        if self.order.len() > 2 * self.of.len() + 16 {
++            let of = &self.of;
++            self.order.retain(|(n, sql)| of.get(sql).is_some_and(|(m, _)| m == n));
++        }
++        self.order.push_back((self.last, sql.clone()));
++        self.of.insert(sql, (self.last, kept)).map(|(_, old)| old)
++    }
++
++    fn take_oldest(&mut self) -> Option<KeptStmt> {
++        while let Some((n, sql)) = self.order.pop_front() {
++            if self.of.get(&sql).is_some_and(|(m, _)| *m == n) {
++                return self.take(&sql).map(|(_, kept)| kept);
++            }
++        }
++        None
++    }
++
++    fn statements(self) -> impl Iterator<Item = KeptStmt> {
++        self.of.into_values().map(|(_, kept)| kept)
++    }
++}
++
 +/// The values of a row, each with its type (text as its bytes), copied out
 +/// of the library when first asked for.
 +type RowValues = Vec<OnceCell<(Value, i32)>>;
@@ -17086,7 +17301,7 @@ index 0000000000..4eb2bd558c
 +    at_row: Cell<bool>,
 +    finalized: bool,
 +    /// its SQL, when it came from the statement cache (and goes back)
-+    cache_key: Option<String>,
++    cache_key: Option<Arc<str>>,
 +    /// the `array::Array` parameters bound, by index: held while
 +    /// they are bound, as rusqlite's pointer holds them
 +    #[cfg(feature = "array")]
@@ -17517,6 +17732,8 @@ index 0000000000..4eb2bd558c
 +                    }
 +                }
 +                waited = true;
++                let prepared_again = |l: &mut Lib| l1::stmt_status(l, self.stmt, StatementStatus::RePrepare as i32, 0);
++                let before = prepared_again(l);
 +                // (nobody of this process has a lock. But one of another may
 +                // have, or get it while this runs, and is not kept from
 +                // ending: the library waits)
@@ -17533,10 +17750,15 @@ index 0000000000..4eb2bd558c
 +                    return r;
 +                }
 +                o.end = r;
-+                if changes_rows(l1::sql(l, self.stmt).map(CStr::to_bytes).unwrap_or_default()) {
-+                    o.counted = Some(l1::changes(l, conn.db));
-+                }
++                o.counted = conn.counted(l, self.stmt, o.changes);
 +                if r != l1::DONE && !(r & 0xff == l1::CONSTRAINT && conn.keeps_changes(l, self.stmt, o)) {
++                    return conn.end_own(l, &mut own);
++                }
++                if o.counted.is_none() && prepared_again(l) != before && l.wrote_nothing(conn.db) {
++                    // (for a new schema, by which it has nothing to do, a
++                    // `DROP TABLE IF EXISTS` say: the lock the old program
++                    // had taken to write is given back, as the library does,
++                    // not waited with (ox-sqlite issue 208))
 +                    return conn.end_own(l, &mut own);
 +                }
 +                done.set(true);
@@ -17587,9 +17809,7 @@ index 0000000000..4eb2bd558c
 +                }
 +                let Some(o) = &mut own else { return if ended { r } else { l1::ERROR } };
 +                o.end = r;
-+                if changes_rows(l1::sql(l, self.stmt).map(CStr::to_bytes).unwrap_or_default()) {
-+                    o.counted = Some(l1::changes(l, conn.db));
-+                }
++                o.counted = conn.counted(l, self.stmt, o.changes);
 +                conn.interrupt.hold(true);
 +                if !ended {
 +                    conn.end_own(l, &mut own);
@@ -17705,7 +17925,7 @@ index 0000000000..4eb2bd558c
 +                }
 +                #[cfg(feature = "array")]
 +                ToSqlOutput::Array(ref a) => {
-+                    let r = l1::bind_pointer(&mut l, self.stmt, i, Some(Box::new(a.as_ref().clone())), Some(vtab::array::ARRAY_TYPE));
++                    let r = l1::bind_pointer(&mut l, self.stmt, i, Some(Box::new(Arc::new(a.as_ref().clone()))), Some(vtab::array::ARRAY_TYPE));
 +                    drop(l);
 +                    self.arrays.borrow_mut().push((i, a.clone()));
 +                    return self.conn.decode(r);
@@ -18441,7 +18661,7 @@ index 0000000000..4eb2bd558c
 +            ToSqlOutput::Arg(i) => return l1::result_value(l, ctx, args[*i]),
 +            #[cfg(feature = "array")]
 +            ToSqlOutput::Array(a) => {
-+                l1::result_pointer(l, ctx, Some(Box::new(a.as_ref().clone())), Some(vtab::array::ARRAY_TYPE));
++                l1::result_pointer(l, ctx, Some(Box::new(Arc::new(a.as_ref().clone()))), Some(vtab::array::ARRAY_TYPE));
 +                return;
 +            }
 +        };
@@ -19691,7 +19911,7 @@ index 0000000000..4eb2bd558c
 +                            capi::TraceEvent::Close { db } => {
 +                                let autocommit = l1::get_autocommit(l, db) != 0;
 +                                let filename = l1::db_filename(l, db, l1::MAIN_DB)
-+                                    .and_then(|f| l.filename_text(f).to_str().ok().map(str::to_owned));
++                                    .and_then(|f| l.filename_text(f).to_str().ok().map(file_path));
 +                                f(TraceEvent::Close(ConnRef { autocommit, filename, phantom: std::marker::PhantomData }));
 +                            }
 +                            capi::TraceEvent::Other(_) => {}
@@ -19901,7 +20121,8 @@ index 0000000000..4eb2bd558c
 +    fn drop(&mut self) {
 +        if let Some(mut stmt) = self.stmt.take() {
 +            let conn = stmt.conn;
-+            let key = stmt.cache_key.take().expect("a cached statement's SQL");
++            // (another statement was put in its place: it is not kept)
++            let Some(key) = stmt.cache_key.take() else { return };
 +            stmt.finalized = true;   // (kept: not finalized by its drop)
 +            {
 +                let mut l = conn.lib.borrow_mut();
@@ -19930,13 +20151,10 @@ index 0000000000..4eb2bd558c
 +    /// Prepares `sql`, or takes the statement kept for it.
 +    pub fn prepare_cached(&self, sql: &str) -> Result<CachedStatement<'_>> {
 +        let trimmed = sql.trim();
-+        let kept = {
-+            let mut cache = self.cache.borrow_mut();
-+            cache.iter().position(|(k, _)| k == trimmed).and_then(|i| cache.remove(i))
-+        };
++        let kept = self.cache.borrow_mut().take(trimmed);
 +        let (key, mut stmt) = match kept {
 +            Some((key, kept)) => (key, Statement::of(self, kept)),
-+            None => (trimmed.to_owned(), self.prepare_with_flags(trimmed, PrepFlags::SQLITE_PREPARE_PERSISTENT)?),
++            None => (Arc::from(trimmed), self.prepare_with_flags(trimmed, PrepFlags::SQLITE_PREPARE_PERSISTENT)?),
 +        };
 +        stmt.cache_key = Some(key);
 +        Ok(CachedStatement { stmt: Some(stmt) })
@@ -19950,24 +20168,17 @@ index 0000000000..4eb2bd558c
 +
 +    /// Finalizes every statement the cache keeps.
 +    pub fn flush_prepared_statement_cache(&self) {
-+        let stmts: Vec<_> = self.cache.borrow_mut().drain(..).collect();
++        let stmts = self.cache.take().statements();
 +        let mut l = self.lib.borrow_mut();
-+        for (_, kept) in stmts {
++        for kept in stmts {
 +            l1::finalize(&mut l, kept.stmt);
 +            self.waits.forget(kept.stmt);
 +        }
 +    }
 +
-+    fn cache_insert(&self, key: String, kept: KeptStmt) {
-+        // (one statement of a text)
-+        let old = {
-+            let mut cache = self.cache.borrow_mut();
-+            let i = cache.iter().position(|(k, _)| *k == key);
-+            let old = i.and_then(|i| cache.remove(i));
-+            cache.push_back((key, kept));
-+            old
-+        };
-+        if let Some((_, old)) = old {
++    fn cache_insert(&self, key: Arc<str>, kept: KeptStmt) {
++        let old = self.cache.borrow_mut().put(key, kept);
++        if let Some(old) = old {
 +            l1::finalize(&mut self.lib.borrow_mut(), old.stmt);
 +            self.waits.forget(old.stmt);
 +        }
@@ -19981,9 +20192,9 @@ index 0000000000..4eb2bd558c
 +                if cache.len() <= self.cache_capacity.get() {
 +                    return;
 +                }
-+                cache.pop_front()
++                cache.take_oldest()
 +            };
-+            if let Some((_, kept)) = old {
++            if let Some(kept) = old {
 +                let mut l = self.lib.borrow_mut();
 +                l1::finalize(&mut l, kept.stmt);
 +                self.waits.forget(kept.stmt);
@@ -20047,7 +20258,7 @@ index 0000000000..4eb2bd558c
 +            buf.push('.');
 +        }
 +        #[cfg(feature = "extra_check")]
-+        let known = self.prepare("SELECT 1 FROM pragma_pragma_list WHERE name = ? COLLATE NOCASE")?.exists([pragma_name])?;
++        let known = self.prepare("SELECT 1 FROM pragma_pragma_list WHERE name = ?")?.exists([pragma_name])?;
 +        #[cfg(not(feature = "extra_check"))]
 +        let known = !pragma_name.is_empty() && is_identifier(pragma_name);
 +        if known {
@@ -20720,7 +20931,14 @@ index 0000000000..4eb2bd558c
 +
 +        /// Replaces the database `schema` with `sz` bytes read from `reader`.
 +        pub fn deserialize_read_exact<N: Name, R: std::io::Read>(&mut self, schema: N, mut reader: R, sz: usize, read_only: bool) -> Result<()> {
-+            let mut v = vec![0u8; sz];
++            // (as rusqlite, which asks SQLite's allocator for the bytes first:
++            // it has none for no byte, nor for more than this)
++            const MAX_ALLOCATION: u64 = 2_147_483_391;
++            let mut v = Vec::new();
++            if sz == 0 || sz as u64 > MAX_ALLOCATION || v.try_reserve_exact(sz).is_err() {
++                return Err(error_from_code(l1::NOMEM, None));
++            }
++            v.resize(sz, 0u8);
 +            reader.read_exact(&mut v).map_err(|e| {
 +                Error::SqliteFailure(ffi::Error { code: ErrorCode::CannotOpen, extended_code: l1::deser::IOERR }, Some(format!("{e}")))
 +            })?;
@@ -21509,10 +21727,13 @@ index 0000000000..4eb2bd558c
 +            Ok(ChangesetIter { lib, it, item: None, phantom: std::marker::PhantomData })
 +        }
 +
-+        /// The changes of the changeset read from `input`.
++        /// The changes of the changeset read from `input`: always an error
++        /// here, since safe Rust cannot read through a shared reference to
++        /// a `&mut dyn Read`. `Changegroup::add_stream`, then `output` and
++        /// `Changeset::iter`, give the same changes.
 +        pub fn start_strm<'input>(input: &'input &mut dyn Read) -> Result<ChangesetIter<'input>> {
 +            let _ = input;
-+            Err(error_from_code(l1::MISUSE, Some("a changeset is read through `&mut dyn Read`: use Changeset".to_owned())))
++            Err(error_from_code(l1::MISUSE, Some("start_strm is not possible in safe Rust: use Changegroup::add_stream, output and iter".to_owned())))
 +        }
 +    }
 +
@@ -21736,8 +21957,14 @@ index 0000000000..4eb2bd558c
 +            let filter = filter.map(|f| Arc::new(std::sync::Mutex::new((f, Vec::<bool>::new()))));
 +            let conflict = Arc::new(std::sync::Mutex::new(conflict));
 +            let (mut own, mut applied, mut undone) = (None, false, false);
++            let mut again = false;
 +            let r = self.retrying(|l| {
 +                let l = &mut **l;
++                let waited = std::mem::replace(&mut again, true);
++                if !waited {
++                    // (as in `reading`)
++                    self.interrupt.give(l, self.db);
++                }
 +                if !applied {
 +                    // The library commits as it ends, and undoes what it
 +                    // cannot commit at once: so in a transaction of our own.
@@ -21768,7 +21995,7 @@ index 0000000000..4eb2bd558c
 +                            Err(_) => l1::cs::SQLITE_CHANGESET_ABORT,
 +                        }
 +                    }) as Box<dyn Fn(&mut Lib, i32, Option<l1::Iter>) -> i32 + Send + Sync>;
-+                    let r = l1::changeset_apply(l, self.db, &mut cs.cs.clone(), fcb, Some(ccb));
++                    let r = self.after_wait(l, waited, |l| l1::changeset_apply(l, self.db, &mut cs.cs.clone(), fcb, Some(ccb)));
 +                    if r != l1::OK {
 +                        undone = !matches!(r & 0xff, l1::backup::BUSY | l1::backup::LOCKED);
 +                        return r;
@@ -22138,7 +22365,7 @@ index 0000000000..4eb2bd558c
 +        args: Vec<l1::Val>,
 +        // the arguments that are an `array::Array`'s values
 +        #[cfg(feature = "array")]
-+        arrays: Vec<Option<Vec<Value>>>,
++        arrays: Vec<Option<Arc<Vec<Value>>>>,
 +    }
 +
 +    impl<'a> std::ops::Deref for Filters<'a> {
@@ -22152,7 +22379,7 @@ index 0000000000..4eb2bd558c
 +    impl<'a> Filters<'a> {
 +        /// Argument `idx`'s values, when it is an `array::Array`.
 +        #[cfg(feature = "array")]
-+        pub(crate) fn array(&self, idx: usize) -> Option<&Vec<Value>> {
++        pub(crate) fn array(&self, idx: usize) -> Option<&Arc<Vec<Value>>> {
 +            self.arrays.get(idx).and_then(Option::as_ref)
 +        }
 +
@@ -22602,7 +22829,7 @@ index 0000000000..4eb2bd558c
 +            match self.rhs.get(constraint_idx) {
 +                Some(Ok(v)) => Ok(v.as_ref().map(|(v, t)| value_ref_of(v, *t))),
 +                Some(Err(rc)) => Err(error_from_code(*rc, None)),
-+                None => Err(error_from_code(l1::MISUSE, Some(format!("{constraint_idx} is out of range")))),
++                None => Err(error_from_code(l1::MISUSE, None)),
 +            }
 +        }
 +
@@ -23022,7 +23249,7 @@ index 0000000000..4eb2bd558c
 +                    #[cfg(feature = "array")]
 +                    let arrays = argv
 +                        .iter()
-+                        .map(|&v| l1::value_pointer(l, v, Some(array::ARRAY_TYPE)).and_then(|p| p.downcast_ref::<Vec<Value>>()).cloned())
++                        .map(|&v| l1::value_pointer(l, v, Some(array::ARRAY_TYPE)).and_then(|p| p.downcast_ref::<Arc<Vec<Value>>>()).cloned())
 +                        .collect();
 +                    let idx_str = idx_str.and_then(|s| s.to_str().ok()).map(str::to_owned);
 +                    let mut g = st_filter.lock().unwrap_or_else(|e| e.into_inner());
@@ -23193,7 +23420,7 @@ index 0000000000..4eb2bd558c
 +        #[derive(Default)]
 +        struct ArrayTabCursor {
 +            row_id: i64,
-+            values: Option<Vec<Value>>,
++            values: Option<Arc<Vec<Value>>>,
 +        }
 +
 +        impl VTabCursor for ArrayTabCursor {
