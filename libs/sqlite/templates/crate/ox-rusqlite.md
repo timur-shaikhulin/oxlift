@@ -140,10 +140,10 @@ Each runs with `cargo run --example NAME` in the crate's folder.
 - **Windows: the whole file is locked**, unless the feature `byte_range_locks`
   is on, and Windows then lets no other program read a byte of it. A connection
   that can write takes the file for itself even to read; processes with this
-  crate read a file at the same time only if they opened it read-only. When a
-  program that only read a file begins to write it while another program does
-  the same, reads in progress may end with an error (`SQLITE_IOERR`): begin them
-  again.
+  crate read a file at the same time only if they opened it read-only. A
+  connection that can write is told "database is locked" while a read-only one
+  that your program opened before it is in the middle of reading, unless the file
+  is in WAL mode.
 - **Windows: the time zone is the one at the first use.** The crate asks for it
   once, by starting Windows' own program `tzutil`. Where that is missing, local
   time is an error ("local time unavailable"); set `TZ` then, to a name such as

@@ -161,9 +161,9 @@ the same time only if they opened it read-only.
 
 On Windows, without the feature, the whole file is locked too, and Windows then
 lets no other program read a byte of it: the `sqlite3` tool says "disk I/O
-error". A connection that can write takes the file for itself even to read. When
-a program that only read a file begins to write it while another program does the
-same, reads in progress may end with SQLITE_IOERR.
+error". A connection that can write takes the file for itself even to read. One
+is refused (SQLITE_BUSY) while a read-only one that the program opened before it
+is in the middle of reading, unless the file is in WAL mode.
 
 ## Tested
 

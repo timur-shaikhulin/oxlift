@@ -204,8 +204,9 @@ double` values (clang is told to make none of the first kind:
   (`posix::Open`), whichever instances use it; that two handles are one file's
   is told by a time of access set through one and seen through the other. Windows
   exchanges no shared lock for an exclusive one, so who can write a file has it
-  exclusively from the start, and where one that only reads was first, its file
-  is looked at again after the change (`State::alone`). With `byte_range_locks`
+  exclusively from the start, and is refused while one that came first and only
+  reads has a lock, but in WAL mode, where the index keeps others from writing
+  (`State::alone`). With `byte_range_locks`
   the locks are `file-guard`'s, of ranges. Windows has besides a virtual-POSIX
   `/C:/...` path codec, synthetic `WinFd::Dir`/`Urandom`, and rename-aside
   open-file `unlink`. `stat` is glibc's struct layout; local time is

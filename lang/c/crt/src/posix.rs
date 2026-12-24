@@ -92,8 +92,11 @@ pub struct Open {
     /// how many descriptors can write
     writers: std::sync::atomic::AtomicUsize,
     /// somebody else may have written the file while it was locked here
-    /// (`State::alone`): nothing more is read until its locks are given back
+    /// (`State::alone`): nothing more is read, and nobody gets a lock, until
+    /// all there are have been given back
     lost: std::sync::atomic::AtomicBool,
+    /// a database whose log's index this process has for itself
+    indexed: std::sync::atomic::AtomicBool,
     /// (after the handle: a file goes when it is closed)
     removed: Removed,
 }
@@ -120,10 +123,12 @@ impl Open {
         self.handle().0
     }
     fn read_at(&self, buf: &mut [u8], at: u64) -> Result<usize, i32> {
+        // (held: nobody reads while `State::alone` has given the lock up)
+        let file = self.file.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.lost.load(std::sync::atomic::Ordering::Acquire) {
             return Err(abi::EIO);
         }
-        std::os::windows::fs::FileExt::seek_read(&*self.file(), buf, at).map_err(|e| errno_of(&e))
+        std::os::windows::fs::FileExt::seek_read(&*file.0, buf, at).map_err(|e| errno_of(&e))
     }
     fn write_at(&self, buf: &[u8], at: u64) -> Result<usize, i32> {
         std::os::windows::fs::FileExt::seek_write(&*self.file(), buf, at).map_err(|e| errno_of(&e))
@@ -699,6 +704,14 @@ pub(super) mod shared {
                 // start, also to read, and until no instance has a lock.
                 if want == LockMode::None {
                     self.open.lost.store(false, Ordering::Release);
+                } else if self.open.lost.load(Ordering::Acquire) {
+                    // (one who goes on with what it has read would write old
+                    // pages over what somebody else has committed)
+                    return if ty == abi::F_UNLCK { Ok(()) } else { Err(abi::EAGAIN) };
+                }
+                if self.mode == LockMode::None && want != LockMode::None {
+                    // (by the handle the instances read by: `plat::opened`)
+                    (self.os, self.writable) = self.open.handle();
                 }
                 match (self.mode, want) {
                     (LockMode::Shared, LockMode::Exclusive) => return self.alone(),
@@ -756,12 +769,15 @@ pub(super) mod shared {
             }
         }
 
-        /// The file for this process alone, of which instances that only read
-        /// have a lock with others. That one goes first, and another process
-        /// may write the file before this one has it again: then what they
-        /// read next would not fit what they have read, so they get errors
-        /// until they begin again. (A log is not there: who uses its index
-        /// has that for itself.)
+        /// The file for this process alone, which has a lock on it with others,
+        /// since instances only read it. That lock goes first, and another
+        /// process may write the file before this one has it again. So it is
+        /// refused while an instance reads, as SQLite in C is refused its
+        /// commit then. But who reads a database in WAL mode has a lock all
+        /// the time; there others may not write, since the index is this
+        /// process's (`own`). Should somebody have written all the same, what
+        /// is read next would not fit what has been read: there are only errors
+        /// then (`Open::lost`).
         #[cfg(all(windows, not(feature = "byte_range_locks")))]
         #[cold]
         fn alone(&mut self) -> Result<(), i32> {
@@ -772,6 +788,11 @@ pub(super) mod shared {
                 let n = std::os::windows::fs::FileExt::seek_read(f, &mut b, 0).ok()?;
                 Some((f.metadata().ok()?.len(), n, b))
             };
+            if !self.locks.is_empty() && !self.open.indexed.load(Ordering::Acquire) {
+                return Err(abi::EAGAIN);
+            }
+            let open = self.open.clone();
+            let _nobody_reads = open.file.write().unwrap_or_else(PoisonError::into_inner);
             let before = version(&self.os);
             super::apply_std_lock(&self.os, self.mode, LockMode::None)?;
             self.mode = LockMode::None;
@@ -1879,6 +1900,12 @@ pub(super) mod shared {
                 st.lock_by(os()?)?;
             }
             let index = writable && self.is_index();
+            // (who can write has the file for itself, also to read: Windows lets
+            // nobody write what is locked with others, SQLite's checkpoint does)
+            #[cfg(all(windows, not(feature = "byte_range_locks")))]
+            if writable && !index && ty == abi::F_RDLCK && st.mode == super::LockMode::Shared {
+                st.alone()?;
+            }
             let r = st.lock(self.owner, start, end, ty, keep, index);
             #[cfg(target_os = "linux")]
             let r = match r {
@@ -1887,6 +1914,10 @@ pub(super) mod shared {
                 }
                 r => r,
             };
+            #[cfg(windows)]
+            if let Some(db) = self.file._db.as_ref().filter(|_| index && !st.kept.is_empty()) {
+                db.indexed.store(true, Ordering::Release);
+            }
             #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
             let r = r.and_then(|()| match ty {
                 abi::F_UNLCK => Ok(()),
@@ -2116,6 +2147,10 @@ pub(super) mod shared {
                     e.1
                 });
                 if uses == 0 {
+                    #[cfg(windows)]
+                    if let Some(db) = &self.file._db {
+                        db.indexed.store(false, Ordering::Release);
+                    }
                     st.leave();
                     // (now, not when the descriptor is closed: a process
                     // started meanwhile may have a copy of it for a moment)
@@ -3268,6 +3303,9 @@ mod plat {
         // (a file system may keep no more than the day)
         const NEAR: Duration = Duration::from_secs(2 * 86400);
         let near = |t: SystemTime, u: SystemTime| t.duration_since(u).unwrap_or_else(|e| e.duration()) <= NEAR;
+        // (that they are two is believed when it is said three times: another
+        // process that sets back what it has changed may make it look so)
+        let mut others = 0;
         let mut answer = None;
         for _ in 0..100 {
             let mut random = [0; 8];
@@ -3283,12 +3321,36 @@ mod plat {
             // (else another process asks the same of the file just now, or
             // somebody reads it)
             if first == again && near(first, t) {
-                answer = Some(its == first);
-                break;
+                others += (its != first) as u32;
+                if its == first || others == 3 {
+                    answer = Some(its == first);
+                    break;
+                }
             }
         }
         set(f, was);
         answer
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_file_is_one_however_many_ask() {
+        let d = std::env::temp_dir();
+        let [p, q] = ["a", "b"].map(|n| d.join(format!("crt-mark-{}-{n}", std::process::id())));
+        std::fs::write(&p, b"x").unwrap();
+        std::fs::write(&q, b"x").unwrap();
+        std::thread::scope(|s| {
+            for _ in 0..3 {
+                s.spawn(|| {
+                    let (a, b, c) = (look(&p).unwrap(), look(&p).unwrap(), look(&q).unwrap());
+                    let wrong = (0..100).filter(|_| marked(&a, &b) == Some(false) || marked(&a, &c) == Some(true));
+                    // (three asking all the time: some still go wrong, 1 of 170 did
+                    // when it was believed at once)
+                    assert!(wrong.count() <= 2);
+                });
+            }
+        });
+        let _ = (std::fs::remove_file(&p), std::fs::remove_file(&q));
     }
 
     /// A handle that neither reads nor writes, and is in nobody's way.
@@ -3329,6 +3391,7 @@ mod plat {
             path: p.to_path_buf(),
             writers: Default::default(),
             lost: Default::default(),
+            indexed: Default::default(),
             removed: Default::default(),
         });
         files.1.push((o.number, Arc::downgrade(&o)));
@@ -3905,6 +3968,8 @@ mod plat {
             Ok(Some(trash)) => {
                 if let Some(o) = open {
                     o.removed.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(trash);
+                } else {
+                    let _ = patiently(&[ACCESS_DENIED, SHARING_VIOLATION, LOCK_VIOLATION], || std::fs::remove_file(&trash));
                 }
             }
             // (a directory is refused as a file that is held is)
