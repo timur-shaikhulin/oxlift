@@ -165,11 +165,21 @@ double` values (clang is told to make none of the first kind:
   what the child opens is opened and locked anew, by a table of its own, and
   has another device number to the translated library, which then does not take
   it for a file it has open. SQLite forbids the child any use of a connection
-  the parent opened. Closing its copy gives back no lock, and a write by it is
-  refused (SQLITE_BUSY) as long as the parent runs. A child that goes on after
-  its parent has ended (a daemon) can use such a copy, but the default VFS
-  keeps the file to it: a connection the child opens beside it is refused until
-  the copy is closed. A daemon opens its databases after the `fork`.
+  the parent opened. As long as the parent runs, no lock is asked for or given
+  back by such a copy: a write by it is refused (SQLITE_BUSY), and so is
+  reading, unless the parent kept its lock to read when it forked (as the
+  default VFS does). When the parent has ended, which only Linux's /proc tells
+  for certain, two things are possible (elsewhere neither is):
+  * The child opens the database anew: the locks it has by the copies are given
+    back, as SQLite's end with their process (issue 163). The copy is refused
+    from then on. So a daemon opens its databases after the `fork`.
+  * The child writes by the copy, or closes it: it takes the database over
+    first, with a lock of its own, if nobody else has it. What it knows of the
+    log is as old as the `fork`, so if the log has changed since, SQLite makes
+    the index again (issue 211).
+
+  A process that is not the child's cannot take the locks a dead process has
+  left in one: it is refused until that child has ended or opened the database.
 * **The operating system** (D47; 2026-12-20): through
   `std`, and on Windows `file-guard`, `jiff` (the
   name of the system's time zone) and `jiff-tzdb` (the zones' files), with no
