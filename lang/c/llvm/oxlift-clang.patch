@@ -12948,10 +12948,10 @@ index 0000000000..ed770db01a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..fead7d17e8
+index 0000000000..467f37510d
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,11254 @@
+@@ -0,0 +1,11263 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -20845,6 +20845,9 @@ index 0000000000..fead7d17e8
 +        pos: i32,
 +        /// the COMMIT for what was written, once there was a use for it
 +        commit: Option<l1::Stmt>,
++        /// whether its end may have to wait, and the writes the connection
++        /// had begun when that was asked (as `Statement::going_on`)
++        end_waits: Option<(u64, bool)>,
 +    }
 +
 +    /// A blob of this many zeros (a parameter).
@@ -20872,7 +20875,7 @@ index 0000000000..fead7d17e8
 +                if r != l1::OK && self.busy_wanted.load(std::sync::atomic::Ordering::Relaxed) { l1::BUSY } else { r }
 +            });
 +            self.decode(r)?;
-+            Ok(Blob { conn: self, blob, write: !read_only, pos: 0, commit: None })
++            Ok(Blob { conn: self, blob, write: !read_only, pos: 0, commit: None, end_waits: None })
 +        }
 +    }
 +
@@ -20938,7 +20941,14 @@ index 0000000000..fead7d17e8
 +            let (r, mut done) = {
 +                let mut l = conn.lib.borrow_mut();
 +                let l = &mut *l;
-+                if self.write && conn.end_may_wait(l) && l.hold_commit(conn.db) {
++                let begun = conn.writes_begun.get();
++                let may_wait = self.write
++                    && match self.end_waits {
++                        Some((asked, may_wait)) if asked == begun => may_wait,
++                        _ => conn.end_may_wait(l),
++                    };
++                self.end_waits = Some((begun, may_wait));
++                if may_wait && l.hold_commit(conn.db) {
 +                    let commit = self.commit.take().or_else(|| conn.prepare_own(l, l1::COMMIT.as_bytes()));
 +                    own = commit.map(|commit| OwnTransaction { commit, changes: 0, counted: None, end: l1::OK });
 +                    if own.is_none() {
@@ -20974,11 +20984,12 @@ index 0000000000..fead7d17e8
 +
 +        /// Writes `buf` at `write_start` (all of it, or an error).
 +        pub fn write_at(&mut self, buf: &[u8], write_start: usize) -> Result<()> {
-+            if buf.len().saturating_add(write_start) > self.len() {
-+                return Err(Error::BlobSizeError);
-+            }
 +            let r = {
 +                let mut l = self.conn.lib.borrow_mut();
++                let len = l1::blob_bytes(&mut l, self.h()) as usize;
++                if buf.len().saturating_add(write_start) > len {
++                    return Err(Error::BlobSizeError);
++                }
 +                l1::blob_write(&mut l, self.h(), buf, write_start as i32)
 +            };
 +            self.conn.decode(r)
@@ -20991,16 +21002,14 @@ index 0000000000..fead7d17e8
 +
 +        /// Reads into `buf` from `read_start`: how many bytes.
 +        pub fn read_at(&self, buf: &mut [u8], read_start: usize) -> Result<usize> {
-+            let n = match self.len().checked_sub(read_start) {
-+                None | Some(0) => 0,
-+                Some(v) => v.min(buf.len()),
-+            };
-+            if n == 0 {
-+                return Ok(0);
-+            }
-+            let r = {
++            let (r, n) = {
 +                let mut l = self.conn.lib.borrow_mut();
-+                l1::blob_read(&mut l, self.h(), &mut buf[..n], read_start as i32)
++                let len = l1::blob_bytes(&mut l, self.h()) as usize;
++                let n = len.saturating_sub(read_start).min(buf.len());
++                if n == 0 {
++                    return Ok(0);
++                }
++                (l1::blob_read(&mut l, self.h(), &mut buf[..n], read_start as i32), n)
 +            };
 +            self.conn.decode(r)?;
 +            Ok(n)
@@ -21031,14 +21040,14 @@ index 0000000000..fead7d17e8
 +        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
 +            // (a position past the end, which a reopen can leave: the library
 +            // says what is wrong)
-+            let max = usize::try_from(self.size() - self.pos).unwrap_or(1);
-+            let n = buf.len().min(max);
-+            if n == 0 {
-+                return Ok(0);
-+            }
-+            let r = {
++            let (r, n) = {
 +                let mut l = self.conn.lib.borrow_mut();
-+                l1::blob_read(&mut l, self.h(), &mut buf[..n], self.pos)
++                let left = l1::blob_bytes(&mut l, self.h()) - self.pos;
++                let n = buf.len().min(usize::try_from(left).unwrap_or(1));
++                if n == 0 {
++                    return Ok(0);
++                }
++                (l1::blob_read(&mut l, self.h(), &mut buf[..n], self.pos), n)
 +            };
 +            self.conn.decode(r).map_err(io::Error::other)?;
 +            self.pos += n as i32;
@@ -21050,14 +21059,14 @@ index 0000000000..fead7d17e8
 +        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
 +            // (a position past the end, which a reopen can leave: the library
 +            // says what is wrong)
-+            let max = usize::try_from(self.size() - self.pos).unwrap_or(1);
-+            let n = buf.len().min(max);
-+            if n == 0 {
-+                return Ok(0);
-+            }
-+            let r = {
++            let (r, n) = {
 +                let mut l = self.conn.lib.borrow_mut();
-+                l1::blob_write(&mut l, self.h(), &buf[..n], self.pos)
++                let left = l1::blob_bytes(&mut l, self.h()) - self.pos;
++                let n = buf.len().min(usize::try_from(left).unwrap_or(1));
++                if n == 0 {
++                    return Ok(0);
++                }
++                (l1::blob_write(&mut l, self.h(), &buf[..n], self.pos), n)
 +            };
 +            self.conn.decode(r).map_err(io::Error::other)?;
 +            self.pos += n as i32;
