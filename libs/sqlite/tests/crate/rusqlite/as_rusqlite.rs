@@ -1,7 +1,8 @@
 //! Calls that differed from rusqlite's: what a pragma's helper asks of the
 //! database, statements run by `execute`, the texts of errors, savepoints'
 //! names, parameters from an iterator, a source of `restore` left by a crash,
-//! streams of a session.
+//! streams of a session; transactions that panic, statements put in a cached
+//! one's place, sizes nothing can have.
 #![forbid(unsafe_code)]
 
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -349,4 +350,110 @@ fn the_cache_keeps_a_text_once() {
     let (a, b) = (c.prepare_cached("SELECT a FROM t").unwrap(), c.prepare_cached("SELECT a FROM t").unwrap());
     drop((a, b));
     assert_eq!(runs(), 2);
+}
+
+/// A transaction whose drop is to panic does so in a `commit` that fails too,
+/// and stays open; one that is committed has nothing left to end.
+#[test]
+fn a_commit_that_fails_panics_if_the_drop_is_to() {
+    let mut c = memory();
+    c.execute_batch(
+        "PRAGMA foreign_keys = ON; CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);
+         CREATE TABLE k(p REFERENCES t(id) DEFERRABLE INITIALLY DEFERRED)",
+    )
+    .unwrap();
+    for (parent, savepoint) in [(1, false), (1, true), (9, false), (9, true)] {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if savepoint {
+                let mut s = c.savepoint().unwrap();
+                s.set_drop_behavior(DropBehavior::Panic);
+                s.execute("INSERT INTO k VALUES (?1)", [parent]).unwrap();
+                s.commit()
+            } else {
+                let mut t = c.transaction().unwrap();
+                t.set_drop_behavior(DropBehavior::Panic);
+                t.execute("INSERT INTO k VALUES (?1)", [parent]).unwrap();
+                t.commit()
+            }
+        }));
+        assert_eq!((r.is_err(), c.is_autocommit()), (parent == 9, parent == 1), "{savepoint}");
+        if parent == 9 {
+            c.execute_batch("ROLLBACK").unwrap();
+        }
+    }
+    let mut t = c.transaction().unwrap();
+    t.set_drop_behavior(DropBehavior::Panic);
+    t.rollback().unwrap();
+}
+
+/// Another statement can be put in a cached one's place.
+#[test]
+fn a_statement_in_a_cached_ones_place() {
+    let c = memory();
+    let mut cached = c.prepare_cached("SELECT 1").unwrap();
+    let was = std::mem::replace(&mut *cached, c.prepare("SELECT 2").unwrap());
+    assert_eq!(cached.query_row([], |r| r.get::<_, i64>(0)).unwrap(), 2);
+    drop(was);
+    drop(cached);
+    assert_eq!(c.prepare_cached("SELECT 1").unwrap().query_row([], |r| r.get::<_, i64>(0)).unwrap(), 1);
+}
+
+/// The cache drops the statement put back longest ago.
+#[test]
+fn the_cache_drops_the_oldest() {
+    let c = memory();
+    c.set_prepared_statement_cache_capacity(3);
+    let runs = |sql: &str| {
+        let mut s = c.prepare_cached(sql).unwrap();
+        s.query_row([], |r| r.get::<_, i64>(0)).unwrap();
+        s.get_status(StatementStatus::Run)
+    };
+    let all = ["SELECT 1", "SELECT 2", "SELECT 3"];
+    assert_eq!(all.map(runs), [1, 1, 1]);
+    assert_eq!(runs("SELECT 1"), 2);
+    assert_eq!(runs("SELECT 4"), 1); // (2 goes)
+    assert_eq!(["SELECT 1", "SELECT 3", "SELECT 4"].map(runs), [3, 2, 2]);
+    assert_eq!(runs("SELECT 2"), 1); // (1 goes)
+    c.set_prepared_statement_cache_capacity(1);
+    assert_eq!(runs("SELECT 2"), 2);
+    assert_eq!(runs("SELECT 4"), 1);
+    c.flush_prepared_statement_cache();
+    assert_eq!(runs("SELECT 4"), 1);
+}
+
+/// A database of a size that SQLite has no memory for.
+#[test]
+fn deserialize_a_size_nothing_has() {
+    let mut c = memory();
+    for size in [0, 1 << 31, usize::MAX / 4] {
+        let mut read = 0;
+        struct Counted<'a>(&'a mut u32);
+        impl Read for Counted<'_> {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                *self.0 += 1;
+                Ok(0)
+            }
+        }
+        let e = c.deserialize_read_exact("main", Counted(&mut read), size, false).unwrap_err();
+        assert_eq!((failure(&e).0, failure(&e).1, read), (ErrorCode::OutOfMemory, 7, 0), "{size}");
+    }
+    let e = c.deserialize_read_exact("main", &b""[..], 100, false).unwrap_err();
+    assert_eq!(failure(&e).1, 10);
+}
+
+/// The rows of an array are the parameter's, however often it is scanned.
+#[cfg(feature = "array")]
+#[test]
+fn an_array_scanned_again() {
+    use ::ox_rusqlite::types::Value;
+    let c = memory();
+    ::ox_rusqlite::vtab::array::load_module(&c).unwrap();
+    let values = std::rc::Rc::new((0..50i64).map(Value::from).collect::<Vec<_>>());
+    let mut s = c.prepare("SELECT count(*), sum(a.value * b.value) FROM rarray(?1) a, rarray(?1) b WHERE a.value <> b.value").unwrap();
+    for _ in 0..2 {
+        let r = s.query_row([&values], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).unwrap();
+        assert_eq!(r, (2450, 1225 * 1225 - 40425));
+    }
+    drop(s);
+    assert_eq!(std::rc::Rc::strong_count(&values), 1);
 }

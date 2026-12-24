@@ -76,6 +76,27 @@ fn another_process_is_refused_while_the_file_is_open() -> Result<()> {
     Ok(())
 }
 
+/// So is one that may only read the index: it is told that the file is in
+/// use, not of an I/O error (ox-sqlite issue 170).
+#[test]
+fn another_process_that_cannot_write_is_refused_as_busy() -> Result<()> {
+    let d = dir("process-ro");
+    let path = d.join("a.db");
+    let db = Connection::open_with_flags_and_vfs(&path, OpenFlags::default(), "unix")?;
+    db.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0))?;
+    db.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1), (2)")?;
+    let read_only = PathBuf::from(uri(&path) + "&readonly_shm=1");
+    for n in 2..4 {
+        assert_eq!(probe(&read_only), "err Some(DatabaseBusy)");
+        assert_eq!(count(&db)?, n);
+        db.execute("INSERT INTO t VALUES (3)", [])?;
+    }
+    drop(db);
+    assert_eq!(probe_released(&path), "ok 4");
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
 #[test]
 fn a_read_only_connection_keeps_the_hold() -> Result<()> {
     // It takes and releases locks of its own on the file, which must not
@@ -2421,6 +2442,40 @@ fn an_index_grows_by_every_instance() -> Result<()> {
         assert_eq!((count(&a)?, count(&b)?), (n as i64 + 1, n as i64 + 1));
     }
     drop((a, b));
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+/// A connection to a file that was replaced finds the new one's log by the
+/// name: it is refused, and the new database goes on.
+#[cfg(unix)]
+#[test]
+fn a_replaced_file_read_again_is_in_nobodys_way() -> Result<()> {
+    let d = dir("replaced");
+    for how in ["delete", "rename over", "rename away"] {
+        let path = d.join(format!("{}.db", how.replace(' ', "-")));
+        let old = Connection::open(&path)?;
+        old.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1)")?;
+        let new = d.join("new.db");
+        match how {
+            "delete" => std::fs::remove_file(&path).unwrap(),
+            "rename away" => std::fs::rename(&path, d.join("away.db")).unwrap(),
+            _ => {
+                Connection::open(&new)?.execute_batch("CREATE TABLE t(x)")?;
+                std::fs::rename(&new, &path).unwrap();
+            }
+        }
+        let a = Connection::open(&path)?;
+        a.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0))?;
+        a.execute_batch("CREATE TABLE IF NOT EXISTS t(x); INSERT INTO t VALUES (2), (3)")?;
+        assert_ne!(code(count(&old)), 0, "{how}");
+        a.execute("INSERT INTO t VALUES (4)", [])?;
+        drop(old);
+        Connection::open(&path)?.execute("INSERT INTO t VALUES (5)", [])?;
+        assert_eq!(count(&a)?, 4, "{how}");
+        drop(a);
+        assert_eq!(count(&Connection::open(&path)?)?, 4, "{how}");
+    }
     let _ = std::fs::remove_dir_all(&d);
     Ok(())
 }

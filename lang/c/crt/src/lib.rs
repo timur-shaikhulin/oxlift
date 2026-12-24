@@ -627,6 +627,8 @@ pub struct Runtime {
     pub hooks: Hooks,
     /// Rust objects the program holds as pointers: closures, values
     pub objects: objects::Objects,
+    /// what Level 2 keeps of the statement being stepped (`Library::begun`)
+    pub begun: bool,
 }
 
 impl std::ops::Deref for Runtime {
@@ -1681,7 +1683,10 @@ impl Core {
                 *mem = new;
                 (self.clean, self.cleared, self.top) = (self.brk, u32::MAX, self.brk);
                 self.touched = used;
-                self.grow_at = mem.len() / 2;
+                // (0: a block was refused, and the memory is to grow)
+                if self.grow_at > 0 {
+                    self.grow_at = mem.len() / 2;
+                }
             }
         }
         // (a program that needs as much again and again takes the pages anew
@@ -1835,8 +1840,17 @@ impl Drop for Live {
     }
 }
 
-/// The memory a library's instance starts with on Windows.
+/// The least memory a library's instance starts with on Windows, if the
+/// system has it.
 const LIBRARY_MEMORY: usize = 64 << 20;
+
+/// The memory a library's instance starts with on Windows, beside `live`
+/// others: the system counts all of it as used, for every program. So it is
+/// enough for a call that needs much (ox-sqlite issue 177), and less the more
+/// instances there are, or the less the system would give (`left`).
+fn windows_memory(live: usize, left: usize) -> usize {
+    ((8 * LIBRARY_MEMORY) / (live + 1)).min(left / 8).max(LIBRARY_MEMORY)
+}
 
 /// Where the system has a limit, this much of it is left alone: for the
 /// program's own use, and so that many instances fit, small ones.
@@ -1901,12 +1915,12 @@ fn limits() -> Option<u64> {
 /// other instance): enough for one large call, and there is still
 /// room for others and for the host program; the least it can be (`least`) when there is no
 /// more. `Core::grown` makes it larger between calls. On Windows, which sets
-/// memory aside when it is asked for, it starts small. None when the system
-/// has not even the least.
+/// memory aside when it is asked for, it starts smaller (`windows_memory`).
+/// None when the system has not even the least.
 fn library_memory(least: usize) -> Option<Vec<u8>> {
     let one = one_at_a_time();
     let n = if cfg!(windows) {
-        LIBRARY_MEMORY
+        windows_memory(LIVE.load(std::sync::atomic::Ordering::Relaxed), room(64 * LIBRARY_MEMORY, LIBRARY_MEMORY))
     } else if gives(2 * LEN_MAX) {
         LEN_MAX
     } else {
@@ -1969,20 +1983,20 @@ impl Runtime {
             let own = Image::new(globals);
             Core::made(&own, own.ptrs.clone().into(), idle_or_new)?
         };
-        Some((mem, Runtime { core, hooks: Hooks::default(), objects: Default::default() }))
+        Some((mem, Runtime { core, hooks: Hooks::default(), objects: Default::default(), begun: false }))
     }
 
     /// A memory of `size` bytes at least, and its state.
     pub fn with_memory(globals: &[Global], size: usize) -> (Vec<u8>, Self) {
         let (mem, core) = Core::new(globals, size);
-        (mem, Runtime { core, hooks: Hooks::default(), objects: Default::default() })
+        (mem, Runtime { core, hooks: Hooks::default(), objects: Default::default(), begun: false })
     }
 
     /// The state of no memory (nothing can be allocated): what a state
     /// leaves behind while it is lent by value (`std::mem::replace`), as
     /// while a closure the library calls has it.
     pub fn empty() -> Self {
-        Runtime { core: Core::empty(), hooks: Hooks::default(), objects: Default::default() }
+        Runtime { core: Core::empty(), hooks: Hooks::default(), objects: Default::default(), begun: false }
     }
 
     /// Runs `open`, which opens files and asks what they are (`fstat`):
@@ -2913,6 +2927,36 @@ mod tests {
         assert_ne!(mem.as_ptr(), at);
     }
 
+    /// A call that was refused a block, and gave back what it had, finds more
+    /// memory the next time, also where the heap has pages to give up first
+    /// (ox-sqlite issue 177).
+    #[test]
+    fn a_refused_block_makes_the_memory_grow() {
+        let (mut mem, mut a) = Core::new(&[], 64 << 20);
+        let mut calls = 0;
+        loop {
+            let held: Vec<Ptr> = (0..10).map(|_| a.malloc(&mut mem, 20 << 20)).take_while(|p| !p.is_null()).collect();
+            for &p in &held {
+                mem.memset(p, 1, 20 << 20);
+            }
+            let all = held.len() == 10;
+            held.iter().for_each(|&p| a.free(&mut mem, p));
+            if all {
+                break;
+            }
+            a.grown(&mut mem);
+            calls += 1;
+            assert!(calls < 4, "{} bytes", mem.len());
+        }
+    }
+
+    #[test]
+    fn the_first_memory_on_windows() {
+        let mib = |n: usize| n << 20;
+        assert_eq!([0, 1, 7, 100].map(|live| windows_memory(live, mib(4096))), [512, 256, 64, 64].map(mib));
+        assert_eq!([mib(2048), mib(800), 0].map(|left| windows_memory(0, left)), [256, 100, 64].map(mib));
+    }
+
     #[test]
     fn the_memory_of_an_ended_instance_serves_the_next() {
         static NONE: [Global; 0] = [];
@@ -3736,7 +3780,7 @@ mod tests {
                 assert_eq!(posix::fstat(m.mem, m.core, fd, st), 0);
                 let number = m.ld::<u64>(st.add(8));
                 m.free(st);
-                let its = posix::open_files().1.iter().find(|f| f.0 == number).unwrap().1.clone();
+                let its = posix::open_files().1.iter().find(|f| f.number == number).unwrap().file.clone();
                 // (for the others to have come to it)
                 let t = std::time::Instant::now();
                 while t.elapsed() < std::time::Duration::from_micros(25) * (n % 64) {}
@@ -4163,6 +4207,44 @@ mod tests {
             _ => panic!("expected Host"),
         }
         assert_eq!(posix::from_host_path(std::path::Path::new(r"C:\Users\dev\a.db")), b"/C:/Users/dev/a.db");
+        // a share (ox-sqlite issue 178), and what the library makes of its
+        // name behind the current directory's
+        assert_eq!(posix::from_host_path(std::path::Path::new(r"\\srv\data\dir\a.db")), br"/\\srv\data/dir/a.db");
+        for name in [&br"/\\srv\data/dir/a.db"[..], br"/D:/cwd/\\srv\data\dir\a.db", br"/\\srv\cwd/\\srv\data/dir/a.db"] {
+            match posix::to_host_path(name) {
+                posix::WinPath::Host(p) => assert_eq!(p, std::path::PathBuf::from(r"\\srv\data\dir\a.db")),
+                _ => panic!("expected Host"),
+            }
+        }
+    }
+
+    /// What another program holds for a moment is waited for (ox-sqlite
+    /// issue 179).
+    #[cfg(windows)]
+    #[test]
+    fn a_file_held_for_a_moment_is_opened_and_deleted() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = std::env::temp_dir().join(format!("crt-held-{}", std::process::id()));
+        std::fs::write(&path, b"x").unwrap();
+        let (mut mem_, mut core_) = Core::new(&[], 0);
+        let m = &mut M { mem: &mut mem_, core: &mut core_ };
+        let name = c_path(m, &path);
+        let held = || {
+            let f = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                drop(f);
+            })
+        };
+        let t = held();
+        let fd = posix::open(m.mem, m.core, name, libc::O_RDWR, Ptr::NULL);
+        assert!(fd >= 0, "errno {}", errno_of(&m));
+        t.join().unwrap();
+        posix::close(m.mem, m.core, fd);
+        let t = held();
+        assert_eq!(posix::unlink(m.mem, m.core, name), 0, "errno {}", errno_of(&m));
+        t.join().unwrap();
+        assert!(!path.exists());
     }
 
     /// Run again by `locks_between_processes`: an instance in another

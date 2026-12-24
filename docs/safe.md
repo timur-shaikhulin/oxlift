@@ -70,10 +70,12 @@ double` values (clang is told to make none of the first kind:
   `crt::c::malloc(mem, rt, n)`). A slice cannot grow while it is lent: a
   program's memory is made once (2 GiB of zero pages, used as touched);
   a library instance's is made once too, all the 4 GiB an address can name
-  (on Windows, which sets memory aside when it is asked for, it starts at
-  64 MiB) and its owner doubles it between
-  calls when more than half is in use (`Core::grown`), so one call can
-  use at least as much again as is in use. Where the process has a limit
+  (on Windows, which sets memory aside when it is asked for, the first one
+  starts at 512 MiB and further ones at less, 64 MiB at least; not at more
+  than an eighth of what the system has left, if that is more) and its owner
+  doubles it between calls when more than half is in use or a block was
+  refused (`Core::grown`), so one call can use at least as much again as is
+  in use, and one that ran out of memory has more when it is tried again. Where the process has a limit
   (`ulimit -v`, `ulimit -d`), the first instance takes about half of what
   is left and later ones a share of the rest, down to 2.3 MiB, so one call
   can use a part of the limit, not all of it. When there is not even that,
@@ -155,7 +157,7 @@ double` values (clang is told to make none of the first kind:
   counts until it is gone or empty: a connection by the first name copies it
   into the database. The process knows of it only if it had the log open. On
   Windows two handles are one file's if a lock by
-  one refuses the other, and a shared lock is exchanged for an exclusive one
+  one refuses the other (a file the call itself made is a new one), and a shared lock is exchanged for an exclusive one
   with SQLite's PENDING byte locked, since the system has no such exchange.
 * **A child made by `fork` is another process** to the files its parent has
   open (ox-sqlite issue 111), though it has a copy of what crt knows of them,
@@ -163,11 +165,21 @@ double` values (clang is told to make none of the first kind:
   what the child opens is opened and locked anew, by a table of its own, and
   has another device number to the translated library, which then does not take
   it for a file it has open. SQLite forbids the child any use of a connection
-  the parent opened. Closing its copy gives back no lock, and a write by it is
-  refused (SQLITE_BUSY) as long as the parent runs. A child that goes on after
-  its parent has ended (a daemon) can use such a copy, but the default VFS
-  keeps the file to it: a connection the child opens beside it is refused until
-  the copy is closed. A daemon opens its databases after the `fork`.
+  the parent opened. As long as the parent runs, no lock is asked for or given
+  back by such a copy: a write by it is refused (SQLITE_BUSY), and so is
+  reading, unless the parent kept its lock to read when it forked (as the
+  default VFS does). When the parent has ended, which only Linux's /proc tells
+  for certain, two things are possible (elsewhere neither is):
+  * The child opens the database anew: the locks it has by the copies are given
+    back, as SQLite's end with their process (issue 163). The copy is refused
+    from then on. So a daemon opens its databases after the `fork`.
+  * The child writes by the copy, or closes it: it takes the database over
+    first, with a lock of its own, if nobody else has it. What it knows of the
+    log is as old as the `fork`, so if the log has changed since, SQLite makes
+    the index again (issue 211).
+
+  A process that is not the child's cannot take the locks a dead process has
+  left in one: it is refused until that child has ended or opened the database.
 * **The operating system** (D47; 2026-12-20): through
   `std`, and on Windows `file-guard`, `jiff` (the
   name of the system's time zone) and `jiff-tzdb` (the zones' files), with no
