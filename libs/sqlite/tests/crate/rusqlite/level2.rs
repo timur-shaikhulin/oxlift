@@ -873,6 +873,19 @@ fn errors_display_as_rusqlites() {
     assert_eq!(Error::QueryReturnedNoRows.to_string(), "Query returned no rows");
 }
 
+#[test]
+fn a_codes_text_is_kept_once() {
+    use ::ox_rusqlite::ffi::{code_to_str, Error as Code, SQLITE_BUSY, SQLITE_IOERR_READ, SQLITE_OK};
+    let busy: &'static str = code_to_str(SQLITE_BUSY);
+    assert_eq!((busy, code_to_str(SQLITE_OK), code_to_str(SQLITE_IOERR_READ)), ("database is locked", "not an error", "disk I/O error"));
+    for code in [SQLITE_BUSY, SQLITE_IOERR_READ, 12345, -1] {
+        assert_eq!(Code::new(code).to_string(), format!("Error code {code}: {}", code_to_str(code)));
+    }
+    // the same text again, from another thread too
+    assert!(std::ptr::eq(busy, code_to_str(SQLITE_BUSY)));
+    assert!(std::ptr::eq(busy, std::thread::spawn(|| code_to_str(SQLITE_BUSY)).join().unwrap()));
+}
+
 // ---- control: an interrupt from another thread, file control
 
 #[test]

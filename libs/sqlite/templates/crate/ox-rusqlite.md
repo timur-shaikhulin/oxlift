@@ -131,6 +131,21 @@ Each runs with `cargo run --example NAME` in the crate's folder.
   not during another panic, where rusqlite ends the process. `restore` from a
   file that does not exist is an error, where rusqlite makes the file and
   empties the destination.
+- **What SQLite keeps for the whole process belongs to one instance.**
+  `PRAGMA temp_store_directory` holds for the connections of that database
+  file only. To set the directory of temporary files for all, set the
+  environment variable `SQLITE_TMPDIR` (on Windows `TMP`) before the first
+  connection is opened. SQLite's error log (`trace::config_log` and
+  `trace::log`) is not available.
+- **A changed `TZ` is seen.** The date functions' `localtime` and `utc` use
+  the environment variable `TZ` as it is at the call. With SQLite's C on
+  Linux, a change while the program runs has no effect.
+- **A statement that waits for a lock** is tried again after each wait, and a
+  progress handler is called for the steps of each try.
+- **`ffi`.** `code_to_str` gives SQLite's own text for a code, which is worded
+  otherwise than rusqlite's. The constants `SQLITE_TRACE_*`,
+  `SQLITE_PREPARE_*`, `SQLITE_DESERIALIZE_*` and `SQLITE_SERIALIZE_NOCOPY` are
+  `i32`, not `u32`; their values are the same.
 
 Every one of rusqlite's tests that safe Rust can express passes
 (@RUSQLITE_PASS@ of @RUSQLITE_APPLICABLE@). Two cannot: SQLite writing
