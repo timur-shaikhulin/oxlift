@@ -10110,10 +10110,10 @@ index 0000000000..abdf196438
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/EmitLevel2.cpp b/clang/lib/CIR/Rust/EmitLevel2.cpp
 new file mode 100644
-index 0000000000..fd0f77c409
+index 0000000000..f7aa2d903c
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/EmitLevel2.cpp
-@@ -0,0 +1,616 @@
+@@ -0,0 +1,624 @@
 +//===- EmitLevel2.cpp - Level 2: the crate root, rusqlite's shape ---------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -10579,6 +10579,14 @@ index 0000000000..fd0f77c409
 +      else
 +        throw Unsupported("api.level2: " + f->second + " (role " + r.name + "): parameter " + std::to_string(i) +
 +                          " is " + l1ps[i] + " in Level 1, the role needs " + w);
++    }
++    if (StringRef(r.name) == "open") {
++      // (Level 1 closes the connection of an open that failed: its message is
++      // in the error only)
++      if (!sh.code)
++        throw Unsupported("api.level2: " + f->second + " (role open) returns no result code");
++      ps.push_back("message: &mut Option<String>");
++      errmsgSet.push_back("*message = e.message.clone();");
 +    }
 +    std::string ret = subst(r.ret);
 +    // a group of constants returned as C's integer
@@ -12879,10 +12887,10 @@ index 0000000000..ed770db01a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..6aac8bf28d
+index 0000000000..943db457ce
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,10650 @@
+@@ -0,0 +1,10673 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -13222,13 +13230,21 @@ index 0000000000..6aac8bf28d
 +}
 +
 +impl Error {
-+    /// The library's error code, if it is one.
++    /// The library's error code, if this is an [`Error::SqliteFailure`].
 +    #[must_use]
 +    pub fn sqlite_error(&self) -> Option<&ffi::Error> {
 +        match self {
 +            Error::SqliteFailure(error, _) => Some(error),
-+            Error::SqlInputError { error, .. } => Some(error),
 +            _ => None,
++        }
++    }
++
++    /// The library's extended code of either error of its own, else
++    /// `SQLITE_ERROR`.
++    fn library_code(&self) -> i32 {
++        match self {
++            Error::SqliteFailure(error, _) | Error::SqlInputError { error, .. } => error.extended_code,
++            _ => l1::ERROR,
 +        }
 +    }
 +
@@ -14860,24 +14876,20 @@ index 0000000000..6aac8bf28d
 +}
 +
 +/// Opens `path` in `l`: the connection, or the error (as rusqlite: the
-+/// path in the message of a file not opened).
-+fn open_in(l: &mut capi::Library, path: &CStr, flags: i32, vfs: Option<&CStr>) -> Result<l1::Db> {
-+    let mut db = None;
-+    let r = l1::open(l, path, &mut db, flags | OpenFlags::SQLITE_OPEN_EXRESCODE.bits(), vfs);
++/// library's message, and the path after it when the file was not opened;
++/// the path alone when there was no memory for a connection). The path is
++/// the caller's, `given`, if `path` was made from one.
++fn open_in(l: &mut capi::Library, path: &CStr, given: Option<&Path>, flags: i32, vfs: Option<&CStr>) -> Result<l1::Db> {
++    let (mut db, mut message) = (None, None);
++    let r = l1::open(l, path, &mut db, flags | OpenFlags::SQLITE_OPEN_EXRESCODE.bits(), vfs, &mut message);
 +    if r != l1::OK {
-+        let p = path.to_string_lossy();
-+        let e = match db {
-+            Some(h) => {
-+                let mut e = error_of(l, h, r);
-+                if let Error::SqliteFailure(ffi::Error { code: ErrorCode::CannotOpen, .. }, Some(msg)) = &e {
-+                    e = error_from_code(r, Some(format!("{msg}: {p}")));
-+                }
-+                l1::close(l, h);
-+                e
-+            }
-+            None => error_from_code(r, Some(p.into_owned())),
++        let p = given.map_or_else(|| path.to_string_lossy(), Path::to_string_lossy);
++        let message = match message {
++            Some(m) if ffi::Error::new(r).code == ErrorCode::CannotOpen => format!("{m}: {p}"),
++            Some(m) if r != l1::NOMEM => m,
++            _ => p.into_owned(),
 +        };
-+        return Err(e);
++        return Err(error_from_code(r, Some(message)));
 +    }
 +    db.ok_or_else(|| error_from_code(l1::NOMEM, None))
 +}
@@ -15548,29 +15560,29 @@ index 0000000000..6aac8bf28d
 +    /// Opens the database at `path` with `flags`.
 +    pub fn open_with_flags<P: AsRef<Path>>(path: P, flags: OpenFlags) -> Result<Connection> {
 +        let c = path_to_cstring(path.as_ref())?;
-+        Connection::open_c(&c, flags, None)
++        Connection::open_c(&c, Some(path.as_ref()), flags, None)
 +    }
 +
 +    /// Opens the database at `path` with `flags` and the VFS `vfs`.
 +    pub fn open_with_flags_and_vfs<P: AsRef<Path>, V: Name>(path: P, flags: OpenFlags, vfs: V) -> Result<Connection> {
 +        let c = path_to_cstring(path.as_ref())?;
 +        let v = vfs.as_cstr()?;
-+        Connection::open_c(&c, flags, Some(&v))
++        Connection::open_c(&c, Some(path.as_ref()), flags, Some(&v))
 +    }
 +
 +    /// Opens a new in-memory database with `flags`.
 +    pub fn open_in_memory_with_flags(flags: OpenFlags) -> Result<Connection> {
-+        Connection::open_c(l1::MEMORY_DB, flags, None)
++        Connection::open_c(l1::MEMORY_DB, None, flags, None)
 +    }
 +
 +    /// Opens a new in-memory database with `flags` and the VFS `vfs`.
 +    pub fn open_in_memory_with_flags_and_vfs<V: Name>(flags: OpenFlags, vfs: V) -> Result<Connection> {
 +        let v = vfs.as_cstr()?;
-+        Connection::open_c(l1::MEMORY_DB, flags, Some(&v))
++        Connection::open_c(l1::MEMORY_DB, None, flags, Some(&v))
 +    }
 +
-+    fn open_c(path: &CStr, flags: OpenFlags, vfs: Option<&CStr>) -> Result<Connection> {
-+        let conn = Connection::open_c_only(path, flags, vfs)?;
++    fn open_c(path: &CStr, given: Option<&Path>, flags: OpenFlags, vfs: Option<&CStr>) -> Result<Connection> {
++        let conn = Connection::open_c_only(path, given, flags, vfs)?;
 +        auto_extension::run(&conn)?;
 +        // (rusqlite's default, set once the extensions have run: it takes
 +        // the place of what they set, ox-sqlite issue 119)
@@ -15605,11 +15617,11 @@ index 0000000000..6aac8bf28d
 +        }
 +    }
 +
-+    fn open_c_only(path: &CStr, flags: OpenFlags, vfs: Option<&CStr>) -> Result<Connection> {
++    fn open_c_only(path: &CStr, given: Option<&Path>, flags: OpenFlags, vfs: Option<&CStr>) -> Result<Connection> {
 +        // First in a library of its own: the full path the library gives
 +        // the file says which instance the connection belongs to (D46).
 +        let mut lib = new_library()?;
-+        let first = open_in(&mut lib, path, flags.bits(), vfs)?;
++        let first = open_in(&mut lib, path, given, flags.bits(), vfs)?;
 +        let file = l1::db_filename(&mut lib, first, l1::MAIN_DB)
 +            .map(|f| lib.filename_text(f).to_bytes().to_vec())
 +            .unwrap_or_default();
@@ -15638,7 +15650,7 @@ index 0000000000..6aac8bf28d
 +            None => first,
 +            Some(mut l) => {
 +                l1::close(&mut l, first);
-+                open_in(&mut cell.borrow_mut(), path, flags.bits(), vfs)?
++                open_in(&mut cell.borrow_mut(), path, given, flags.bits(), vfs)?
 +            }
 +        };
 +        Connection::with(cell, db)
@@ -16095,7 +16107,7 @@ index 0000000000..6aac8bf28d
 +            let r = call(l);
 +            let code = match &r {
 +                Ok(_) => l1::OK,
-+                Err(e) => e.sqlite_error().map_or(l1::ERROR, |e| e.extended_code),
++                Err(e) => e.library_code(),
 +            };
 +            out = Some(r);
 +            code
@@ -16216,6 +16228,12 @@ index 0000000000..6aac8bf28d
 +    fn error(&self, code: i32) -> Error {
 +        let mut l = self.lib.borrow_mut();
 +        error_of(&mut l, self.db, code)
++    }
++
++    /// The error of a code with no message, as rusqlite gives it for a few
++    /// calls (but an engine that has stopped says so).
++    fn bare_error(&self, code: i32) -> Error {
++        if self.lib.borrow_mut().is_dead() { self.error(code) } else { error_from_code(code, None) }
 +    }
 +
 +    /// `Ok` for the library's OK, else its error.
@@ -16496,7 +16514,7 @@ index 0000000000..6aac8bf28d
 +            }
 +            l1::db_cacheflush(l, self.db)
 +        });
-+        self.decode(r)
++        if r == l1::OK { Ok(()) } else { Err(self.bare_error(r)) }
 +    }
 +
 +    /// Whether database `db_name` is read-only.
@@ -16690,12 +16708,12 @@ index 0000000000..6aac8bf28d
 +
 +    /// Begins a savepoint.
 +    pub fn savepoint(&mut self) -> Result<Savepoint<'_>> {
-+        Savepoint::with_depth(self, 0)
++        Savepoint::unnamed(self)
 +    }
 +
 +    /// Begins a savepoint named `name`.
 +    pub fn savepoint_with_name<T: Into<String>>(&mut self, name: T) -> Result<Savepoint<'_>> {
-+        Savepoint::with_name_(self, name.into(), 0)
++        Savepoint::with_name_(self, name.into())
 +    }
 +}
 +
@@ -16786,12 +16804,12 @@ index 0000000000..6aac8bf28d
 +
 +    /// A savepoint inside it.
 +    pub fn savepoint(&mut self) -> Result<Savepoint<'_>> {
-+        Savepoint::with_depth(self.conn, 1)
++        Savepoint::unnamed(self.conn)
 +    }
 +
 +    /// A savepoint named `name` inside it.
 +    pub fn savepoint_with_name<T: Into<String>>(&mut self, name: T) -> Result<Savepoint<'_>> {
-+        Savepoint::with_name_(self.conn, name.into(), 1)
++        Savepoint::with_name_(self.conn, name.into())
 +    }
 +
 +    /// What dropping it does.
@@ -16869,48 +16887,50 @@ index 0000000000..6aac8bf28d
 +pub struct Savepoint<'conn> {
 +    conn: &'conn Connection,
 +    name: String,
-+    depth: u32,
 +    drop_behavior: DropBehavior,
 +    committed: bool,
 +}
 +
 +impl Savepoint<'_> {
-+    fn with_depth(conn: &Connection, depth: u32) -> Result<Savepoint<'_>> {
-+        let name = format!("_rusqlite_sp_{depth}");
-+        Savepoint::with_name_(conn, name, depth)
++    fn unnamed(conn: &Connection) -> Result<Savepoint<'_>> {
++        Savepoint::with_name_(conn, "_rusqlite_sp".to_owned())
 +    }
 +
-+    fn with_name_(conn: &Connection, name: String, depth: u32) -> Result<Savepoint<'_>> {
++    fn with_name_(conn: &Connection, name: String) -> Result<Savepoint<'_>> {
 +        CString::new(name.as_str())?;
-+        let mut quoted = String::new();
-+        wrap_and_escape(&mut quoted, &name, '"');
-+        conn.execute_batch(&format!("{}{}", l1::SAVEPOINT, quoted)).map(|()| Savepoint {
++        conn.execute_batch(&Savepoint::sql(l1::SAVEPOINT, &name)).map(|()| Savepoint {
 +            conn,
-+            name: quoted,
-+            depth,
++            name,
 +            drop_behavior: DropBehavior::Rollback,
 +            committed: false,
 +        })
 +    }
 +
++    /// `command` with the savepoint's name.
++    fn sql(command: &str, name: &str) -> String {
++        let mut sql = command.to_owned();
++        push_identifier(&mut sql, name);
++        sql
++    }
++
 +    /// Begins one on `conn`.
 +    pub fn new(conn: &mut Connection) -> Result<Savepoint<'_>> {
-+        Savepoint::with_depth(conn, 0)
++        Savepoint::unnamed(conn)
 +    }
 +
 +    /// Begins one named `name` on `conn`.
 +    pub fn with_name<T: Into<String>>(conn: &mut Connection, name: T) -> Result<Savepoint<'_>> {
-+        Savepoint::with_name_(conn, name.into(), 0)
++        Savepoint::with_name_(conn, name.into())
 +    }
 +
 +    /// A savepoint inside it.
 +    pub fn savepoint(&mut self) -> Result<Savepoint<'_>> {
-+        Savepoint::with_depth(self.conn, self.depth + 1)
++        Savepoint::unnamed(self.conn)
 +    }
 +
 +    /// A savepoint named `name` inside it.
 +    pub fn savepoint_with_name<T: Into<String>>(&mut self, name: T) -> Result<Savepoint<'_>> {
-+        Savepoint::with_name_(self.conn, name.into(), self.depth + 1)
++        Savepoint::with_name_(self.conn, name.into())
 +    }
 +
 +    /// What dropping it does.
@@ -16933,14 +16953,14 @@ index 0000000000..6aac8bf28d
 +    }
 +
 +    fn commit_(&mut self) -> Result<()> {
-+        self.conn.execute_batch(&format!("{}{}", l1::RELEASE, self.name))?;
++        self.conn.execute_batch(&Savepoint::sql(l1::RELEASE, &self.name))?;
 +        self.committed = true;
 +        Ok(())
 +    }
 +
 +    /// Rolls back to it (it stays open).
 +    pub fn rollback(&mut self) -> Result<()> {
-+        self.conn.execute_batch(&format!("{}{}", l1::ROLLBACK_TO, self.name))
++        self.conn.execute_batch(&Savepoint::sql(l1::ROLLBACK_TO, &self.name))
 +    }
 +
 +    /// Ends it as dropping it would, with the error.
@@ -17589,7 +17609,7 @@ index 0000000000..6aac8bf28d
 +    }
 +
 +    fn execute_with_bound_parameters(&mut self) -> Result<usize> {
-+        // (as rusqlite's `extra_check`: a query is not executed)
++        #[cfg(feature = "extra_check")]
 +        if self.column_count() > 0 && self.readonly() {
 +            return Err(Error::ExecuteReturnedResults);
 +        }
@@ -17631,7 +17651,8 @@ index 0000000000..6aac8bf28d
 +
 +    fn bind_parameter<P: ?Sized + ToSql>(&self, param: &P, ndx: usize) -> Result<()> {
 +        let value = param.to_sql()?;
-+        let i = i32::try_from(ndx).map_err(|_| error_from_code(l1::RANGE, None))?;
++        // (an index the library's type cannot hold is out of range, as 0 is)
++        let i = i32::try_from(ndx).unwrap_or(0);
 +        #[cfg(feature = "array")]
 +        self.arrays.borrow_mut().retain(|(j, _)| *j != i);
 +        let r = {
@@ -17676,12 +17697,17 @@ index 0000000000..6aac8bf28d
 +        P: IntoIterator,
 +        P::Item: ToSql,
 +    {
-+        let params: Vec<P::Item> = params.into_iter().collect();
-+        self.ensure_parameter_count(params.len())?;
-+        for (i, p) in params.iter().enumerate() {
-+            self.bind_parameter(p, i + 1)?;
++        // (one at a time, no further than the first one too many)
++        let expected = self.parameter_count();
++        let mut n = 0;
++        for p in params {
++            n += 1;
++            if n > expected {
++                break;
++            }
++            self.bind_parameter(&p, n)?;
 +        }
-+        Ok(())
++        if n == expected { Ok(()) } else { Err(Error::InvalidParameterCount(n, expected)) }
 +    }
 +
 +    fn bind_parameters_named<S: BindIndex, T: ToSql>(&mut self, params: &[(S, T)]) -> Result<()> {
@@ -19736,8 +19762,7 @@ index 0000000000..6aac8bf28d
 +                let mut l = self.lib.borrow_mut();
 +                l1::db_config(&mut l, self.db, config as i32, &mut [capi::Arg::Int(i64::from(v)), capi::Arg::OutInt(&mut val)])
 +            };
-+            self.decode(r)?;
-+            Ok(val != 0)
++            if r == l1::OK { Ok(val != 0) } else { Err(self.bare_error(r)) }
 +        }
 +    }
 +}
@@ -19939,6 +19964,7 @@ index 0000000000..6aac8bf28d
 +    buf.push(quote);
 +}
 +
++/// Whether `s` needs no quotes (as rusqlite: the empty text does not either).
 +fn is_identifier(s: &str) -> bool {
 +    let mut chars = s.char_indices();
 +    for (i, ch) in &mut chars {
@@ -19950,7 +19976,7 @@ index 0000000000..6aac8bf28d
 +            return false;
 +        }
 +    }
-+    !s.is_empty()
++    true
 +}
 +
 +impl Connection {
@@ -19960,7 +19986,9 @@ index 0000000000..6aac8bf28d
 +        l1::keyword_check(&mut l, &c, s.len() as i32) != 0
 +    }
 +
-+    /// "PRAGMA schema.name", the name checked against the library's pragmas.
++    /// "PRAGMA schema.name", the name checked: an identifier, or with the
++    /// feature `extra_check` one of the library's pragmas (which takes a query
++    /// of the database, seen by its locks, its authorizer and its trace).
 +    fn pragma_sql(&self, schema_name: Option<&str>, pragma_name: &str) -> Result<String> {
 +        let mut buf = String::new();
 +        if !self.is_keyword("PRAGMA") {
@@ -19972,8 +20000,11 @@ index 0000000000..6aac8bf28d
 +            push_identifier(&mut buf, schema);
 +            buf.push('.');
 +        }
-+        let mut stmt = self.prepare("SELECT 1 FROM pragma_pragma_list WHERE name = ? COLLATE NOCASE")?;
-+        if stmt.exists([pragma_name])? {
++        #[cfg(feature = "extra_check")]
++        let known = self.prepare("SELECT 1 FROM pragma_pragma_list WHERE name = ? COLLATE NOCASE")?.exists([pragma_name])?;
++        #[cfg(not(feature = "extra_check"))]
++        let known = !pragma_name.is_empty() && is_identifier(pragma_name);
++        if known {
 +            buf.push_str(pragma_name);
 +            Ok(buf)
 +        } else {
@@ -20602,7 +20633,7 @@ index 0000000000..6aac8bf28d
 +            }
 +            None => {
 +                if l1::db_readonly(l, db, schema) == -1 {
-+                    return Err(error_from_code(l1::ERROR, Some(format!("unknown database {}", schema.to_string_lossy()))));
++                    return Err(error_of(l, db, l1::NOMEM));
 +                }
 +                if size == 0 {
 +                    return Ok(Vec::new());
@@ -20769,7 +20800,7 @@ index 0000000000..6aac8bf28d
 +    }
 +
 +    fn code_of(e: Error) -> i32 {
-+        e.sqlite_error().map_or(l1::ERROR, |e| e.extended_code)
++        e.library_code()
 +    }
 +
 +    /// Steps `sql`, in `db`, to its first row.
@@ -20790,7 +20821,7 @@ index 0000000000..6aac8bf28d
 +    /// Starts a backup to `to_name` of `to` from `bytes`, opened as a
 +    /// database of its own in the same library (none: an empty one).
 +    fn open_image(l: &mut Lib, to: l1::Db, to_name: &CStr, bytes: Vec<u8>) -> Result<(l1::Db, l1::Backup)> {
-+        let image = open_in(l, l1::MEMORY_DB, OpenFlags::default().bits(), None)?;
++        let image = open_in(l, l1::MEMORY_DB, None, OpenFlags::default().bits(), None)?;
 +        let mut r = l1::OK;
 +        if !bytes.is_empty() {
 +            r = serialize::deserialize_into(l, image, MAIN_DB, bytes, false);
@@ -20846,7 +20877,7 @@ index 0000000000..6aac8bf28d
 +        }
 +
 +        fn open_probe(&self, l: &mut Lib) -> Result<l1::Backup> {
-+            let beside = open_in(l, l1::MEMORY_DB, OpenFlags::default().bits(), None)?;
++            let beside = open_in(l, l1::MEMORY_DB, None, OpenFlags::default().bits(), None)?;
 +            let Some(b) = l1::backup_init(l, beside, MAIN_DB, self.from.db, &self.from_name) else {
 +                let code = l1::errcode(l, beside);
 +                let e = error_of(l, beside, code);
@@ -20948,7 +20979,7 @@ index 0000000000..6aac8bf28d
 +            if !quietly && let Ok(bytes) = serialize::serialize_of(l, self.from.db, &self.from_name) {
 +                return Ok(bytes);
 +            }
-+            let beside = open_in(l, l1::MEMORY_DB, OpenFlags::default().bits(), None).map_err(code_of)?;
++            let beside = open_in(l, l1::MEMORY_DB, None, OpenFlags::default().bits(), None).map_err(code_of)?;
 +            let mut r = serialize::deserialize_into(l, beside, MAIN_DB, Vec::new(), false);
 +            if r == l1::OK {
 +                // (else it takes 1 GiB at most)
