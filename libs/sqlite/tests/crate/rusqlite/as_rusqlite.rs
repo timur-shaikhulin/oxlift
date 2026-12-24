@@ -1,9 +1,15 @@
 //! Calls that differed from rusqlite's: what a pragma's helper asks of the
 //! database, statements run by `execute`, the texts of errors, savepoints'
-//! names, parameters from an iterator.
+//! names, parameters from an iterator, a source of `restore` left by a crash,
+//! streams of a session.
 #![forbid(unsafe_code)]
 
-use ::ox_rusqlite::{Connection, DropBehavior, Error, ErrorCode, params, params_from_iter};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::sync::{Arc, Mutex};
+
+use ::ox_rusqlite::backup::{Backup, NO_PROGRESS};
+use ::ox_rusqlite::session::{ConflictAction, Session};
+use ::ox_rusqlite::{Connection, DropBehavior, Error, ErrorCode, StatementStatus, params, params_from_iter};
 
 fn memory() -> Connection {
     Connection::open_in_memory().unwrap()
@@ -192,4 +198,146 @@ fn errors_say_what_rusqlites_say() {
     assert_eq!(failure(&e), (ErrorCode::OutOfMemory, 7, Some("out of memory")));
     let e = c.db_config(::ox_rusqlite::config::DbConfig::SQLITE_DBCONFIG_FP_DIGITS).unwrap_err();
     assert_eq!(failure(&e), (ErrorCode::Unknown, 1, None));
+}
+
+/// `restore` reads a file whose last transaction a crash cut off, as `open`
+/// does, and one whose address asks for more than reading.
+#[test]
+fn restore_from_a_file_a_crash_left() {
+    let d = Folder::new("restore");
+    let at = |s: &str| d.0.join(s);
+    let c = Connection::open(at("a")).unwrap();
+    c.execute_batch(
+        "CREATE TABLE t(a, b);
+         WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 500) INSERT INTO t SELECT 1, hex(zeroblob(400)) FROM r;
+         PRAGMA cache_size = 5; BEGIN; UPDATE t SET a = 2",
+    )
+    .unwrap();
+    // (the file and its journal in the middle of the transaction, the
+    // journal's count of pages "all there are")
+    std::fs::copy(at("a"), at("b")).unwrap();
+    let mut journal = std::fs::read(at("a-journal")).unwrap();
+    assert!(journal.len() > 1000);
+    if journal[8..12] == [0; 4] {
+        journal[8..12].copy_from_slice(&[255; 4]);
+    }
+    std::fs::write(at("b-journal"), journal).unwrap();
+    c.execute_batch("ROLLBACK").unwrap();
+
+    let ones = |c: &Connection| c.query_row("SELECT count(*) FROM t WHERE a = 1", [], |r| r.get::<_, i64>(0)).unwrap();
+    let mut m = memory();
+    m.restore("main", at("b"), NO_PROGRESS).unwrap();
+    assert_eq!(ones(&m), 500);
+
+    if cfg!(unix) {
+        for mode in ["ro", "rw", "rwc"] {
+            let mut m = memory();
+            m.restore("main", format!("file:{}?mode={mode}", at("a").display()), NO_PROGRESS).unwrap();
+            assert_eq!(ones(&m), 500);
+        }
+    }
+}
+
+/// A backup to a file another connection writes says what is wrong.
+#[test]
+fn a_busy_backup_has_a_message() {
+    let d = Folder::new("busy");
+    let other = Connection::open(d.0.join("a")).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let c = memory();
+    c.execute_batch("CREATE TABLE t(a)").unwrap();
+    let e = c.backup("main", d.0.join("a"), NO_PROGRESS).unwrap_err();
+    assert_eq!(failure(&e), (ErrorCode::DatabaseBusy, 5, Some("database is locked")));
+}
+
+/// A backup between two names that are not there names the source.
+#[test]
+fn a_backup_names_the_source_first() {
+    let (from, mut to) = (memory(), memory());
+    let e = Backup::new_with_names(&from, "nofrom", &mut to, "noto").map(|_| ()).unwrap_err();
+    assert_eq!(failure(&e), (ErrorCode::Unknown, 1, Some("unknown database nofrom")));
+}
+
+struct Bad;
+impl Read for Bad {
+    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::other("bad read"))
+    }
+}
+impl Write for Bad {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::other("bad write"))
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A stream of a session that fails is an I/O error of the library's; a
+/// changeset that is not applied calls the hook of the (empty) commit.
+#[test]
+fn sessions_streams_and_hooks() {
+    let table = || {
+        let c = memory();
+        c.execute_batch("CREATE TABLE t(a PRIMARY KEY, b)").unwrap();
+        c
+    };
+    let from = table();
+    let mut session = Session::new(&from).unwrap();
+    session.attach(None::<&str>).unwrap();
+    from.execute_batch("INSERT INTO t VALUES(1, 1)").unwrap();
+    let changes = session.changeset().unwrap();
+    let e = session.changeset_strm(&mut Bad).unwrap_err();
+    assert_eq!(failure(&e), (ErrorCode::SystemIoFailure, 778, None));
+
+    let mut to = table();
+    to.execute_batch("INSERT INTO t VALUES(1, 2)").unwrap();
+    let e = to.apply_strm(&mut Bad, None::<fn(&str) -> bool>, |_, _| ConflictAction::SQLITE_CHANGESET_OMIT).unwrap_err();
+    assert_eq!(failure(&e), (ErrorCode::SystemIoFailure, 266, None));
+
+    let said = Arc::new(Mutex::new(Vec::new()));
+    let (commits, rollbacks) = (said.clone(), said.clone());
+    to.commit_hook(Some(move || {
+        commits.lock().unwrap().push("commit");
+        false
+    }))
+    .unwrap();
+    to.rollback_hook(Some(move || rollbacks.lock().unwrap().push("rollback"))).unwrap();
+    let before = to.total_changes();
+    let e = to.apply(&changes, None::<fn(&str) -> bool>, |_, _| ConflictAction::SQLITE_CHANGESET_ABORT).unwrap_err();
+    assert_eq!(failure(&e).1, 4);
+    assert_eq!(*said.lock().unwrap(), ["commit"]);
+    assert!(to.is_autocommit());
+    assert_eq!(to.total_changes(), before);
+    assert_eq!(to.query_row("SELECT b FROM t", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+}
+
+/// After a `reopen` that failed, a blob gives an error, not its end.
+#[test]
+fn a_blob_not_reopened_is_an_error() {
+    let c = memory();
+    c.execute_batch("CREATE TABLE t(a); INSERT INTO t VALUES(x'0102030405'), (5)").unwrap();
+    let mut b = c.blob_open("main", "t", "a", 1, false).unwrap();
+    b.seek(SeekFrom::Start(3)).unwrap();
+    b.reopen(2).unwrap_err();
+    b.read(&mut [0; 4]).unwrap_err();
+    b.write(&[1]).unwrap_err();
+    assert_eq!(b.read(&mut []).unwrap(), 0);
+}
+
+/// The cache keeps one statement of a text.
+#[test]
+fn the_cache_keeps_a_text_once() {
+    let c = memory();
+    c.execute_batch("CREATE TABLE t(a)").unwrap();
+    c.set_prepared_statement_cache_capacity(2);
+    let runs = || {
+        let mut s = c.prepare_cached("SELECT 1").unwrap();
+        s.query_row([], |r| r.get::<_, i64>(0)).unwrap();
+        s.get_status(StatementStatus::Run)
+    };
+    assert_eq!(runs(), 1);
+    let (a, b) = (c.prepare_cached("SELECT a FROM t").unwrap(), c.prepare_cached("SELECT a FROM t").unwrap());
+    drop((a, b));
+    assert_eq!(runs(), 2);
 }

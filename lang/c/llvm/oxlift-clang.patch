@@ -12887,10 +12887,10 @@ index 0000000000..ed770db01a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..943db457ce
+index 0000000000..30b3baedc2
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,10673 @@
+@@ -0,0 +1,10719 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -19924,7 +19924,18 @@ index 0000000000..943db457ce
 +    }
 +
 +    fn cache_insert(&self, key: String, kept: KeptStmt) {
-+        self.cache.borrow_mut().push_back((key, kept));
++        // (one statement of a text)
++        let old = {
++            let mut cache = self.cache.borrow_mut();
++            let i = cache.iter().position(|(k, _)| *k == key);
++            let old = i.and_then(|i| cache.remove(i));
++            cache.push_back((key, kept));
++            old
++        };
++        if let Some((_, old)) = old {
++            l1::finalize(&mut self.lib.borrow_mut(), old.stmt);
++            self.waits.forget(old.stmt);
++        }
 +        self.cache_trim();
 +    }
 +
@@ -20489,7 +20500,9 @@ index 0000000000..943db457ce
 +
 +    impl io::Read for Blob<'_> {
 +        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-+            let max = (self.size() - self.pos).max(0) as usize;
++            // (a position past the end, which a reopen can leave: the library
++            // says what is wrong)
++            let max = usize::try_from(self.size() - self.pos).unwrap_or(1);
 +            let n = buf.len().min(max);
 +            if n == 0 {
 +                return Ok(0);
@@ -20506,7 +20519,9 @@ index 0000000000..943db457ce
 +
 +    impl io::Write for Blob<'_> {
 +        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-+            let max = (self.size() - self.pos).max(0) as usize;
++            // (a position past the end, which a reopen can leave: the library
++            // says what is wrong)
++            let max = usize::try_from(self.size() - self.pos).unwrap_or(1);
 +            let n = buf.len().min(max);
 +            if n == 0 {
 +                return Ok(0);
@@ -20867,12 +20882,13 @@ index 0000000000..943db457ce
 +        /// The database `from_name` of `from` to the database `to_name` of `to`.
 +        pub fn new_with_names<'a, 'b, F: Name, T: Name>(from: &'a Connection, from_name: F, to: &'b mut Connection, to_name: T) -> Result<Backup<'a, 'b>> {
 +            let (from_name, to_name) = (from_name.as_cstr()?.into_owned(), to_name.as_cstr()?.into_owned());
-+            // (from an empty image, until the first step: it says whether
-+            // the destination can be one)
-+            let image = open_image(&mut to.lib.borrow_mut(), to.db, &to_name, Vec::new())?;
-+            let state = State { image: Some(image), locked: false, stale: false, version: None, done: 0, pages: 0, ended: None };
++            let state = State { image: None, locked: false, stale: false, version: None, done: 0, pages: 0, ended: None };
 +            let b = Backup { from, from_name, to, to_name, state: RefCell::new(state), probe: Cell::new(None), reader: Cell::new(None) };
 +            b.open_probe(&mut from.lib.borrow_mut())?;
++            // (from an empty image, until the first step: it says whether
++            // the destination can be one)
++            let image = open_image(&mut b.to.lib.borrow_mut(), b.to.db, &b.to_name, Vec::new())?;
++            b.state.borrow_mut().image = Some(image);
 +            Ok(b)
 +        }
 +
@@ -21155,15 +21171,26 @@ index 0000000000..943db457ce
 +            }
 +            match r {
 +                StepResult::Done => Ok(()),
-+                StepResult::Busy => Err(error_from_code(l1::backup::BUSY, None)),
-+                StepResult::Locked => Err(error_from_code(l1::backup::LOCKED, None)),
++                StepResult::Busy => Err(error_from_code(l1::backup::BUSY, Some(code_to_string(l1::backup::BUSY)))),
++                StepResult::Locked => Err(error_from_code(l1::backup::LOCKED, Some(code_to_string(l1::backup::LOCKED)))),
 +                StepResult::More => unreachable!(),
 +            }
 +        }
 +
 +        /// Replaces the database `name` with the file at `src_path`.
 +        pub fn restore<N: Name, P: AsRef<Path>, F: Fn(Progress)>(&mut self, name: N, src_path: P, progress: Option<F>) -> Result<()> {
-+            let src = Connection::open_with_flags(src_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
++            // (only read, so a file another process reads can be the source,
++            // and none is made where there is none; but a file that a crash
++            // left is repaired first, and an address can ask for more)
++            let looked = Connection::open_with_flags(&src_path, OpenFlags::SQLITE_OPEN_READ_ONLY).and_then(|c| {
++                c.busy_timeout(Duration::ZERO)?;
++                c.pragma_query_value(None, "schema_version", |_| Ok(()))
++            });
++            let flags = match looked.err().and_then(|e| e.sqlite_error_code()) {
++                Some(ErrorCode::ReadOnly | ErrorCode::PermissionDenied) => OpenFlags::default(),
++                _ => OpenFlags::SQLITE_OPEN_READ_ONLY,
++            };
++            let src = Connection::open_with_flags(src_path, flags)?;
 +            let restore = Backup::new_with_names(&src, MAIN_DB, self, name)?;
 +            let mut busy_count = 0i32;
 +            let r = loop {
@@ -21185,8 +21212,8 @@ index 0000000000..943db457ce
 +            };
 +            match r {
 +                StepResult::Done => Ok(()),
-+                StepResult::Busy => Err(error_from_code(l1::backup::BUSY, None)),
-+                StepResult::Locked => Err(error_from_code(l1::backup::LOCKED, None)),
++                StepResult::Busy => Err(error_from_code(l1::backup::BUSY, Some(code_to_string(l1::backup::BUSY)))),
++                StepResult::Locked => Err(error_from_code(l1::backup::LOCKED, Some(code_to_string(l1::backup::LOCKED)))),
 +                StepResult::More => unreachable!(),
 +            }
 +        }
@@ -21312,7 +21339,7 @@ index 0000000000..943db457ce
 +        /// The changes recorded, written to `output`.
 +        pub fn changeset_strm(&mut self, output: &mut dyn Write) -> Result<()> {
 +            let cs = self.changeset()?;
-+            output.write_all(&cs.cs).map_err(|e| Error::ToSqlConversionFailure(e.into()))
++            output.write_all(&cs.cs).map_err(|_| error_from_code(l1::cs::IOERR_WRITE, None))
 +        }
 +
 +        /// The changes recorded, as a patchset.
@@ -21325,7 +21352,7 @@ index 0000000000..943db457ce
 +        /// The changes recorded as a patchset, written to `output`.
 +        pub fn patchset_strm(&mut self, output: &mut dyn Write) -> Result<()> {
 +            let cs = self.patchset()?;
-+            output.write_all(&cs.cs).map_err(|e| Error::ToSqlConversionFailure(e.into()))
++            output.write_all(&cs.cs).map_err(|_| error_from_code(l1::cs::IOERR_WRITE, None))
 +        }
 +
 +        /// Records the differences of `table` in the database `from`.
@@ -21416,19 +21443,19 @@ index 0000000000..943db457ce
 +    /// Inverts the changeset read from `input`, written to `output`.
 +    pub fn invert_strm(input: &mut dyn Read, output: &mut dyn Write) -> Result<()> {
 +        let mut v = Vec::new();
-+        input.read_to_end(&mut v).map_err(|e| Error::ToSqlConversionFailure(e.into()))?;
++        input.read_to_end(&mut v).map_err(|_| error_from_code(l1::cs::IOERR_READ, None))?;
 +        let inv = Changeset { cs: v }.invert()?;
-+        output.write_all(&inv.cs).map_err(|e| Error::ToSqlConversionFailure(e.into()))
++        output.write_all(&inv.cs).map_err(|_| error_from_code(l1::cs::IOERR_WRITE, None))
 +    }
 +
 +    /// Concatenates the changesets read from `input_a` and `input_b`,
 +    /// written to `output`.
 +    pub fn concat_strm(input_a: &mut dyn Read, input_b: &mut dyn Read, output: &mut dyn Write) -> Result<()> {
 +        let (mut a, mut b) = (Vec::new(), Vec::new());
-+        input_a.read_to_end(&mut a).map_err(|e| Error::ToSqlConversionFailure(e.into()))?;
-+        input_b.read_to_end(&mut b).map_err(|e| Error::ToSqlConversionFailure(e.into()))?;
++        input_a.read_to_end(&mut a).map_err(|_| error_from_code(l1::cs::IOERR_READ, None))?;
++        input_b.read_to_end(&mut b).map_err(|_| error_from_code(l1::cs::IOERR_READ, None))?;
 +        let c = Changeset::concat(&Changeset { cs: a }, &Changeset { cs: b })?;
-+        output.write_all(&c.cs).map_err(|e| Error::ToSqlConversionFailure(e.into()))
++        output.write_all(&c.cs).map_err(|_| error_from_code(l1::cs::IOERR_WRITE, None))
 +    }
 +
 +    /// A changeset's changes, one at a time (a `FallibleStreamingIterator`).
@@ -21638,7 +21665,7 @@ index 0000000000..943db457ce
 +        /// Adds the changeset read from `input`.
 +        pub fn add_stream(&mut self, input: &mut dyn Read) -> Result<()> {
 +            let mut v = Vec::new();
-+            input.read_to_end(&mut v).map_err(|e| Error::ToSqlConversionFailure(e.into()))?;
++            input.read_to_end(&mut v).map_err(|_| error_from_code(l1::cs::IOERR_READ, None))?;
 +            check(l1::changegroup_add(&mut self.lib, self.cg, &mut v))
 +        }
 +
@@ -21652,7 +21679,7 @@ index 0000000000..943db457ce
 +        /// The changes grouped, written to `output`.
 +        pub fn output_strm(&mut self, output: &mut dyn Write) -> Result<()> {
 +            let cs = self.output()?;
-+            output.write_all(&cs.cs).map_err(|e| Error::ToSqlConversionFailure(e.into()))
++            output.write_all(&cs.cs).map_err(|_| error_from_code(l1::cs::IOERR_WRITE, None))
 +        }
 +    }
 +
@@ -21673,7 +21700,7 @@ index 0000000000..943db457ce
 +            // asked once about a table)
 +            let filter = filter.map(|f| Arc::new(std::sync::Mutex::new((f, Vec::<bool>::new()))));
 +            let conflict = Arc::new(std::sync::Mutex::new(conflict));
-+            let (mut own, mut applied) = (None, false);
++            let (mut own, mut applied, mut undone) = (None, false, false);
 +            let r = self.retrying(|l| {
 +                let l = &mut **l;
 +                if !applied {
@@ -21708,14 +21735,21 @@ index 0000000000..943db457ce
 +                    }) as Box<dyn Fn(&mut Lib, i32, Option<l1::Iter>) -> i32 + Send + Sync>;
 +                    let r = l1::changeset_apply(l, self.db, &mut cs.cs.clone(), fcb, Some(ccb));
 +                    if r != l1::OK {
++                        undone = !matches!(r & 0xff, l1::backup::BUSY | l1::backup::LOCKED);
 +                        return r;
 +                    }
 +                    applied = true;
 +                }
 +                self.commit_own(l, &mut own)
 +            });
-+            if own.is_some() {
-+                self.end_own(&mut self.lib.borrow_mut(), &mut own);
++            if let Some(o) = &own {
++                let l = &mut self.lib.borrow_mut();
++                // (the library has undone its changes, and ends what is left,
++                // nothing, by a commit: the hook of that is called)
++                if undone && l1::get_autocommit(l, self.db) == 0 {
++                    self.with_own(l, |l| l1::step(l, o.commit));
++                }
++                self.end_own(l, &mut own);
 +            }
 +            check(r)
 +        }
@@ -21727,7 +21761,7 @@ index 0000000000..943db457ce
 +            C: Fn(ConflictType, &ChangesetItem) -> ConflictAction + Send + 'static,
 +        {
 +            let mut v = Vec::new();
-+            input.read_to_end(&mut v).map_err(|e| Error::ToSqlConversionFailure(e.into()))?;
++            input.read_to_end(&mut v).map_err(|_| error_from_code(l1::cs::IOERR_READ, None))?;
 +            self.apply(&Changeset { cs: v }, filter, conflict)
 +        }
 +    }
@@ -21946,7 +21980,8 @@ index 0000000000..943db457ce
 +    impl VTabConnection<'_> {
 +        /// Sets an option of the table being made.
 +        pub fn config(&mut self, config: VTabConfig) -> Result<()> {
-+            let r = l1::vtab_config(&mut self.lib, self.db, config as i32, &mut []);
++            // (only ConstraintSupport has a value: on)
++            let r = l1::vtab_config(&mut self.lib, self.db, config as i32, &mut [capi::Arg::Int(1)]);
 +            if r == l1::OK { Ok(()) } else { Err(error_from_code(r, None)) }
 +        }
 +    }
@@ -22755,6 +22790,20 @@ index 0000000000..943db457ce
 +        code
 +    }
 +
++    /// An error of a cursor's `column`, as the value's (rusqlite's: a message
++    /// makes it a plain error, but for the two the library has a text for).
++    fn column_error(l: &mut Lib, ctx: l1::Ctx, err: &Error) -> i32 {
++        let (code, msg) = match err {
++            Error::SqliteFailure(e, s) => (e.extended_code, s.clone()),
++            e => (l1::ERROR, Some(e.to_string())),
++        };
++        l1::result_error_code(l, ctx, code);
++        if let Some(s) = msg.filter(|s| !matches!(code, l1::TOOBIG | l1::NOMEM) && !s.contains('\0')) {
++            l1::result_error(l, ctx, s.as_bytes());
++        }
++        code
++    }
++
 +    type ConnectFn = Arc<dyn Fn(&mut Lib, Option<l1::Db>, &[Option<&CStr>], &mut Option<Handle<capi::sqlite3_vtab>>, &mut Option<CString>) -> i32 + Send + Sync>;
 +
 +    fn constructor<T: VTab>(st: Arc<Mutex<State<T>>>, make: CreateFn<T>) -> ConnectFn {
@@ -22993,10 +23042,7 @@ index 0000000000..943db457ce
 +                    };
 +                    match r {
 +                        Ok(()) => l1::OK,
-+                        Err(e) => {
-+                            let vt = l.view(cur).pVtab();
-+                            vtab_error(l, vt, e)
-+                        }
++                        Err(e) => column_error(l, ctx, &e),
 +                    }
 +                })),
 +                xRowid: module.rowid.then(|| -> RowidFn { Arc::new(move |l: &mut Lib, cur: Option<Handle<capi::sqlite3_vtab_cursor>>, rowid: &mut i64| {
