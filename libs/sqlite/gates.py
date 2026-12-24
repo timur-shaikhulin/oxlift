@@ -12,7 +12,8 @@ import os
 # (core/gates_test.py checks it).
 CI_GROUPS = {
     "crate": ("crate", "api_ux", "api"),
-    "rusqlite_api": ("rusqlite_api", "crt", "gates_test", "safe", "no_unsafe"),
+    "rusqlite_api": ("rusqlite_api", "crt", "gates_test", "safe"),
+    "no_unsafe": ("no_unsafe",),
     # (safe_ext reuses safe_fuzz's programs when it passed)
     "safe_ext": ("safe_fuzz", "safe_ext"),
     "safe_progs_a": ("safe_shell", "safe_speed") + tuple(f"safe_slt:{k}/10" for k in range(5)),
