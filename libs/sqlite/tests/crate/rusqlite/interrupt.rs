@@ -476,3 +476,65 @@ fn an_interrupt_handle_leaves_the_progress_handler_its_period() -> Result<()> {
     }
     Ok(())
 }
+
+/// A write whose cache is full while another connection reads is refused the
+/// lock to make room, and works on: an interrupt stops it then too, and a
+/// query of its transaction (ox-sqlite issue 123).
+#[test]
+fn interrupt_after_the_cache_was_full_beside_a_reader() -> Result<()> {
+    // (5000 rows fill the cache; the rest takes long and changes nothing)
+    let fill = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000000)
+        INSERT INTO t SELECT CASE i WHEN 5000 THEN f() ELSE zeroblob(40) END FROM n WHERE i <= 5000";
+    let query = "WITH RECURSIVE n(i) AS (SELECT f() UNION ALL SELECT i + 1 FROM n WHERE i < 1000000)
+        SELECT (SELECT count(*) FROM t) + count(*) FROM n";
+    for (name, own, sql) in [("full", false, fill), ("full-begin", true, fill), ("full-query", true, query)] {
+        on_file(name, |path| {
+            let mut db = Connection::open(path)?;
+            db.execute_batch("PRAGMA cache_size = 10")?;
+            db.busy_timeout(std::time::Duration::ZERO)?;
+            // (not while the function runs, after which it is looked for)
+            let (at, reached) = std::sync::mpsc::channel();
+            let full = Arc::new(AtomicBool::new(false));
+            let set = full.clone();
+            db.create_scalar_function("f", 0, FunctionFlags::SQLITE_UTF8, move |_| {
+                set.store(true, Ordering::SeqCst);
+                Ok(1)
+            })?;
+            db.progress_handler(
+                1000,
+                Some(move || {
+                    if full.swap(false, Ordering::SeqCst) {
+                        at.send(()).unwrap();
+                    }
+                    false
+                }),
+            )?;
+            let reader = Connection::open(path)?;
+            reader.execute_batch("BEGIN; SELECT count(*) FROM t")?;
+            if own {
+                db.execute_batch("BEGIN; INSERT INTO t VALUES (3)")?;
+            }
+            if sql == query {
+                db.execute_batch("CREATE TABLE u(a); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000)
+                    INSERT INTO u SELECT zeroblob(40) FROM n")?;
+            }
+            let handle = db.get_interrupt_handle();
+            let stop = std::thread::spawn(move || {
+                reached.recv().unwrap();
+                handle.interrupt();
+            });
+            let r = if sql == query { db.query_row(sql, [], |_| Ok(0)) } else { db.execute(sql, []) };
+            assert!(interrupted(r), "{name}");
+            stop.join().unwrap();
+            // (a write takes its transaction with it)
+            assert_eq!(db.is_autocommit(), sql == fill, "{name}");
+            if sql == query {
+                db.execute_batch("ROLLBACK")?;
+            }
+            reader.execute_batch("COMMIT")?;
+            assert_eq!(count(&reader), 2, "{name}");
+            Ok(())
+        })?;
+    }
+    Ok(())
+}

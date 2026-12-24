@@ -163,8 +163,9 @@ metadata.
 
 Objects: blobs, serialized databases, backups and sessions.
 Two connections are two instances (D31), so a step of a backup
-serializes the source and opens it in the destination's library, from
-which the library's own backup steps. Each step looks at the source first:
+serializes the source (one whose schema is damaged, which cannot be: a copy
+the library's own backup makes of it) and opens it in the destination's
+library, from which the library's own backup steps. Each step looks at the source first:
 it is busy when the library's own backup would be, and when it has changed
 the last step copies all of it again, from a new image (the destination
 shows nothing of a copy before its end). The two instances are never held
@@ -206,10 +207,13 @@ could not go on. Its busy handler only records that it would wait;
 again. Every call that can meet a lock goes through it: a step, a prepare,
 `blob_open`, `serialize`, both sides of a backup, `wal_checkpoint_v2`, a
 table's metadata. Two pragmas need more. `PRAGMA busy_timeout` reads and sets
-the timeout inside the library, so a statement that names it runs with the
-connection's timeout put there, and what it sets becomes the connection's. A
-`PRAGMA wal_checkpoint` that could not finish says so in its row, not by a
-result code, so it is run again until the time is up. A commit made by a
+the timeout inside the library, so it runs with the connection's timeout put
+there, and what it sets becomes the connection's; a query of its table
+(`pragma_busy_timeout`) does so too, once the databases it reads can be read,
+as it may call functions and so must run once. A `PRAGMA wal_checkpoint` that
+could not finish says so in its row, not by a result code, so it is run again
+until the time is up, and the row is told to the trace once. A virtual table
+that has done its `sync` is not asked again as the commit waits. A commit made by a
 reset or a close cannot be made again, because the library has rolled back
 by then: so a written blob is closed in a transaction that `COMMIT` ends, and
 a write that gives rows (`RETURNING`) outside a transaction stays at its row
@@ -234,7 +238,8 @@ the original:
   aborts waits for the reader first;
 - a reader outside the instance (another process, `vfs=unix`) makes the write
   run twice;
-- `VACUUM` and `PRAGMA journal_mode` are run again as they wait.
+- `VACUUM` and `PRAGMA journal_mode` are run again as they wait;
+- the progress handler counts the steps of each try of a statement that waits.
 
 The timeout is counted from the first wait.
 

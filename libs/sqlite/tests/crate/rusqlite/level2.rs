@@ -108,6 +108,27 @@ fn errors() {
     assert!(matches!(db.execute("SELECT 1", []), Err(Error::ExecuteReturnedResults)));
 }
 
+/// The statements after the first are prepared too, and the error of one
+/// comes before `MultipleStatement` (ox-sqlite issue 121).
+#[test]
+fn an_error_after_the_first_statement() {
+    let db = conn();
+    let error = |sql: &str| db.prepare(sql).unwrap_err();
+    let n = |statement: &str| vec![statement; 3000].join(";");
+    for sql in ["SELECT 1; SELECT 2; SELECT 3", "SELECT 1; SELECT 2; -- the end", "SELECT 1; SELECT 2;; ;", &n("SELECT 1")] {
+        assert!(matches!(error(sql), Error::MultipleStatement), "{sql}");
+    }
+    match error("SELECT 1; SELECT 2; bad(") {
+        Error::SqlInputError { msg, sql, offset, .. } => {
+            assert_eq!((&msg[..], &sql[..], offset), ("near \"bad\": syntax error", " bad(", 1));
+        }
+        e => panic!("{e:?}"),
+    }
+    for sql in ["SELECT 1; SELECT 2; SELECT * FROM missing", "SELECT 1; SELECT * FROM missing; bad("] {
+        assert!(error(sql).to_string().starts_with("no such table: missing"), "{sql}");
+    }
+}
+
 #[test]
 fn transactions() -> Result<()> {
     let mut db = conn();
