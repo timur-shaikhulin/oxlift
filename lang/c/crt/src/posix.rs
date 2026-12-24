@@ -134,7 +134,7 @@ pub struct State {
     /// The instance's open files by their OS descriptor number (unique in
     /// the process, as C's); a number it did not open is EBADF here.
     #[cfg(unix)]
-    files: std::collections::HashMap<i32, File>,
+    files: std::collections::HashMap<i32, std::sync::Arc<File>>,
     /// Windows shared OS file handles (one handle per file inside a
     /// `Core` so mandatory `LockFileEx` never blocks the instance's own I/O).
     #[cfg(windows)]
@@ -195,9 +195,6 @@ mod shared {
         File(Id),
         Index(Id),
     }
-    #[cfg(unix)]
-    pub type OsFile = File;
-    #[cfg(windows)]
     pub type OsFile = Arc<File>;
 
     fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1694,7 +1691,7 @@ mod plat {
         match o.open(&host_path) {
             Ok(f) => {
                 let fd = f.as_raw_fd();
-                m.posix.files.insert(fd, f);
+                m.posix.files.insert(fd, Arc::new(f));
                 if let Some(id) = file_id(m, fd) {
                     let files = &mut m.posix.fd_files;
                     let key = shared::Key::File(id);
@@ -1758,11 +1755,16 @@ mod plat {
         s.files.clear();
     }
 
-    /// A descriptor to lock fd's file by: fd again (a lock is the open
-    /// file's, not the descriptor's, and one that can write gives exclusive
-    /// ones; to open the file once more may be refused by now).
-    pub fn lock_file(m: &Core, fd: i32) -> Result<File, i32> {
-        with_file(m, fd, File::try_clone)
+    /// A descriptor to lock fd's file by: fd itself, which stays open for it
+    /// when the instance closes it (a lock is the open file's, and one that
+    /// can write gives exclusive ones; to open the file once more may be
+    /// refused by now, and a second descriptor is one less for the program:
+    /// ox-sqlite issue 110).
+    pub fn lock_file(m: &Core, fd: i32) -> Result<Arc<File>, i32> {
+        match m.posix.files.get(&fd) {
+            Some(f) => Ok(f.clone()),
+            None => std_stream(fd).map(Arc::new).ok_or(abi::EBADF),
+        }
     }
 
     pub fn read(m: &mut M, fd: i32, buf: Ptr, n: u64) -> i64 {

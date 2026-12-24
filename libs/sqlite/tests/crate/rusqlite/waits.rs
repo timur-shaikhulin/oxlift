@@ -73,6 +73,14 @@ fn a_statement_that_waits_is_traced_once() -> Result<()> {
     let (d, mut a, mut b) = two("trace")?;
     b.execute_batch("CREATE TABLE log(x); CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.x); END")?;
     let events = events(&mut b)?;
+    held(&mut a, "BEGIN EXCLUSIVE", || -> Result<()> {
+        let mut s = b.prepare("SELECT 1 FROM t")?;
+        let mut rows = s.query([])?;
+        rows.next()?;
+        std::mem::forget(rows);
+        s.finalize()
+    })?;
+    assert_eq!(events.try_iter().collect::<Vec<_>>(), ["SELECT 1 FROM t 0", "row", "end 1 true"]);
     let mut told = |begin: &str, sql: &str| {
         held(&mut a, begin, || b.execute_batch(sql)).unwrap();
         events.try_iter().collect::<Vec<_>>()

@@ -92,6 +92,16 @@ double` values (clang is told to make none of the first kind:
   is in the next**: what it used is made zero when it ends, and past that the
   memory is not trusted, since an error of the C program can write anywhere
   in it: the next instance zeroes what it takes there.
+* **What a large statement needed goes back to the system** (ox-sqlite issue
+  109). A slice cannot give up a part of itself. So once the heap uses less
+  than half of the pages it has had, and more than 4 MiB of them are too many,
+  what is in use is copied to a new memory, at the same addresses, and the old
+  one is dropped (`Core::give_up`). That is between calls, as when it grows:
+  memory freed by the last call stays until the next one. It takes a few
+  hundredths of the time at most, so after several large statements it may be a
+  call some seconds later, and a program that needs as much again and again
+  keeps it. Where the process has a limit that two memories do not fit, they
+  stay as they are.
 * **`Runtime`** is the program's state: `Core` (where the stack and the heap
   are in the memory, FILEs, mmaps, the C library's state),
   which it derefs to, and the program's callbacks (`hooks`: qsort's
@@ -151,7 +161,8 @@ double` values (clang is told to make none of the first kind:
   `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`,
   `x86_64-pc-windows-msvc`, and `aarch64-pc-windows-msvc`), rejecting
   `O_TMPFILE` off Linux with `EOPNOTSUPP`. On Linux, file locks use `nix`'s
-  `F_OFD_*` on a duplicate of the instance's descriptor; on macOS, OFD-scoped `File::try_lock*`
+  `F_OFD_*` on the instance's own descriptor (so a database takes as many as in
+  C); on macOS, OFD-scoped `File::try_lock*`
   (`flock(2)`) with per-file range tracking; on Windows, byte-range
   `file-guard` (`LockFileEx`/`UnlockFileEx` over `Arc<File>`), a virtual-POSIX
   `/C:/...` path codec, synthetic `WinFd::Dir`/`Urandom`, and rename-aside
