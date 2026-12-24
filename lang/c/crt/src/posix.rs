@@ -230,6 +230,9 @@ pub(super) mod foreign {
     /// database file"). (With the number no two databases have one such file,
     /// whatever names they are given meanwhile.)
     const HIDDEN: &str = "-ox";
+    /// Whether this process has made or found such a link: else none is looked
+    /// for when a file is removed.
+    static ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     fn with(p: &Path, end: &str) -> PathBuf {
         let mut b = p.as_os_str().as_bytes().to_vec();
@@ -250,7 +253,17 @@ pub(super) mod foreign {
     pub fn hidden(p: &Path) -> Option<PathBuf> {
         let to = std::fs::read_link(p).ok()?;
         shown(&to).filter(|_| to.components().count() == 1)?;
+        ANY.store(true, std::sync::atomic::Ordering::Relaxed);
         Some(p.with_file_name(to))
+    }
+
+    /// A file is removed: with a link of `hide`'s goes what it hides.
+    pub fn removed(p: &Path) {
+        if ANY.load(std::sync::atomic::Ordering::Relaxed)
+            && let Some(p) = hidden(p)
+        {
+            let _ = std::fs::remove_file(p);
+        }
     }
 
     /// The name a file has now.
@@ -275,6 +288,7 @@ pub(super) mod foreign {
         }
         let to = with(&p, &format!("{HIDDEN}{}", md.ino()));
         let link = with(&p, &format!("{HIDDEN}-{}", std::process::id()));
+        ANY.store(true, std::sync::atomic::Ordering::Relaxed);
         let done = (|| {
             // (the link replaces the name: there is always a file by it)
             let _ = std::fs::remove_file(&to);
@@ -2220,9 +2234,7 @@ mod plat {
     pub fn unlink(m: &mut M, p: Ptr) -> i32 {
         let b = path(m, p);
         #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
-        if let Some(p) = foreign::hidden(&os_path_buf(&b)) {
-            let _ = std::fs::remove_file(p);
-        }
+        foreign::removed(&os_path_buf(&b));
         let r = std::fs::remove_file(os_path_buf(&b));
         ret_io(m, r)
     }
@@ -2407,10 +2419,15 @@ mod plat {
         }
     }
 
-    /// The user the process acts as: who owns a pipe it makes. (65534,
-    /// nobody, where it can make none.)
+    /// The user the process acts as: who owns its folder in /proc, or a pipe
+    /// it makes (there is no /proc, or it says 0, which it also says of a
+    /// program that may not be looked into). (65534, nobody, where neither
+    /// tells.)
     pub fn geteuid(_m: &mut M) -> u32 {
         use std::os::unix::fs::MetadataExt;
+        if let Some(uid) = std::fs::metadata("/proc/self").ok().map(|md| md.uid()).filter(|uid| *uid != 0) {
+            return uid;
+        }
         let pipe = std::io::pipe().map(|(r, _)| File::from(std::os::fd::OwnedFd::from(r)));
         pipe.and_then(|f| f.metadata()).map_or(65534, |md| md.uid())
     }
