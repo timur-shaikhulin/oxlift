@@ -24,6 +24,22 @@ fn a_statement_is_given_without_the_rest() -> Result<()> {
     Ok(())
 }
 
+/// The words that may begin a statement which a `;` does not end make no
+/// difference in other statements, nor does a trigger to what follows it
+/// (ox-sqlite issue 176).
+#[test]
+fn a_statement_with_the_word_trigger_is_given_without_the_rest() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch("CREATE TABLE trigger_log(a, b); INSERT INTO trigger_log VALUES (0, ''); PRAGMA hard_heap_limit = 1000000")?;
+    let trigger = "CREATE TRIGGER IF NOT EXISTS trigger_1 AFTER DELETE ON trigger_log BEGIN SELECT 1; SELECT CASE 1 WHEN 1 THEN 2 END; END;\n";
+    let update = |i| format!("UPDATE trigger_log AS virtual SET a = a + {i}, b = 'text; {i:200}';\n");
+    let script: String = (0..8_000).map(|i| if i % 100 == 0 { trigger.to_owned() } else { update(i) }).collect();
+    assert!(script.len() > 1_600_000);
+    db.execute_batch(&script)?;
+    assert_eq!(db.query_row("SELECT a, length(b) FROM trigger_log", [], |r| Ok((r.get(0)?, r.get(1)?)))?, (31_680_000, 206));
+    Ok(())
+}
+
 /// Every `;` that does not end a statement.
 #[test]
 fn statements_end_where_the_library_ends_them() -> Result<()> {
@@ -33,6 +49,14 @@ fn statements_end_where_the_library_ends_them() -> Result<()> {
         "INSERT /* ; ' */ INTO t(a) VALUES (x'3b' -- ; \"\n);",
         "CREATE TRIGGER r AFTER INSERT ON t BEGIN UPDATE t SET b = ';' WHERE a = 1; DELETE FROM t WHERE a = 2; END;",
         "CREATE TEMP TRIGGER q AFTER DELETE ON t BEGIN SELECT 1; SELECT 2; END;",
+        "\u{feff}/**/ \u{feff}create/**/trigger s AFTER INSERT ON t BEGIN SELECT CASE 1 WHEN 1 THEN 2 END; SELECT 'x' end; /*;*/ -- ;\n \u{feff}eNd /**/ ;",
+        "CREATE TRIGGER end AFTER INSERT ON t BEGIN SELECT 1 AS [end;], 2 AS \"; END;\", ';' AS end; SELECT end FROM (SELECT 1 AS end); END;",
+        "EXPLAIN CREATE TRIGGER e AFTER INSERT ON t BEGIN SELECT 1; END;",
+        "EXPLAIN QUERY PLAN CREATE TRIGGER e AFTER INSERT ON t BEGIN SELECT 1; END;",
+        "CREATE TRIGGER e AFTER INSERT ON t BEGIN SELECT 1; END SELECT 2; END;",
+        "CREATE TABLE trigger(end, virtual);",
+        "INSERT INTO trigger(end) VALUES (1);",
+        "SELECT virtual, end AS trigger$ FROM trigger;",
         "INSERT INTO t(a) VALUES (1), (2);",
         "SELECT $a(;), ?4;",
         "SELECT @b(;);",

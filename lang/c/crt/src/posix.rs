@@ -316,7 +316,7 @@ pub(super) mod foreign {
         PathBuf::from(std::ffi::OsString::from_vec(b))
     }
 
-    fn is_guard(p: &Path) -> bool {
+    pub fn is_guard(p: &Path) -> bool {
         std::fs::read_link(p).is_ok_and(|to| to.as_os_str() == GUARD)
     }
 
@@ -407,12 +407,15 @@ pub(super) mod foreign {
 /// the parent's open files, whose locks are the files' and so count as its own
 /// (ox-sqlite issue 111). So a process has tables of its own (`tables`), and
 /// what the child opens locks by its own files; the copy it leaves alone
-/// (`Use::is_copy`).
+/// (`Use::is_copy`). When the parent has ended the child gives back the locks
+/// it has by the copy, if it opens the file anew and they are in its way
+/// (`let_go_of`), or takes the file over before it writes by the copy
+/// (`Use::take_over`).
 pub(super) mod shared {
     use super::abi;
     use std::collections::HashMap;
     use std::fs::File;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
     pub type Id = (u64, u64);
@@ -500,6 +503,18 @@ pub(super) mod shared {
         u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
     }
 
+    /// Whether a log is as the header `h` of its index says: the salts are the
+    /// same, and no frame follows the last one. `read`: eight bytes of it.
+    #[cfg(target_os = "linux")]
+    pub fn is_logs(h: &[u8], read: impl Fn(u64) -> Option<[u8; 8]>) -> bool {
+        let page = h[14] as u64 | (h[15] as u64) << 8;
+        let frame = (page & 0xfe00) + ((page & 1) << 16) + 24;
+        let last = u32_at(h, 16) as u64;
+        let salts = |at| read(at).is_some_and(|b| b == h[32..40]);
+        // (no log: it was copied into the database and cut)
+        (salts(16) || last == 0 && read(0).is_none()) && !salts(32 + last * frame + 8)
+    }
+
     /// Which frames an index of header `new` has that one of header `old`
     /// has not, as places (part * PAGES + page number in the part). An index
     /// only grows while its log's salts are the same.
@@ -556,6 +571,8 @@ pub(super) mod shared {
     }
 
     struct State {
+        /// whose locks they are (`Shared::process`)
+        process: u32,
         /// the descriptor this process locks the file by, and whether it can write
         os: OsFile,
         writable: bool,
@@ -860,11 +877,46 @@ pub(super) mod shared {
             }
         }
 
+        /// Takes from the system, by a new open file, what the state says this
+        /// process has.
+        #[cfg(target_os = "linux")]
+        fn retake(&mut self) -> Result<(), i32> {
+            #[cfg(feature = "byte_range_locks")]
+            {
+                let kept = self.kept.iter().map(|(s, e)| (*s, *e, abi::F_WRLCK));
+                let ty = |r: &Range| if r.exclusive() { abi::F_WRLCK } else { abi::F_RDLCK };
+                let of = |r: &Range| self.not_kept(r.start, r.end).into_iter().map(|(s, e)| (s, e, ty(r))).collect::<Vec<_>>();
+                // (those that write last: one range may be read by others too)
+                let mut has: Vec<_> = self.locks.iter().flat_map(of).collect();
+                has.sort_by_key(|(_, _, ty)| *ty == abi::F_WRLCK);
+                let has: Vec<_> = kept.chain(has).collect();
+                has.into_iter().try_for_each(|(s, e, ty)| self.os_lock(s, e, ty))
+            }
+            #[cfg(not(feature = "byte_range_locks"))]
+            {
+                use super::{foreign, LockMode};
+                super::apply_std_lock(&self.os, LockMode::None, self.mode)?;
+                if self.needs != LockMode::None && foreign::locks(&self.os, self.needs == LockMode::Exclusive) {
+                    let _ = self.os.unlock();
+                    return Err(abi::EAGAIN);
+                }
+                self.guarded &= self.guard.as_ref().is_some_and(|p| foreign::is_guard(p));
+                Ok(())
+            }
+        }
+
+        /// Whether it is a child's copy of its parent's. The child asks the
+        /// system for nothing by it: the open file is the parent's too, and so
+        /// each lock it got or gave back (ox-sqlite issue 213).
+        fn is_copy(&self) -> bool {
+            self.process != std::process::id()
+        }
+
         /// Gives other processes what no instance needs of a range and this
         /// process does not keep: all of what no instance has locked, and
         /// (`read`: an exclusive lock went) reading what they only read.
         fn settle(&mut self, start: i64, end: i64, read: bool) {
-            if !self.lent {
+            if !self.lent || self.is_copy() {
                 return;
             }
             for (s, e) in self.not_kept(start, end) {
@@ -944,6 +996,9 @@ pub(super) mod shared {
         /// Takes a range from other processes, `alone`: also from who reads it.
         #[cold]
         fn take(&mut self, start: i64, end: i64, ty: i32, alone: bool) -> Result<(), i32> {
+            if self.is_copy() {
+                return Err(abi::EAGAIN);
+            }
             for (s, e) in self.not_kept(start, end) {
                 let had = self.locks.iter().filter(|r| r.alone).map(|r| (r.start, r.end));
                 for (s, e) in outside(s, e, had) {
@@ -994,6 +1049,9 @@ pub(super) mod shared {
         /// until it asks again: two that wait for each other would never end.
         #[cold]
         fn own(&mut self) -> Result<(), i32> {
+            if self.is_copy() {
+                return Err(abi::EAGAIN);
+            }
             let rest = [(0, MARK.0), (MARK.1, i64::MAX)];
             let mut r = Ok(());
             for (s, e) in [rest[0], MARK, rest[1]] {
@@ -1174,6 +1232,9 @@ pub(super) mod shared {
         /// them too before the other one gives them back.
         #[cold]
         fn lock_by(&mut self, os: OsFile) -> Result<(), i32> {
+            if self.is_copy() {
+                return Err(abi::EAGAIN);
+            }
             let old = std::mem::replace(&mut self.os, os);
             #[cfg(not(all(any(target_os = "linux", windows), feature = "byte_range_locks")))]
             let mode = std::mem::take(&mut self.mode);
@@ -1206,6 +1267,57 @@ pub(super) mod shared {
         }
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    mod tests {
+        /// Only a process that is certain to have ended has: not one whose
+        /// number is another namespace's (ox-sqlite issue 163).
+        #[test]
+        fn a_process_is_gone_when_it_has_ended() {
+            let here = super::space();
+            let gone = |p: u32| super::is_gone(p, &here);
+            assert!(!gone(std::process::id()) && !gone(std::os::unix::process::parent_id()));
+            let mut c = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+            assert!(!gone(c.id()));
+            c.kill().unwrap();
+            // (ended, but nobody has asked for its end yet)
+            let since = std::time::Instant::now();
+            while !gone(c.id()) && since.elapsed().as_secs() < 20 {
+                std::thread::yield_now();
+            }
+            assert!(gone(c.id()));
+            c.wait().unwrap();
+            assert!(gone(c.id()));
+            assert!(!super::is_gone(c.id(), &None) && !super::is_gone(c.id(), &Some("pid:[1]".into())));
+        }
+
+        /// A log with more, or less, than its index knows is not as the
+        /// index says (ox-sqlite issue 211).
+        #[test]
+        fn a_log_that_has_changed_is_not_its_indexs() {
+            let (salts, page) = ([1, 2, 3, 4, 5, 6, 7, 8], 512);
+            let mut header = [0; super::HEAD];
+            header[14..16].copy_from_slice(&(page as u16).to_le_bytes());
+            header[32..40].copy_from_slice(&salts);
+            let log = |frames: usize, salts: [u8; 8]| {
+                let mut all = vec![0; 32 + frames * (page + 24)];
+                all[16..24].copy_from_slice(&salts);
+                (0..frames).for_each(|i| all[32 + i * (page + 24) + 8..][..8].copy_from_slice(&salts));
+                all
+            };
+            let mut is = |last: u32, log: &[u8]| {
+                header[16..20].copy_from_slice(&last.to_le_bytes());
+                super::is_logs(&header, |at| log.get(at as usize..)?.first_chunk().copied())
+            };
+            assert!(is(2, &log(2, salts)) && is(0, &log(0, salts)) && is(0, &[]));
+            // (more; begun again; cut)
+            assert!(!is(2, &log(3, salts)) && !is(2, &log(2, [9; 8])) && !is(2, &[]));
+            // (begun again over a longer one: the old frames are not its)
+            let mut again = log(4, [9; 8]);
+            again[..32 + 2 * (page + 24)].copy_from_slice(&log(2, salts));
+            assert!(is(2, &again));
+        }
+    }
+
     #[cfg(unix)]
     fn write_at(f: &File, b: &[u8], at: u64) -> std::io::Result<()> {
         std::os::unix::fs::FileExt::write_all_at(f, b, at)
@@ -1231,6 +1343,9 @@ pub(super) mod shared {
     /// What a process knows of the files its instances share.
     struct Tables {
         process: u32,
+        /// the namespace its number is one of
+        #[cfg(target_os = "linux")]
+        space: Option<std::path::PathBuf>,
         all: Mutex<All>,
         logs: Mutex<Logs>,
         /// the guards of databases this process has locked (`State::guarded`)
@@ -1240,13 +1355,16 @@ pub(super) mod shared {
         child: OnceLock<Box<Tables>>,
     }
 
+    static FIRST: OnceLock<Tables> = OnceLock::new();
+
     /// This process's tables. A child never touches its copy of the parent's:
     /// another thread may have had one locked at the fork, for ever then.
     fn tables() -> &'static Tables {
-        static FIRST: OnceLock<Tables> = OnceLock::new();
         let process = std::process::id();
         let new = || Tables {
             process,
+            #[cfg(target_os = "linux")]
+            space: space(),
             all: Default::default(),
             logs: Default::default(),
             #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
@@ -1260,6 +1378,89 @@ pub(super) mod shared {
         t
     }
 
+    #[cfg(target_os = "linux")]
+    fn space() -> Option<std::path::PathBuf> {
+        std::fs::read_link("/proc/self/ns/pid").ok()
+    }
+
+    /// The tables this process has by `fork` from others, each made by the one
+    /// before.
+    #[cfg(target_os = "linux")]
+    fn copied_tables() -> impl Iterator<Item = &'static Tables> {
+        let process = std::process::id();
+        std::iter::successors(FIRST.get(), |t| t.child.get().map(|t| &**t)).take_while(move |t| t.process != process)
+    }
+
+    /// Whether the process of the tables `t` has ended. False where that is
+    /// not certain: its files are in use then.
+    #[cfg(target_os = "linux")]
+    #[cold]
+    fn has_ended(t: &Tables) -> bool {
+        is_gone(t.process, &t.space)
+    }
+
+    /// `has_ended`, of a process by its number in a namespace.
+    #[cfg(target_os = "linux")]
+    fn is_gone(process: u32, in_space: &Option<std::path::PathBuf>) -> bool {
+        // (a child whose parent ends gets another one)
+        if std::os::unix::process::parent_id() == process {
+            return false;
+        }
+        // Its number says nothing in another namespace, nor /proc if it is not
+        // this one's, or hides others' processes.
+        let own = std::fs::read_link("/proc/self").is_ok_and(|p| p.as_os_str() == &*std::process::id().to_string());
+        let hides = |l: &str| l.split(' ').nth(1) == Some("/proc") && l.contains("hidepid=");
+        if !own
+            || in_space.is_none()
+            || *in_space != space()
+            || !std::fs::read_to_string("/proc/self/mounts").is_ok_and(|all| !all.lines().any(hides))
+        {
+            return false;
+        }
+        match std::fs::read_to_string(format!("/proc/{process}/stat")) {
+            // (`123 (name) Z ...`: ended, but its parent has not asked yet. So
+            // it is said of a process, too, whose first thread has ended)
+            Ok(l) => {
+                l.rsplit_once(") ").is_some_and(|(_, l)| l.starts_with(['Z', 'X']))
+                    && std::fs::read_dir(format!("/proc/{process}/task")).is_ok_and(|all| all.count() < 2)
+            }
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        }
+    }
+
+    /// Gives back the locks on a file that this process has only by its copies
+    /// of the open files of one that has ended, whose locks SQLite takes to
+    /// have ended with it (ox-sqlite issue 163). Whether there were any.
+    #[cfg(target_os = "linux")]
+    #[cold]
+    fn let_go_of(file: Id) -> bool {
+        let mut any = false;
+        for t in copied_tables() {
+            // (locked: by a thread there was at the fork, for ever)
+            let Ok(all) = t.all.try_lock() else { continue };
+            let is_its = |f: &Arc<Shared>| f.file == file && f.process.load(Ordering::Relaxed) == t.process;
+            let its: Vec<_> = all.values().filter_map(|(f, _)| f.upgrade()).filter(is_its).collect();
+            drop(all);
+            let its = its.iter().filter(|f| !f.let_go.load(Ordering::Relaxed));
+            for f in its.filter(|_| has_ended(t)) {
+                if let Ok(mut st) = f.state.try_lock() {
+                    f.lets_go(&mut st);
+                    any |= give_back(&st.os);
+                }
+            }
+        }
+        any
+    }
+
+    /// Gives back all locks an open file has.
+    #[cfg(target_os = "linux")]
+    fn give_back(f: &File) -> bool {
+        #[cfg(feature = "byte_range_locks")]
+        return nix::fcntl::fcntl(f, nix::fcntl::FcntlArg::F_OFD_SETLK(&flock(0, i64::MAX, abi::F_UNLCK))).is_ok();
+        #[cfg(not(feature = "byte_range_locks"))]
+        f.unlock().is_ok()
+    }
+
     /// Whether the guard at `p` is there for certain.
     #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
     pub fn is_guarded(p: &std::path::Path) -> bool {
@@ -1268,8 +1469,11 @@ pub(super) mod shared {
 
     /// A file whose locks or shared memory an instance has used.
     struct Shared {
-        /// the process that made it
-        process: u32,
+        /// the process that made it, or has taken it over (`Use::take_over`)
+        process: AtomicU32,
+        /// its locks have been given back by a child of that process, which
+        /// has ended: they are nobody's now, whatever `state` says
+        let_go: AtomicBool,
         /// the one its locks are on, open in `state` (an index: the first
         /// -shm file it was found by)
         file: Id,
@@ -1278,6 +1482,24 @@ pub(super) mod shared {
         state: Mutex<State>,
         /// counts the changes to the state's index
         changes: AtomicU64,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Shared {
+        /// Its locks are nobody's from now on. An index is none any more: who
+        /// is refused the locks to make it again is told at once that the
+        /// database is locked, not after ten seconds of asking for one to read.
+        fn lets_go(&self, st: &mut State) {
+            self.let_go.store(true, Ordering::Relaxed);
+            self.no_index(st);
+        }
+
+        fn no_index(&self, st: &mut State) {
+            if let Some(p) = st.index.parts.first_mut() {
+                p[..HEAD].fill(0);
+                self.changes.fetch_add(1, Ordering::Release);
+            }
+        }
     }
 
     /// A database's log that an instance has open, or that was left when the
@@ -1391,6 +1613,20 @@ pub(super) mod shared {
             Some((fd, Some(Log { db, process: std::process::id() })))
         }
 
+        /// Whether it is the log of `db`.
+        #[cfg(target_os = "linux")]
+        pub fn is_of(&self, db: Id) -> bool {
+            self.db == db
+        }
+
+        /// A child's copy is its own now (`Use::take_over`): `log` by `name`.
+        #[cfg(target_os = "linux")]
+        pub fn take_over(&mut self, log: Id, name: &[u8]) {
+            self.process = std::process::id();
+            let name = name.strip_suffix(b"-wal").unwrap_or(name).to_vec();
+            logs().0.push(OpenLog { db: self.db, log, name, uses: 1 });
+        }
+
         /// The file by this name was removed: none is left, if it was a log.
         pub fn removed(file: &[u8]) {
             if let Some(name) = file.strip_suffix(b"-wal") {
@@ -1452,14 +1688,16 @@ pub(super) mod shared {
         /// what is still added to it is in no file when it is closed. (It
         /// can still copy its log into the database by a checkpoint, which
         /// keeps what it had. In C the new one cuts the index, and the first
-        /// gets errors, for that too.)
+        /// gets errors, for that too.) But it writes on if it is this one that
+        /// has the name no more (`named`): a connection to a file that was
+        /// replaced, which had no log and finds the new one's by the name.
         pub fn new(
-            key: Key, file: Id, owner: u64, os: impl FnOnce() -> Result<(OsFile, bool, Option<Held>), i32>,
+            key: Key, file: Id, owner: u64, named: bool, os: impl FnOnce() -> Result<(OsFile, bool, Option<Held>), i32>,
         ) -> Result<Use, i32> {
             let mut all = all();
             let others = all.iter().filter(|(k, _)| **k != key).filter_map(|(k, (f, _))| Some((k, f.upgrade()?)));
             if let Some((other, f)) = others.into_iter().find(|(_, f)| f.file == file) {
-                if let (Key::Index(_), Key::Index(_)) = (other, key) {
+                if let (Key::Index(_), Key::Index(_), true) = (other, key, named) {
                     locked(&f.state).index.displaced = true;
                 }
                 return Err(abi::EAGAIN);
@@ -1472,7 +1710,9 @@ pub(super) mod shared {
                 return Ok(Use { key, came_with, owner, file });
             }
             let (os, writable, _db) = os()?;
+            let process = std::process::id();
             let state = State {
+                process,
                 os,
                 writable,
                 keepers: Vec::new(),
@@ -1499,8 +1739,14 @@ pub(super) mod shared {
                 #[cfg(windows)]
                 open: super::plat::by_number(file.1).ok_or(abi::EBADF)?,
             };
-            let process = std::process::id();
-            let file = Arc::new(Shared { process, file, _db, state: Mutex::new(state), changes: AtomicU64::new(0) });
+            let file = Arc::new(Shared {
+                process: process.into(),
+                let_go: false.into(),
+                file,
+                _db,
+                state: Mutex::new(state),
+                changes: AtomicU64::new(0),
+            });
             all.insert(key, (Arc::downgrade(&file), 1));
             Ok(Use { key, came_with, owner, file })
         }
@@ -1518,18 +1764,93 @@ pub(super) mod shared {
 
         /// Whether this is a child's copy of its parent's: the locks are the
         /// parent's, who may be there no more (a daemon's).
-        fn is_copy(&self) -> bool {
-            self.file.process != std::process::id()
+        pub fn is_copy(&self) -> bool {
+            self.file.process.load(Ordering::Relaxed) != std::process::id()
         }
 
-        /// Whether it is, and that parent is there.
-        #[cfg(unix)]
-        fn is_parents(&self) -> bool {
-            self.is_copy() && std::os::unix::process::parent_id() == self.file.process
+        /// Whether its locks were given back (`let_go_of`).
+        pub fn is_let_go(&self) -> bool {
+            self.file.let_go.load(Ordering::Relaxed)
         }
-        #[cfg(windows)]
-        fn is_parents(&self) -> bool {
-            false
+
+        /// Whether the use is one of the database's file, or its index.
+        #[cfg(target_os = "linux")]
+        pub fn is_of(&self, db: Id) -> bool {
+            matches!(self.key, Key::File(id) | Key::Index(id) if id == db)
+        }
+
+        /// The database.
+        pub fn database(&self) -> Id {
+            match self.key {
+                Key::File(id) | Key::Index(id) => id,
+            }
+        }
+
+        /// A child's copy becomes its own, if its parent has ended and nobody
+        /// else has the file. `open`s the file anew, to write or not, for a
+        /// lock that is this process's: the one of the copy is any other
+        /// child's too. `same`: whether a database's log is still as the
+        /// header of its index says. Else SQLite is to make the index again,
+        /// and finds what others have committed since the fork; by the old one
+        /// it would copy the wrong pages into the database (ox-sqlite issue
+        /// 211).
+        #[cfg(target_os = "linux")]
+        #[cold]
+        pub fn take_over(
+            &self, open: impl FnOnce(bool) -> Option<File>, same: impl FnOnce(&[u8]) -> bool,
+        ) -> Result<(), i32> {
+            use std::os::unix::fs::MetadataExt;
+            let process = self.file.process.load(Ordering::Relaxed);
+            if !copied_tables().any(|t| t.process == process && has_ended(t)) {
+                return Err(abi::EAGAIN);
+            }
+            // (locked: by a thread there was at the fork)
+            let mut st = self.file.state.try_lock().map_err(|_| abi::EAGAIN)?;
+            // (the child may have opened the file for itself)
+            let mut all = all();
+            if all.get(&self.key).is_some_and(|(f, _)| f.strong_count() > 0) {
+                return Err(abi::EAGAIN);
+            }
+            let os = open(st.writable).ok_or(abi::EAGAIN)?;
+            if os.metadata().map(|md| (md.dev(), md.ino())).ok() != Some(self.file.file) {
+                return Err(abi::EAGAIN);
+            }
+            let same = st.index.parts.first().is_none_or(|p| same(&p[..HEAD]));
+            let old = std::mem::replace(&mut st.os, Arc::new(os));
+            give_back(&old);
+            let ready = st.retake().and_then(|()| if self.is_index() && !st.kept.is_empty() { st.zeros() } else { Ok(()) });
+            if let Err(e) = ready {
+                give_back(&st.os);
+                self.file.lets_go(&mut st);
+                return Err(e);
+            }
+            if !same {
+                self.file.no_index(&mut st);
+            }
+            st.process = std::process::id();
+            self.file.process.store(st.process, Ordering::Relaxed);
+            self.file.let_go.store(false, Ordering::Relaxed);
+            all.insert(self.key, (Arc::downgrade(&self.file), Arc::strong_count(&self.file)));
+            Ok(())
+        }
+
+        /// The process that made it (`undo`).
+        #[cfg(target_os = "linux")]
+        pub fn process(&self) -> u32 {
+            self.file.process.load(Ordering::Relaxed)
+        }
+
+        /// Undoes `take_over`: it is `process`'s again, with no locks.
+        #[cfg(target_os = "linux")]
+        #[cold]
+        pub fn undo(&self, process: u32) {
+            let mut all = all();
+            let mut st = locked(&self.file.state);
+            self.file.lets_go(&mut st);
+            st.process = process;
+            self.file.process.store(process, Ordering::Relaxed);
+            all.remove(&self.key);
+            give_back(&st.os);
         }
 
         /// `F_SETLK`. `writable`: through a descriptor that can write; one
@@ -1541,12 +1862,6 @@ pub(super) mod shared {
         pub fn lock(
             &self, start: i64, end: i64, ty: i32, writable: bool, keep: bool, os: impl FnOnce() -> Result<OsFile, i32>,
         ) -> Result<(), i32> {
-            // (else a child that closes its copy of a connection copies the
-            // parent's log into the database and removes it. Not asked for each
-            // lock to read, which is to cost no call of the system)
-            if ty == abi::F_WRLCK && self.is_parents() {
-                return Err(abi::EAGAIN);
-            }
             let mut st = locked(&self.file.state);
             if !writable {
                 if ty == abi::F_WRLCK {
@@ -1563,7 +1878,15 @@ pub(super) mod shared {
                 }
                 st.lock_by(os()?)?;
             }
-            let r = st.lock(self.owner, start, end, ty, keep, writable && self.is_index());
+            let index = writable && self.is_index();
+            let r = st.lock(self.owner, start, end, ty, keep, index);
+            #[cfg(target_os = "linux")]
+            let r = match r {
+                Err(abi::EAGAIN) if st.conflict(self.owner, start, end, ty).is_none() && let_go_of(self.file.file) => {
+                    st.lock(self.owner, start, end, ty, keep, index)
+                }
+                r => r,
+            };
             #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
             let r = r.and_then(|()| match ty {
                 abi::F_UNLCK => Ok(()),
@@ -1615,6 +1938,9 @@ pub(super) mod shared {
             if let Some(r) = st.conflict(self.owner, start, end, ty).filter(|_| !others_only) {
                 return Ok(if r.write { abi::F_WRLCK } else { abi::F_RDLCK });
             }
+            if st.is_copy() {
+                return Ok(if ty == abi::F_RDLCK { abi::F_UNLCK } else { abi::F_RDLCK });
+            }
             for (s, e) in st.not_kept(start, end) {
                 let other = st.os_test(s, e, ty, self.is_index())?;
                 if other != abi::F_UNLCK && self.marks(start, end) {
@@ -1631,8 +1957,19 @@ pub(super) mod shared {
         /// has a lock on the file, and only what this process can own.
         pub fn part(&self, i: usize, to: &mut [u8]) -> Result<(), i32> {
             let st = &mut *locked(&self.file.state);
-            if !st.writable || !st.locks.iter().any(|r| r.owner == self.owner) {
+            if !st.locks.iter().any(|r| r.owner == self.owner) {
                 return Err(abi::ENODEV);
+            }
+            if !st.writable {
+                // (another process has the index: SQLite is to ask for a lock
+                // on it, which a header of zeros, that is none, makes it do.
+                // It is refused that and says "busy", not an I/O error:
+                // ox-sqlite issue 170)
+                if st.os_test(WRITER, WRITER + 1, abi::F_RDLCK, true)? == abi::F_UNLCK {
+                    return Err(abi::ENODEV);
+                }
+                to.fill(0);
+                return Ok(());
             }
             if st.index.parts.is_empty() && !st.kept.is_empty() {
                 st.zeros()?;
@@ -1876,6 +2213,12 @@ fn index_of(m: &Core, fd: i32) -> Option<i32> {
     plat::in_use(&m.posix, *db)?.0.has_database().then_some(*db)
 }
 
+/// Whether the file of `fd` still has the name it was opened by.
+fn is_named(m: &Core, fd: i32) -> bool {
+    let name = m.posix.names.iter().find(|(f, _)| *f == fd);
+    name.is_none_or(|(_, n)| (plat::NAMES.id)(n) == file_id(m, fd))
+}
+
 /// `fcntl`'s record locks: the instance's among this process's
 /// (`shared`), this process's among the system's.
 fn record_lock(m: &mut M, fd: i32, cmd: i32, p: Ptr) -> Result<i32, i32> {
@@ -1894,14 +2237,26 @@ fn record_lock(m: &mut M, fd: i32, cmd: i32, p: Ptr) -> Result<i32, i32> {
         _ => {}
     }
     publish(m.mem, m.core);
+    let mut refused = false;
     let r = loop {
         let Some((used, writable)) = plat::in_use(&m.core.posix, fd) else { break Err(abi::EBADF) };
         if cmd == abi::F_GETLK {
             break used.test(start, end, ty);
         }
+        // (else a child that closes its copy of a connection copies the
+        // parent's log into the database and removes it. Not asked for each
+        // lock to read, which is to cost no call of the system)
+        if (ty == abi::F_WRLCK || ty == abi::F_RDLCK && (used.is_let_go() || refused)) && used.is_copy() {
+            let db = used.database();
+            if let Err(e) = take_over(m.core, db) {
+                break Err(e);
+            }
+            continue;
+        }
         // (a file only read here is not kept from others who read it)
         let keep = writable && m.core.posix.kept_fds.contains(&fd);
         match used.lock(start, end, ty, writable, keep, || plat::lock_file(m.core, fd)) {
+            Err(abi::EAGAIN) if !refused && ty == abi::F_RDLCK && used.is_copy() => refused = true,
             Err(abi::EAGAIN) if cmd == abi::F_SETLKW => std::thread::sleep(std::time::Duration::from_millis(1)),
             r => break r.map(|()| 0),
         }
@@ -1913,6 +2268,58 @@ fn record_lock(m: &mut M, fd: i32, cmd: i32, p: Ptr) -> Result<i32, i32> {
         m.st(p.add(24), 0i32);
     }
     Ok(0)
+}
+
+/// What the instance has of the database `db` by a `fork`, from a process that
+/// has ended, becomes this one's (`shared::Use::take_over`): SQLite forbids
+/// its programs that, but one that closes the connection there, or goes on
+/// with it, does nothing bad by it in C.
+#[cfg(target_os = "linux")]
+#[cold]
+fn take_over(m: &mut Core, db: shared::Id) -> Result<(), i32> {
+    use std::os::unix::fs::{FileExt, MetadataExt};
+    let name = |fd: i32| m.posix.names.iter().find(|(f, _)| *f == fd).map(|(_, n)| n);
+    let log = m.posix.logs.iter().position(|(_, l)| l.is_of(db));
+    let (at, file) = match log.map(|i| m.posix.logs[i].0) {
+        Some(fd) => (name(fd).cloned(), m.posix.files.get(&fd).cloned()),
+        None => (None, None),
+    };
+    let id = |md: std::fs::Metadata| (md.dev(), md.ino());
+    let log_id = file.as_ref().and_then(|f| f.metadata().ok()).map(id);
+    // (one that was removed, or made anew: this is another database's now)
+    if log_id.is_some() && at.as_ref().and_then(|n| (plat::NAMES.id)(n)) != log_id {
+        return Err(abi::EAGAIN);
+    }
+    let read = |at: u64| {
+        let mut b = [0; 8];
+        file.as_ref()?.read_exact_at(&mut b, at).ok().map(|()| b)
+    };
+    // (the database first: the index is of use only to who has that)
+    let mut uses: Vec<_> = plat::uses_by_fd(&m.posix).filter(|(_, u)| u.is_of(db) && u.is_copy()).collect();
+    uses.sort_by_key(|(_, u)| u.is_index());
+    let mut taken = Vec::new();
+    for (fd, u) in uses {
+        let open = |write| std::fs::OpenOptions::new().read(true).write(write).open(bytes_to_os_string(name(fd)?)).ok();
+        // (another descriptor of the file may have the same use)
+        if u.is_copy() {
+            let process = u.process();
+            // (all of them or none: SQLite asks for one lock to copy the log)
+            if let Err(e) = u.take_over(open, |h| shared::is_logs(h, read)) {
+                taken.iter().for_each(|(u, process): &(&std::sync::Arc<shared::Use>, u32)| u.undo(*process));
+                return Err(e);
+            }
+            taken.push((u, process));
+        }
+    }
+    if let (Some(i), Some(id), Some(at)) = (log, log_id, at) {
+        m.posix.logs[i].1.take_over(id, &at);
+    }
+    Ok(())
+}
+#[cfg(not(target_os = "linux"))]
+fn take_over(_m: &mut Core, _db: shared::Id) -> Result<(), i32> {
+    // (nothing says whether the parent has ended)
+    Err(abi::EAGAIN)
 }
 
 /// Platform-neutral byte <-> `OsStr` conversions.
@@ -1954,7 +2361,8 @@ pub(super) fn exit_status_raw(s: std::process::ExitStatus) -> i32 {
 
 /// Convert a host filesystem path to the guest POSIX representation used by
 /// the translated Unix VFS. On Unix this is the raw byte string; on Windows
-/// drive letters become `/C:/...` and UNC paths `//server/share/...`.
+/// drive letters become `/C:/...`, and a share `/\\server\share/...`: SQLite's
+/// `unixFullPathname` makes one of two slashes (ox-sqlite issue 178).
 #[cfg(unix)]
 pub(super) fn from_host_path(p: &std::path::Path) -> Vec<u8> {
     os_str_to_bytes(p.as_os_str())
@@ -1970,6 +2378,9 @@ pub(super) fn from_host_path(p: &Path) -> Vec<u8> {
     } else {
         s
     };
+    if let Some(rest) = s.strip_prefix("//") {
+        return format!(r"/\\{}", rest.replacen('/', "\\", 1)).into_bytes();
+    }
     let b = s.as_bytes();
     if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
         let mut out = Vec::with_capacity(b.len() + 1);
@@ -2000,6 +2411,26 @@ pub(super) fn to_host_path(raw: &[u8]) -> WinPath {
         return WinPath::VirtualRoot;
     }
     let s = String::from_utf8_lossy(raw);
+    // A share, or a name from the drive's root, with the directory before it
+    // that `unixFullPathname` puts there.
+    if let Some(at) = s.rfind("/\\") {
+        let name = s[at + 1..].replace('/', "\\");
+        let name = name.strip_prefix(r"\\?\UNC\").map_or_else(|| name.clone(), |n| format!(r"\\{n}"));
+        let share = name.strip_prefix(r"\\").is_some_and(|n| !n.starts_with(['?', '.', '\\']));
+        if share {
+            return WinPath::Host(PathBuf::from(name));
+        }
+        if !name.starts_with(r"\\") {
+            let before = &s.as_bytes()[..at];
+            let is = |d: &PathBuf| {
+                let d = from_host_path(d);
+                d == before || d.strip_suffix(b"/") == Some(before)
+            };
+            if let Some(dir) = std::env::current_dir().ok().filter(is) {
+                return WinPath::Host(dir.join(name));
+            }
+        }
+    }
     let b = s.as_bytes();
     // Find the last absolute Windows root marker in `s` so `/D:/cwd/C:\foo.db`
     // and `/D:/cwd/C:/foo.db` resolve to `C:\foo.db`.
@@ -2296,6 +2727,11 @@ mod plat {
         s.fd_files.iter().filter_map(|(_, f)| f.used.as_ref())
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn uses_by_fd(s: &State) -> impl Iterator<Item = (i32, &Arc<shared::Use>)> {
+        s.fd_files.iter().filter_map(|(fd, f)| Some((*fd, f.used.as_ref()?)))
+    }
+
     /// The use of fd's file, if the instance has locked or shared it, and
     /// whether fd can write.
     pub fn in_use(s: &State, fd: i32) -> Option<(&Arc<shared::Use>, bool)> {
@@ -2313,7 +2749,7 @@ mod plat {
             Some(db) => shared::Key::Index(file(db)?.id),
             None => f.key,
         };
-        let u = Arc::new(shared::Use::new(key, id, m.id, || {
+        let u = Arc::new(shared::Use::new(key, id, m.id, db.is_none_or(|db| super::is_named(m, db)), || {
             Ok((lock_file(m, fd)?, writable, db.map(|db| lock_file(m, db)).transpose()?))
         })?);
         for (_, f) in m.posix.fd_files.iter_mut().filter(|(n, f)| *n == fd || f.key == key && f.apart == apart) {
@@ -2792,22 +3228,24 @@ mod plat {
         open_files().1.iter().find(|(n, _)| *n == number)?.1.upgrade()
     }
 
-    /// The open file that `f`, by the name `p`, is another handle of.
+    /// The open file that `f`, by the name `p`, is another handle of. (Those
+    /// opened last first, as a journal is.)
     fn known(open: &mut Numbers, f: &File, p: &Path) -> Option<Arc<Open>> {
         open.1.retain(|(_, o)| o.strong_count() > 0);
-        open.1.iter().filter_map(|(_, o)| o.upgrade()).find(|o| same(f, p, &o.file(), &o.path))
+        open.1.iter().rev().filter_map(|(_, o)| o.upgrade()).find(|o| same(f, p, &o.file(), &o.path))
     }
 
     /// Whether two handles are one file's. std does not say, and a path may be
     /// another file's by now. So a time of access is set through one, and
     /// looked for through the other; what it was is set again. That is done
     /// only where the time the files were made is the same, which is so for
-    /// hardly any two. Where nobody may set it the files cannot be written
+    /// hardly any two (ox-sqlite issue 181), or their names are: on a share one
+    /// file may say another time later. Where nobody may set it the files cannot be written
     /// either: then what is known of both has to do, and their names now.
     fn same(a: &File, p: &Path, b: &File, q: &Path) -> bool {
         let known = |f: &File| f.metadata().ok();
         let (Some(x), Some(y)) = (known(a), known(b)) else { return false };
-        if x.created().ok() != y.created().ok() {
+        if x.created().ok() != y.created().ok() && p != q {
             return false;
         }
         marked(a, b).unwrap_or_else(|| {
@@ -2879,6 +3317,11 @@ mod plat {
             drop(its);
             return o;
         }
+        add(files, f, writable, p)
+    }
+
+    /// A file nobody has open yet.
+    fn add(files: &mut Numbers, f: File, writable: bool, p: &Path) -> Arc<Open> {
         files.0 += 1;
         let o = Arc::new(Open {
             number: files.0,
@@ -2890,6 +3333,15 @@ mod plat {
         });
         files.1.push((o.number, Arc::downgrade(&o)));
         o
+    }
+
+    /// The file `o` makes at a path, to write, if there was none: no handle can
+    /// be another one of it, so none is asked.
+    fn new_file(o: &std::fs::OpenOptions, p: &Path) -> Option<Arc<Open>> {
+        // (who opens it from now on finds it after this)
+        let files = &mut *open_files();
+        let f = o.clone().create_new(true).open(p).ok()?;
+        Some(add(files, f, true, p))
     }
 
     pub const NAMES: shared::Names = shared::Names {
@@ -2907,6 +3359,22 @@ mod plat {
             p == q || matches!((look(&p), look(&q)), (Some(f), Some(g)) if same(&f, &p, &g, &q))
         },
     };
+
+    /// Makes `call` again while another program has the file for a moment (a
+    /// virus scanner, a backup), as SQLite does on Windows (`winRetryIoerr`):
+    /// for 1.4 seconds in all (ox-sqlite issue 179).
+    fn patiently<T>(codes: &[i32], mut call: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+        for n in 1..=10 {
+            match call() {
+                Err(e) if e.raw_os_error().is_some_and(|c| codes.contains(&c)) => std::thread::sleep(std::time::Duration::from_millis(25 * n)),
+                r => return r,
+            }
+        }
+        call()
+    }
+    const ACCESS_DENIED: i32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
+    const LOCK_VIOLATION: i32 = 33;
 
     /// The number of the file at a path (0: it cannot be opened). A file that
     /// is not open has a new one each time.
@@ -2945,12 +3413,13 @@ mod plat {
     /// The instance uses fd's file from now on (`in_use`), as the index of
     /// `db`'s, if there is one.
     pub fn begin_use(m: &mut Core, fd: i32, db: Option<i32>) -> Result<(), i32> {
+        let named = db.is_none_or(|db| super::is_named(m, db));
         let open = entry(&m.posix, fd)?.0.clone();
         let db = db.map(|db| entry(&m.posix, db).map(|e| e.0.clone())).transpose()?;
         let id = (1, open.number);
         let key = db.as_ref().map_or(shared::Key::File(id), |db| shared::Key::Index((1, db.number)));
         let (file, writable) = open.handle();
-        let u = Arc::new(shared::Use::new(key, id, m.id, || Ok((file, writable, db)))?);
+        let u = Arc::new(shared::Use::new(key, id, m.id, named, || Ok((file, writable, db)))?);
         for (f, other) in m.posix.win_fds.iter_mut() {
             if let WinFd::File { open: o, used, .. } = other
                 && (*f == fd || o.number == open.number && used.is_none() && !u.is_index())
@@ -3137,9 +3606,17 @@ mod plat {
         if is_trunc && !is_excl {
             o.truncate(true);
         }
-        match both.map_or_else(|| o.open(&host), Ok) {
-            Ok(f) => {
-                let open = opened(f, handle_writable, &host);
+        // (not for a refused access: a file that is only to read says so at once)
+        let new = if is_creat && want_write { new_file(&o, &host) } else { None };
+        let open = new.map_or_else(
+            || {
+                let f = both.map_or_else(|| patiently(&[SHARING_VIOLATION, LOCK_VIOLATION], || o.open(&host)), Ok)?;
+                Ok(opened(f, handle_writable, &host))
+            },
+            Ok::<_, std::io::Error>,
+        );
+        match open {
+            Ok(open) => {
                 let used = m.posix.win_fds.values().find_map(|f| match f {
                     WinFd::File { open: o, used: Some(u), .. } if o.number == open.number && !u.is_index() => Some(u.clone()),
                     _ => None,
@@ -3423,40 +3900,42 @@ mod plat {
             WinPath::Urandom => return fail(m, abi::EACCES),
         };
         let open = open_at(&host);
-        if open.is_none() {
-            match std::fs::remove_file(&host) {
-                Ok(()) => return 0,
-                Err(e) => {
-                    // If missing, return ENOENT immediately; if sharing violation (another handle),
-                    // fall through to rename-aside so recreating `-journal`/`-wal` does not hit DELETE_PENDING.
-                    let raw = e.raw_os_error();
-                    if raw != Some(5) && raw != Some(32) && raw != Some(33) {
-                        return fail(m, errno_of(&e));
-                    }
+        match patiently(&[ACCESS_DENIED, SHARING_VIOLATION, LOCK_VIOLATION], || remove(&host, open.is_some())) {
+            Ok(None) => {}
+            Ok(Some(trash)) => {
+                if let Some(o) = open {
+                    o.removed.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(trash);
                 }
+            }
+            // (a directory is refused as a file that is held is)
+            Err(_) if host.is_dir() => return fail(m, abi::EISDIR),
+            Err(e) => return fail(m, errno_of(&e)),
+        }
+        0
+    }
+
+    /// Removes a file, which the instance has `open` or not. What is left of
+    /// one that is open: under which name.
+    fn remove(host: &Path, open: bool) -> std::io::Result<Option<PathBuf>> {
+        if !open {
+            match std::fs::remove_file(host) {
+                // (another handle has it)
+                Err(e) if matches!(e.raw_os_error(), Some(ACCESS_DENIED | SHARING_VIOLATION | LOCK_VIOLATION)) => {}
+                r => return r.map(|()| None),
             }
         }
         // Rename the open file out of the way in the same directory so Windows
         // STATUS_DELETE_PENDING never blocks recreating the same filename.
-        match std::fs::metadata(&host) {
-            Ok(md) if md.is_dir() => return fail(m, abi::EISDIR),
-            Ok(_) => {}
-            Err(e) => return fail(m, errno_of(&e)),
+        if std::fs::metadata(host)?.is_dir() {
+            return Err(std::io::ErrorKind::IsADirectory.into());
         }
         // (the process's: another instance's file may still have its name)
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let name = host.file_name().and_then(|n| n.to_str()).unwrap_or("file");
         let trash = host.with_file_name(format!(".{name}.oxdel.{}.{seq}", std::process::id()));
-        if let Err(e) = std::fs::rename(&host, &trash) {
-            return fail(m, errno_of(&e));
-        }
-        if std::fs::remove_file(&trash).is_err() {
-            if let Some(o) = open {
-                o.removed.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(trash);
-            }
-        }
-        0
+        std::fs::rename(host, &trash)?;
+        Ok(std::fs::remove_file(&trash).is_err().then_some(trash))
     }
 
     pub fn access(m: &mut M, p: Ptr, mode: i32) -> i32 {

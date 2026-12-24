@@ -1033,13 +1033,17 @@ fn serialize_savepoint_and_drop_panic_unwind() -> Result<()> {
     assert!(r2.is_err());
     assert_eq!(db.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0))?, 1);
 
-    // Failed explicit commit under DropBehavior::Panic returns Err without panicking in Drop.
+    // A commit that fails under DropBehavior::Panic panics too, as rusqlite's.
     db.execute_batch("PRAGMA foreign_keys = ON; CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE c(pid INTEGER REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED);")?;
-    let mut tx = db.transaction()?;
-    tx.set_drop_behavior(DropBehavior::Panic);
-    tx.execute("INSERT INTO c VALUES (99)", [])?;
-    assert!(tx.commit().is_err());
-    assert!(db.is_autocommit());
+    let r3 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut tx = db.transaction().unwrap();
+        tx.set_drop_behavior(DropBehavior::Panic);
+        tx.execute("INSERT INTO c VALUES (99)", []).unwrap();
+        tx.commit()
+    }));
+    assert!(r3.is_err());
+    assert!(!db.is_autocommit());
+    db.execute_batch("ROLLBACK")?;
     Ok(())
 }
 
@@ -1121,7 +1125,13 @@ fn progress_interrupt_pragma_and_blob_seek() -> Result<()> {
         let mut cached = db.prepare_cached("SELECT 55")?;
         assert_eq!(cached.query_row([], |r| r.get::<_, i32>(0))?, 55);
     }
-    assert_eq!(db.pragma_query_one::<i64>(None, "USER_VERSION")?, 0);
+    // (rusqlite's `extra_check` looks for the name as it is written)
+    let upper = db.pragma_query_one::<i64>(None, "USER_VERSION");
+    if cfg!(feature = "extra_check") {
+        assert!(upper.is_err());
+    } else {
+        assert_eq!(upper?, 0);
+    }
     assert!(matches!(db.pragma_update(None, "user_version", "1\0;"), Err(Error::NulError(_))));
     assert!(matches!(db.pragma_query_one::<i64>(Some("m\0ain"), "user_version"), Err(Error::NulError(_))));
 

@@ -375,10 +375,12 @@ OXLIFT_LIBRARY(sqlite) {
        "ROLLBACK_TO=\"ROLLBACK TO \"; "
        // (what a write does, for the wait of its commit: the first words of
        // statements that change rows; in a program, what no transaction can
-       // hold, and where a constraint's code and what it leaves are)
+       // hold, and where a constraint's code, what it leaves and the message of
+       // a RAISE are)
        "EXPLAIN=\"EXPLAIN \"; CHANGES_ROWS=\"INSERT UPDATE DELETE REPLACE WITH\"; "
        "NOT_IN_TRANSACTION=\"AutoCommit Savepoint Vacuum JournalMode Checkpoint\"; OPCODE=\"opcode\"; "
        "HALTS=\"Halt HaltIfNull\"; HALT_CODE=\"p1\"; HALT_ACTION=\"p2\"; "
+       "HALT_FROM=\"p3\"; STRING=\"String8\"; STRING_TO=\"p2\"; STRING_TEXT=\"p4\"; "
        "VIRTUAL_UPDATE=\"VUpdate\"; VIRTUAL_UPDATE_ACTION=\"p5\"",
        "prepares; transactions and savepoints are SQL (the guard of D10); what a write's program says of it",
        "rusqlite src/transaction.rs; https://sqlite.org/lang_transaction.html, lang_savepoint.html, opcode.html");
