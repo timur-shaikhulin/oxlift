@@ -4427,6 +4427,46 @@ mod tests {
         assert!(posix::asinh(m.mem, m.core, -0.0).is_sign_negative());
     }
 
+    /// Where glibc goes from one formula to the next its two results may
+    /// differ (ox-sqlite issue 112): the last digit is by which one it was.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn inverse_hyperbolics_change_formulas_where_c_does() {
+        let (mut mem_, mut core_) = Core::new(&[], 0);
+        let m = &mut M { mem: &mut mem_, core: &mut core_ };
+        for (x, r) in [
+            (2.0000006928, 1.4436357850083463),
+            (2.0000012158, 1.4436360189009674),
+            (268435457.0, 20.101268239963705),
+            (268435521.0, 20.101268478382256),
+        ] {
+            assert_eq!((posix::asinh(m.mem, m.core, x), posix::asinh(m.mem, m.core, -x)), (r, -r), "{x}");
+        }
+    }
+
+    /// The system is asked about few of the logs that were left, however many
+    /// there are (ox-sqlite issue 122).
+    #[cfg(unix)]
+    #[test]
+    fn logs_that_were_left_do_not_slow_an_open() {
+        use posix::shared::{Id, Log, Names};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        const OPENS: u64 = 2000;
+        fn id(name: &[u8]) -> Option<Id> {
+            ASKED.fetch_add(1, Ordering::Relaxed);
+            Some((u64::MAX, std::str::from_utf8(name).ok()?.strip_prefix("left-")?.parse().ok()?))
+        }
+        let names = Names { id, lasting: true, size: |_| 1, same: |a, b| a == b };
+        for i in 0..OPENS {
+            let name = format!("left-{i}");
+            let log = Log::open((u64::MAX, i), name.as_bytes(), &names, || Some((3, (0, i)))).unwrap();
+            assert!(log.1.is_some());
+        }
+        let asked = ASKED.load(Ordering::Relaxed);
+        assert!(asked < 10 * OPENS as usize, "{asked}");
+    }
+
     #[test]
     fn localtime_keeps_its_zone_until_tz_changes() {
         let (mut mem_, mut core_) = Core::new(&[], 0);

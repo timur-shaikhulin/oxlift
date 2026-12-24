@@ -384,6 +384,59 @@ fn a_file_it_cannot_write_is_opened_read_only() -> Result<()> {
     Ok(())
 }
 
+/// A WAL file in use is attached where its index may only be read (ox-sqlite
+/// issue 114): the files lost their write permission, or `readonly_shm`.
+#[test]
+fn a_wal_file_in_use_is_read_by_who_cannot_write_its_index() -> Result<()> {
+    let d = dir("ro-shm");
+    for how in ["vfs=unix-excl", "readonly_shm=1"] {
+        let path = d.join(format!("{}.db", how.replace('=', "-")));
+        let a = Connection::open(&path)?;
+        a.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))?;
+        a.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1), (2)")?;
+        let files = ["", "-wal", "-shm"].map(|s| beside(&path, s));
+        let writable = |on: bool| {
+            for f in &files {
+                let mut perm = std::fs::metadata(f).unwrap().permissions();
+                perm.set_readonly(!on);
+                std::fs::set_permissions(f, perm).unwrap();
+            }
+        };
+        let lost = how != "readonly_shm=1";
+        if lost {
+            // (a user who may write any file writes these too)
+            writable(false);
+        }
+        let b = Connection::open_in_memory()?;
+        let uri = uri(&path).replace("vfs=unix", how);
+        let attached = b.execute("ATTACH ?1 AS x", [uri]);
+        if lost {
+            writable(true);
+        }
+        attached?;
+        let read = || b.query_row("SELECT count(*) FROM x.t", [], |r| r.get::<_, i64>(0));
+        assert_eq!(read()?, 2, "{how}");
+        // it sees what the other one writes, and keeps its snapshot
+        a.execute("INSERT INTO t VALUES (3)", [])?;
+        b.execute_batch("BEGIN")?;
+        assert_eq!(read()?, 3, "{how}");
+        a.execute_batch("INSERT INTO t VALUES (4); PRAGMA wal_checkpoint; INSERT INTO t VALUES (5)")?;
+        assert_eq!(read()?, 3, "{how}");
+        b.execute_batch("COMMIT")?;
+        assert_eq!(read()?, 5, "{how}");
+        // the log begins again, and goes on without the one that wrote it
+        a.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        a.execute("INSERT INTO t VALUES (6)", [])?;
+        assert_eq!(read()?, 6, "{how}");
+        drop(a);
+        assert_eq!(read()?, 6, "{how}");
+        Connection::open(&path)?.execute("INSERT INTO t VALUES (7)", [])?;
+        assert_eq!(read()?, 7, "{how}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
 #[test]
 fn connections_of_a_file_share_its_instance() -> Result<()> {
     let d = dir("share");

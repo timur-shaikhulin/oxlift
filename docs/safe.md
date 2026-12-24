@@ -154,6 +154,17 @@ double` values (clang is told to make none of the first kind:
   Windows two handles are one file's if a lock by
   one refuses the other, and a shared lock is exchanged for an exclusive one
   with SQLite's PENDING byte locked, since the system has no such exchange.
+* **A child made by `fork` is another process** to the files its parent has
+  open (ox-sqlite issue 111), though it has a copy of what crt knows of them,
+  and the parent's open files, by which a lock would count as the parent's. So
+  what the child opens is opened and locked anew, by a table of its own, and
+  has another device number to the translated library, which then does not take
+  it for a file it has open. SQLite forbids the child any use of a connection
+  the parent opened. Closing its copy gives back no lock, and a write by it is
+  refused (SQLITE_BUSY) as long as the parent runs. A child that goes on after
+  its parent has ended (a daemon) can use such a copy, but the default VFS
+  keeps the file to it: a connection the child opens beside it is refused until
+  the copy is closed. A daemon opens its databases after the `fork`.
 * **The operating system** (D47; 2026-12-20): through
   `std`, `nix` on Unix, and on Windows `file-guard`, `jiff` (the name of the
   system's time zone) and `jiff-tzdb` (the zones' files), with no `unsafe`. `crt::linux_abi` maps Linux x86-64 guest ABI

@@ -58,6 +58,8 @@ struct FdFile {
     /// what the instance shares of it (an index: by its database)
     key: shared::Key,
     writable: bool,
+    /// the process that opened it, as `State::apart` was
+    apart: u64,
     /// the instance's use of its locks and shared memory: every descriptor
     /// of the file has it, so the locks go with the last
     used: Option<std::sync::Arc<shared::Use>>,
@@ -135,6 +137,15 @@ pub struct State {
     /// the process, as C's); a number it did not open is EBADF here.
     #[cfg(unix)]
     files: std::collections::HashMap<i32, std::sync::Arc<File>>,
+    /// the process that opened a file last
+    #[cfg(unix)]
+    process: u32,
+    /// Not 0 in a child made by `fork`: makes the devices of the files it
+    /// opens others than the parent's were to SQLite, which knows by device
+    /// and number what it has locked of a file, and its index. In the child
+    /// that is the parent's.
+    #[cfg(unix)]
+    apart: u64,
     /// Windows shared OS file handles (one handle per file inside a
     /// `Core` so mandatory `LockFileEx` never blocks the instance's own I/O).
     #[cfg(windows)]
@@ -176,12 +187,18 @@ struct MapEntry {
 ///
 /// Memory is not shared with another process, so none may use an index
 /// meanwhile (D50): the first lock takes all of it (`State::own`).
-mod shared {
+///
+/// A child made by `fork` is another process, but has a copy of all this, and
+/// the parent's open files, whose locks are the files' and so count as its own
+/// (ox-sqlite issue 111). So a process has tables of its own (`tables`), and
+/// what the child opens locks by its own files; the copy it leaves alone
+/// (`Use::is_copy`).
+pub(super) mod shared {
     use super::abi;
     use std::collections::HashMap;
     use std::fs::File;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+    use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
     pub type Id = (u64, u64);
     /// What instances share: a file, or the index of a database's log. That
@@ -793,8 +810,32 @@ mod shared {
         libc::flock { l_type, l_whence: libc::SEEK_SET as i16, l_start: start, l_len, l_pid: 0 }
     }
 
+    /// What a process knows of the files its instances share.
+    struct Tables {
+        process: u32,
+        all: Mutex<All>,
+        logs: Mutex<Logs>,
+        /// (in a child made by `fork`) the child's own
+        child: OnceLock<Box<Tables>>,
+    }
+
+    /// This process's tables. A child never touches its copy of the parent's:
+    /// another thread may have had one locked at the fork, for ever then.
+    fn tables() -> &'static Tables {
+        static FIRST: OnceLock<Tables> = OnceLock::new();
+        let process = std::process::id();
+        let new = || Tables { process, all: Default::default(), logs: Default::default(), child: OnceLock::new() };
+        let mut t = FIRST.get_or_init(new);
+        while t.process != process {
+            t = t.child.get_or_init(|| Box::new(new()));
+        }
+        t
+    }
+
     /// A file whose locks or shared memory an instance has used.
     struct Shared {
+        /// the process that made it
+        process: u32,
         /// the one its locks are on, open in `state` (an index: the first
         /// -shm file it was found by)
         file: Id,
@@ -817,9 +858,11 @@ mod shared {
         uses: usize,
     }
 
-    fn logs() -> MutexGuard<'static, Vec<OpenLog>> {
-        static LOGS: Mutex<Vec<OpenLog>> = Mutex::new(Vec::new());
-        locked(&LOGS)
+    /// The logs, and how many there are when they are next all looked at.
+    type Logs = (Vec<OpenLog>, usize);
+
+    fn logs() -> MutexGuard<'static, Logs> {
+        locked(&tables().logs)
     }
 
     /// What the system says of files by their names.
@@ -838,6 +881,7 @@ mod shared {
     /// database's name and `-wal`.
     pub struct Log {
         db: Id,
+        process: u32,
     }
 
     impl Log {
@@ -861,7 +905,7 @@ mod shared {
             db: Id, name: &[u8], names: &Names, open: impl FnOnce() -> Option<(i32, Id)>,
         ) -> Option<(i32, Option<Log>)> {
             let log_of = |name: &[u8]| [name, b"-wal"].concat();
-            let mut logs = logs();
+            let (logs, next_sweep) = &mut *logs();
             // the one that is open, else those that were left (another file may
             // have the name of one by now: its log is none of `db`'s)
             let known = logs.iter().position(|l| l.uses > 0 && l.db == db);
@@ -871,8 +915,12 @@ mod shared {
                 }
             } else {
                 let mut other = false;
+                // Where ids last only `db`'s are asked about, and now and then
+                // all, to forget those that are gone: else each open would be
+                // slower by every log that was left (ox-sqlite issue 122).
+                let all = !names.lasting || logs.len() >= *next_sweep;
                 logs.retain(|l| {
-                    if l.uses > 0 {
+                    if l.uses > 0 || !all && l.db != db {
                         return true;
                     }
                     let now = (names.id)(&l.name);
@@ -885,6 +933,9 @@ mod shared {
                     other |= left && its && !(names.same)(&log_of(&l.name), &log_of(name));
                     left
                 });
+                if all {
+                    *next_sweep = 2 * logs.len() + 8;
+                }
                 if other {
                     return None;
                 }
@@ -903,37 +954,40 @@ mod shared {
                     logs.push(OpenLog { db, log, name: name.to_vec(), uses: 1 });
                 }
             }
-            Some((fd, Some(Log { db })))
+            Some((fd, Some(Log { db, process: std::process::id() })))
         }
 
         /// The file by this name was removed: none is left, if it was a log.
         pub fn removed(file: &[u8]) {
             if let Some(name) = file.strip_suffix(b"-wal") {
-                logs().retain(|l| l.uses > 0 || l.name != name);
+                logs().0.retain(|l| l.uses > 0 || l.name != name);
             }
         }
     }
 
     impl Drop for Log {
         fn drop(&mut self) {
-            if let Some(l) = logs().iter_mut().find(|l| l.uses > 0 && l.db == self.db) {
+            if self.process != std::process::id() {
+                return; // (a child's copy)
+            }
+            if let Some(l) = logs().0.iter_mut().find(|l| l.uses > 0 && l.db == self.db) {
                 l.uses -= 1;
             }
         }
     }
 
-    type All = HashMap<Key, (Arc<Shared>, usize)>;
+    /// (weak: a child that closes its copies of the files has them no more)
+    type All = HashMap<Key, (Weak<Shared>, usize)>;
 
     /// The files' shared states, each with the number of instances that use it.
     fn all() -> MutexGuard<'static, All> {
-        static ALL: OnceLock<Mutex<All>> = OnceLock::new();
-        locked(ALL.get_or_init(Default::default))
+        locked(&tables().all)
     }
 
     /// An instance's use of a file's locks and shared memory, from its first
     /// to when the instance has the file open no more.
     pub struct Use {
-        pub key: Key,
+        key: Key,
         /// the file it came with (`Shared::file`: an index's may be another)
         came_with: Id,
         owner: u64,
@@ -969,16 +1023,19 @@ mod shared {
             key: Key, file: Id, owner: u64, os: impl FnOnce() -> Result<(OsFile, bool, Option<OsFile>), i32>,
         ) -> Result<Use, i32> {
             let mut all = all();
-            if let Some((other, (f, _))) = all.iter().find(|(k, (f, _))| **k != key && f.file == file) {
+            let others = all.iter().filter(|(k, _)| **k != key).filter_map(|(k, (f, _))| Some((k, f.upgrade()?)));
+            if let Some((other, f)) = others.into_iter().find(|(_, f)| f.file == file) {
                 if let (Key::Index(_), Key::Index(_)) = (other, key) {
                     locked(&f.state).index.displaced = true;
                 }
                 return Err(abi::EAGAIN);
             }
             let came_with = file;
-            if let Some((file, uses)) = all.get_mut(&key) {
+            if let Some((file, uses)) = all.get_mut(&key)
+                && let Some(file) = file.upgrade()
+            {
                 *uses += 1;
-                return Ok(Use { key, came_with, owner, file: file.clone() });
+                return Ok(Use { key, came_with, owner, file });
             }
             let (os, writable, _db) = os()?;
             let state = State {
@@ -994,9 +1051,32 @@ mod shared {
                 #[cfg(windows)]
                 guards: Vec::new(),
             };
-            let file = Arc::new(Shared { file, _db, state: Mutex::new(state), changes: AtomicU64::new(0) });
-            all.insert(key, (file.clone(), 1));
+            let process = std::process::id();
+            let file = Arc::new(Shared { process, file, _db, state: Mutex::new(state), changes: AtomicU64::new(0) });
+            all.insert(key, (Arc::downgrade(&file), 1));
             Ok(Use { key, came_with, owner, file })
+        }
+
+        /// Whether both are uses of the same (a key may find another one in a
+        /// child made by `fork`).
+        pub fn is_with(&self, other: &Use) -> bool {
+            Arc::ptr_eq(&self.file, &other.file)
+        }
+
+        /// Whether this is a child's copy of its parent's: the locks are the
+        /// parent's, who may be there no more (a daemon's).
+        fn is_copy(&self) -> bool {
+            self.file.process != std::process::id()
+        }
+
+        /// Whether it is, and that parent is there.
+        #[cfg(unix)]
+        fn is_parents(&self) -> bool {
+            self.is_copy() && std::os::unix::process::parent_id() == self.file.process
+        }
+        #[cfg(windows)]
+        fn is_parents(&self) -> bool {
+            false
         }
 
         /// `F_SETLK`. `writable`: through a descriptor that can write; one
@@ -1008,6 +1088,12 @@ mod shared {
         pub fn lock(
             &self, start: i64, end: i64, ty: i32, writable: bool, keep: bool, os: impl FnOnce() -> Result<OsFile, i32>,
         ) -> Result<(), i32> {
+            // (else a child that closes its copy of a connection copies the
+            // parent's log into the database and removes it. Not asked for each
+            // lock to read, which is to cost no call of the system)
+            if ty == abi::F_WRLCK && self.is_parents() {
+                return Err(abi::EAGAIN);
+            }
             let mut st = locked(&self.file.state);
             if !writable {
                 if ty == abi::F_WRLCK {
@@ -1063,6 +1149,9 @@ mod shared {
 
         /// The instance closes the last descriptor for which the file is kept.
         pub fn unkeep(&self) {
+            if self.is_copy() {
+                return;
+            }
             locked(&self.file.state).unkeep(self.owner);
         }
 
@@ -1220,6 +1309,11 @@ mod shared {
 
     impl Drop for Use {
         fn drop(&mut self) {
+            // (its locks last until the parent gives them back, or nobody has
+            // the files open any more)
+            if self.is_copy() {
+                return;
+            }
             // (the list held: another instance finds the file in use, or not)
             let mut all = all();
             {
@@ -1622,6 +1716,16 @@ mod plat {
         with_file(m, fd, |f| f.metadata()).ok().map(|md| (md.dev(), md.ino()))
     }
 
+    /// `State::apart`, for what is opened now.
+    fn apart(s: &mut State) -> u64 {
+        let process = std::process::id();
+        let before = std::mem::replace(&mut s.process, process);
+        if before != process && before != 0 {
+            s.apart = (process as u64) << 32;
+        }
+        s.apart
+    }
+
     pub fn open64(m: &mut M, p: Ptr, flags: i32, va: Ptr) -> i32 {
         use std::os::fd::AsRawFd;
         use std::os::unix::fs::OpenOptionsExt;
@@ -1692,12 +1796,14 @@ mod plat {
             Ok(f) => {
                 let fd = f.as_raw_fd();
                 m.posix.files.insert(fd, Arc::new(f));
+                let apart = apart(&mut m.posix);
                 if let Some(id) = file_id(m, fd) {
                     let files = &mut m.posix.fd_files;
                     let key = shared::Key::File(id);
-                    let used = files.iter().find(|(_, f)| f.key == key).and_then(|(_, f)| f.used.clone());
+                    let same = |f: &FdFile| f.key == key && f.apart == apart;
+                    let used = files.iter().find(|(_, f)| same(f)).and_then(|(_, f)| f.used.clone());
                     let writable = flags & abi::O_ACCMODE != abi::O_RDONLY;
-                    files.push((fd, FdFile { id, key, writable, used }));
+                    files.push((fd, FdFile { id, key, writable, apart, used }));
                 }
                 fd
             }
@@ -1732,7 +1838,7 @@ mod plat {
     pub fn begin_use(m: &mut Core, fd: i32, db: Option<i32>) -> Result<(), i32> {
         let file = |fd: i32| m.posix.fd_files.iter().find(|(n, _)| *n == fd).map(|(_, f)| f).ok_or(abi::EBADF);
         let f = file(fd)?;
-        let (id, writable) = (f.id, f.writable);
+        let (id, writable, apart) = (f.id, f.writable, f.apart);
         let key = match db {
             Some(db) => shared::Key::Index(file(db)?.id),
             None => f.key,
@@ -1740,7 +1846,7 @@ mod plat {
         let u = Arc::new(shared::Use::new(key, id, m.id, || {
             Ok((lock_file(m, fd)?, writable, db.map(|db| lock_file(m, db)).transpose()?))
         })?);
-        for (_, f) in m.posix.fd_files.iter_mut().filter(|(n, f)| *n == fd || f.key == key) {
+        for (_, f) in m.posix.fd_files.iter_mut().filter(|(n, f)| *n == fd || f.key == key && f.apart == apart) {
             (f.key, f.used) = (key, Some(u.clone()));
         }
         Ok(())
@@ -1849,10 +1955,13 @@ mod plat {
         b
     }
 
-    fn put_stat(m: &mut M, st: Ptr, r: Result<std::fs::Metadata, i32>) -> i32 {
+    /// `apart`: `State::apart`, for the device.
+    fn put_stat(m: &mut M, st: Ptr, r: Result<std::fs::Metadata, i32>, apart: u64) -> i32 {
+        use std::os::unix::fs::MetadataExt;
         match r {
             Ok(md) => {
                 m.bytes_mut(st, STAT_SIZE).copy_from_slice(&stat_bytes(&md));
+                m.st(st, md.dev() ^ apart);
                 0
             }
             Err(e) => fail(m, e),
@@ -1861,19 +1970,24 @@ mod plat {
 
     pub fn fstat64(m: &mut M, fd: i32, st: Ptr) -> i32 {
         let r = with_file(m, fd, |f| f.metadata());
-        put_stat(m, st, r)
+        let apart = m.posix.fd_files.iter().find(|(n, _)| *n == fd).map_or(0, |(_, f)| f.apart);
+        put_stat(m, st, r, apart)
     }
 
     pub fn stat64(m: &mut M, p: Ptr, st: Ptr) -> i32 {
+        use std::os::unix::fs::MetadataExt;
         let b = path(m, p);
         let r = std::fs::metadata(os_path_buf(&b)).map_err(|e| errno_of(&e));
-        put_stat(m, st, r)
+        // (SQLite asks so whether it has a descriptor of the file to use again)
+        let open = |md: &std::fs::Metadata| m.posix.fd_files.iter().any(|(_, f)| f.id == (md.dev(), md.ino()));
+        let apart = if r.as_ref().is_ok_and(open) { apart(&mut m.posix) } else { 0 };
+        put_stat(m, st, r, apart)
     }
 
     pub fn lstat64(m: &mut M, p: Ptr, st: Ptr) -> i32 {
         let b = path(m, p);
         let r = std::fs::symlink_metadata(os_path_buf(&b)).map_err(|e| errno_of(&e));
-        put_stat(m, st, r)
+        put_stat(m, st, r, 0)
     }
 
     pub fn ftruncate64(m: &mut M, fd: i32, n: i64) -> i32 {
@@ -3064,7 +3178,7 @@ pub fn close(mem: &mut [u8], m: &mut Core, fd: i32) -> i32 {
     m.posix.kept_fds.retain(|f| *f != fd);
     if m.posix.kept_fds.len() < kept
         && let Some((used, _)) = plat::in_use(&m.posix, fd)
-        && !m.posix.kept_fds.iter().any(|f| plat::in_use(&m.posix, *f).is_some_and(|(u, _)| u.key == used.key))
+        && !m.posix.kept_fds.iter().any(|f| plat::in_use(&m.posix, *f).is_some_and(|(u, _)| u.is_with(used)))
     {
         used.unkeep();
     }
@@ -3617,16 +3731,19 @@ pub fn mmap64(mem: &mut [u8], m: &mut Core, _a: Ptr, n: u64, prot: i32, flags: i
     at
 }
 
-/// Maps the next parts of an index: writable, whole ones, each once.
+/// Maps the next parts of an index: whole ones, each once, writable if fd is.
+/// (Else SQLite only reads them, and stores nothing there: ox-sqlite issue 114.
+/// `Use::part` has them where another instance can write.)
 fn map_index(m: &mut M, len: usize, prot: i32, fd: i32, off: i64) -> Result<Ptr, i32> {
     use shared::{HEAD, PART};
     let whole = off >= 0 && off as usize % PART == 0 && len % PART == 0;
-    let used = plat::in_use(&m.posix, fd).ok_or(abi::ENODEV)?.0.clone();
-    if !whole || prot & abi::PROT_WRITE == 0 || !used.is_index() {
+    let (used, writable) = plat::in_use(&m.posix, fd).ok_or(abi::ENODEV)?;
+    let used = used.clone();
+    if !whole || (prot & abi::PROT_WRITE != 0) != writable || !used.is_index() {
         return Err(abi::ENODEV);
     }
     let (first, n) = (off as usize / PART, len / PART);
-    let i = m.posix.indexes.iter().position(|c| c.used.key == used.key);
+    let i = m.posix.indexes.iter().position(|c| c.used.is_with(&used));
     if first != i.map_or(0, |i| m.posix.indexes[i].parts.len()) {
         return Err(abi::ENODEV);
     }
@@ -3740,11 +3857,14 @@ math1!(acos, asin, atan, cos, cosh, exp, sin, sinh, sqrt, tan, tanh, trunc, floo
 const LARGE: f64 = (1u64 << 28) as f64;
 pub fn asinh(_mem: &mut [u8], _m: &mut Core, x: f64) -> f64 {
     let a = x.abs();
+    // (glibc compares the high halves here, and in the others the numbers:
+    // ox-sqlite issue 112)
+    let above = |limit: f64| a.to_bits() >> 32 > limit.to_bits() >> 32;
     let r = if a < 1.0 / LARGE || !a.is_finite() {
         return x;
-    } else if a > LARGE {
+    } else if above(LARGE) {
         a.ln() + std::f64::consts::LN_2
-    } else if a > 2.0 {
+    } else if above(2.0) {
         (2.0 * a + 1.0 / ((a * a + 1.0).sqrt() + a)).ln()
     } else {
         let t = a * a;
