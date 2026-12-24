@@ -167,7 +167,11 @@ Each runs with `cargo run --example NAME` in the crate's folder.
   the environment variable `TZ` as it is at the call. With SQLite's C on
   Linux, a change while the program runs has no effect.
 - **A statement that waits for a lock** is tried again after each wait, and a
-  progress handler is called for the steps of each try.
+  progress handler is called for the steps of each try. One that has given a
+  row or called a function of yours is not started again: it waits where it is,
+  or fails with "database is locked" at once, without waiting for the busy
+  timeout, if the lock belongs to a connection of the same process to the same
+  file.
 - **An aggregate's state is `'static`.** `Aggregate<A, T>` needs an `A`
   that borrows nothing (rusqlite's may), as safe Rust cannot keep another
   between the calls for two rows.

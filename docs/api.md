@@ -231,7 +231,18 @@ has a busy handler of its own, it runs in a
 transaction of our own and only its `COMMIT` is asked for again. That leaves
 only a reader in another process: for it the library's own busy handler waits
 at the commit, the instance held, since whoever reads there needs nothing of
-this one (ox-sqlite issue 129). The caller's
+this one (ox-sqlite issue 129).
+
+A statement that has given a row or called something of the caller's (`BEGUN`)
+is not started again: it would give the row, or make the call, twice. If the
+lock it asks for then belongs to another instance or process, the library's
+busy handler waits, the instance held (for 5 seconds at most when others stand
+in line for it); if it belongs to a connection of the same instance, which
+could not end meanwhile, the statement fails with "database is locked" at once,
+where SQLite would wait (issue 164). A busy handler of the caller's that uses a
+connection of the same file during such a wait panics, which counts as "no".
+
+The caller's
 authorizer, trace and progress callbacks are told of none of our own
 statements. If that commit fails for good, the write is undone as SQLite
 undoes one that cannot commit (`Library::undo_write`): the connection's open
@@ -242,8 +253,9 @@ the original:
 - a `CREATE TABLE IF NOT EXISTS` or `DROP TABLE IF EXISTS` that another
   connection has just made needless waits for the readers all the same;
 - an `OR FAIL` whose commit waits too long says "database is locked", not the
-  constraint's text; with a trigger that has `RAISE(FAIL)`, a constraint that
-  aborts waits for the reader first;
+  constraint's text; with a trigger whose `RAISE(FAIL)` makes its message as it
+  runs, or has the same one, a constraint that aborts waits for the reader
+  first;
 - `VACUUM` and `PRAGMA journal_mode` are run again as they wait;
 - an `apply` whose commit waits too long leaves no transaction open (SQLite
   leaves one, with nothing in it);
@@ -260,7 +272,14 @@ its PENDING lock keeps new readers out. An instance that reads the file
 already takes no lock for one more reader, so it would not see another
 instance's writer: such writers are in a list (`WRITERS`), and a query that
 would begin to read their file waits first, as long as its connection waits
-for a lock, and then runs (issue 133).
+for a lock, and then runs (issue 133). `VACUUM`, `BEGIN EXCLUSIVE` and a backup
+into a file lose that lock when their call ends to wait, so while they wait
+they are in the list too, for the connections of their own instance as well,
+and who has waited its time for them is told "database is locked" (issue 166).
+The list is of the process: a backup into a file that readers of other
+processes keep open may not have its turn. Pragmas, a prepare, `blob_open`,
+`serialize` and a backup's source do not look at it, and a writer whose
+`COMMIT` was refused is not in it until it tries again (issue 172).
 
 A connection that is dropped or closed while its thread is in a call of the
 same instance (by a callback, or with a closure the library lets go of) is
