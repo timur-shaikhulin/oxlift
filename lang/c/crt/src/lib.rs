@@ -3416,7 +3416,13 @@ mod tests {
         assert_eq!(lock(&mut r, F_SETLK, F_RDLCK, 10, 5), Ok(F_RDLCK));
         let (mut a, mut b) = (opened(&path, O_RDWR, false), opened(&path, O_RDWR, false));
         read_only(true);
+        if cfg!(all(windows, not(feature = "byte_range_locks"))) {
+            // (not while the first reads: `nobody_writes_between_two_locks`)
+            assert_eq!(lock(&mut a, F_SETLK, F_WRLCK, 20, 5), Err(EAGAIN));
+            assert_eq!(lock(&mut r, F_SETLK, F_UNLCK, 0, 0), Ok(F_UNLCK));
+        }
         assert_eq!(lock(&mut a, F_SETLK, F_WRLCK, 20, 5), Ok(F_WRLCK));
+        assert_eq!(lock(&mut r, F_SETLK, F_RDLCK, 10, 5), Ok(F_RDLCK));
         assert_eq!(lock(&mut b, F_SETLK, F_WRLCK, 20, 5), Err(EAGAIN));
         assert_eq!(lock(&mut b, F_SETLK, F_WRLCK, 12, 1), Err(EAGAIN));
         #[cfg(all(target_os = "linux", feature = "byte_range_locks"))]
@@ -3742,6 +3748,114 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The first bytes of the file that i.2 is, or the error.
+    #[cfg(all(windows, not(feature = "byte_range_locks")))]
+    fn first(i: &mut (Vec<u8>, Runtime, i32)) -> Result<u32, i32> {
+        let m = &mut M { mem: &mut i.0, core: &mut i.1.core };
+        let p = m.malloc(4);
+        let n = posix::pread64(m.mem, m.core, i.2, p, 4, 0);
+        let r = if n == 4 { Ok(m.ld::<u32>(p)) } else { Err(m.ld::<i32>(m.errno())) };
+        m.free(p);
+        r
+    }
+
+    /// Windows exchanges no lock for another. While one instance reads, and
+    /// another one of the process begins to write, nobody else writes the file
+    /// unseen: what was read stays so as long as it is locked.
+    #[cfg(all(windows, not(feature = "byte_range_locks")))]
+    #[test]
+    fn nobody_writes_between_two_locks() {
+        use libc::{F_RDLCK, F_SETLK, F_UNLCK, F_WRLCK, O_RDONLY, O_RDWR};
+        use std::os::windows::fs::FileExt;
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        let path = std::env::temp_dir().join(format!("crt-between-{}", std::process::id()));
+        std::fs::write(&path, [0; 4096]).unwrap();
+        let stop = AtomicBool::new(false);
+        fn until(i: &mut (Vec<u8>, Runtime, i32), ty: i32, at: i64) {
+            let start = std::time::Instant::now();
+            while lock(i, F_SETLK, ty, at, 1).is_err() {
+                assert!(start.elapsed().as_secs() < 60, "never given");
+                std::thread::yield_now();
+            }
+        }
+        std::thread::scope(|s| {
+            // another program, which commits whenever it can
+            s.spawn(|| {
+                let f = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+                while !stop.load(Relaxed) {
+                    if f.try_lock().is_ok() {
+                        let mut b = [0; 4];
+                        f.seek_read(&mut b, 0).unwrap();
+                        f.seek_write(&(u32::from_le_bytes(b) + 1).to_le_bytes(), 0).unwrap();
+                        let _ = f.unlock(); // (Wine: refused, but done)
+                    }
+                    std::thread::yield_now();
+                }
+            });
+            for keep in [false, true] {
+                for _ in 0..100 {
+                    let mut r = opened(&path, O_RDONLY, false);
+                    until(&mut r, F_RDLCK, 12);
+                    let was = first(&mut r).unwrap();
+                    let mut w = opened(&path, O_RDWR, keep);
+                    for ty in [F_RDLCK, F_WRLCK] {
+                        assert!(lock(&mut w, F_SETLK, ty, 10, 1).is_err());
+                        assert_eq!(first(&mut r), Ok(was));
+                    }
+                    lock(&mut r, F_SETLK, F_UNLCK, 0, 0).unwrap();
+                    until(&mut w, F_RDLCK, 12);
+                    let was = first(&mut w).unwrap();
+                    lock(&mut w, F_SETLK, F_WRLCK, 10, 1).unwrap();
+                    assert_eq!(first(&mut w), Ok(was));
+                    // (its reader reads beside it now)
+                    lock(&mut r, F_SETLK, F_RDLCK, 14, 1).unwrap();
+                    assert_eq!(first(&mut r), Ok(was));
+                }
+            }
+            stop.store(true, Relaxed);
+        });
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// In WAL mode who reads has a lock all the time, and who writes gets the
+    /// file for the process all the same; and by a handle that can write, where
+    /// the first could not.
+    #[cfg(all(windows, not(feature = "byte_range_locks")))]
+    #[test]
+    fn a_writer_comes_to_a_reader() {
+        use libc::{F_RDLCK, F_SETLK, F_UNLCK, O_CREAT, O_RDONLY, O_RDWR};
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = std::env::temp_dir().join(format!("crt-comes-{}", std::process::id()));
+        let shm = path.with_extension("shm");
+        std::fs::write(&path, [7; 4096]).unwrap();
+        let shared = || std::fs::File::open(&path).unwrap().try_lock_shared().is_ok();
+        let mut r = opened(&path, O_RDONLY, false);
+        let db = r.2;
+        r.2 = open_index(&mut r, &shm);
+        lock(&mut r, F_SETLK, F_RDLCK, 128, 1).unwrap();
+        lock(&mut r, F_SETLK, F_RDLCK, 124, 1).unwrap();
+        assert!(shared());
+        let mut w = opened(&path, O_RDWR | O_CREAT, false);
+        lock(&mut w, F_SETLK, F_RDLCK, 12, 1).unwrap();
+        assert!(!shared());
+        r.2 = db;
+        assert_eq!((first(&mut r), first(&mut w)), (Ok(0x0707_0707), Ok(0x0707_0707)));
+        drop((r, w));
+        assert!(shared());
+        // while another program lets nobody write
+        let other = std::fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+        let mut r = opened(&path, O_RDONLY, false);
+        drop(other);
+        lock(&mut r, F_SETLK, F_RDLCK, 12, 1).unwrap();
+        lock(&mut r, F_SETLK, F_UNLCK, 0, 0).unwrap();
+        let mut w = opened(&path, O_RDWR, false);
+        lock(&mut r, F_SETLK, F_RDLCK, 12, 1).unwrap();
+        lock(&mut w, F_SETLK, F_RDLCK, 12, 1).unwrap();
+        assert_eq!((first(&mut r), first(&mut w)), (Ok(0x0707_0707), Ok(0x0707_0707)));
+        drop((r, w));
+        let _ = (std::fs::remove_file(&path), std::fs::remove_file(&shm));
+    }
+
     /// What an instance closed has no handle left, whatever others open
     /// meanwhile: Windows may keep a removed file's name until the last
     /// one is closed, and what is written by that name goes with it.
@@ -3780,7 +3894,7 @@ mod tests {
                 assert_eq!(posix::fstat(m.mem, m.core, fd, st), 0);
                 let number = m.ld::<u64>(st.add(8));
                 m.free(st);
-                let its = posix::open_files().1.iter().find(|f| f.number == number).unwrap().file.clone();
+                let its = posix::open_files().1.iter().find(|f| f.0 == number).unwrap().1.clone();
                 // (for the others to have come to it)
                 let t = std::time::Instant::now();
                 while t.elapsed() < std::time::Duration::from_micros(25) * (n % 64) {}

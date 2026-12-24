@@ -4,9 +4,10 @@
 //! files and directories, time, the environment, processes, threads (one
 //! thread: mutexes always succeed, pthread_create declines so callers run
 //! the task themselves), dynamic loading (not supported), math, sscanf.
-//! The operating system through `std`, for the file lock on Linux `nix`, and
-//! on Windows `file-guard` and `jiff`, with no `unsafe`. Guest arguments and return values use Linux
-//! x86-64 ABI constants (`linux_abi`) on every host platform.
+//! The operating system through `std`, with no `unsafe`; by the feature
+//! `byte_range_locks` the file lock on Linux through `nix`, on Windows through
+//! `file-guard`. Guest arguments and return values use Linux x86-64 ABI
+//! constants (`linux_abi`) on every host platform.
 
 use super::linux_abi as abi;
 use super::{zone, Core, Kind, Memory, Ptr, M};
@@ -19,7 +20,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Default)]
-#[cfg(all(unix, not(all(target_os = "linux", feature = "byte_range_locks"))))]
+#[cfg(not(all(any(target_os = "linux", windows), feature = "byte_range_locks")))]
 enum LockMode {
     #[default]
     None,
@@ -27,10 +28,15 @@ enum LockMode {
     Exclusive,
 }
 
-#[cfg(all(unix, not(all(target_os = "linux", feature = "byte_range_locks"))))]
+#[cfg(not(all(any(target_os = "linux", windows), feature = "byte_range_locks")))]
 fn apply_std_lock(file: &File, cur: LockMode, want: LockMode) -> Result<(), i32> {
     if cur == want {
         return Ok(());
+    }
+    // (Windows exchanges no lock for another: `State::alone`)
+    if cfg!(windows) && cur != LockMode::None && want != LockMode::None {
+        apply_std_lock(file, cur, LockMode::None)?;
+        return apply_std_lock(file, LockMode::None, want);
     }
     let map_try = |r: Result<(), std::fs::TryLockError>| match r {
         Ok(()) => Ok(()),
@@ -38,6 +44,11 @@ fn apply_std_lock(file: &File, cur: LockMode, want: LockMode) -> Result<(), i32>
         Err(std::fs::TryLockError::Error(e)) => Err(abi::errno_from_io(&e)),
     };
     match (cur, want) {
+        // (Windows refuses it only where there is no lock; Wine says so also
+        // when it has given one back, since std does that twice)
+        #[cfg(windows)]
+        (_, LockMode::None) => Ok(drop(file.unlock())),
+        #[cfg(not(windows))]
         (_, LockMode::None) => file.unlock().map_err(|e| abi::errno_from_io(&e)),
         (LockMode::None, LockMode::Shared) | (LockMode::Exclusive, LockMode::Shared) => {
             map_try(file.try_lock_shared())
@@ -67,33 +78,92 @@ struct FdFile {
     used: Option<std::sync::Arc<shared::Use>>,
 }
 
+/// A file that instances of this process have open: by one handle for all of
+/// them, since a lock by one is in the way of every other, also of this
+/// process's, and a lock through std is the whole file's.
 #[cfg(windows)]
-struct WinOpenFile {
-    file: Option<std::sync::Arc<File>>,
-    /// `number`
-    ino: u64,
-    writable: bool,
-    refs: u32,
-    pending_unlink: Vec<PathBuf>,
+pub struct Open {
+    /// `plat::known`: the same for whoever opens the file, and never another's
+    number: u64,
+    /// the handle, and whether it can write
+    file: std::sync::RwLock<(std::sync::Arc<File>, bool)>,
+    /// the name it was opened by
+    path: PathBuf,
+    /// how many descriptors can write
+    writers: std::sync::atomic::AtomicUsize,
+    /// somebody else may have written the file while it was locked here
+    /// (`State::alone`): nothing more is read, and nobody gets a lock, until
+    /// all there are have been given back
+    lost: std::sync::atomic::AtomicBool,
+    /// a database whose log's index this process has for itself
+    indexed: std::sync::atomic::AtomicBool,
+    /// (after the handle: a file goes when it is closed)
+    removed: Removed,
+}
+
+/// The names of a file that was removed while it was open.
+#[cfg(windows)]
+#[derive(Default)]
+struct Removed(std::sync::Mutex<Vec<PathBuf>>);
+
+#[cfg(windows)]
+impl Drop for Removed {
+    fn drop(&mut self) {
+        let names = self.0.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+        names.drain(..).for_each(|p| drop(std::fs::remove_file(p)));
+    }
 }
 
 #[cfg(windows)]
-impl Drop for WinOpenFile {
-    fn drop(&mut self) {
-        // (not while `number` has a hold on it: closed is closed, for who
-        // removes the file next)
-        let _open = plat::open_files();
-        self.file.take();
-        for p in self.pending_unlink.drain(..) {
-            let _ = std::fs::remove_file(p);
+impl Open {
+    fn handle(&self) -> (std::sync::Arc<File>, bool) {
+        self.file.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+    fn file(&self) -> std::sync::Arc<File> {
+        self.handle().0
+    }
+    fn read_at(&self, buf: &mut [u8], at: u64) -> Result<usize, i32> {
+        // (held: nobody reads while `State::alone` has given the lock up)
+        let file = self.file.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.lost.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(abi::EIO);
         }
+        std::os::windows::fs::FileExt::seek_read(&*file.0, buf, at).map_err(|e| errno_of(&e))
+    }
+    fn write_at(&self, buf: &[u8], at: u64) -> Result<usize, i32> {
+        std::os::windows::fs::FileExt::seek_write(&*self.file(), buf, at).map_err(|e| errno_of(&e))
+    }
+}
+
+/// A descriptor that can write a file.
+#[cfg(windows)]
+struct Writer(std::sync::Arc<Open>);
+
+#[cfg(windows)]
+impl Writer {
+    fn new(open: &std::sync::Arc<Open>) -> Writer {
+        open.writers.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Writer(open.clone())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Writer {
+    fn drop(&mut self) {
+        self.0.writers.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
 
 #[cfg(windows)]
 enum WinFd {
     /// `used`: as `FdFile::used`
-    File { idx: usize, pos: u64, writable: bool, append: bool, used: Option<std::sync::Arc<shared::Use>> },
+    File {
+        used: Option<std::sync::Arc<shared::Use>>,
+        pos: u64,
+        append: bool,
+        writer: Option<Writer>,
+        open: std::sync::Arc<Open>,
+    },
     Dir { path: PathBuf, dev: u64, ino: u64 },
     Urandom,
 }
@@ -150,10 +220,6 @@ pub struct State {
     /// that is the parent's.
     #[cfg(unix)]
     apart: u64,
-    /// Windows shared OS file handles (one handle per file inside a
-    /// `Core` so mandatory `LockFileEx` never blocks the instance's own I/O).
-    #[cfg(windows)]
-    win_files: Vec<Option<WinOpenFile>>,
     #[cfg(windows)]
     win_fds: std::collections::HashMap<i32, WinFd>,
     #[cfg(windows)]
@@ -370,6 +436,11 @@ pub(super) mod shared {
         Index(Id),
     }
     pub type OsFile = Arc<File>;
+    /// What keeps a file's id.
+    #[cfg(unix)]
+    pub type Held = OsFile;
+    #[cfg(windows)]
+    pub type Held = Arc<super::Open>;
 
     fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
         m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -539,19 +610,23 @@ pub(super) mod shared {
         /// the database has pages (`keep_out`)
         #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
         begun: bool,
-        #[cfg(all(unix, not(all(target_os = "linux", feature = "byte_range_locks"))))]
+        #[cfg(not(all(any(target_os = "linux", windows), feature = "byte_range_locks")))]
         mode: super::LockMode,
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "byte_range_locks"))]
         guards: Vec<Guard>,
+        /// (after `os`: a file that was removed goes when it is closed)
+        #[cfg(windows)]
+        #[cfg_attr(feature = "byte_range_locks", allow(dead_code))]
+        open: Held,
     }
 
     /// A lock the system gave this process: its range, whether it is
     /// exclusive, and what gives it back.
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "byte_range_locks"))]
     pub type Guard = (i64, i64, bool, file_guard::FileGuard<Arc<File>>);
 
-    #[cfg(windows)]
-    pub fn guard(os: &OsFile, start: i64, end: i64, exclusive: bool) -> Result<Guard, i32> {
+    #[cfg(all(windows, feature = "byte_range_locks"))]
+    fn guard(os: &OsFile, start: i64, end: i64, exclusive: bool) -> Result<Guard, i32> {
         use file_guard::Lock;
         let len = if end == i64::MAX { 1usize << 40 } else { (end - start) as usize };
         let lock = if exclusive { Lock::Exclusive } else { Lock::Shared };
@@ -595,8 +670,9 @@ pub(super) mod shared {
 
         // (std's lock, flock(2)'s: the whole file, by what the strictest of
         // the locks needs, those asked for and those there are. On macOS it is
-        // in the way of `fcntl`'s, on Linux not: `foreign`)
-        #[cfg(all(unix, not(all(target_os = "linux", feature = "byte_range_locks"))))]
+        // in the way of `fcntl`'s, on Linux not: `foreign`; on Windows of every
+        // other handle that reads or writes the file)
+        #[cfg(not(all(any(target_os = "linux", windows), feature = "byte_range_locks")))]
         fn os_lock(&mut self, _start: i64, _end: i64, ty: i32) -> Result<(), i32> {
             use super::LockMode;
             let want = if ty == abi::F_WRLCK || !self.kept.is_empty() || self.locks.iter().any(Range::exclusive) {
@@ -621,6 +697,29 @@ pub(super) mod shared {
                 }
                 (want, if self.database && self.writable && want == LockMode::Shared { LockMode::Exclusive } else { want })
             };
+            #[cfg(windows)]
+            let want = {
+                // Windows exchanges no lock for another: the one there is goes
+                // first. So who can write a file has it for itself from the
+                // start, also to read, and until no instance has a lock.
+                if want == LockMode::None {
+                    self.open.lost.store(false, Ordering::Release);
+                } else if self.open.lost.load(Ordering::Acquire) {
+                    // (one who goes on with what it has read would write old
+                    // pages over what somebody else has committed)
+                    return if ty == abi::F_UNLCK { Ok(()) } else { Err(abi::EAGAIN) };
+                }
+                if self.mode == LockMode::None && want != LockMode::None {
+                    // (by the handle the instances read by: `plat::opened`)
+                    (self.os, self.writable) = self.open.handle();
+                }
+                match (self.mode, want) {
+                    (LockMode::Shared, LockMode::Exclusive) => return self.alone(),
+                    (LockMode::None, LockMode::Shared) if self.open.writers.load(Ordering::Acquire) > 0 => LockMode::Exclusive,
+                    (LockMode::Exclusive, LockMode::Shared) => LockMode::Exclusive,
+                    _ => want,
+                }
+            };
             super::apply_std_lock(&self.os, self.mode, want)?;
             #[cfg(target_os = "linux")]
             {
@@ -635,7 +734,7 @@ pub(super) mod shared {
             self.mode = want;
             Ok(())
         }
-        #[cfg(all(unix, not(all(target_os = "linux", feature = "byte_range_locks"))))]
+        #[cfg(not(all(any(target_os = "linux", windows), feature = "byte_range_locks")))]
         fn os_test(&mut self, _start: i64, _end: i64, ty: i32, index: bool) -> Result<i32, i32> {
             use super::LockMode;
             let had = self.mode;
@@ -646,6 +745,17 @@ pub(super) mod shared {
             // one's journal for a live one's and not roll it back.
             if had == LockMode::Exclusive || (had == LockMode::Shared && (ty == abi::F_RDLCK || !index)) {
                 return Ok(abi::F_UNLCK);
+            }
+            // (Windows has to give up what there is to try for more. This is
+            // an index's, by one who only reads it: what keeps others from
+            // writing is the lock of the database)
+            #[cfg(windows)]
+            if had == LockMode::Shared {
+                let _ = self.os.unlock();
+                let free = self.os.try_lock().is_ok();
+                let _ = self.os.unlock();
+                self.mode = if self.os.try_lock_shared().is_ok() { had } else { LockMode::None };
+                return Ok(if free && self.mode == had { abi::F_UNLCK } else { abi::F_RDLCK });
             }
             let want = if ty == abi::F_RDLCK { LockMode::Shared } else { LockMode::Exclusive };
             #[cfg(target_os = "linux")]
@@ -659,7 +769,47 @@ pub(super) mod shared {
             }
         }
 
-        #[cfg(windows)]
+        /// The file for this process alone, which has a lock on it with others,
+        /// since instances only read it. That lock goes first, and another
+        /// process may write the file before this one has it again. So it is
+        /// refused while an instance reads, as SQLite in C is refused its
+        /// commit then. But who reads a database in WAL mode has a lock all
+        /// the time; there others may not write, since the index is this
+        /// process's (`own`). Should somebody have written all the same, what
+        /// is read next would not fit what has been read: there are only errors
+        /// then (`Open::lost`).
+        #[cfg(all(windows, not(feature = "byte_range_locks")))]
+        #[cold]
+        fn alone(&mut self) -> Result<(), i32> {
+            use super::LockMode;
+            // (SQLite counts the changes of a database in its first bytes)
+            let version = |f: &File| {
+                let mut b = [0; 100];
+                let n = std::os::windows::fs::FileExt::seek_read(f, &mut b, 0).ok()?;
+                Some((f.metadata().ok()?.len(), n, b))
+            };
+            if !self.locks.is_empty() && !self.open.indexed.load(Ordering::Acquire) {
+                return Err(abi::EAGAIN);
+            }
+            let open = self.open.clone();
+            let _nobody_reads = open.file.write().unwrap_or_else(PoisonError::into_inner);
+            let before = version(&self.os);
+            super::apply_std_lock(&self.os, self.mode, LockMode::None)?;
+            self.mode = LockMode::None;
+            let r = super::apply_std_lock(&self.os, LockMode::None, LockMode::Exclusive);
+            if r.is_ok() {
+                self.mode = LockMode::Exclusive;
+            } else if super::apply_std_lock(&self.os, LockMode::None, LockMode::Shared).is_ok() {
+                self.mode = LockMode::Shared;
+            }
+            if !self.locks.is_empty() && (self.mode == LockMode::None || before.is_none() || version(&self.os) != before) {
+                self.open.lost.store(true, Ordering::Release);
+                return Err(abi::EAGAIN);
+            }
+            r
+        }
+
+        #[cfg(all(windows, feature = "byte_range_locks"))]
         fn os_lock(&mut self, start: i64, end: i64, ty: i32) -> Result<(), i32> {
             let write = ty == abi::F_WRLCK;
             let has: Vec<(i64, i64, bool)> =
@@ -711,7 +861,7 @@ pub(super) mod shared {
 
         /// Gives a range back to other processes; `has`: the locks on it.
         /// One that is on more goes on with the rest.
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "byte_range_locks"))]
         fn unlock(&mut self, start: i64, end: i64, has: Vec<(i64, i64, bool)>) -> Result<(), i32> {
             let more = |g: &(i64, i64, bool)| g.0 < start || end < g.1;
             let mut rest = Vec::new();
@@ -731,7 +881,7 @@ pub(super) mod shared {
             self.guards.extend(rest);
             Ok(())
         }
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "byte_range_locks"))]
         fn os_test(&mut self, start: i64, end: i64, ty: i32, _index: bool) -> Result<i32, i32> {
             let shared = |g: &Guard| g.0 <= start && end <= g.1;
             if ty == abi::F_RDLCK && self.guards.iter().any(shared) {
@@ -1107,11 +1257,11 @@ pub(super) mod shared {
                 return Err(abi::EAGAIN);
             }
             let old = std::mem::replace(&mut self.os, os);
-            #[cfg(all(unix, not(all(target_os = "linux", feature = "byte_range_locks"))))]
+            #[cfg(not(all(any(target_os = "linux", windows), feature = "byte_range_locks")))]
             let mode = std::mem::take(&mut self.mode);
             #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
             let needs = std::mem::take(&mut self.needs);
-            #[cfg(windows)]
+            #[cfg(all(windows, feature = "byte_range_locks"))]
             let guards = std::mem::take(&mut self.guards);
             let all: Vec<_> = self.locks.iter().map(|r| (r.start, r.end)).collect();
             let r = all.into_iter().try_for_each(|(s, e)| self.os_lock(s, e, abi::F_RDLCK));
@@ -1119,7 +1269,7 @@ pub(super) mod shared {
             // (closing it is not enough: it is an instance's descriptor too)
             #[cfg(all(target_os = "linux", feature = "byte_range_locks"))]
             let _ = nix::fcntl::fcntl(&other, nix::fcntl::FcntlArg::F_OFD_SETLK(&flock(0, i64::MAX, abi::F_UNLCK)));
-            #[cfg(all(unix, not(all(target_os = "linux", feature = "byte_range_locks"))))]
+            #[cfg(not(all(any(target_os = "linux", windows), feature = "byte_range_locks")))]
             {
                 let _ = other.unlock();
                 self.mode = if r.is_ok() { self.mode } else { mode };
@@ -1128,7 +1278,7 @@ pub(super) mod shared {
                     self.needs = if r.is_ok() { self.needs } else { needs };
                 }
             }
-            #[cfg(windows)]
+            #[cfg(all(windows, feature = "byte_range_locks"))]
             {
                 self.guards = if r.is_ok() { std::mem::take(&mut self.guards) } else { guards };
                 drop(other);
@@ -1349,7 +1499,7 @@ pub(super) mod shared {
         /// -shm file it was found by)
         file: Id,
         /// an index's database, open for its id's sake
-        _db: Option<OsFile>,
+        _db: Option<Held>,
         state: Mutex<State>,
         /// counts the changes to the state's index
         changes: AtomicU64,
@@ -1563,7 +1713,7 @@ pub(super) mod shared {
         /// has the name no more (`named`): a connection to a file that was
         /// replaced, which had no log and finds the new one's by the name.
         pub fn new(
-            key: Key, file: Id, owner: u64, named: bool, os: impl FnOnce() -> Result<(OsFile, bool, Option<OsFile>), i32>,
+            key: Key, file: Id, owner: u64, named: bool, os: impl FnOnce() -> Result<(OsFile, bool, Option<Held>), i32>,
         ) -> Result<Use, i32> {
             let mut all = all();
             let others = all.iter().filter(|(k, _)| **k != key).filter_map(|(k, (f, _))| Some((k, f.upgrade()?)));
@@ -1603,10 +1753,12 @@ pub(super) mod shared {
                 lasting: false,
                 #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
                 begun: false,
-                #[cfg(all(unix, not(all(target_os = "linux", feature = "byte_range_locks"))))]
+                #[cfg(not(all(any(target_os = "linux", windows), feature = "byte_range_locks")))]
                 mode: super::LockMode::None,
-                #[cfg(windows)]
+                #[cfg(all(windows, feature = "byte_range_locks"))]
                 guards: Vec::new(),
+                #[cfg(windows)]
+                open: super::plat::by_number(file.1).ok_or(abi::EBADF)?,
             };
             let file = Arc::new(Shared {
                 process: process.into(),
@@ -1643,6 +1795,7 @@ pub(super) mod shared {
         }
 
         /// Whether the use is one of the database's file, or its index.
+        #[cfg(target_os = "linux")]
         pub fn is_of(&self, db: Id) -> bool {
             matches!(self.key, Key::File(id) | Key::Index(id) if id == db)
         }
@@ -1747,6 +1900,12 @@ pub(super) mod shared {
                 st.lock_by(os()?)?;
             }
             let index = writable && self.is_index();
+            // (who can write has the file for itself, also to read: Windows lets
+            // nobody write what is locked with others, SQLite's checkpoint does)
+            #[cfg(all(windows, not(feature = "byte_range_locks")))]
+            if writable && !index && ty == abi::F_RDLCK && st.mode == super::LockMode::Shared {
+                st.alone()?;
+            }
             let r = st.lock(self.owner, start, end, ty, keep, index);
             #[cfg(target_os = "linux")]
             let r = match r {
@@ -1755,6 +1914,10 @@ pub(super) mod shared {
                 }
                 r => r,
             };
+            #[cfg(windows)]
+            if let Some(db) = self.file._db.as_ref().filter(|_| index && !st.kept.is_empty()) {
+                db.indexed.store(true, Ordering::Release);
+            }
             #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
             let r = r.and_then(|()| match ty {
                 abi::F_UNLCK => Ok(()),
@@ -1782,15 +1945,6 @@ pub(super) mod shared {
         /// The memory of an index, not a file (`Key`).
         pub fn is_index(&self) -> bool {
             matches!(self.key, Key::Index(_))
-        }
-
-        /// The handle this process locks the instance's file by, to write an
-        /// index's file by too: Windows lets no other write where that has a
-        /// lock.
-        #[cfg(windows)]
-        pub fn handle(&self) -> Option<OsFile> {
-            let st = locked(&self.file.state);
-            (self.is_index() && st.writable && self.came_with == self.file.file).then(|| st.os.clone())
         }
 
         /// Whether the instance has a lock on the file, a database's.
@@ -1993,6 +2147,10 @@ pub(super) mod shared {
                     e.1
                 });
                 if uses == 0 {
+                    #[cfg(windows)]
+                    if let Some(db) = &self.file._db {
+                        db.indexed.store(false, Ordering::Release);
+                    }
                     st.leave();
                     // (now, not when the descriptor is closed: a process
                     // started meanwhile may have a copy of it for a moment)
@@ -3055,9 +3213,9 @@ pub(super) use plat::open_files;
 #[cfg(windows)]
 mod plat {
     use super::*;
-    use std::os::windows::fs::FileExt;
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::fs::OpenOptionsExt;
     use std::sync::Arc;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     const FILE_SHARE_ALL: u32 = 1 | 2 | 4; // FILE_SHARE_READ | WRITE | DELETE
 
@@ -3092,86 +3250,161 @@ mod plat {
         *all.entry(key.to_owned()).or_insert(next)
     }
 
-    /// A handle of a file an instance has open, and the file's number.
-    pub struct Numbered {
-        pub number: u64,
-        /// when the file was made, as it was said then
-        created: Option<u64>,
-        pub file: std::sync::Weak<File>,
-    }
-    /// The last number, and the files the instances have open.
-    type Numbers = (u64, Vec<Numbered>);
+    /// The files the instances have open, by their numbers, and the last number.
+    /// (Held, no `Open` ends elsewhere; and it is taken after `shared`'s.)
+    pub type Numbers = (u64, Vec<(u64, std::sync::Weak<Open>)>);
     pub fn open_files() -> std::sync::MutexGuard<'static, Numbers> {
         static OPEN: std::sync::Mutex<Numbers> = std::sync::Mutex::new((0, Vec::new()));
         OPEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// An open file's number: the same for every handle of it in this
-    /// process, and never another file's. std says of no two handles whether
-    /// they are one file's, and a path may be another file's by now; but a
-    /// lock by one is in the way of the others. The first of two bytes that
-    /// only this process asks for, far behind what SQLite locks, is locked by
-    /// `f`; a handle of the same file gets the second and not the first. (Who
-    /// gets neither has a file that somebody locked whole: it is not `f`'s,
-    /// which would have got none; and none can be locked whole meanwhile.)
-    /// `stays`: an instance has the handle from now on.
-    fn number(f: &Arc<File>, stays: bool) -> u64 {
-        let numbers = &mut *open_files();
-        let created = created(f);
-        let known = known(&numbers.1, f, created);
-        add(numbers, f, created, known, stays)
+    /// The open file of a number.
+    pub fn by_number(number: u64) -> Option<Arc<Open>> {
+        open_files().1.iter().find(|(n, _)| *n == number)?.1.upgrade()
     }
 
-    /// When a file was made, as the system says now: two files may say the
-    /// same, and one file another time later (on a share).
-    fn created(f: &File) -> Option<u64> {
-        f.metadata().ok().map(|md| md.creation_time())
+    /// The open file that `f`, by the name `p`, is another handle of. (Those
+    /// opened last first, as a journal is.)
+    fn known(open: &mut Numbers, f: &File, p: &Path) -> Option<Arc<Open>> {
+        open.1.retain(|(_, o)| o.strong_count() > 0);
+        open.1.iter().rev().filter_map(|(_, o)| o.upgrade()).find(|o| same(f, p, &o.file(), &o.path))
     }
 
-    /// The number `f`'s file has. Each other file costs a lock, much with
-    /// many of them (ox-sqlite issue 181): those made at the same time first,
-    /// then those opened last, as a journal is.
-    fn known(open: &[Numbered], f: &Arc<File>, created: Option<u64>) -> Option<u64> {
-        let at = (1 << 62) + 2 * std::process::id() as i64;
-        let lock = |f: &Arc<File>, at| shared::guard(f, at, at + 1, true);
-        // (refused, `f` has a number of its own: to an instance that has the
-        // file by another one it is another process, by the system's locks)
-        let _mine = lock(f, at).ok()?;
-        let taken = |o: &Arc<File>| matches!(lock(o, at), Err(abi::EAGAIN));
-        let same = |o: &&Numbered| {
-            o.file.upgrade().is_some_and(|o| {
-                taken(&o) && {
-                    let second = lock(&o, at + 1);
-                    second.is_ok() && taken(&o)
-                }
-            })
-        };
-        let likely = |o: &&Numbered| o.created == created;
-        let last_first = || open.iter().rev();
-        last_first().filter(likely).find(same).or_else(|| last_first().filter(|o| !likely(o)).find(same)).map(|o| o.number)
-    }
-
-    /// Gives `f` the number `known`, or a new one.
-    fn add((last, open): &mut Numbers, f: &Arc<File>, created: Option<u64>, known: Option<u64>, stays: bool) -> u64 {
-        let number = known.unwrap_or_else(|| {
-            *last += 1;
-            *last
-        });
-        if stays {
-            open.retain(|o| o.file.strong_count() > 0);
-            open.push(Numbered { number, created, file: Arc::downgrade(f) });
+    /// Whether two handles are one file's. std does not say, and a path may be
+    /// another file's by now. So a time of access is set through one, and
+    /// looked for through the other; what it was is set again. That is done
+    /// only where the time the files were made is the same, which is so for
+    /// hardly any two (ox-sqlite issue 181), or their names are: on a share one
+    /// file may say another time later. Where nobody may set it the files cannot be written
+    /// either: then what is known of both has to do, and their names now.
+    fn same(a: &File, p: &Path, b: &File, q: &Path) -> bool {
+        let known = |f: &File| f.metadata().ok();
+        let (Some(x), Some(y)) = (known(a), known(b)) else { return false };
+        if x.created().ok() != y.created().ok() && p != q {
+            return false;
         }
-        number
+        marked(a, b).unwrap_or_else(|| {
+            let names = || Some(std::fs::canonicalize(p).ok()? == std::fs::canonicalize(q).ok()?);
+            x.len() == y.len() && x.modified().ok() == y.modified().ok() && names() == Some(true)
+        })
     }
 
-    /// The file `o` makes at `host`, with its number, if there was none: no
-    /// handle can be another one of it, so none is asked.
-    fn new_file(o: &std::fs::OpenOptions, host: &Path) -> Option<(Arc<File>, u64)> {
-        // (who opens it from now on gets its number after this one)
-        let numbers = &mut *open_files();
-        let f = Arc::new(o.clone().create_new(true).open(host).ok()?);
-        let n = add(numbers, &f, created(&f), None, true);
-        Some((f, n))
+    /// Whether a time of access set through one handle is the other's too
+    /// (None: it cannot be set).
+    fn marked(a: &File, b: &File) -> Option<bool> {
+        let time = |f: &File| f.metadata().and_then(|md| md.accessed()).ok();
+        let set = |f: &File, t| f.set_times(std::fs::FileTimes::new().set_accessed(t)).ok();
+        let (f, other) = match time(a).and_then(|t| set(a, t)) {
+            Some(()) => (a, b),
+            None => (b, a),
+        };
+        let was = time(f)?;
+        set(f, was)?;
+        // (a file system may keep no more than the day)
+        const NEAR: Duration = Duration::from_secs(2 * 86400);
+        let near = |t: SystemTime, u: SystemTime| t.duration_since(u).unwrap_or_else(|e| e.duration()) <= NEAR;
+        // (that they are two is believed when it is said three times: another
+        // process that sets back what it has changed may make it look so)
+        let mut others = 0;
+        let mut answer = None;
+        for _ in 0..100 {
+            let mut random = [0; 8];
+            fill_urandom(&mut random);
+            // (a time between 1980 and 2017)
+            let t = UNIX_EPOCH + Duration::from_micros(315_619_200_000_000 + u64::from_le_bytes(random) % (1 << 50));
+            let before = time(other)?;
+            if near(before, t) {
+                continue;
+            }
+            set(f, t)?;
+            let (first, its, again) = (time(f)?, time(other)?, time(f)?);
+            // (else another process asks the same of the file just now, or
+            // somebody reads it)
+            if first == again && near(first, t) {
+                others += (its != first) as u32;
+                if its == first || others == 3 {
+                    answer = Some(its == first);
+                    break;
+                }
+            }
+        }
+        set(f, was);
+        answer
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_file_is_one_however_many_ask() {
+        let d = std::env::temp_dir();
+        let [p, q] = ["a", "b"].map(|n| d.join(format!("crt-mark-{}-{n}", std::process::id())));
+        std::fs::write(&p, b"x").unwrap();
+        std::fs::write(&q, b"x").unwrap();
+        std::thread::scope(|s| {
+            for _ in 0..3 {
+                s.spawn(|| {
+                    let (a, b, c) = (look(&p).unwrap(), look(&p).unwrap(), look(&q).unwrap());
+                    let wrong = (0..100).filter(|_| marked(&a, &b) == Some(false) || marked(&a, &c) == Some(true));
+                    // (three asking all the time: some still go wrong, 1 of 170 did
+                    // when it was believed at once)
+                    assert!(wrong.count() <= 2);
+                });
+            }
+        });
+        let _ = (std::fs::remove_file(&p), std::fs::remove_file(&q));
+    }
+
+    /// A handle that neither reads nor writes, and is in nobody's way.
+    fn look(p: &Path) -> Option<File> {
+        const READ_ATTRIBUTES: u32 = 0x80;
+        const WRITE_ATTRIBUTES: u32 = 0x100;
+        let open = |access| std::fs::OpenOptions::new().access_mode(access).share_mode(FILE_SHARE_ALL).open(p).ok();
+        open(READ_ATTRIBUTES | WRITE_ATTRIBUTES).or_else(|| open(READ_ATTRIBUTES))
+    }
+
+    /// The instances' open file at a path.
+    fn open_at(p: &Path) -> Option<Arc<Open>> {
+        let files = &mut *open_files();
+        known(files, &look(p)?, p)
+    }
+
+    /// The file `f` was opened as, by the name `p`: with the handle there is,
+    /// if there is one that can write or `f` cannot.
+    fn opened(f: File, writable: bool, p: &Path) -> Arc<Open> {
+        let files = &mut *open_files();
+        if let Some(o) = known(files, &f, p) {
+            let mut its = o.file.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if writable && !its.1 {
+                *its = (Arc::new(f), true);
+            }
+            drop(its);
+            return o;
+        }
+        add(files, f, writable, p)
+    }
+
+    /// A file nobody has open yet.
+    fn add(files: &mut Numbers, f: File, writable: bool, p: &Path) -> Arc<Open> {
+        files.0 += 1;
+        let o = Arc::new(Open {
+            number: files.0,
+            file: (Arc::new(f), writable).into(),
+            path: p.to_path_buf(),
+            writers: Default::default(),
+            lost: Default::default(),
+            indexed: Default::default(),
+            removed: Default::default(),
+        });
+        files.1.push((o.number, Arc::downgrade(&o)));
+        o
+    }
+
+    /// The file `o` makes at a path, to write, if there was none: no handle can
+    /// be another one of it, so none is asked.
+    fn new_file(o: &std::fs::OpenOptions, p: &Path) -> Option<Arc<Open>> {
+        // (who opens it from now on finds it after this)
+        let files = &mut *open_files();
+        let f = o.clone().create_new(true).open(p).ok()?;
+        Some(add(files, f, true, p))
     }
 
     pub const NAMES: shared::Names = shared::Names {
@@ -3186,12 +3419,7 @@ mod plat {
         },
         same: |a, b| {
             let (WinPath::Host(p), WinPath::Host(q)) = (to_host_path(a), to_host_path(b)) else { return false };
-            if p == q {
-                return true;
-            }
-            // (a file has its number while it is open)
-            let open = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_ALL).open(p);
-            open.map(Arc::new).is_ok_and(|f| number(&f, true) == number_at(&q))
+            p == q || matches!((look(&p), look(&q)), (Some(f), Some(g)) if same(&f, &p, &g, &q))
         },
     };
 
@@ -3211,15 +3439,26 @@ mod plat {
     const SHARING_VIOLATION: i32 = 32;
     const LOCK_VIOLATION: i32 = 33;
 
-    /// The number of the file at a path (0: it cannot be opened).
+    /// The number of the file at a path (0: it cannot be opened). A file that
+    /// is not open has a new one each time.
     fn number_at(p: &Path) -> u64 {
-        let f = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_ALL).open(p);
-        f.map_or(0, |f| number(&Arc::new(f), false))
+        let files = &mut *open_files();
+        let Some(f) = look(p) else { return 0 };
+        known(files, &f, p).map_or_else(
+            || {
+                files.0 += 1;
+                files.0
+            },
+            |o| o.number,
+        )
     }
 
-    fn entry(s: &State, fd: i32) -> Option<(&WinOpenFile, usize, bool)> {
-        let WinFd::File { idx, writable, .. } = s.win_fds.get(&fd)? else { return None };
-        Some((s.win_files.get(*idx)?.as_ref()?, *idx, *writable))
+    /// fd's file, and whether fd can write.
+    fn entry(s: &State, fd: i32) -> Result<(&Arc<Open>, bool), i32> {
+        match s.win_fds.get(&fd) {
+            Some(WinFd::File { open, writer, .. }) => Ok((open, writer.is_some())),
+            _ => Err(abi::EBADF),
+        }
     }
 
     /// The files the instance has locked or shared.
@@ -3230,28 +3469,23 @@ mod plat {
     /// The use of fd's file, if the instance has locked or shared it, and
     /// whether fd can write.
     pub fn in_use(s: &State, fd: i32) -> Option<(&Arc<shared::Use>, bool)> {
-        let WinFd::File { used, writable, .. } = s.win_fds.get(&fd)? else { return None };
-        Some((used.as_ref()?, *writable))
+        let WinFd::File { used, writer, .. } = s.win_fds.get(&fd)? else { return None };
+        Some((used.as_ref()?, writer.is_some()))
     }
 
     /// The instance uses fd's file from now on (`in_use`), as the index of
     /// `db`'s, if there is one.
     pub fn begin_use(m: &mut Core, fd: i32, db: Option<i32>) -> Result<(), i32> {
-        let (e, idx, _) = entry(&m.posix, fd).ok_or(abi::EBADF)?;
-        let id = (1, e.ino);
-        let key = match db {
-            Some(db) => entry(&m.posix, db).map(|(db, ..)| shared::Key::Index((1, db.ino))).ok_or(abi::EBADF)?,
-            None => shared::Key::File(id),
-        };
-        let u = Arc::new(shared::Use::new(key, id, m.id, db.is_none_or(|db| super::is_named(m, db)), || {
-            Ok((lock_file(m, fd)?, e.writable, db.map(|db| lock_file(m, db)).transpose()?))
-        })?);
-        if let Some(Some(e)) = m.posix.win_files.get_mut(idx) {
-            e.file = u.handle().or(e.file.take());
-        }
+        let named = db.is_none_or(|db| super::is_named(m, db));
+        let open = entry(&m.posix, fd)?.0.clone();
+        let db = db.map(|db| entry(&m.posix, db).map(|e| e.0.clone())).transpose()?;
+        let id = (1, open.number);
+        let key = db.as_ref().map_or(shared::Key::File(id), |db| shared::Key::Index((1, db.number)));
+        let (file, writable) = open.handle();
+        let u = Arc::new(shared::Use::new(key, id, m.id, named, || Ok((file, writable, db)))?);
         for (f, other) in m.posix.win_fds.iter_mut() {
-            if let WinFd::File { idx: i, used, .. } = other
-                && (*f == fd || *i == idx && used.is_none() && !u.is_index())
+            if let WinFd::File { open: o, used, .. } = other
+                && (*f == fd || o.number == open.number && used.is_none() && !u.is_index())
             {
                 *used = Some(u.clone());
             }
@@ -3261,18 +3495,21 @@ mod plat {
 
     /// Closes the instance's files, those of its indexes first (`State::abandon`).
     pub fn close_all(s: &mut State) {
-        for f in s.win_fds.values_mut() {
-            if let WinFd::File { used, .. } = f {
-                used.take_if(|u| u.is_index());
+        for index in [true, false] {
+            for f in s.win_fds.values_mut() {
+                if let WinFd::File { used, .. } = f {
+                    used.take_if(|u| u.is_index() || !index);
+                }
             }
         }
+        // (`open_files`: closed is closed, for who removes the file next)
+        let _open = open_files();
         s.win_fds.clear();
-        s.win_files.clear();
     }
 
-    /// A handle to lock fd's file by: the instance's.
+    /// A handle to lock fd's file by: the process's.
     pub fn lock_file(m: &Core, fd: i32) -> Result<Arc<File>, i32> {
-        entry(&m.posix, fd).and_then(|(e, ..)| e.file.clone()).ok_or(abi::EBADF)
+        entry(&m.posix, fd).map(|(o, _)| o.file())
     }
 
     fn alloc_fd(m: &mut M, entry: WinFd) -> i32 {
@@ -3283,21 +3520,6 @@ mod plat {
         m.posix.win_next_fd = fd + 1;
         m.posix.win_fds.insert(fd, entry);
         fd
-    }
-
-    fn find_open(m: &Core, ino: u64) -> Option<usize> {
-        m.posix.win_files.iter().position(|slot| slot.as_ref().is_some_and(|e| e.ino == ino))
-    }
-
-    fn push_open_file(m: &mut M, entry: WinOpenFile) -> usize {
-        if let Some(i) = m.posix.win_files.iter().position(|s| s.is_none()) {
-            m.posix.win_files[i] = Some(entry);
-            i
-        } else {
-            let i = m.posix.win_files.len();
-            m.posix.win_files.push(Some(entry));
-            i
-        }
     }
 
     fn fill_urandom(dst: &mut [u8]) {
@@ -3376,7 +3598,7 @@ mod plat {
 
     pub fn file_id(m: &Core, fd: i32) -> Option<(u64, u64)> {
         match m.posix.win_fds.get(&fd)? {
-            WinFd::File { idx, .. } => m.posix.win_files.get(*idx)?.as_ref().map(|e| (1, e.ino)),
+            WinFd::File { open, .. } => Some((1, open.number)),
             WinFd::Dir { dev, ino, .. } => Some((*dev, *ino)),
             WinFd::Urandom => Some((0, 0)),
         }
@@ -3448,40 +3670,22 @@ mod plat {
             o.truncate(true);
         }
         // (not for a refused access: a file that is only to read says so at once)
-        let new = if is_creat && both.is_none() { new_file(&o, &host) } else { None };
-        let opened = new.map_or_else(
+        let new = if is_creat && want_write { new_file(&o, &host) } else { None };
+        let open = new.map_or_else(
             || {
                 let f = both.map_or_else(|| patiently(&[SHARING_VIOLATION, LOCK_VIOLATION], || o.open(&host)), Ok)?;
-                let file = Arc::new(f);
-                let ino = number(&file, true);
-                Ok((file, ino))
+                Ok(opened(f, handle_writable, &host))
             },
             Ok::<_, std::io::Error>,
         );
-        match opened {
-            Ok((file, ino)) => {
-                // One shared OS handle inside this Core, so mandatory
-                // LockFileEx never blocks another logical fd of the instance.
-                let idx = match find_open(m, ino) {
-                    Some(idx) => {
-                        if let Some(Some(e)) = m.posix.win_files.get_mut(idx) {
-                            e.refs += 1;
-                            if handle_writable && !e.writable {
-                                (e.file, e.writable) = (Some(file), true);
-                            }
-                        }
-                        idx
-                    }
-                    None => {
-                        let (file, writable) = (Some(file), handle_writable);
-                        push_open_file(m, WinOpenFile { file, ino, writable, refs: 1, pending_unlink: Vec::new() })
-                    }
-                };
+        match open {
+            Ok(open) => {
                 let used = m.posix.win_fds.values().find_map(|f| match f {
-                    WinFd::File { idx: i, used: Some(u), .. } if *i == idx && !u.is_index() => Some(u.clone()),
+                    WinFd::File { open: o, used: Some(u), .. } if o.number == open.number && !u.is_index() => Some(u.clone()),
                     _ => None,
                 });
-                alloc_fd(m, WinFd::File { idx, pos: 0, writable: want_write, append, used })
+                let writer = want_write.then(|| Writer::new(&open));
+                alloc_fd(m, WinFd::File { used, pos: 0, append, writer, open })
             }
             Err(e) => fail(m, errno_of(&e)),
         }
@@ -3491,26 +3695,18 @@ mod plat {
         let Some(entry) = m.posix.win_fds.remove(&fd) else {
             return if (0..=2).contains(&fd) { 0 } else { fail(m, abi::EBADF) };
         };
-        if let WinFd::File { idx, used, .. } = entry {
+        if let WinFd::File { used, writer, open, .. } = entry {
             drop(used);
-            let remove = if let Some(Some(e)) = m.posix.win_files.get_mut(idx) {
-                e.refs -= 1;
-                e.refs == 0
-            } else {
-                false
-            };
-            if remove {
-                // Dropping WinOpenFile closes the OS handle (releasing LockFileEx) and
-                // removes any pending_unlink renamed files.
-                m.posix.win_files[idx] = None;
-            }
+            // (as in `close_all`)
+            let _open = open_files();
+            drop((writer, open));
         }
         0
     }
 
     pub fn read(m: &mut M, fd: i32, buf: Ptr, n: u64) -> i64 {
         let mut v = vec![0u8; n as usize];
-        let r = match m.posix.win_fds.get(&fd) {
+        let r = match m.posix.win_fds.get_mut(&fd) {
             None if fd == 0 => std::io::stdin().lock().read(&mut v).map_err(|e| errno_of(&e)),
             None => Err(abi::EBADF),
             Some(WinFd::Urandom) => {
@@ -3518,18 +3714,10 @@ mod plat {
                 Ok(v.len())
             }
             Some(WinFd::Dir { .. }) => Err(abi::EISDIR),
-            Some(WinFd::File { idx, pos, .. }) => {
-                let (idx, pos) = (*idx, *pos);
-                let res = match m.posix.win_files.get(idx).and_then(|s| s.as_ref()).and_then(|e| e.file.as_ref()) {
-                    Some(f) => f.seek_read(&mut v, pos).map_err(|e| errno_of(&e)),
-                    None => Err(abi::EBADF),
-                };
-                if let Ok(k) = res {
-                    if let Some(WinFd::File { pos: p, .. }) = m.posix.win_fds.get_mut(&fd) {
-                        *p = pos.saturating_add(k as u64);
-                    }
-                }
-                res
+            Some(WinFd::File { open, pos, .. }) => {
+                let r = open.read_at(&mut v, *pos);
+                *pos += *r.as_ref().unwrap_or(&0) as u64;
+                r
             }
         };
         if let Ok(k) = r {
@@ -3551,31 +3739,14 @@ mod plat {
             };
             return ret_n(m, r.map(|_| v.len()).map_err(|e| errno_of(&e)));
         }
-        let Some((idx, pos, writable, append)) = m.posix.win_fds.get(&fd).and_then(|w| match w {
-            WinFd::File { idx, pos, writable, append, .. } => Some((*idx, *pos, *writable, *append)),
-            _ => None,
-        }) else {
+        let Some(WinFd::File { open, writer: Some(_), append, pos, .. }) = m.posix.win_fds.get_mut(&fd) else {
             return fail(m, abi::EBADF) as i64;
         };
-        if !writable {
-            return fail(m, abi::EBADF) as i64;
-        }
-        let mut at = pos;
-        let r = match m.posix.win_files.get(idx).and_then(|s| s.as_ref()).and_then(|e| e.file.as_ref()) {
-            Some(f) => {
-                if append {
-                    if let Ok(md) = f.metadata() {
-                        at = md.len();
-                    }
-                }
-                f.seek_write(&v, at).map_err(|e| errno_of(&e))
-            }
-            None => Err(abi::EBADF),
-        };
+        let end = if *append { open.file().metadata().ok().map(|md| md.len()) } else { None };
+        let at = end.unwrap_or(*pos);
+        let r = open.write_at(&v, at);
         if let Ok(k) = r {
-            if let Some(WinFd::File { pos: p, .. }) = m.posix.win_fds.get_mut(&fd) {
-                *p = at.saturating_add(k as u64);
-            }
+            *pos = at.saturating_add(k as u64);
             sync_maps(m, fd, at as i64, &v[..k]);
         }
         ret_n(m, r)
@@ -3588,9 +3759,13 @@ mod plat {
                 Ok(buf.len())
             }
             Some(WinFd::Dir { .. }) => Err(abi::EISDIR),
-            Some(WinFd::File { idx, .. }) => match m.posix.win_files.get(*idx).and_then(|s| s.as_ref()).and_then(|e| e.file.as_ref()) {
-                Some(f) => f.seek_read(buf, off).map_err(|e| errno_of(&e)),
-                None => Err(abi::EBADF),
+            Some(WinFd::File { open, used, .. }) => match open.read_at(buf, off) {
+                // (SQLite reads a database's first 100 bytes before it asks for
+                // a lock. Refused by another's, it would say that the disk has
+                // a fault; as if there were none yet, it asks, and says that
+                // the file is locked)
+                Err(abi::EAGAIN) if off == 0 && buf.len() == 100 && !used.as_ref().is_some_and(|u| u.has_database()) => Ok(0),
+                r => r,
             },
             None => Err(abi::EBADF),
         }
@@ -3610,18 +3785,9 @@ mod plat {
             return fail(m, abi::EINVAL) as i64;
         }
         let v = if n == 0 { Vec::new() } else { m.bytes(buf, n as usize).to_vec() };
-        let Some((idx, writable)) = (match m.posix.win_fds.get(&fd) {
-            Some(WinFd::File { idx, writable, .. }) => Some((*idx, *writable)),
-            _ => None,
-        }) else {
-            return fail(m, abi::EBADF) as i64;
-        };
-        if !writable {
-            return fail(m, abi::EBADF) as i64;
-        }
-        let r = match m.posix.win_files.get(idx).and_then(|s| s.as_ref()).and_then(|e| e.file.as_ref()) {
-            Some(f) => f.seek_write(&v, off as u64).map_err(|e| errno_of(&e)),
-            None => Err(abi::EBADF),
+        let r = match entry(&m.posix, fd) {
+            Ok((open, true)) => open.write_at(&v, off as u64),
+            _ => Err(abi::EBADF),
         };
         if let Ok(k) = r {
             sync_maps(m, fd, off, &v[..k]);
@@ -3631,20 +3797,14 @@ mod plat {
 
     pub fn fstat64(m: &mut M, fd: i32, st: Ptr) -> i32 {
         match m.posix.win_fds.get(&fd) {
-            Some(WinFd::File { idx, .. }) => {
-                let Some(e) = m.posix.win_files.get(*idx).and_then(|s| s.as_ref()) else {
-                    return fail(m, abi::EBADF);
-                };
-                let Some(ref f) = e.file else { return fail(m, abi::EBADF) };
-                match f.metadata() {
-                    Ok(md) => {
-                        let b = stat_bytes_win(1, e.ino, &md);
-                        m.bytes_mut(st, STAT_SIZE).copy_from_slice(&b);
-                        0
-                    }
-                    Err(err) => fail(m, errno_of(&err)),
+            Some(WinFd::File { open, .. }) => match open.file().metadata() {
+                Ok(md) => {
+                    let b = stat_bytes_win(1, open.number, &md);
+                    m.bytes_mut(st, STAT_SIZE).copy_from_slice(&b);
+                    0
                 }
-            }
+                Err(err) => fail(m, errno_of(&err)),
+            },
             Some(WinFd::Dir { path, dev, ino }) => {
                 if path == Path::new(r"\") {
                     m.bytes_mut(st, STAT_SIZE).copy_from_slice(&stat_bytes_vroot());
@@ -3711,18 +3871,9 @@ mod plat {
         if n < 0 {
             return fail(m, abi::EINVAL);
         }
-        let Some((idx, writable)) = (match m.posix.win_fds.get(&fd) {
-            Some(WinFd::File { idx, writable, .. }) => Some((*idx, *writable)),
-            _ => None,
-        }) else {
-            return fail(m, abi::EBADF);
-        };
-        if !writable {
-            return fail(m, abi::EBADF);
-        }
-        let r = match m.posix.win_files.get(idx).and_then(|s| s.as_ref()).and_then(|e| e.file.as_ref()) {
-            Some(f) => f.set_len(n as u64).map_err(|e| errno_of(&e)),
-            None => Err(abi::EBADF),
+        let r = match entry(&m.posix, fd) {
+            Ok((open, true)) => open.file().set_len(n as u64).map_err(|e| errno_of(&e)),
+            _ => Err(abi::EBADF),
         };
         ret0(m, r)
     }
@@ -3730,12 +3881,9 @@ mod plat {
     pub fn fsync(m: &mut M, fd: i32) -> i32 {
         match m.posix.win_fds.get(&fd) {
             Some(WinFd::Dir { .. } | WinFd::Urandom) => 0,
-            Some(WinFd::File { idx, .. }) => {
-                let r = match m.posix.win_files.get(*idx).and_then(|s| s.as_ref()).and_then(|e| e.file.as_ref()) {
-                    Some(f) => f.sync_all().map_err(|e| errno_of(&e)),
-                    None => Err(abi::EBADF),
-                };
-                ret0(m, r)
+            Some(WinFd::File { open, .. }) => {
+                let r = open.file().sync_all();
+                ret_io(m, r)
             }
             None => fail(m, abi::EBADF),
         }
@@ -3744,12 +3892,9 @@ mod plat {
     pub fn fdatasync(m: &mut M, fd: i32) -> i32 {
         match m.posix.win_fds.get(&fd) {
             Some(WinFd::Dir { .. } | WinFd::Urandom) => 0,
-            Some(WinFd::File { idx, .. }) => {
-                let r = match m.posix.win_files.get(*idx).and_then(|s| s.as_ref()).and_then(|e| e.file.as_ref()) {
-                    Some(f) => f.sync_data().map_err(|e| errno_of(&e)),
-                    None => Err(abi::EBADF),
-                };
-                ret0(m, r)
+            Some(WinFd::File { open, .. }) => {
+                let r = open.file().sync_data();
+                ret_io(m, r)
             }
             None => fail(m, abi::EBADF),
         }
@@ -3757,11 +3902,8 @@ mod plat {
 
     pub fn fchmod(m: &mut M, fd: i32, mode: u32) -> i32 {
         match m.posix.win_fds.get(&fd) {
-            Some(WinFd::File { idx, .. }) => {
-                let Some(e) = m.posix.win_files.get(*idx).and_then(|s| s.as_ref()) else {
-                    return fail(m, abi::EBADF);
-                };
-                let Some(ref f) = e.file else { return fail(m, abi::EBADF) };
+            Some(WinFd::File { open, .. }) => {
+                let f = open.file();
                 let r = f.metadata().and_then(|md| {
                     let mut perm = md.permissions();
                     perm.set_readonly((mode & 0o222) == 0);
@@ -3785,8 +3927,8 @@ mod plat {
                 record_lock(m, fd, cmd, p).unwrap_or_else(|e| fail(m, e))
             }
             abi::F_GETFL => match m.posix.win_fds.get(&fd) {
-                Some(WinFd::File { writable, append, .. }) => {
-                    let mut fl = if *writable { abi::O_RDWR } else { abi::O_RDONLY };
+                Some(WinFd::File { writer, append, .. }) => {
+                    let mut fl = if writer.is_some() { abi::O_RDWR } else { abi::O_RDONLY };
                     if *append {
                         fl |= abi::O_APPEND;
                     }
@@ -3820,12 +3962,14 @@ mod plat {
             WinPath::VirtualRoot => return fail(m, abi::EISDIR),
             WinPath::Urandom => return fail(m, abi::EACCES),
         };
-        let open_idx = find_open(m, number_at(&host));
-        match patiently(&[ACCESS_DENIED, SHARING_VIOLATION, LOCK_VIOLATION], || remove(&host, open_idx.is_some())) {
+        let open = open_at(&host);
+        match patiently(&[ACCESS_DENIED, SHARING_VIOLATION, LOCK_VIOLATION], || remove(&host, open.is_some())) {
             Ok(None) => {}
             Ok(Some(trash)) => {
-                if let Some(Some(entry)) = open_idx.and_then(|idx| m.posix.win_files.get_mut(idx)) {
-                    entry.pending_unlink.push(trash);
+                if let Some(o) = open {
+                    o.removed.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(trash);
+                } else {
+                    let _ = patiently(&[ACCESS_DENIED, SHARING_VIOLATION, LOCK_VIOLATION], || std::fs::remove_file(&trash));
                 }
             }
             // (a directory is refused as a file that is held is)
@@ -4362,7 +4506,8 @@ pub fn localtime_r(mem: &mut [u8], m: &mut Core, t: Ptr, out: Ptr) -> Ptr {
 struct Zone {
     /// what TZ (None: not set) was when the zone was read
     of: Option<Vec<u8>>,
-    zone: zone::Zone,
+    /// None: the system does not say what its zone is
+    zone: Option<zone::Zone>,
 }
 
 /// An environment variable as the instance has it.
@@ -4391,23 +4536,39 @@ fn zone_file(m: &Core, name: &[u8]) -> Option<zone::File> {
     File::open(path).ok()?.take(1 << 20).read_to_end(&mut data).ok()?;
     zone::File::read(&data)
 }
-/// Windows has no zone files: a zone by its name (`Europe/Berlin`), or the
-/// system's own for None, from the data that comes with `jiff`.
+/// Windows has no zone files: a zone by its name (`Europe/Berlin`), from the
+/// data of `jiff-tzdb`.
 #[cfg(windows)]
-fn windows_zone(name: Option<&[u8]>) -> Option<zone::File> {
-    let system;
-    let name = match name {
-        Some(name) => std::str::from_utf8(name).ok()?,
-        None => {
-            system = jiff::tz::TimeZone::try_system().ok()?;
-            system.iana_name()?
-        }
-    };
-    zone::File::read(jiff_tzdb::get(name)?.1)
+fn windows_zone(name: &[u8]) -> Option<zone::File> {
+    zone::File::read(jiff_tzdb::get(std::str::from_utf8(name).ok()?)?.1)
 }
 #[cfg(not(windows))]
-fn windows_zone(_: Option<&[u8]>) -> Option<zone::File> {
+fn windows_zone(_: &[u8]) -> Option<zone::File> {
     None
+}
+/// The system's own zone. Windows says it only to who calls it, which std does
+/// not; its program `tzutil` does, and is asked once for the process.
+#[cfg(windows)]
+fn system_zone(_: &Core) -> Option<zone::Zone> {
+    use std::os::windows::process::CommandExt;
+    static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let name = NAME.get_or_init(|| {
+        // (by its path: a program of that name may be in the directory)
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut tzutil = std::process::Command::new(PathBuf::from(root).join(r"System32\tzutil.exe"));
+        let out = tzutil.arg("/g").creation_flags(CREATE_NO_WINDOW).stdin(std::process::Stdio::null()).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    });
+    let name = name.as_deref()?;
+    // (the user may have turned summer time off)
+    let standard = name.strip_suffix("_dstoff");
+    let file = windows_zone(zone::of_windows(standard.unwrap_or(name))?.as_bytes())?;
+    Some(if standard.is_some() { file.without_summer() } else { zone::Zone::File(file) })
+}
+#[cfg(not(windows))]
+fn system_zone(m: &Core) -> Option<zone::Zone> {
+    Some(zone_file(m, b"/etc/localtime").map_or_else(zone::Zone::utc, zone::Zone::File))
 }
 /// The time zone for a value of TZ, as glibc finds it: a zone file, else
 /// a rule, of which holds what can be read.
@@ -4418,11 +4579,13 @@ fn read_zone(m: &Core, of: Option<Vec<u8>>) -> Zone {
         Some(b"") => Some(&b"Universal"[..]),
         v => v.map(|v| v.strip_prefix(b":").unwrap_or(v)),
     };
-    let file = windows_zone(name).or_else(|| zone_file(m, name.unwrap_or(b"/etc/localtime")));
-    let zone = match (file, name) {
-        (Some(file), _) => zone::Zone::File(file),
-        (None, None | Some(b"")) => zone::Zone::utc(),
-        (None, Some(rule)) => zone::Zone::rule(rule, || zone_file(m, b"posixrules")),
+    let zone = match name {
+        None => system_zone(m),
+        Some(name) => Some(match windows_zone(name).or_else(|| zone_file(m, name)) {
+            Some(file) => zone::Zone::File(file),
+            None if name.is_empty() => zone::Zone::utc(),
+            None => zone::Zone::rule(name, || zone_file(m, b"posixrules")),
+        }),
     };
     Zone { of, zone }
 }
@@ -4438,7 +4601,7 @@ fn time_zone(m: &mut Core) -> &Zone {
 /// localtime's struct tm fields (sec, min, hour, mday, mon, year, wday,
 /// yday, isdst), tm_gmtoff and tm_zone's name, as glibc's.
 fn local_fields(m: &mut Core, secs: i64) -> Option<([i32; 9], i64, Vec<u8>)> {
-    let local = time_zone(m).zone.at(secs);
+    let local = time_zone(m).zone.as_ref()?.at(secs);
     Some((local.fields(secs)?, local.offset, local.name.to_vec()))
 }
 pub fn setenv(mem: &mut [u8], m: &mut Core, k: Ptr, v: Ptr, over: i32) -> i32 {

@@ -11,14 +11,12 @@ path = "src/lib.rs"
 # (the safe crate takes this section's lines as its own: lang/c/translate.py)
 [dependencies]
 
-# the operating system is reached through std. What std lacks: on Windows
-# file-guard for the file lock, jiff for the name of the system's time zone,
-# jiff-tzdb for the zones' files, which Windows does not have. (The list only
-# gets shorter: libs/sqlite/unsafe.txt.)
+# the operating system is reached through std. Windows has no files of the time
+# zones: jiff-tzdb has them. (The list only gets shorter: libs/sqlite/unsafe.txt.)
 [target.'cfg(windows)'.dependencies]
-file-guard = "0.2"
-jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-bundle-platform"] }
 jiff-tzdb = "0.1"
+# (only by a feature)
+file-guard = { version = "0.2", optional = true }
 
 # (only by a feature)
 [target.'cfg(unix)'.dependencies]
@@ -26,9 +24,10 @@ nix = { version = "0.32.0", default-features = false, optional = true }
 
 [features]
 default = ["host"]
-# On Linux the lock of a file is `fcntl`'s, which other programs see (SQLite in
-# C), not std's. Its crate, nix, has `unsafe`.
-byte_range_locks = ["dep:nix", "nix/fs"]
+# The lock of a file is one of its bytes, as SQLite in C locks them, not std's,
+# of the whole file: on Linux `fcntl`'s, by nix, on Windows by file-guard. Both
+# have `unsafe`.
+byte_range_locks = ["dep:nix", "nix/fs", "dep:file-guard"]
 # what only the safe programs call (the module `host`, with `unsafe`), and the
 # tests that ask the system itself: the safe crate is made without it
 host = ["dep:nix", "nix/fs", "nix/user", "nix/hostname"]

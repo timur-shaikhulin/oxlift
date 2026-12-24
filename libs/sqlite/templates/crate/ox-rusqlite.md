@@ -27,9 +27,16 @@ SQLite program** (the `sqlite3` tool, Python) until your program closes it:
 it says "unable to open database file". Opened read-only, it is kept from them
 only while your program reads. The crate has no `unsafe` code under
 it, so it locks files with what Rust's standard library has, which SQLite in C
-does not see; it keeps such programs out in another way ("Differences", below). To
-share files with them by SQLite's own locks, turn on the feature
-`byte_range_locks`; it brings in the crate `nix`, which has `unsafe` code.
+does not see; it keeps such programs out in another way ("Differences", below).
+
+**On Windows, nothing else can read or copy a database your program is using**
+until your program closes it: the `sqlite3` tool says "disk I/O error", a copy
+fails. Opened read-only, it is so only while your program reads. To copy a
+database that is in use, use `Connection::backup` or `VACUUM INTO`.
+
+To share files with other programs by SQLite's own locks, on both, turn on the
+feature `byte_range_locks`; it brings in the crate `nix` on Linux and
+`file-guard` with `winapi` on Windows, which have `unsafe` code.
 
 ## A first example
 
@@ -130,6 +137,17 @@ Each runs with `cargo run --example NAME` in the crate's folder.
     it reads or writes. The lock is on the whole file, and a connection that
     can write takes it for itself even to read: processes with this crate read
     a file at the same time only if they opened it read-only.
+- **Windows: the whole file is locked**, unless the feature `byte_range_locks`
+  is on, and Windows then lets no other program read a byte of it. A connection
+  that can write takes the file for itself even to read; processes with this
+  crate read a file at the same time only if they opened it read-only. A
+  connection that can write is told "database is locked" while a read-only one
+  that your program opened before it is in the middle of reading, unless the file
+  is in WAL mode.
+- **Windows: the time zone is the one at the first use.** The crate asks for it
+  once, by starting Windows' own program `tzutil`. Where that is missing, local
+  time is an error ("local time unavailable"); set `TZ` then, to a name such as
+  `Europe/Berlin`.
 - **Connections take turns.** The connections of one database file share
   one instance of SQLite, and each call holds it for the call: a pool and
   threads work, one at a time. A function, hook or other callback of yours

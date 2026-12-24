@@ -70,7 +70,7 @@ def check_deps(pkg, text):
     lacks a required dependency or names one beyond its allowed list."""
     # (a crate the library does not list: the runtime's own, the operating
     # system's crates)
-    required, optional = SAFE_DEPS.get(pkg, (("jiff", "jiff-tzdb", "file-guard"), ("nix",)))
+    required, optional = SAFE_DEPS.get(pkg, (("jiff-tzdb",), ("nix", "file-guard")))
     deps = manifest_deps(text)
     for dep in required:
         if dep not in deps:

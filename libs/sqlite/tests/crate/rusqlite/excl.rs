@@ -273,6 +273,8 @@ fn journal_of(db: &std::path::Path) -> std::path::PathBuf {
     named(if link { "-journal-ox" } else { "-journal" })
 }
 
+// (Windows lets nobody copy a file that is locked whole)
+#[cfg(any(not(windows), feature = "byte_range_locks"))]
 #[test]
 fn a_read_only_connection_leaves_a_crashed_file_as_it_is() -> Result<()> {
     let d = dir("ro-crashed");
@@ -332,6 +334,8 @@ fn a_read_only_connection_does_what_changes_no_file() -> Result<()> {
     Ok(())
 }
 
+// (Windows lets nobody copy a file that is locked whole)
+#[cfg(any(not(windows), feature = "byte_range_locks"))]
 #[test]
 fn a_wal_file_is_read_however_it_is_opened() -> Result<()> {
     let d = dir("ro-wal-ways");
@@ -1598,8 +1602,9 @@ fn nobody_has_the_file_as_its_log_is_closed() -> Result<()> {
 /// A connection that would keep the file reads it beside another one that
 /// shares it and beside another process: it writes nothing then, but reads on
 /// after its transaction, and leaves the others reading when it is closed.
-/// (On Linux without `byte_range_locks` who can write has the file for itself.)
-#[cfg(any(not(target_os = "linux"), feature = "byte_range_locks"))]
+/// (On Linux and Windows without `byte_range_locks` who can write has the file
+/// for itself.)
+#[cfg(any(not(any(target_os = "linux", windows)), feature = "byte_range_locks"))]
 #[test]
 fn a_transaction_ends_beside_other_readers() -> Result<()> {
     use std::io::{BufRead, Write};
@@ -2217,6 +2222,8 @@ fn a_database_with_the_name_of_an_index() -> Result<()> {
     let e = Connection::open(d.join("notes"))?;
     let r = e.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0)).and_then(|_| e.execute_batch("CREATE TABLE t(x)"));
     assert_eq!(code(r), IOERR_LOCK);
+    // (Windows lets nobody read a file that is locked whole)
+    #[cfg(any(not(windows), feature = "byte_range_locks"))]
     assert!(std::fs::read(&path).unwrap() == bytes);
     c.execute("INSERT INTO t VALUES (0)", [])?;
     assert_eq!(count(&c)?, 1001);
@@ -2235,6 +2242,8 @@ const IOERR_LOCK: i32 = 3850;
 /// Databases at names that others had before, all in WAL mode, with
 /// connections that are older than their files' names: each connection has
 /// its own database's rows, as in SQLite.
+// (Windows lets nobody copy a file that is locked whole)
+#[cfg(any(not(windows), feature = "byte_range_locks"))]
 #[test]
 fn a_database_moved_and_a_new_one_by_its_name() -> Result<()> {
     let wal = |c: &Connection, x: &str| c.query_row(&format!("PRAGMA {x}.journal_mode=WAL"), [], |r| r.get::<_, String>(0));
