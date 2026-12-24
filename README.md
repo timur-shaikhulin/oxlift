@@ -183,7 +183,7 @@ function by function (the same names, arguments and return codes), with
 Rust types. Pointers become checked handles, buffers become slices,
 callbacks become closures. All 358 functions that apply are covered, and
 each is called by a test. Its runtime and its calls to the operating
-system (`std`, `nix`; on Windows also `file-guard` and `jiff`) are safe too.
+system (`std`; on Linux also `nix`, on Windows `file-guard` and `jiff`) are safe too.
 
 **ox-rusqlite** has the API of [rusqlite](https://github.com/rusqlite/rusqlite)
 over ox-sqlite, so that a program written for rusqlite switches by one

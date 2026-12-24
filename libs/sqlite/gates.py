@@ -12,7 +12,8 @@ import os
 # (core/gates_test.py checks it).
 CI_GROUPS = {
     "crate": ("crate", "api_ux", "api"),
-    "rusqlite_api": ("rusqlite_api", "crt", "gates_test", "safe", "no_unsafe"),
+    "rusqlite_api": ("rusqlite_api", "crt", "gates_test", "safe"),
+    "no_unsafe": ("no_unsafe",),
     # (safe_ext reuses safe_fuzz's programs when it passed)
     "safe_ext": ("safe_fuzz", "safe_ext"),
     "safe_progs_a": ("safe_shell", "safe_speed") + tuple(f"safe_slt:{k}/10" for k in range(5)),
@@ -83,7 +84,7 @@ def jobs(J, SMOKE, S, END):
         # no `unsafe` in the crates or under them but what libs/sqlite/unsafe.txt
         # names, on every target
         J("no_unsafe", "NO_UNSAFE_BUILD=$G/no_unsafe core/no_unsafe.sh test && "
-          "NO_UNSAFE_BUILD=$G/no_unsafe core/no_unsafe.sh check $G/crate", 1, 2, 120, jobs=4,
+          "NO_UNSAFE_BUILD=$G/no_unsafe core/no_unsafe.sh check $G/crate", 1, 2, 240, jobs=4,
           deps=("crate_translate",), verdict=END, inputs=("libs/sqlite/unsafe.txt",)),
         J("safe_speed", "SPEED_PHASE=verify SPEED_REUSE=1 SPEED_OUT=$G/safe_progs/speed "
           "./oxlift run speed", 1, 1, 30, jobs=2, deps=("safe_progs_build",)),

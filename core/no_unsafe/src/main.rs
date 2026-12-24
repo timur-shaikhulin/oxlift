@@ -8,6 +8,7 @@
 //! One file for each compilation in $NO_UNSAFE_LOG, one line in it:
 //! `PACKAGE VERSION crate|build COUNT`. `build`: what runs while the crate is
 //! built (a build script, a procedural macro and what they use).
+//! $NO_UNSAFE_ONLY: the packages to look at, if not all.
 //! What cannot be expanded or parsed stops the build: nothing passes unseen.
 
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
@@ -45,6 +46,10 @@ fn look(rustc: &str, args: &[String]) -> Result<(), String> {
     if !args.iter().any(|a| a.starts_with("--error-format")) {
         return Ok(());
     }
+    let only = env::var("NO_UNSAFE_ONLY").unwrap_or_default();
+    if !only.is_empty() && !env::var("CARGO_PKG_NAME").is_ok_and(|p| only.split(' ').any(|o| o == p)) {
+        return Ok(());
+    }
     let out = Command::new(rustc)
         .args(args)
         .arg("-Zunpretty=expanded")
@@ -70,8 +75,9 @@ fn look(rustc: &str, args: &[String]) -> Result<(), String> {
 }
 
 /// Counts `unsafe`, and what is as dangerous without the word: a foreign
-/// block and the attributes that name symbols, in the older editions, and
-/// assembly beside the functions.
+/// block and the attributes that name symbols, in the older editions,
+/// assembly beside the functions, and the file by which a
+/// program can write its own memory in safe Rust.
 fn count(tokens: TokenStream) -> usize {
     let t: Vec<TokenTree> = tokens.into_iter().collect();
     let ident = |i: usize, s: &str| matches!(t.get(i), Some(TokenTree::Ident(x)) if x == s);
@@ -86,6 +92,9 @@ fn count(tokens: TokenStream) -> usize {
                 n += (foreign && !(i > 0 && ident(i - 1, "unsafe"))) as usize;
             }
             TokenTree::Ident(x) if x == "global_asm" || x == "naked_asm" => n += punct(i + 1, '!') as usize,
+            TokenTree::Literal(l) => {
+                n += is_memory(&l.to_string()) as usize;
+            }
             TokenTree::Group(g) => {
                 let attribute = i > 0 && (punct(i - 1, '#') || i > 1 && punct(i - 1, '!') && punct(i - 2, '#'));
                 if attribute && let Some(TokenTree::Ident(a)) = g.stream().into_iter().next() {
@@ -97,6 +106,12 @@ fn count(tokens: TokenStream) -> usize {
         }
     }
     n
+}
+
+/// Whether a text names a process's memory as Linux has it as a file.
+fn is_memory(text: &str) -> bool {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || "/{}_.-".contains(c)))
+        .any(|w| w.starts_with("/proc/") && w.ends_with("/mem") || w == "/dev/mem" || w == "/dev/kmem")
 }
 
 /// The two things `std`'s own derives write after `unsafe`: the end of a
@@ -129,11 +144,14 @@ mod tests {
         assert_eq!(count("extern \"C\" { fn g(); } extern { fn h(); } unsafe extern \"C\" { fn i(); }"), 3);
         assert_eq!(count("#[no_mangle] fn f() {} #[unsafe(no_mangle)] fn g() {} #![export_name = \"x\"]"), 3);
         assert_eq!(count("core::arch::global_asm!(\"nop\");"), 1);
+        assert_eq!(count("fn f() { std::fs::write(\"/proc/self/mem\", [0]) }"), 1);
+        assert_eq!(count("fn f() { std::fs::read(format!(\"/proc/{pid}/mem\")) }"), 1);
     }
 
     #[test]
     fn what_is_not() {
         assert_eq!(count("#![forbid(unsafe_code)] // unsafe\nfn f() -> &'static str { \"unsafe { }\" }"), 0);
+        assert_eq!(count("fn f() { std::fs::read(\"/proc/self/status\") } #[doc = \"in /mem\"] fn g() {}"), 0);
         assert_eq!(count("extern crate core; extern \"C\" fn f() {} fn unsafe_name() {}"), 0);
         assert_eq!(count("match x { _ => unsafe { ::core::intrinsics::unreachable() } }"), 0);
         assert_eq!(count("unsafe impl<T: Copy> ::core::clone::TrivialClone for X<T> { }"), 0);

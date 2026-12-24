@@ -248,7 +248,7 @@ pub fn strftime(mem: &mut [u8], m: &mut Core, s: Ptr, max: u64, fmt: Ptr, tm: Pt
     (t.tm_sec, t.tm_min, t.tm_hour, t.tm_mday, t.tm_mon) = (f[0], f[1], f[2], f[3], f[4]);
     (t.tm_year, t.tm_wday, t.tm_yday, t.tm_isdst) = (f[5], f[6], f[7], f[8]);
     t.tm_gmtoff = gmtoff;
-    t.tm_zone = zone.as_ptr();
+    t.tm_zone = zone.as_ptr() as _;
     let mut buf = vec![0u8; (max as usize).max(1)];
     // SAFETY: `buf` holds `max` bytes; `fmt_cs`, `t` and the zone `t`
     // points to live across the call.
@@ -301,5 +301,97 @@ mod tests {
         assert!(cur > 0 && cur <= max);
         assert_eq!(setrlimit(m.mem, m.core, libc::RLIMIT_NOFILE as i32, p), 0);
         m.free(p);
+    }
+}
+
+/// The crate's own numbers are `libc`'s, on whatever this is built for.
+mod same_numbers {
+    use super::super::linux_abi::{self as abi, host};
+    use nix::libc;
+    macro_rules! flags {
+        ($($f:ident)*) => { $(const _: () = assert!(host::$f == libc::$f, stringify!($f));)* };
+    }
+    macro_rules! errnos {
+        ($($e:ident)*) => { $(const _: () = assert!(abi::errno_from_host(libc::$e) == abi::$e, stringify!($e));)* };
+    }
+    flags!(O_NONBLOCK O_DSYNC O_SYNC O_CLOEXEC O_DIRECTORY O_NOFOLLOW);
+    #[cfg(target_os = "linux")]
+    flags!(O_TMPFILE);
+    errnos!(EPERM ENOENT ESRCH EINTR EIO ENXIO EBADF EAGAIN ENOMEM EACCES EFAULT EBUSY EEXIST EXDEV ENODEV ENOTDIR EISDIR
+        EINVAL ENFILE EMFILE ENOTTY EFBIG ENOSPC ESPIPE EROFS EPIPE ERANGE EDEADLK ENAMETOOLONG ENOLCK ENOSYS ENOTEMPTY
+        ELOOP EOVERFLOW EOPNOTSUPP);
+    const _: () = assert!(abi::errno_from_host(libc::EWOULDBLOCK) == abi::EAGAIN);
+    const _: () = assert!(abi::errno_from_host(libc::ENOTSUP) == abi::EOPNOTSUPP);
+}
+
+/// What stands in for system calls `std` has no function for, against the
+/// calls themselves (`nix`, which only the tests and `host` use).
+#[cfg(test)]
+mod against_the_system {
+    use super::super::linux_abi as abi;
+    use super::super::{posix, Core, Memory, Ptr, M};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    fn with(f: impl FnOnce(&mut M)) {
+        let (mut mem, mut core) = Core::new(&[], 0);
+        f(&mut M { mem: &mut mem, core: &mut core });
+    }
+
+    #[test]
+    fn the_user_is_the_systems() {
+        with(|m| assert_eq!(posix::geteuid(m.mem, m.core), nix::unistd::geteuid().as_raw()));
+    }
+
+    /// `access`, for each mode of a file and of a directory.
+    #[test]
+    fn access_is_the_systems() {
+        let dir = std::env::temp_dir().join(format!("crt-access-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("d")).unwrap();
+        std::fs::write(dir.join("f"), "x").unwrap();
+        for name in ["f", "d", "none"] {
+            let p = dir.join(name);
+            for bits in [0o000, 0o100, 0o200, 0o300, 0o400, 0o500, 0o600, 0o700, 0o007, 0o070] {
+                if name != "none" {
+                    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(bits)).unwrap();
+                }
+                for mode in 0..8 {
+                    let c = nix::unistd::access(&p, nix::unistd::AccessFlags::from_bits_truncate(mode));
+                    // (a file that others may run; a directory to write in that may not be entered)
+                    let differs = name == "f" && mode & 1 != 0 && bits & 0o111 != 0 && bits & 0o100 == 0
+                        || name == "d" && mode & 2 != 0 && bits & 0o300 == 0o200;
+                    if !differs {
+                        let ours = posix::may(&p, mode).map_err(|e| abi::errno_from_io(&e));
+                        assert_eq!(ours, c.map_err(|e| abi::errno_from_host(e as i32)), "{name} {bits:o} {mode}");
+                    }
+                }
+            }
+        }
+        std::fs::set_permissions(dir.join("d"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(std::fs::read_dir(dir.join("d")).unwrap().count(), 0);
+        assert!(posix::may(std::path::Path::new("/dev/null"), 6).is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn utimes_sets_both_times() {
+        let p = std::env::temp_dir().join(format!("crt-utimes-{}", std::process::id()));
+        std::fs::write(&p, "x").unwrap();
+        with(|m| {
+            let name = m.new_bytes(&[p.to_str().unwrap().as_bytes(), b"\0"].concat());
+            let t: Ptr = m.malloc(32);
+            for (i, v) in [-5i64, 250_000, 1_700_000_000, 999_999].into_iter().enumerate() {
+                m.st(t.add(i as i64 * 8), v);
+            }
+            for mode in [0o600, 0o200, 0o400] {
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+                assert_eq!(posix::utimes(m.mem, m.core, name, t), 0);
+                let md = std::fs::metadata(&p).unwrap();
+                assert_eq!((md.atime(), md.atime_nsec()), (-5, 250_000_000));
+                assert_eq!((md.mtime(), md.mtime_nsec()), (1_700_000_000, 999_999_000));
+            }
+            assert_eq!(posix::utimes(m.mem, m.core, name, Ptr::NULL), 0);
+            assert!(std::fs::metadata(&p).unwrap().mtime() > 1_700_000_000);
+        });
+        std::fs::remove_file(&p).unwrap();
     }
 }

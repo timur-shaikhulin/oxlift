@@ -8,8 +8,8 @@ also compiled to ClangIR, and `cir-rust`, which knows C's types, writes
 the API over those functions ("A library", below). The crate is
 `#![forbid(unsafe_code)]` and depends on the runtime `crt`
 (`lang/c/crt`), whose library part has no `unsafe` either: the operating
-system comes through `std`, `nix` on Unix, and `file-guard` and `jiff` on
-Windows. Only crt's module `host`,
+system comes through `std`, on Linux also `nix`, and on Windows `file-guard`
+and `jiff`. Only crt's module `host`,
 which the test programs alone use (the terminal, resource limits, ...),
 calls C with `unsafe`; a library crate such as `ox-sqlite` holds crt
 without `host` (as `src/crt/`) and forbids `unsafe_code` at its root.
@@ -170,8 +170,11 @@ double` values (clang is told to make none of the first kind:
   keeps the file to it: a connection the child opens beside it is refused until
   the copy is closed. A daemon opens its databases after the `fork`.
 * **The operating system** (D47; 2026-12-20): through
-  `std`, `nix` on Unix, and on Windows `file-guard`, `jiff` (the name of the
-  system's time zone) and `jiff-tzdb` (the zones' files), with no `unsafe`. `crt::linux_abi` maps Linux x86-64 guest ABI
+  `std`, on Linux `nix` (the file lock), and on Windows `file-guard`, `jiff` (the
+  name of the system's time zone) and `jiff-tzdb` (the zones' files), with no
+  `unsafe`. What `std` has no function for is found out in another way: the
+  user is who owns a pipe just made, and whether a file may be written is
+  tried. crt's tests compare that with the system's own calls. `crt::linux_abi` maps Linux x86-64 guest ABI
   constants and errnos onto every supported host (`x86_64-unknown-linux-gnu`,
   `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`,
   `x86_64-pc-windows-msvc`, and `aarch64-pc-windows-msvc`), rejecting
@@ -261,24 +264,29 @@ This is a commitment to the crates' users: with the default features, no
 `unsafe` in the crates **and none in any crate they depend on**. It is kept for
 the crates' own source, which forbids it. It is **not yet kept for what they
 depend on**: the operating system's calls still come through crates that use
-`unsafe` (`nix` with `libc`; on Windows `file-guard` with `winapi`, and `jiff`
-for the name of the time zone), and `ox-rusqlite` has two places that `std`'s `thread_local!`
-expands to. They are being replaced.
+`unsafe` on Linux (`nix` with `libc`, for the file lock) and on Windows
+(`file-guard` with `winapi`, and `jiff` for the name of the time zone). They are
+being replaced. On macOS it is kept.
 
 Where it stands is a list, not a promise:
 [libs/sqlite/unsafe.txt](../libs/sqlite/unsafe.txt) names every crate of the
 tree, for each target the crates build for, with its version and how many
-times `unsafe` is in it. The gate `no_unsafe` (`core/no_unsafe.sh`) holds it:
+times `unsafe` is in it. The gate `no_unsafe` (`core/no_unsafe.sh`) holds it.
+Each rule is tried on a fault planted for it each time the gate runs:
 
 - It counts **after macro expansion**. `#![forbid(unsafe_code)]` does not see
   `unsafe` that another crate's macro puts into a crate, and says nothing of
   dependencies. Counted too: foreign blocks, `#[no_mangle]` and its like, and
-  assembly beside the functions; and what runs while a crate is built.
+  assembly beside the functions; what runs while a crate is built; a crate that
+  links a native library; and the file by which a process can write its own
+  memory in safe Rust (`/proc/self/mem`).
+- It looks at **the debug build and the release build**: code can be in one of
+  them only.
 - What it finds must be the list **to the letter**. A crate that is not in it,
   another version, another count and a line that is out of date all fail.
 - **The list only gets shorter.** A pull request with more `unsafe` in any
   package than before cannot be merged. There is no switch for an exception.
-- The library's own crates are also checked with every feature.
+- The library's own crates are also checked with every feature, on every target.
 
 What it does not say:
 

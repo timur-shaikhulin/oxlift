@@ -270,8 +270,9 @@ def run(cmd, code, cwd=None):
 
 def crt_dependencies(crt):
     """The safe runtime's own [dependencies] and [target.'cfg(...)'.dependencies]
-    lines (lang/c/crt/Cargo.toml: nix on Unix, file-guard and jiff on Windows):
-    a library crate that folds crt in depends on what crt does.
+    lines (lang/c/crt/Cargo.toml: nix on Linux, file-guard and jiff on Windows):
+    a library crate that folds crt in depends on what crt does, but for the
+    feature `host`'s, which is not in it.
     Returns (plain_lines, target_sections)."""
     plain, target_blocks = [], []
     section = None
@@ -287,12 +288,16 @@ def crt_dependencies(crt):
                 if re.fullmatch(r"\[target\..+\.dependencies\]", section):
                     cur_target = [section]
                 continue
+            if "optional = true" in line:
+                continue
             if section == "[dependencies]" and line.strip():
                 plain.append(line)
             elif cur_target is not None and line.strip():
                 cur_target.append(line)
     if cur_target is not None:
         target_blocks.append("\n".join(cur_target))
+    # (a section of nothing else is left out)
+    target_blocks = [b for b in target_blocks if any(re.match(r"[\w-]+ =", x) for x in b.splitlines())]
     return "\n".join(plain), "\n\n".join(target_blocks)
 
 

@@ -11,7 +11,7 @@ gates. Keep it plain: it is the first thing a new user reads.
 SQLite @SQLITE_VERSION@, translated to safe Rust, with SQLite's own API. The
 database engine and its C API are Rust code, and the crate's root says
 `#![forbid(unsafe_code)]`: no `unsafe` anywhere in it. The operating system
-is reached through `std`, plus `nix` on Unix, and `file-guard` and `jiff`
+is reached through `std`, plus `nix` on Linux, and `file-guard` and `jiff`
 on Windows.
 
 For rusqlite's API over the same engine, use
@@ -80,8 +80,8 @@ access outside that memory and a handle used after its object was freed
 stop with a panic; a bug that stays inside the engine's memory can spoil
 the engine's own data, as it would in C, and nothing else.
 There is no `unsafe` code in the crate, the runtime included: files and
-locks go through `std`, `nix` on Unix (`F_OFD_*` on Linux, OFD `flock` on
-macOS), `file-guard` byte-range locking on Windows. Local time is the
+locks go through `std` (on macOS the lock is `flock`), `nix` on Linux
+(`F_OFD_*` locks), `file-guard` byte-range locking on Windows. Local time is the
 runtime's own; on Windows `jiff` and `jiff-tzdb` name the system's zone and
 bring the zones' data. Those are its only dependencies.
 Nothing in the crate is written by hand. A new SQLite release is a new run
@@ -156,7 +156,7 @@ an FTS5 tokenizer and a page cache written in safe Rust.
   the engine with `opt-level = 1` (`[profile.dev.package.ox-sqlite]`).
 - Self-contained: the safe runtime (`crt`) is folded inside `src/crt/` (with
   its Linux x86-64 guest ABI mapping in `src/crt/linux_abi.rs`). Only
-  `nix` on Unix, and `file-guard`, `jiff` and `jiff-tzdb` (local time) on
+  `nix` on Linux, and `file-guard`, `jiff` and `jiff-tzdb` (local time) on
   Windows are required.
 
 ## Configuration
