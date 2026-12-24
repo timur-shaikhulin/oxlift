@@ -560,9 +560,10 @@ pub struct Core {
     dead: bool,
     /// `live_handle` refused a handle: the program itself did not stop
     refused: bool,
-    /// the handle `live_handle` found live last, until its block is freed
-    /// (`release`): the calls on a statement come one after the other
-    known: Ptr,
+    /// the two handles `live_handle` found live last, until their blocks are
+    /// freed (`release`): the calls on a statement come one after the other,
+    /// those of a function in turns on its context and its argument
+    known: [Ptr; 2],
 }
 
 static NEXT_CORE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -1219,8 +1220,10 @@ impl M<'_> {
     pub(crate) fn release(&mut self, p: Ptr) {
         let b = self.live(p, "free");
         self.set_hdr(p.off(), &Block { live: false, ..b });
-        if b.serial == self.known.serial() {
-            self.known = Ptr::NULL;
+        for k in &mut self.known {
+            if b.serial == k.serial() {
+                *k = Ptr::NULL;
+            }
         }
         match slot_of(b.len) {
             Slot::Small(bin, _) => self.bins[bin].push(p.off()),
@@ -1456,7 +1459,7 @@ impl Core {
             posix: posix::State::default(),
             dead: false,
             refused: false,
-            known: Ptr::NULL,
+            known: [Ptr::NULL; 2],
         }
     }
 
@@ -1767,18 +1770,18 @@ impl Core {
     }
     #[inline]
     pub fn live_handle(&mut self, mem: &mut [u8], p: Ptr) {
-        if p != self.known {
+        if p != self.known[0] && p != self.known[1] {
             self.test_handle(mem, p);
         }
     }
 
-    /// `live_handle` for another handle than the last.
+    /// `live_handle` for another handle than the last two.
     #[inline(never)]
     fn test_handle(&mut self, mem: &mut [u8], p: Ptr) {
         self.refused = true;
         M { mem, core: self }.live_handle(p);
         self.refused = false;
-        self.known = p;
+        self.known = [p, self.known[0]];
     }
 
     /// The program panicked: what it was changing is half changed, in its

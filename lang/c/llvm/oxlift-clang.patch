@@ -12948,10 +12948,10 @@ index 0000000000..ed770db01a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..0ea4edb1f0
+index 0000000000..fead7d17e8
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,11217 @@
+@@ -0,0 +1,11254 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -14491,12 +14491,49 @@ index 0000000000..0ea4edb1f0
 +
 +    /// The arguments of a call, as rusqlite's `Values`.
 +    pub struct Values<'a> {
-+        args: Vec<RawValue<'a>>,
++        args: Args<'a>,
++    }
++
++    /// One or two arguments, as most functions have, need no memory of
++    /// their own.
++    enum Args<'a> {
++        One([RawValue<'a>; 1]),
++        Two([RawValue<'a>; 2]),
++        Any(Vec<RawValue<'a>>),
++    }
++
++    impl<'a> std::ops::Deref for Args<'a> {
++        type Target = [RawValue<'a>];
++
++        fn deref(&self) -> &[RawValue<'a>] {
++            match self {
++                Args::One(a) => a,
++                Args::Two(a) => a,
++                Args::Any(a) => a,
++            }
++        }
++    }
++
++    impl std::ops::DerefMut for Args<'_> {
++        fn deref_mut(&mut self) -> &mut Self::Target {
++            match self {
++                Args::One(a) => a,
++                Args::Two(a) => a,
++                Args::Any(a) => a,
++            }
++        }
 +    }
 +
 +    impl<'a> Values<'a> {
 +        pub(crate) fn new(lib: &LentLib<'a>, args: &[l1::Val]) -> Values<'a> {
-+            Values { args: args.iter().map(|&v| RawValue::new(lib, v)).collect() }
++            let arg = |v: l1::Val| RawValue::new(lib, v);
++            Values {
++                args: match *args {
++                    [a] => Args::One([arg(a)]),
++                    [a, b] => Args::Two([arg(a), arg(b)]),
++                    _ => Args::Any(args.iter().map(|&v| arg(v)).collect()),
++                },
++            }
 +        }
 +
 +        /// The number of arguments.
