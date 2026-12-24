@@ -1,8 +1,9 @@
 #!/bin/bash
 # Safe-mode external/stress test suite (safe_ext, SAFE-2D):
-# Covers 6 groups against ox-sqlite and SQLite translated:
+# Covers 7 groups against ox-sqlite and SQLite translated:
 #   1. mp_wal_crash: 4 processes on one WAL file (one at a time, D40) + 4 threads on one (one instance, D46) + real SIGKILL crash recovery (with C sqlite3 parity)
 #   2. c_interop: two-way C<->ox-sqlite WAL handover (C refused while ox-sqlite holds the file) + PRAGMA mmap_size (as C's) + VACUUM shrink
+#      c_beside: C and ox-sqlite on one file at the same time, in WAL mode and with a rollback journal, by std's lock and with the feature byte_range_locks: whoever has it, the other is refused, and no row is lost
 #   3. dbfuzz: fuzzdata1..8.db & dbfuzz2-seed1.db through ox-sqlite public API + the translated dbfuzz/dbfuzz2 vs C
 #   4. oom_ioerr: sqlite3_hard_heap_limit64 OOM sweeps + safe VFS IOERR_WRITE/FULL/SHORT_READ fault sweeps
 #   5. fuzzcheck_deep: 5-mode FUZZCHECK_DEEP=1 (231,955 cases matched vs C)
@@ -125,6 +126,15 @@ run_mp_wal_crash() {
     echo "FAIL mp_wal_crash (C parity on crash.db: got [$c_crash], expected [ok / $expected])"
     return 1
   fi
+  # (on Linux C is kept out of a file of ours, also after a crash, by a link in
+  # the place of its journal: removed, as the README says, it is C's)
+  if [ -L "$d/crash_raw_c.db-journal" ]; then
+    if "$cshell" -batch "$d/crash_raw_c.db" "SELECT count(*) FROM c;" > /dev/null 2>&1; then
+      echo "FAIL mp_wal_crash (C was not kept out of crash_raw_c.db)"
+      return 1
+    fi
+    rm "$d/crash_raw_c.db-journal"
+  fi
   # C recovers uncheckpointed crashed WAL FIRST from crash_raw_c.db, then checks integrity and row contiguity
   local raw_c
   raw_c=$("$cshell" -batch -noheader "$d/crash_raw_c.db" \
@@ -137,6 +147,20 @@ run_mp_wal_crash() {
     return 1
   fi
   echo "pass mp_wal_crash ($(tr -s ' ' < "$d/rust.out"), C recovery of live SIGKILL WAL ok)"
+}
+
+# C and ox-sqlite on one file at the same time, by std's lock and by fcntl's
+run_c_beside() {
+  local d=$out/run/c_beside f
+  for f in std fcntl; do
+    mkdir -p "$d/$f"
+    "$([ $f = std ] && echo "$bin" || echo "$bin_fcntl")" c-beside --dir "$d/$f" --c-shell "$cshell" > "$d/$f.out" 2>&1 || {
+      echo "FAIL c_beside ($f)"
+      tail -20 "$d/$f.out"
+      return 1
+    }
+  done
+  echo "pass c_beside ($(cat "$d/std.out"); $(cat "$d/fcntl.out"))"
 }
 
 run_c_interop() {
@@ -192,7 +216,9 @@ group dbfuzz_build run_dbfuzz
 group feature_matrix run_feature_matrix
 
 # Build C reference sqlite3 shell + stage & build libs/sqlite/tests/ext binary.
-"$cc" -O2 -march=x86-64 -w "-I$a" $SQLITE_CRATE_OPTIONS "$a/sqlite3.c" "$a/shell.c" -lpthread -ldl -lm \
+# (with SQLite's own file access, `unix`, as programs have it: the crates'
+# options name `unix-excl`, which is another program's only by its choice)
+"$cc" -O2 -march=x86-64 -w "-I$a" $SQLITE_CRATE_OPTIONS -USQLITE_DEFAULT_UNIX_VFS "$a/sqlite3.c" "$a/shell.c" -lpthread -ldl -lm \
   -o "$out/bin/sqlite3.c" > "$out/c_shell.log" 2>&1 &
 cpid=$!
 
@@ -200,7 +226,8 @@ cp libs/sqlite/tests/ext/src/main.rs "$out/runner/src/main.rs"
 sed "s|@CRATE_PATH@|$crate|g" libs/sqlite/tests/ext/Cargo.toml > "$out/runner/Cargo.toml"
 (
   export CC=/bin/false CXX=/bin/false CARGO_TARGET_DIR="$out/target"
-  cd "$out/runner" && cargo build --release $CARGO_OFFLINE --quiet
+  cd "$out/runner" && cargo build --release $CARGO_OFFLINE --quiet --features byte_range_locks &&
+    cp "$CARGO_TARGET_DIR/release/safe_ext" "$out/bin/safe_ext_fcntl" && cargo build --release $CARGO_OFFLINE --quiet
 ) > "$out/runner_build.log" 2>&1 || {
   wait $cpid 2>/dev/null || true
   echo "FAIL safe_ext (runner cargo build failed; see $out/runner_build.log)"
@@ -211,6 +238,7 @@ sed "s|@CRATE_PATH@|$crate|g" libs/sqlite/tests/ext/Cargo.toml > "$out/runner/Ca
 wait $cpid || { echo "FAIL safe_ext (C shell compile failed; see $out/c_shell.log)"; tail -20 "$out/c_shell.log"; kill $(jobs -p) 2>/dev/null; exit 1; }
 
 bin=$out/target/release/safe_ext
+bin_fcntl=$out/bin/safe_ext_fcntl
 cshell=$out/bin/sqlite3.c
 
 run_dbfuzz_api() {
@@ -226,6 +254,7 @@ run_dbfuzz_api() {
 # what needs the runner, at once
 group mp_wal_crash run_mp_wal_crash
 group c_interop run_c_interop
+group c_beside run_c_beside
 group oom_ioerr run_oom_ioerr
 group dbfuzz_api run_dbfuzz_api
 wait
@@ -238,6 +267,7 @@ report() {   # NAME: its result, pass or fail
 }
 report mp_wal_crash || fail=$((fail + 1))
 report c_interop || fail=$((fail + 1))
+report c_beside || fail=$((fail + 1))
 if [ "$(cat "$r/dbfuzz_api.rc")" = 0 ] && [ "$(cat "$r/dbfuzz_build.rc")" = 0 ]; then
   echo "pass dbfuzz (API + safe translated dbfuzz($(ls "$t"/test/fuzzdata*.db | wc -l) DBs) & dbfuzz2 match C)"
 else
@@ -248,5 +278,5 @@ report oom_ioerr || fail=$((fail + 1))
 report fuzzcheck_deep || fail=$((fail + 1))
 report feature_matrix || fail=$((fail + 1))
 
-echo "== $((6 - fail)) passed, $fail failed"
+echo "== $((7 - fail)) passed, $fail failed"
 [ "$fail" -eq 0 ]

@@ -243,6 +243,15 @@ for p in "${pkgs[@]}"; do
   else
     flunk "$p: tests (see $check/$p.test.log)"; tail -25 "$check/$p.test.log"
   fi
+  # and with the runtime's own features, which change what is under everything
+  if [ -n "${LANG_RUNTIME_FEATURES:-}" ]; then
+    if CARGO_TARGET_DIR=$out/target cargo test --release $CARGO_OFFLINE --quiet --manifest-path "$out/$p/Cargo.toml" \
+         --features "$LANG_RUNTIME_FEATURES" > "$check/$p.test.runtime.log" 2>&1; then
+      pass "$p: tests with $LANG_RUNTIME_FEATURES ($(grep -E '^test result' "$check/$p.test.runtime.log" | awk '{ s += $4 } END { print s }') passed)"
+    else
+      flunk "$p: tests with $LANG_RUNTIME_FEATURES (see $check/$p.test.runtime.log)"; tail -25 "$check/$p.test.runtime.log"
+    fi
+  fi
   rm -f "$out/$p/Cargo.lock"
 done
 

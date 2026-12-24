@@ -50,5 +50,7 @@ LANG_SRC=$LLVM_SRC
 LANG_BUILD=$LLVM_BUILD
 # the runtime as a crate holds it: its folder in src/ and its files
 LANG_RUNTIME_IN_CRATE=crt
+# the features it brings into the crate (its Cargo.toml): tested with and without
+LANG_RUNTIME_FEATURES=byte_range_locks
 LANG_RUNTIME_FILES="mod.rs c.rs fmt.rs linux_abi.rs objects.rs ops.rs posix.rs zone.rs"
 export LANG_TRANSLATOR LANG_TRANSLATOR_2 LANG_RUNTIME LANG_SRC LANG_BUILD LANG_RUNTIME_IN_CRATE LANG_RUNTIME_FILES

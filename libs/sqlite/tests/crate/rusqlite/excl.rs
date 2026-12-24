@@ -243,6 +243,15 @@ fn a_read_only_connection_never_changes_the_file() -> Result<()> {
     Ok(())
 }
 
+/// Where the journal of a database is now: on Linux, while the database is
+/// used, its name is a link that keeps other programs out, and the journal has
+/// another one.
+fn journal_of(db: &std::path::Path) -> std::path::PathBuf {
+    let named = |end: &str| std::path::PathBuf::from(format!("{}{end}", db.display()));
+    let link = std::fs::symlink_metadata(named("-journal")).is_ok_and(|md| md.is_symlink());
+    named(if link { "-journal-ox" } else { "-journal" })
+}
+
 #[test]
 fn a_read_only_connection_leaves_a_crashed_file_as_it_is() -> Result<()> {
     let d = dir("ro-crashed");
@@ -255,7 +264,7 @@ fn a_read_only_connection_leaves_a_crashed_file_as_it_is() -> Result<()> {
          PRAGMA cache_size = 10; BEGIN; UPDATE t SET b = zeroblob(500);",
     )?;
     std::fs::copy(&live, &hot).unwrap();
-    std::fs::copy(beside(&live, "-journal"), beside(&hot, "-journal")).unwrap();
+    std::fs::copy(journal_of(&live), beside(&hot, "-journal")).unwrap();
     drop(w);
     let before = std::fs::read(&hot).unwrap();
     let ro = Connection::open_with_flags(&hot, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -1353,8 +1362,8 @@ fn a_file_opened_by_the_unix_vfs_is_shared_with_other_processes() -> Result<()> 
             db.execute(&format!("INSERT INTO {t} VALUES (2)"), [])?;
             assert_eq!(probe(&path), shared(2), "{mode} {by}");
             // (another process that shares it too reads until the writer needs
-            // the file for itself; on macOS a lock is the whole file's)
-            if cfg!(target_os = "linux") {
+            // the file for itself; without `byte_range_locks` a lock is the whole file's)
+            if cfg!(all(target_os = "linux", feature = "byte_range_locks")) {
                 db.execute_batch(&format!("BEGIN; INSERT INTO {t} VALUES (3)"))?;
                 assert_eq!(probe(Path::new(&uri(&path))), shared(2), "{mode} {by}");
                 assert_eq!(probe(&path), busy, "{mode} {by}"); // (it would keep the file)
@@ -1513,9 +1522,9 @@ fn writers(mode: &str) -> Result<()> {
 
 /// Closing the last connection, SQLite goes from reading the file to having it
 /// alone, copies the log into it and removes that. Nobody else may have the
-/// file in between: the log would be taken from under them. (Linux: the locks
-/// of these handles are others than SQLite's there.)
-#[cfg(not(target_os = "linux"))]
+/// file in between: the log would be taken from under them. (With `byte_range_locks`
+/// the locks of these handles are others than SQLite's.)
+#[cfg(not(all(target_os = "linux", feature = "byte_range_locks")))]
 #[test]
 fn nobody_has_the_file_as_its_log_is_closed() -> Result<()> {
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -1568,6 +1577,8 @@ fn nobody_has_the_file_as_its_log_is_closed() -> Result<()> {
 /// A connection that would keep the file reads it beside another one that
 /// shares it and beside another process: it writes nothing then, but reads on
 /// after its transaction, and leaves the others reading when it is closed.
+/// (On Linux without `byte_range_locks` who can write has the file for itself.)
+#[cfg(any(not(target_os = "linux"), feature = "byte_range_locks"))]
 #[test]
 fn a_transaction_ends_beside_other_readers() -> Result<()> {
     use std::io::{BufRead, Write};
@@ -1593,8 +1604,9 @@ fn a_transaction_ends_beside_other_readers() -> Result<()> {
     assert!(lines.any(|l| l.contains("READER reads")));
     let db = Connection::open(&path)?;
     db.busy_timeout(Duration::ZERO)?;
-    // (macOS: a lock is the whole file's, and to write needs all of it)
-    let writes = |r: Result<()>| assert!(r.is_ok() || !cfg!(target_os = "linux") && code(r) & 0xff == 5);
+    // (without `byte_range_locks` a lock is the whole file's, and to write needs
+    // all of it)
+    let writes = |r: Result<()>| assert!(r.is_ok() || !cfg!(all(target_os = "linux", feature = "byte_range_locks")) && code(r) & 0xff == 5);
     for end in ["ROLLBACK", "COMMIT", "INSERT INTO t VALUES (1); COMMIT"] {
         writes(db.execute_batch("BEGIN IMMEDIATE"));
         let mut s = db.prepare("SELECT x FROM t")?;

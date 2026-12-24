@@ -599,6 +599,15 @@ fn child_reader() {
     let _ = std::io::stdin().read_line(&mut String::new());
 }
 
+/// Where the journal of a database is now: on Linux, while the database is
+/// used, its name is a link that keeps other programs out, and the journal has
+/// another one.
+fn journal_of(db: &std::path::Path) -> std::path::PathBuf {
+    let named = |end: &str| std::path::PathBuf::from(format!("{}{end}", db.display()));
+    let link = std::fs::symlink_metadata(named("-journal")).is_ok_and(|md| md.is_symlink());
+    named(if link { "-journal-ox" } else { "-journal" })
+}
+
 #[test]
 fn a_crashed_transaction_is_not_read_beside_another_reader() {
     // A crash leaves a part of a transaction in the file and its journal
@@ -610,7 +619,7 @@ fn a_crashed_transaction_is_not_read_beside_another_reader() {
     let dir = std::env::temp_dir().join(format!("ox-sqlite-l1-hot-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let (file, journal) = (dir.join("a.db"), dir.join("a.db-journal"));
+    let file = dir.join("a.db");
     let path = CString::new(file.to_str().unwrap()).unwrap();
     let rw = OpenFlags(SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
     let mut l = Library::new();
@@ -618,9 +627,9 @@ fn a_crashed_transaction_is_not_read_beside_another_reader() {
     exec(&mut l, db, c"CREATE TABLE t(b, c); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000) INSERT INTO t SELECT '', randomblob(300) FROM n");
     // what a crash in the middle of a transaction leaves
     exec(&mut l, db, c"PRAGMA cache_size = 10; BEGIN; UPDATE t SET b = 'x'");
-    let crashed = (std::fs::read(&file).unwrap(), std::fs::read(&journal).unwrap());
+    let crashed = (std::fs::read(&file).unwrap(), std::fs::read(journal_of(&file)).unwrap());
     exec(&mut l, db, c"ROLLBACK");
-    assert!(!journal.exists());
+    assert!(!journal_of(&file).exists());
     assert_ne!(std::fs::read(&file).unwrap(), crashed.0);
     assert_eq!(l.sqlite3_close(db), Ok(()));
 
@@ -635,7 +644,7 @@ fn a_crashed_transaction_is_not_read_beside_another_reader() {
     let mut said = BufReader::new(child.stdout.take().unwrap()).lines();
     assert!(said.any(|l| l.unwrap().contains("READING")));
     std::fs::OpenOptions::new().write(true).open(&file).unwrap().write_all(&crashed.0).unwrap();
-    std::fs::write(&journal, &crashed.1).unwrap();
+    std::fs::write(journal_of(&file), &crashed.1).unwrap();
 
     let sql = c"SELECT sum(length(b)) FROM t";
     let db = l.sqlite3_open_v2(&path, rw, Some("unix")).unwrap();
@@ -643,7 +652,9 @@ fn a_crashed_transaction_is_not_read_beside_another_reader() {
     assert_eq!(r.expect_err("the crashed rows were read").code & 0xff, SQLITE_BUSY);
     let ro = l.sqlite3_open_v2(&path, OpenFlags::SQLITE_OPEN_READONLY, None).unwrap();
     let r = l.sqlite3_exec(ro, sql, None);
-    assert_eq!(r.expect_err("the crashed rows were read").code & 0xff, SQLITE_READONLY);
+    // (on Linux without `byte_range_locks` who can write has the file for itself)
+    let code = r.expect_err("the crashed rows were read").code & 0xff;
+    assert!(code == SQLITE_READONLY || cfg!(target_os = "linux") && code == SQLITE_BUSY, "{code}");
     assert_eq!(l.sqlite3_close(ro), Ok(()));
 
     // the other reader goes: rolled back, nothing of the crashed one is left
@@ -654,7 +665,7 @@ fn a_crashed_transaction_is_not_read_beside_another_reader() {
     assert_eq!(l.sqlite3_step(s), Ok(Step::Row));
     assert_eq!((l.sqlite3_column_int64(s, 0), l.sqlite3_column_int64(s, 1)), (1000, 0));
     assert_eq!(l.sqlite3_finalize(s), Ok(()));
-    assert!(!journal.exists());
+    assert!(!journal_of(&file).exists());
     assert_eq!(integrity_ok(&mut l, db), "ok");
     assert_eq!(l.sqlite3_close(db), Ok(()));
     std::fs::remove_dir_all(&dir).unwrap();

@@ -96,7 +96,7 @@ OTHER_TARGET = _read_lock("OTHER_TARGET", "i686-unknown-linux-gnu")
 EXPECTED_MSRV = _read_lock("RUST_MIN_VERSION", "1.93.0")
 CRT_FILES = ("mod.rs", "c.rs", "fmt.rs", "linux_abi.rs", "objects.rs", "ops.rs", "posix.rs", "zone.rs")
 SAFE_DEPS = {
-    "ox-sqlite": ({"jiff", "jiff-tzdb", "nix", "file-guard"}, set()),
+    "ox-sqlite": ({"jiff", "jiff-tzdb", "file-guard"}, {"nix"}),
     "ox-rusqlite": (
         {"ox-sqlite"},
         {
@@ -284,7 +284,7 @@ def cmd_crate(_args):
         for feat in RUSQLITE_FEATURES:
             run(["cargo", "test", "--features", feat, "--test", "features", "--quiet"], cwd=rusq, env=env)
         run(
-            ["cargo", "test", "--release", "--all-features", "--test", "features", "--test", "level2", "--quiet"],
+            ["cargo", "test", "--release", "--all-features", "--test", "features", "--test", "level2", "--test", "excl", "--quiet"],
             cwd=rusq,
             env=env,
         )
@@ -524,6 +524,8 @@ def cmd_safe_ext(_args):
         cshell = td_path / "bin" / cshell_name
         cshell.parent.mkdir(parents=True)
         opts = load_sqlite_options(windows=(os.name == "nt"))
+        # (with SQLite's own file access, `unix`, as programs have it)
+        opts = [o for o in opts if not o.startswith("-DSQLITE_DEFAULT_UNIX_VFS=")]
         compile_c_sqlite_shell(amalg_dir, cshell, opts)
 
         runner_dir = td_path / "runner"
@@ -547,6 +549,10 @@ def cmd_safe_ext(_args):
         got_crash = r_crash.stdout.replace("\r\n", "\n").strip()
         if got_crash != f"ok\n{expected}":
             raise AssertionError(f"mp_wal_crash C parity mismatch: got {got_crash!r}, expected {'ok\\n' + expected!r}")
+        # (on Linux C is kept out of a file of ours by a link in the place of
+        # its journal, also after a crash: removed, as the README says, it is C's)
+        if (mp_dir / "crash_raw_c.db-journal").is_symlink():
+            (mp_dir / "crash_raw_c.db-journal").unlink()
         r_raw = run(
             [
                 cshell,
@@ -566,6 +572,11 @@ def cmd_safe_ext(_args):
         # 2. c-interop
         run([safe_ext_bin, "c-interop", "--dir", td_path / "c_interop", "--c-shell", cshell])
         print("pass safe_ext c_interop", flush=True)
+        run([safe_ext_bin, "c-beside", "--dir", td_path / "c_beside", "--c-shell", cshell])
+        if sys.platform == "linux":
+            run(["cargo", "build", "--release", "--features", "byte_range_locks", "--manifest-path", runner_dir / "Cargo.toml"])
+            run([safe_ext_bin, "c-beside", "--dir", td_path / "c_beside_fcntl", "--c-shell", cshell])
+        print("pass safe_ext c_beside", flush=True)
 
         # 3. dbfuzz-api
         run([safe_ext_bin, "dbfuzz-api", "--corpus"] + corpus_files)

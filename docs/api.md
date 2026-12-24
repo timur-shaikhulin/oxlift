@@ -177,7 +177,7 @@ behind rusqlite's feature names (`chrono`, `time`, `jiff`, `url`, `uuid`,
 `serde_json`, `i128_blob`: the safe crate's optional dependencies, D34).
 
 The safe crate's dependencies are these and nothing else:
-on Linux `nix`, and on Windows `file-guard`, `jiff` and `jiff-tzdb` (the operating
+on Windows `file-guard`, `jiff` and `jiff-tzdb` (the operating
 system), the two `fallible-*` iterator
 crates, and the optional conversions; gate `crate` checks the manifest
 against that list (`SAFE_DEPS`, core/repo.py) and that no Rust
@@ -290,8 +290,8 @@ that need `unsafe` by design not applicable, D41).
 
 Instances and files (D31): two instances in one process lock a file as two
 processes would. POSIX record locks belong to the process, so crt takes
-open file description locks (`F_OFD_*`) through one description per file
-and instance: an instance's connections share its locks, other instances
+the lock of an open file description (`std`'s, or with the feature
+`byte_range_locks` `F_OFD_*`), one description per file and process: an instance's connections share its locks, other instances
 are excluded (found by rusqlite's `test_default_busy`). A file open in one
 instance can be open in, or attached to, another, in WAL mode too: crt
 shares the `-shm` file's map between them (safe.md). The default VFS keeps a

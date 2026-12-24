@@ -394,4 +394,34 @@ mod against_the_system {
         });
         std::fs::remove_file(&p).unwrap();
     }
+
+    /// Another program's locks, SQLite's in C (here: this process's own by
+    /// `fcntl`), are seen in /proc/locks; `std`'s are none of those.
+    #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+    #[test]
+    fn locks_by_fcntl_are_found() {
+        use super::super::posix::foreign;
+        let p = std::env::temp_dir().join(format!("crt-foreign-{}", std::process::id()));
+        std::fs::write(&p, "x").unwrap();
+        let open = || std::fs::OpenOptions::new().read(true).write(true).open(&p).unwrap();
+        let (f, g) = (open(), open());
+        let lock = |ty: i32| {
+            let fl = nix::libc::flock { l_type: ty as i16, l_whence: 0, l_start: 1 << 30, l_len: 1, l_pid: 0 };
+            nix::fcntl::fcntl(&g, nix::fcntl::FcntlArg::F_OFD_SETLK(&fl)).unwrap();
+        };
+        f.try_lock().unwrap();
+        assert!(!foreign::locks(&f, true));
+        for (ty, reading, any) in [(nix::libc::F_RDLCK, false, true), (nix::libc::F_WRLCK, true, true), (nix::libc::F_UNLCK, false, false)] {
+            lock(ty);
+            assert_eq!((foreign::locks(&f, false), foreign::locks(&f, true)), (reading, any), "{ty}");
+        }
+        std::fs::remove_file(&p).unwrap();
+        // a file system whose files have another device there than `stat` says
+        // (btrfs): it is the one this process's own lock has
+        let all = "1: FLOCK  ADVISORY  WRITE 77 00:2a:512 0 EOF\n2: POSIX  ADVISORY  READ 5 00:2a:512 0 EOF\n\
+                   3: POSIX  ADVISORY  WRITE 6 08:01:512 0 EOF\n4: -> OFDLCK ADVISORY  WRITE -1 00:2a:513 0 EOF\n";
+        assert!(!foreign::found(all, 0x99, 512, 77, false) && foreign::found(all, 0x99, 512, 77, true));
+        assert!(!foreign::found(all, 0x99, 512, 78, true) && foreign::found(all, 0x801, 512, 77, false));
+        assert!(!foreign::found("", 1, 1, 1, true) && !foreign::found("nonsense\n1: POSIX", 1, 1, 1, true));
+    }
 }

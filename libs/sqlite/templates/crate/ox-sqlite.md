@@ -11,8 +11,16 @@ gates. Keep it plain: it is the first thing a new user reads.
 SQLite @SQLITE_VERSION@, translated to safe Rust, with SQLite's own API. The
 database engine and its C API are Rust code, and the crate's root says
 `#![forbid(unsafe_code)]`: no `unsafe` anywhere in it. The operating system
-is reached through `std`, plus `nix` on Linux, and `file-guard` and `jiff`
-on Windows.
+is reached through `std`, and on Windows also `file-guard` and `jiff`.
+
+**On Linux, a database your program is using cannot be opened by another
+SQLite program** (the `sqlite3` tool, Python) until your program closes it:
+it says "unable to open database file". Opened read-only, it is kept from them
+only while your program reads. The crate has no `unsafe` code under
+it, so it locks files with what Rust's standard library has, which SQLite in C
+does not see; it keeps such programs out in another way ("Files", below). To
+share files with them by SQLite's own locks, turn on the feature
+`byte_range_locks`; it brings in the crate `nix`, which has `unsafe` code.
 
 For rusqlite's API over the same engine, use
 [ox-rusqlite](@REPO_URL@/tree/main/ox-rusqlite), which is built on this
@@ -80,8 +88,9 @@ access outside that memory and a handle used after its object was freed
 stop with a panic; a bug that stays inside the engine's memory can spoil
 the engine's own data, as it would in C, and nothing else.
 There is no `unsafe` code in the crate, the runtime included: files and
-locks go through `std` (on macOS the lock is `flock`), `nix` on Linux
-(`F_OFD_*` locks), `file-guard` byte-range locking on Windows. Local time is the
+locks go through `std` (its lock is `flock`), and `file-guard` byte-range
+locking on Windows; with the feature `byte_range_locks`, on Linux, through `nix`
+(`F_OFD_*` locks). Local time is the
 runtime's own; on Windows `jiff` and `jiff-tzdb` name the system's zone and
 bring the zones' data. Those are its only dependencies.
 Nothing in the crate is written by hand. A new SQLite release is a new run
@@ -103,11 +112,13 @@ its methods. It covers @API_TYPED@ functions, every function of `sqlite3.h`
 that this configuration builds, and each one is called by a test. Use it
 when you are porting C code, or need what rusqlite's API does not offer.
 
+### Files
+
 One process uses a database file at a time: while a `Library` has a file
 open, another process (the `sqlite3` tool included) is refused it. Inside
 the process any number of libraries can have it open, or attached, in WAL
 mode too: they wait for each other's locks as processes do. A file that is
-not in WAL mode is shared with other processes, by SQLite's own locks, where
+not in WAL mode is shared with other processes, by its locks, where
 it is opened read-only or with the `unix` VFS, and no connection of the
 process has it open in the default way.
 
@@ -123,6 +134,22 @@ As in SQLite, a file in WAL mode has a `-shm` file beside it, also in the
 default way: where that cannot be made, in a directory that cannot be
 written, even a read fails (`SQLITE_READONLY`, or `SQLITE_CANTOPEN` if a log
 was left there).
+
+On Linux, without the feature `byte_range_locks`, other SQLite programs are kept
+out by a link: while a library uses a database, the name of its journal
+(`app.db-journal`) is a symbolic link, at which they give up with "unable to
+open database file", and the library's own journal is `app.db-journal-ox`. A
+file that another program has locked when a library asks for it is refused
+(SQLITE_BUSY). For a file opened read-only or with the `unix` VFS the link is
+there only while it is read or written. If the program is killed, the link stays, until this crate opens
+the file and closes it again. To use the file with another program first: rename
+`app.db-journal-ox` to `app.db-journal` if it is there, else delete
+`app.db-journal`. Do not delete an `app.db-journal-ox`: it may be needed to
+repair the file, as any SQLite journal. The link does not work in a folder the
+program may not write to, nor against a program in another container that has the
+file open first. The lock is on the whole file, and a connection that can
+write takes it for itself even to read: processes with this crate read a file at
+the same time only if they opened it read-only.
 
 ## Tested
 
@@ -156,8 +183,7 @@ an FTS5 tokenizer and a page cache written in safe Rust.
   the engine with `opt-level = 1` (`[profile.dev.package.ox-sqlite]`).
 - Self-contained: the safe runtime (`crt`) is folded inside `src/crt/` (with
   its Linux x86-64 guest ABI mapping in `src/crt/linux_abi.rs`). Only
-  `nix` on Linux, and `file-guard`, `jiff` and `jiff-tzdb` (local time) on
-  Windows are required.
+  `file-guard`, `jiff` and `jiff-tzdb` (local time) on Windows are required.
 
 ## Configuration
 

@@ -200,6 +200,15 @@ fn errors_say_what_rusqlites_say() {
     assert_eq!(failure(&e), (ErrorCode::Unknown, 1, None));
 }
 
+/// Where the journal of a database is now: on Linux, while the database is
+/// used, its name is a link that keeps other programs out, and the journal has
+/// another one.
+fn journal_of(db: &std::path::Path) -> std::path::PathBuf {
+    let named = |end: &str| std::path::PathBuf::from(format!("{}{end}", db.display()));
+    let link = std::fs::symlink_metadata(named("-journal")).is_ok_and(|md| md.is_symlink());
+    named(if link { "-journal-ox" } else { "-journal" })
+}
+
 /// `restore` reads a file whose last transaction a crash cut off, as `open`
 /// does, and one whose address asks for more than reading.
 #[test]
@@ -216,7 +225,7 @@ fn restore_from_a_file_a_crash_left() {
     // (the file and its journal in the middle of the transaction, the
     // journal's count of pages "all there are")
     std::fs::copy(at("a"), at("b")).unwrap();
-    let mut journal = std::fs::read(at("a-journal")).unwrap();
+    let mut journal = std::fs::read(journal_of(&at("a"))).unwrap();
     assert!(journal.len() > 1000);
     if journal[8..12] == [0; 4] {
         journal[8..12].copy_from_slice(&[255; 4]);

@@ -22,6 +22,15 @@ This is an unofficial translation of [SQLite](https://sqlite.org). It is not
 affiliated with or endorsed by the SQLite developers, nor with rusqlite. It
 is not on crates.io yet.
 
+**On Linux, a database your program is using cannot be opened by another
+SQLite program** (the `sqlite3` tool, Python) until your program closes it:
+it says "unable to open database file". Opened read-only, it is kept from them
+only while your program reads. The crate has no `unsafe` code under
+it, so it locks files with what Rust's standard library has, which SQLite in C
+does not see; it keeps such programs out in another way ("Differences", below). To
+share files with them by SQLite's own locks, turn on the feature
+`byte_range_locks`; it brings in the crate `nix`, which has `unsafe` code.
+
 ## A first example
 
 ```rust
@@ -91,7 +100,7 @@ Each runs with `cargo run --example NAME` in the crate's folder.
 - **One process per database file.** While a connection has a file open,
   another process (the `sqlite3` tool included) is refused it. WAL works
   inside the process. A file that is not in WAL mode is shared with others,
-  by SQLite's own locks, where it is opened read-only or with the `unix` VFS
+  by its locks, where it is opened read-only or with the `unix` VFS
   (`file:PATH?vfs=unix`) and no other connection of the process has it open
   in the default way.
   Unlike in SQLite, a file in WAL mode that is open is refused by another
@@ -104,6 +113,23 @@ Each runs with `cargo run --example NAME` in the crate's folder.
   As in SQLite, a file in WAL mode has a `-shm` file beside it: where that
   cannot be made, in a directory that cannot be written, even a read fails
   (`SQLITE_READONLY`, or `SQLITE_CANTOPEN` if a log was left there).
+- **Linux: other SQLite programs are kept out by a link**, unless the feature
+  `byte_range_locks` is on. While a connection uses a database, the name of its
+  journal (`app.db-journal`) is a symbolic link: other programs give up there
+  with "unable to open database file". The crate's own journal is
+  `app.db-journal-ox` meanwhile. A file that another program has locked when a
+  connection asks for it is refused: "database is locked".
+  - If your program is killed, the link stays, until this crate opens the file
+    and closes it again. To use the file with another program first: rename
+    `app.db-journal-ox` to `app.db-journal` if it is there, else delete
+    `app.db-journal`. Do not delete an `app.db-journal-ox`: it may be needed to
+    repair the file, as any SQLite journal.
+  - It does not work in a folder your program may not write to, nor against a
+    program in another container that has the file open first.
+  - A connection opened read-only, or with `vfs=unix`, has the link only while
+    it reads or writes. The lock is on the whole file, and a connection that
+    can write takes it for itself even to read: processes with this crate read
+    a file at the same time only if they opened it read-only.
 - **Connections take turns.** The connections of one database file share
   one instance of SQLite, and each call holds it for the call: a pool and
   threads work, one at a time. A function, hook or other callback of yours
@@ -155,7 +181,8 @@ Cargo features with rusqlite's names turn on the same optional
 conversions: `chrono`, `time`, `jiff`, `uuid`, `url`, `serde_json`,
 `i128_blob`, the `csvtab`, `array` and `series` virtual tables, and
 waiting for a shared cache's lock (`unlock_notify`); `modern-full` and
-`bundled-full` turn them on, as rusqlite's do. `extra_check` (in
+`bundled-full` turn them on, as rusqlite's do. `byte_range_locks`
+is this crate's own ("Differences", above). `extra_check` (in
 `modern-full`, too) makes `execute` refuse a query even if it returns no
 row, and the pragma functions a pragma SQLite does not know, which takes a
 query of the database before each. rusqlite's other features

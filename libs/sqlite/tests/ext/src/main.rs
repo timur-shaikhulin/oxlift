@@ -290,6 +290,179 @@ fn cmd_mp_wal_crash(dir: &Path) {
     println!("mp_wal_crash: mp=401 mt=301 crash_rows={total_crash_rows}");
 }
 
+/// Whether the locks are ones C's SQLite sees: not `std`'s on Linux.
+const SEEN_BY_C: bool = cfg!(not(target_os = "linux")) || cfg!(feature = "byte_range_locks");
+/// What C says of a file that ox-sqlite uses. (Its locks not seen, C finds a
+/// guard in the place of the journal.)
+const C_REFUSED: &str = if SEEN_BY_C { "database is locked" } else { "unable to open database file" };
+
+/// C's shell, which goes on until it is told to end.
+struct CShell(std::process::Child, BufReader<std::process::ChildStdout>);
+
+impl CShell {
+    fn open(c_shell: &Path, db: &Path) -> CShell {
+        let mut c = Command::new(c_shell)
+            .args(["-batch", "-noheader"])
+            .arg(db)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = BufReader::new(c.stdout.take().unwrap());
+        CShell(c, out)
+    }
+    /// Runs sql; what it printed.
+    fn run(&mut self, sql: &str) -> String {
+        use std::io::Write;
+        writeln!(self.0.stdin.as_mut().unwrap(), "{sql}\n.print =done=").unwrap();
+        let (mut all, mut line) = (String::new(), String::new());
+        while self.1.read_line(&mut line).unwrap() > 0 && line.trim_end() != "=done=" {
+            all += &line;
+            line.clear();
+        }
+        all.trim_end().to_owned()
+    }
+    fn end(mut self) {
+        drop(self.0.stdin.take());
+        self.0.wait().unwrap();
+    }
+}
+
+/// C's SQLite and ox-sqlite on one file at the same time: whoever has it, the
+/// other is refused, and no committed row is lost.
+fn cmd_c_beside(dir: &Path, c_shell: &Path) {
+    let _ = fs::remove_dir_all(dir);
+    fs::create_dir_all(dir).unwrap();
+    let text = |c: &Connection, sql: &str| c.query_row(sql, [], |r| r.get::<_, String>(0));
+    let busy = |r: Result<usize, ox_rusqlite::Error>| r.is_err_and(|e| e.sqlite_error_code() == Some(ox_rusqlite::ErrorCode::DatabaseBusy));
+    for mode in ["wal", "delete"] {
+        let db = dir.join(format!("{mode}.db"));
+        let beside = |end: &str| dir.join(format!("{mode}.db{end}"));
+        let made = format!("PRAGMA journal_mode={mode}; CREATE TABLE t(who); INSERT INTO t VALUES ('c');");
+        assert_eq!(run_c_shell(c_shell, &db, &made), mode);
+
+        // C has the file: ox-sqlite is refused, and goes on when C has ended
+        let mut c = CShell::open(c_shell, &db);
+        assert_eq!(c.run("BEGIN IMMEDIATE; INSERT INTO t VALUES ('c'); SELECT count(*) FROM t;"), "2");
+        let ox = Connection::open(&db).unwrap();
+        ox.busy_timeout(Duration::ZERO).unwrap();
+        assert!(busy(ox.execute("INSERT INTO t VALUES ('ox')", [])), "{mode}: ox-sqlite wrote beside C");
+        assert_eq!(c.run("COMMIT; BEGIN; SELECT count(*) FROM t;"), "2");
+        assert!(busy(ox.execute("INSERT INTO t VALUES ('ox')", [])), "{mode}: ox-sqlite wrote beside C, which reads");
+        c.run("COMMIT;");
+        c.end();
+        assert_eq!(ox.execute("INSERT INTO t VALUES ('ox')", []).unwrap(), 1);
+
+        // ox-sqlite has it: C is refused, between its transactions and in the
+        // middle of one whose pages are in the file already
+        ox.execute_batch("PRAGMA cache_size=10; CREATE TABLE big(b)").unwrap();
+        for i in 0..60 {
+            ox.execute_batch("BEGIN").unwrap();
+            ox.execute("INSERT INTO t VALUES ('ox')", []).unwrap();
+            for _ in 0..30 {
+                ox.execute("INSERT INTO big VALUES (randomblob(900))", []).unwrap();
+            }
+            if i % 2 == 0 {
+                ox.execute_batch("COMMIT").unwrap();
+            }
+            let sql = ["SELECT count(*) FROM t;", "INSERT INTO t VALUES ('c');", "PRAGMA locking_mode=EXCLUSIVE; INSERT INTO t VALUES ('c');"][i / 2 % 3];
+            let said = run_c_shell_err(c_shell, &db, sql);
+            assert!(said.contains(C_REFUSED), "{mode} {i}: {said:?}");
+            if i % 2 == 1 {
+                ox.execute_batch("COMMIT").unwrap();
+            }
+        }
+        assert_eq!(text(&ox, "SELECT count(*) || ' ' || sum(who = 'ox') FROM t").unwrap(), "63 61");
+        let n = text(&ox, "SELECT count(*) || '' FROM t").unwrap();
+        drop(ox);
+        for end in ["-wal", "-shm", "-journal", "-journal-ox"] {
+            assert!(fs::symlink_metadata(beside(end)).is_err(), "{mode}: {end} was left");
+        }
+        assert_eq!(run_c_shell(c_shell, &db, "SELECT count(*) FROM t; PRAGMA integrity_check;"), format!("{n}\nok"));
+
+        // C with the file open, reading nothing, while ox-sqlite uses it: in
+        // WAL mode it has it all the time; else it is as if it came later
+        if mode == "wal" {
+            let mut c = CShell::open(c_shell, &db);
+            assert_eq!(c.run("SELECT count(*) FROM t;"), n);
+            let ox = Connection::open(&db).unwrap();
+            ox.busy_timeout(Duration::ZERO).unwrap();
+            assert!(busy(ox.execute("INSERT INTO t VALUES ('ox')", [])));
+            c.run("INSERT INTO t VALUES ('c');");
+            c.end();
+            drop(ox);
+            assert_eq!(run_c_shell(c_shell, &db, "SELECT count(*) - 1 FROM t; PRAGMA integrity_check;"), format!("{n}\nok"));
+        }
+    }
+    // a connection that shares the file, a database without a log: C reads and
+    // writes between its reads, and not in the middle of one
+    let db = dir.join("delete.db");
+    let rows = || run_c_shell(c_shell, &db, "SELECT count(*) FROM t;").parse::<i64>().unwrap();
+    let uri = format!("file:{}?vfs=unix", db.display());
+    for shares in ["mode=ro", "vfs=unix"] {
+        let flags = if shares == "mode=ro" { ox_rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY } else { Default::default() };
+        let ox = Connection::open_with_flags(&uri, flags | ox_rusqlite::OpenFlags::SQLITE_OPEN_URI).unwrap();
+        ox.busy_timeout(Duration::ZERO).unwrap();
+        let count = || ox.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0));
+        let n = count().unwrap();
+        for i in 1..20 {
+            assert_eq!(rows(), n + i - 1, "{shares}");
+            assert_eq!(run_c_shell_err(c_shell, &db, "INSERT INTO t VALUES ('c');"), "", "{shares}");
+            assert_eq!(count().unwrap(), n + i, "{shares}");
+        }
+        ox.execute_batch("BEGIN").unwrap();
+        let n = count().unwrap();
+        let said = run_c_shell_err(c_shell, &db, "INSERT INTO t VALUES ('c');");
+        assert!(said.contains(if SEEN_BY_C { "database is locked" } else { C_REFUSED }), "{shares}: {said:?}");
+        assert_eq!(count().unwrap(), n, "{shares}");
+        ox.execute_batch("COMMIT").unwrap();
+        assert!(fs::symlink_metadata(dir.join("delete.db-journal")).is_err(), "{shares}");
+        // both read at once, C first
+        let mut c = CShell::open(c_shell, &db);
+        assert_eq!(c.run("BEGIN; SELECT count(*) FROM t;"), n.to_string());
+        assert_eq!(count().unwrap(), n, "{shares}");
+        c.run("COMMIT;");
+        c.end();
+    }
+
+    // killed in the middle of a transaction whose pages are in the file: C gets
+    // the file as it was before, when ox-sqlite has rolled it back, or the
+    // journal has been given its name
+    for by in ["ox", "hand"] {
+        let db = dir.join(format!("killed-{by}.db"));
+        let c = Connection::open(&db).unwrap();
+        c.execute_batch("CREATE TABLE t(b); BEGIN; WITH n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<500) INSERT INTO t SELECT randomblob(900) FROM n; COMMIT").unwrap();
+        drop(c);
+        let mut child = Command::new(std::env::current_exe().unwrap()).args(["killed-worker", "--db", db.to_str().unwrap()]).stdout(Stdio::piped()).spawn().unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "READY");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let journal = dir.join(format!("killed-{by}.db-journal"));
+        let own = dir.join(format!("killed-{by}.db-journal-ox"));
+        if !SEEN_BY_C {
+            assert!(run_c_shell_err(c_shell, &db, "SELECT count(*) FROM t;").contains(C_REFUSED));
+            if by == "hand" {
+                fs::rename(&own, &journal).unwrap();
+            }
+        }
+        if by == "ox" {
+            assert_eq!(text(&Connection::open(&db).unwrap(), "SELECT count(*) || '' FROM t").unwrap(), "500");
+        }
+        assert_eq!(run_c_shell(c_shell, &db, "SELECT count(*) FROM t; PRAGMA integrity_check;"), "500\nok", "{by}");
+        assert!(fs::symlink_metadata(&journal).is_err() && fs::symlink_metadata(&own).is_err(), "{by}");
+    }
+    println!("c_beside: WAL and rollback journal, {}", if SEEN_BY_C { "locks C sees" } else { "std's locks" });
+}
+
+fn cmd_killed_worker(db: &Path) {
+    let c = Connection::open(db).unwrap();
+    c.execute_batch("PRAGMA cache_size=10; BEGIN; UPDATE t SET b = randomblob(900)").unwrap();
+    println!("READY");
+    thread::sleep(Duration::from_secs(60));
+}
+
 fn cmd_c_interop(dir: &Path, c_shell: &Path) {
     fs::create_dir_all(dir).unwrap();
 
@@ -309,7 +482,7 @@ fn cmd_c_interop(dir: &Path, c_shell: &Path) {
     let snap_cnt: i64 = reader1.query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap();
     assert_eq!(snap_cnt, 1);
     let refused = run_c_shell_err(c_shell, &db1, "SELECT count(*) FROM t;");
-    assert!(refused.contains("database is locked"), "C was not refused: {refused:?}");
+    assert!(refused.contains(C_REFUSED), "C was not refused: {refused:?}");
     reader1.execute_batch("COMMIT").unwrap();
     writer1.execute("INSERT INTO t VALUES (3, 'rust2')", []).unwrap();
     drop(reader1);
@@ -344,7 +517,7 @@ fn cmd_c_interop(dir: &Path, c_shell: &Path) {
     assert_eq!(c_val, "c_init");
     r_conn.execute("INSERT INTO u VALUES (20, 'rust_mid')", []).unwrap();
     let refused = run_c_shell_err(c_shell, &db2, "INSERT INTO u VALUES (25, 'c_refused');");
-    assert!(refused.contains("database is locked"), "C was not refused: {refused:?}");
+    assert!(refused.contains(C_REFUSED), "C was not refused: {refused:?}");
     drop(r_conn);
     let c_mid = run_c_shell(
         c_shell,
@@ -885,7 +1058,7 @@ fn arg_val<'a>(args: &'a [String], flag: &str) -> &'a str {
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
-        eprintln!("usage: safe_ext <mp-wal-crash|c-interop|dbfuzz-api|oom-ioerr> ...");
+        eprintln!("usage: safe_ext <mp-wal-crash|c-interop|c-beside|dbfuzz-api|oom-ioerr> ...");
         process::exit(2);
     };
     match cmd {
@@ -900,6 +1073,8 @@ fn main() {
             Path::new(arg_val(&args, "--db")),
             arg_val(&args, "--round").parse().unwrap(),
         ),
+        "killed-worker" => cmd_killed_worker(Path::new(arg_val(&args, "--db"))),
+        "c-beside" => cmd_c_beside(Path::new(arg_val(&args, "--dir")), Path::new(arg_val(&args, "--c-shell"))),
         "c-interop" => cmd_c_interop(Path::new(arg_val(&args, "--dir")), Path::new(arg_val(&args, "--c-shell"))),
         "dbfuzz-api" => {
             let idx = args.iter().position(|a| a == "--corpus").expect("missing --corpus");

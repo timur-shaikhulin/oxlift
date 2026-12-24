@@ -2757,7 +2757,7 @@ mod tests {
         assert_eq!(lock(&mut b, F_SETLK, F_WRLCK, 10, 1), refused);
         // another process: what was locked is kept from it until the file is
         // closed, from when an instance that has the file gives a lock back
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", feature = "byte_range_locks"))]
         {
             use nix::fcntl::{FcntlArg, fcntl};
             let f = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
@@ -3202,28 +3202,28 @@ mod tests {
         std::fs::write(&path, [7u8; 8192]).unwrap();
         let (mut mem, mut a, fd) = indexed(&db, &path);
         let a = &mut M { mem: &mut mem, core: &mut a.core };
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", feature = "byte_range_locks"))]
         let f = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
         // another process: what SQLite does (its first lock on byte 128 tells
         // that it uses the index, the others are the index's own)
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", feature = "byte_range_locks"))]
         let other = |at: i64, ty: i32| {
             use nix::fcntl::{FcntlArg, fcntl};
             let fl = nix::libc::flock { l_type: ty as i16, l_whence: 0, l_start: at, l_len: 1, l_pid: 0 };
             fcntl(&f, FcntlArg::F_OFD_SETLK(&fl)).is_ok()
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(all(target_os = "linux", feature = "byte_range_locks")))]
         let other = |_: i64, _: i32| false;
         // it was there first: this one maps zeros and gets none of the locks,
         // nor is it in the way of the other's
-        if cfg!(target_os = "linux") {
+        if cfg!(all(target_os = "linux", feature = "byte_range_locks")) {
             assert!(other(128, F_RDLCK));
         }
         assert_eq!(set_lock(a, fd, F_RDLCK, 128, 1), 0);
         let p = posix::mmap64(a.mem, a.core, Ptr::NULL, 32768, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         assert_ne!(p.addr(), u64::MAX);
         assert_eq!(a.ld::<u64>(p), 0);
-        if cfg!(target_os = "linux") {
+        if cfg!(all(target_os = "linux", feature = "byte_range_locks")) {
             for ty in [F_WRLCK, F_RDLCK] {
                 assert_eq!(set_lock(a, fd, ty, 120, 1), EAGAIN);
             }
@@ -3236,7 +3236,7 @@ mod tests {
         // where its memory has no file), and the other sees that it is used
         assert_eq!((set_lock(a, fd, F_WRLCK, 120, 1), set_lock(a, fd, F_UNLCK, 120, 1)), (0, 0));
         assert!(holds(&path, &[[0u8; 128].as_slice(), &[7; 8192 - 128]].concat()));
-        if cfg!(target_os = "linux") {
+        if cfg!(all(target_os = "linux", feature = "byte_range_locks")) {
             assert!(!other(120, F_RDLCK) && !other(127, F_RDLCK) && !other(128, F_WRLCK) && other(128, F_RDLCK));
             // (which takes nothing away)
             assert_eq!((set_lock(a, fd, F_WRLCK, 121, 1), set_lock(a, fd, F_RDLCK, 124, 1)), (0, 0));
@@ -3246,13 +3246,13 @@ mod tests {
         assert_eq!(lock(&mut b, linux_abi::F_SETLK, F_RDLCK, 128, 1), Ok(F_RDLCK));
         assert_eq!(lock(&mut b, linux_abi::F_SETLK, F_RDLCK, 123, 1), Ok(F_RDLCK));
         drop(b);
-        if cfg!(target_os = "linux") {
+        if cfg!(all(target_os = "linux", feature = "byte_range_locks")) {
             assert!(!other(120, F_RDLCK) && !other(127, F_RDLCK) && !other(128, F_WRLCK));
         }
         // no more used, it is anyone's
         assert_eq!(posix::munmap(a.mem, a.core, p, 32768), 0);
         assert_eq!(posix::close(a.mem, a.core, fd), 0);
-        assert!(!cfg!(target_os = "linux") || other(120, F_WRLCK) && other(128, F_WRLCK));
+        assert!(!cfg!(all(target_os = "linux", feature = "byte_range_locks")) || other(120, F_WRLCK) && other(128, F_WRLCK));
         let _ = (std::fs::remove_file(&path), std::fs::remove_file(&db));
     }
 
@@ -3287,7 +3287,7 @@ mod tests {
 
     /// SQLite's locks for reading a database (unixLock): PENDING, the shared
     /// range, PENDING back.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "byte_range_locks"))]
     fn begin_read(i: &mut (Vec<u8>, Runtime, i32)) -> Result<(), i32> {
         use libc::{F_RDLCK, F_SETLK, F_UNLCK};
         lock(i, F_SETLK, F_RDLCK, PENDING, 1)?;
@@ -3295,11 +3295,11 @@ mod tests {
         lock(i, F_SETLK, F_UNLCK, PENDING, 1)?;
         r.map(|_| ())
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "byte_range_locks"))]
     const PENDING: i64 = 0x4000_0000;
 
     /// Who is refused a file, or a part of it, is in no one's way after.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "byte_range_locks"))]
     #[test]
     fn a_refused_lock_leaves_nothing_behind() {
         use libc::{EAGAIN, F_RDLCK, F_SETLK, F_UNLCK, F_WRLCK, O_RDWR};
@@ -3375,7 +3375,7 @@ mod tests {
         assert_eq!(lock(&mut a, F_SETLK, F_WRLCK, 20, 5), Ok(F_WRLCK));
         assert_eq!(lock(&mut b, F_SETLK, F_WRLCK, 20, 5), Err(EAGAIN));
         assert_eq!(lock(&mut b, F_SETLK, F_WRLCK, 12, 1), Err(EAGAIN));
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", feature = "byte_range_locks"))]
         {
             use nix::fcntl::{FcntlArg, fcntl};
             let f = std::fs::File::open(&path).unwrap();

@@ -9,6 +9,9 @@ edition = "2024"
 ox-sqlite = { path = "@CRATE_PATH@/ox-sqlite" }
 ox-rusqlite = { path = "@CRATE_PATH@/ox-rusqlite" }
 
+[features]
+byte_range_locks = ["ox-rusqlite/byte_range_locks"]
+
 [profile.release]
 opt-level = 3
 debug = false
