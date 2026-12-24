@@ -101,6 +101,7 @@ field ox_rusqlite::types::FromSqlError::InvalidBlobSize::expected_size: usize
 function ox_rusqlite::auto_extension::cancel_auto_extension(ax: AutoExtension) -> bool
 function ox_rusqlite::auto_extension::register_auto_extension(ax: AutoExtension) -> Result<()>
 function ox_rusqlite::auto_extension::reset_auto_extension()
+function ox_rusqlite::ffi::code_to_str(code: i32) -> &str
 function ox_rusqlite::params_from_iter<I>(iter: I) -> ParamsFromIter<I>
 function ox_rusqlite::session::concat_strm(input_a: &mut dyn Read, input_b: &mut dyn Read, output: &mut dyn Write) -> Result<()>
 function ox_rusqlite::session::invert_strm(input: &mut dyn Read, output: &mut dyn Write) -> Result<()>
