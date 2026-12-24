@@ -285,3 +285,73 @@ fn the_source_is_in_use_from_the_first_step_to_the_end() -> Result<()> {
     let _ = std::fs::remove_dir_all(&d);
     Ok(())
 }
+
+/// A backup copies pages and does not read the schema (ox-sqlite issue 115).
+#[test]
+fn a_database_with_a_damaged_schema_is_copied() -> Result<()> {
+    let d = dir("damaged");
+    let broken = "PRAGMA writable_schema=ON; UPDATE sqlite_schema SET sql = 'CREATE TABLE broken(' WHERE name = 't'";
+    for (i, size) in [512, 4096, 65536].into_iter().enumerate() {
+        for (journal, damage) in [("delete", Some(broken)), ("wal", Some(broken)), ("delete", None)] {
+            let name = format!("{journal}{i}{}", damage.is_some());
+            let at = |what: &str| d.join(format!("{name}-{what}.db"));
+            let c = open(&at("s"));
+            c.execute_batch(&format!("PRAGMA page_size={size}; PRAGMA journal_mode={journal}; {FILL}"))?;
+            if let Some(sql) = damage {
+                c.execute_batch(sql)?;
+            }
+            drop(c);
+            let mut bytes = std::fs::read(at("s")).unwrap();
+            if damage.is_none() {
+                // (a schema format of a later version)
+                bytes[47] = 5;
+                std::fs::write(at("s"), &bytes).unwrap();
+            }
+            let src = open(&at("s"));
+            let refused = src.prepare("SELECT * FROM t").err().unwrap().to_string();
+
+            let same = |copy: &Path| {
+                let mut copy = std::fs::read(copy).unwrap();
+                assert_eq!(copy.len(), bytes.len());
+                // (the change counter, the schema cookie and the versions)
+                for at in [24..28, 40..44, 92..100] {
+                    copy[at.clone()].copy_from_slice(&bytes[at]);
+                }
+                assert!(copy == bytes, "{name}");
+            };
+            let mut dst = open(&at("d"));
+            {
+                let b = Backup::new(&src, &mut dst)?;
+                assert_eq!(b.step(1)?, More);
+                assert_eq!(b.progress().remaining + 1, b.progress().pagecount);
+                b.run_to_completion(5, Duration::ZERO, None)?;
+            }
+            assert_eq!(dst.prepare("SELECT * FROM t").err().unwrap().to_string(), refused);
+            // (what a write-ahead log holds is in the file then)
+            drop(dst);
+            same(&at("d"));
+            src.backup(MAIN_DB, at("b"), None::<fn(Progress)>)?;
+            same(&at("b"));
+            let mut mem = Connection::open_in_memory()?;
+            mem.execute_batch(&format!("PRAGMA page_size={size}"))?;
+            mem.restore(MAIN_DB, at("b"), None::<fn(Progress)>)?;
+            assert_eq!(mem.prepare("SELECT * FROM t").err().unwrap().to_string(), refused);
+
+            // the source is held while it is copied, and followed
+            if damage.is_some() {
+                let mut dst = open(&at("f"));
+                let b = Backup::new(&src, &mut dst)?;
+                assert_eq!(b.step(1)?, More);
+                let other = open(&at("s"));
+                other.execute_batch("PRAGMA writable_schema=ON; CREATE TABLE more(x); INSERT INTO more VALUES (7)")?;
+                assert_eq!(b.step(-1)?, Done);
+                drop(b);
+                dst.execute_batch("PRAGMA writable_schema=ON")?;
+                let _ = dst.prepare("SELECT x FROM more");
+                assert_eq!(dst.query_row("SELECT x FROM more", [], |r| r.get::<_, i64>(0))?, 7);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}

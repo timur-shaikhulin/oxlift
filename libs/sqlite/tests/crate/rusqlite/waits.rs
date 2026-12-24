@@ -232,3 +232,186 @@ fn a_wait_for_the_schema_does_not_mark_it_as_changed() -> Result<()> {
     let _ = std::fs::remove_dir_all(&d);
     Ok(())
 }
+
+/// A checkpoint gives its row once, however often it is tried.
+#[test]
+fn a_checkpoint_that_waits_gives_one_row() -> Result<()> {
+    let (d, mut a, mut b) = two("checkpoint")?;
+    a.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
+    let write = |a: &Connection| a.execute("INSERT INTO t VALUES (3)", []);
+    let sql = "PRAGMA wal_checkpoint(TRUNCATE)";
+    let busy = |b: &Connection| b.query_row(sql, [], |r| r.get::<_, i64>(0));
+    write(&a)?;
+    // (it reads the schema now, and not when it is traced)
+    b.query_row("SELECT count(*) FROM t", [], |_| Ok(()))?;
+    let events = events(&mut b)?;
+    assert_eq!(held(&mut a, "BEGIN; SELECT count(*) FROM t", || busy(&b))?, 0);
+    assert_eq!(events.try_iter().collect::<Vec<_>>(), [&format!("{sql} 0"), "row", "end 1 true"]);
+    // (in vain: the row that says so)
+    write(&a)?;
+    a.execute_batch("BEGIN; SELECT count(*) FROM t")?;
+    for wait in [WAIT, Duration::ZERO] {
+        b.busy_timeout(wait)?;
+        assert_eq!(busy(&b)?, 1);
+        assert_eq!(events.try_iter().collect::<Vec<_>>(), [&format!("{sql} 0"), "row", &format!("end 1 {}", wait == WAIT)]);
+    }
+    a.execute_batch("COMMIT")?;
+    assert_eq!(busy(&b)?, 0);
+    drop((a, b));
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+/// The authorizer is asked once about a statement whose preparing waits.
+#[test]
+fn a_statement_whose_preparing_waits_is_authorized_once() -> Result<()> {
+    use ::ox_rusqlite::hooks::{AuthContext, Authorization};
+    let (d, mut a, mut b) = two("authorizer")?;
+    let (ask, asked) = channel();
+    b.authorizer(Some(move |c: AuthContext<'_>| {
+        let _ = ask.send(format!("{:?}", c.action));
+        Authorization::Allow
+    }))?;
+    let name = held(&mut a, "BEGIN EXCLUSIVE", || b.query_row("PRAGMA table_info(t)", [], |r| r.get::<_, String>(1)))?;
+    assert_eq!(name, "x");
+    let asked: Vec<_> = asked.try_iter().collect();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    drop((a, b));
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+/// A virtual table is asked to sync once by a commit that waits.
+mod a_table_synced_once {
+    use super::*;
+    use ::ox_rusqlite::vtab::{
+        Context, CreateVTab, Filters, IndexInfo, Inserts, Module, TransactionVTab, UpdateVTab, Updates, VTab, VTabConnection, VTabCursor, VTabKind,
+    };
+    use ::ox_rusqlite::types::ValueRef;
+    use std::borrow::Cow;
+    use std::ffi::{c_int, CStr};
+    use std::sync::mpsc::Sender;
+
+    struct Log(Sender<&'static str>);
+    struct Nothing;
+
+    impl Log {
+        fn tell(&mut self, what: &'static str) -> Result<()> {
+            let _ = self.0.send(what);
+            Ok(())
+        }
+    }
+
+    impl VTab for Log {
+        type Aux = Sender<&'static str>;
+        type Cursor = Nothing;
+        fn connect(
+            _: &mut VTabConnection<'_>,
+            aux: Option<&Self::Aux>,
+            _: &[u8],
+            _: &[u8],
+            _: &[u8],
+            _: &[&[u8]],
+        ) -> Result<(Cow<'static, CStr>, Self)> {
+            Ok((c"CREATE TABLE v(x)".into(), Log(aux.unwrap().clone())))
+        }
+        fn best_index(&self, _: &mut IndexInfo) -> Result<bool> {
+            Ok(true)
+        }
+        fn open(&mut self) -> Result<Nothing> {
+            Ok(Nothing)
+        }
+    }
+
+    impl CreateVTab for Log {
+        const KIND: VTabKind = VTabKind::Default;
+    }
+
+    impl UpdateVTab for Log {
+        fn delete(&mut self, _: ValueRef<'_>) -> Result<()> {
+            Ok(())
+        }
+        fn insert(&mut self, _: &Inserts<'_>) -> Result<i64> {
+            self.tell("insert").map(|()| 1)
+        }
+        fn update(&mut self, _: &Updates<'_>) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    impl TransactionVTab for Log {
+        fn begin(&mut self) -> Result<()> {
+            self.tell("begin")
+        }
+        fn sync(&mut self) -> Result<()> {
+            self.tell("sync")
+        }
+        fn commit(&mut self) -> Result<()> {
+            self.tell("commit")
+        }
+        fn rollback(&mut self) -> Result<()> {
+            self.tell("rollback")
+        }
+    }
+
+    // (it has no rows)
+    impl VTabCursor for Nothing {
+        fn filter(&mut self, _: c_int, _: Option<&str>, _: &Filters<'_>) -> Result<()> {
+            Ok(())
+        }
+        fn next(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn eof(&self) -> bool {
+            true
+        }
+        fn column(&self, _: &mut Context<'_>, _: c_int) -> Result<()> {
+            Ok(())
+        }
+        fn rowid(&self) -> Result<i64> {
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn by_a_commit_that_waits() -> Result<()> {
+        const MODULE: Module<Log> = Module::update_module_with_tx();
+        let (d, mut a, b) = two("sync")?;
+        let (tell, told) = channel();
+        b.create_module(c"log", &MODULE, Some(tell))?;
+        b.execute_batch("CREATE VIRTUAL TABLE v USING log; CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO v VALUES (new.x); END")?;
+        let told = || told.try_iter().collect::<Vec<_>>();
+        told();
+        let once = ["begin", "insert", "sync", "commit"];
+        let read = "BEGIN; SELECT count(*) FROM t";
+        for _ in 0..2 {
+            b.execute_batch("BEGIN; INSERT INTO t VALUES (3)")?;
+            held(&mut a, read, || b.execute_batch("COMMIT"))?;
+            assert_eq!(told(), once);
+            held(&mut a, read, || b.execute("INSERT INTO t VALUES (3)", []))?;
+            assert_eq!(told(), once);
+            held(&mut a, read, || {
+                let mut s = b.prepare("INSERT INTO t VALUES (3) RETURNING x")?;
+                s.query([])?.next().map(|_| ())
+            })?;
+            assert_eq!(told(), once);
+            // (a wait for the statement's own lock)
+            held(&mut a, "BEGIN IMMEDIATE", || b.execute("INSERT INTO t VALUES (3)", []))?;
+            assert_eq!(told(), once);
+        }
+        // a commit that fails, and is made again after another change
+        b.busy_timeout(Duration::from_millis(5))?;
+        b.execute_batch("BEGIN; INSERT INTO t VALUES (3)")?;
+        a.execute_batch(read)?;
+        for _ in 0..2 {
+            assert!(b.execute_batch("COMMIT").is_err());
+            b.execute_batch("INSERT INTO t VALUES (3)")?;
+        }
+        a.execute_batch("COMMIT")?;
+        b.execute_batch("COMMIT")?;
+        assert_eq!(told(), ["begin", "insert", "sync", "insert", "sync", "insert", "sync", "commit"]);
+        drop((a, b));
+        let _ = std::fs::remove_dir_all(&d);
+        Ok(())
+    }
+}

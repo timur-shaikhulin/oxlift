@@ -5,9 +5,18 @@
 
 use ::ox_rusqlite::auto_extension::{AutoExtension, cancel_auto_extension, register_auto_extension, reset_auto_extension};
 use ::ox_rusqlite::{Connection, Error, Result};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 static RUNS: AtomicUsize = AtomicUsize::new(0);
+
+/// The list for one test at a time, empty.
+fn list() -> MutexGuard<'static, ()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    let one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+    reset_auto_extension();
+    one
+}
 
 fn count(db: Connection) -> Result<()> {
     RUNS.fetch_add(1, Ordering::SeqCst);
@@ -17,8 +26,37 @@ fn count(db: Connection) -> Result<()> {
     db.close().map_err(|(_, e)| e)
 }
 
-fn timeout(db: Connection) -> Result<()> {
-    db.execute_batch("PRAGMA busy_timeout = 4321")
+static TIMEOUT: AtomicI64 = AtomicI64::new(-1);
+
+fn busy_timeout(db: &Connection) -> Result<i64> {
+    db.query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+}
+
+fn timeout_pragma(db: Connection) -> Result<()> {
+    TIMEOUT.store(busy_timeout(&db)?, Ordering::SeqCst);
+    db.execute_batch("PRAGMA busy_timeout = 4321")?;
+    assert_eq!(busy_timeout(&db)?, 4321);
+    Ok(())
+}
+
+fn timeout_call(db: Connection) -> Result<()> {
+    db.busy_timeout(std::time::Duration::from_millis(77))
+}
+
+fn handler(mut db: Connection) -> Result<()> {
+    db.busy_handler(Some(|_| false))
+}
+
+static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+fn progress(mut db: Connection) -> Result<()> {
+    db.progress_handler(
+        1000,
+        Some(|| {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            false
+        }),
+    )
 }
 
 fn refuse(_: Connection) -> Result<()> {
@@ -27,6 +65,7 @@ fn refuse(_: Connection) -> Result<()> {
 
 #[test]
 fn automatic_extensions() -> Result<()> {
+    let _one = list();
     register_auto_extension(count)?;
     register_auto_extension(count)?; // (once)
     let db = Connection::open_in_memory()?;
@@ -39,17 +78,61 @@ fn automatic_extensions() -> Result<()> {
     let _db2 = Connection::open_in_memory()?;
     assert_eq!(RUNS.load(Ordering::SeqCst), 1);
 
-    // a busy timeout it sets is the new connection's
-    register_auto_extension(timeout)?;
-    let db = Connection::open_in_memory()?;
-    assert_eq!(db.query_row("PRAGMA busy_timeout", [], |r| r.get::<_, i64>(0))?, 4321);
-    assert!(cancel_auto_extension(timeout));
-
     register_auto_extension(refuse)?;
     let e = Connection::open_in_memory().unwrap_err();
     assert_eq!(e.to_string(), "automatic extension loading failed: not today");
     assert_eq!(e.sqlite_extended_error_code(), Some(1));
     reset_auto_extension();
     Connection::open_in_memory()?;
+    Ok(())
+}
+
+/// The 5 seconds of a new connection are set once the extensions have run,
+/// in the place of what they set (ox-sqlite issue 119).
+#[test]
+fn a_busy_timeout_of_an_extension_does_not_stay() -> Result<()> {
+    let _one = list();
+    for ax in [timeout_pragma as AutoExtension, timeout_call, handler] {
+        register_auto_extension(ax)?;
+        assert_eq!(busy_timeout(&Connection::open_in_memory()?)?, 5000);
+        assert!(cancel_auto_extension(ax));
+    }
+    // (the extension itself had none)
+    assert_eq!(TIMEOUT.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+/// An interrupt handle leaves the progress handler of an extension
+/// (ox-sqlite issue 118).
+#[test]
+fn a_progress_handler_of_an_extension_stays() -> Result<()> {
+    let _one = list();
+    let count = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000) SELECT sum(i) FROM n";
+    let calls = |db: &Connection| -> Result<usize> {
+        CALLS.store(0, Ordering::SeqCst);
+        db.query_row(count, [], |r| r.get::<_, i64>(0))?;
+        Ok(CALLS.load(Ordering::SeqCst))
+    };
+    register_auto_extension(progress)?;
+    let mut db = Connection::open_in_memory()?;
+    let alone = calls(&db)?;
+    assert!(alone > 10, "{alone}");
+    let handle = db.get_interrupt_handle();
+    let watched = calls(&db)?;
+    assert!(watched.abs_diff(alone) <= 1, "{alone} {watched}");
+    // the connection's own takes its place, and none removes it
+    db.progress_handler(1000, None::<fn() -> bool>)?;
+    assert_eq!(calls(&db)?, 0);
+    // (the handle still interrupts)
+    db.progress_handler(
+        1000,
+        Some(move || {
+            handle.interrupt();
+            false
+        }),
+    )?;
+    let e = calls(&db).unwrap_err();
+    assert_eq!(e.sqlite_error_code(), Some(::ox_rusqlite::ErrorCode::OperationInterrupted));
+    reset_auto_extension();
     Ok(())
 }

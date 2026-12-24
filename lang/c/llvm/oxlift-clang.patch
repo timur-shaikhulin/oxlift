@@ -12867,10 +12867,10 @@ index 0000000000..ed770db01a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..077b9713b7
+index 0000000000..b600e166db
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,9988 @@
+@@ -0,0 +1,10169 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -14773,9 +14773,11 @@ index 0000000000..077b9713b7
 +enum BusyUse {
 +    /// nothing special
 +    Plain,
-+    /// it may read or set the busy timeout (the pragma, or its table)
++    /// the pragma that reads or sets the busy timeout
 +    Timeout,
-+    /// it may be a checkpoint, whose row says that it was busy
++    /// a query that may read the timeout from that pragma's table
++    TimeoutTable,
++    /// a checkpoint, whose row says that it was busy
 +    Checkpoint,
 +}
 +
@@ -14785,30 +14787,66 @@ index 0000000000..077b9713b7
 +            let (name, first) = (name.as_bytes(), name.as_bytes()[0]);
 +            sql.windows(name.len()).any(|w| w[0].eq_ignore_ascii_case(&first) && w.eq_ignore_ascii_case(name))
 +        };
-+        if !has("pragma") {
-+            BusyUse::Plain
-+        } else if has(l1::BUSY_TIMEOUT_PRAGMA) {
-+            BusyUse::Timeout
-+        } else if has(l1::CHECKPOINT_PRAGMA) {
-+            BusyUse::Checkpoint
-+        } else {
-+            BusyUse::Plain
++        let is = |name: &[u8], pragma: &str| name.eq_ignore_ascii_case(pragma.as_bytes());
++        match pragma(sql) {
++            Some((name, _)) if is(name, l1::BUSY_TIMEOUT_PRAGMA) => BusyUse::Timeout,
++            Some((name, _)) if is(name, l1::CHECKPOINT_PRAGMA) => BusyUse::Checkpoint,
++            None if has(BUSY_TIMEOUT_TABLE) => BusyUse::TimeoutTable,
++            _ => BusyUse::Plain,
 +        }
 +    }
 +}
 +
-+/// Whether `sql`, a statement that writes, changes rows: by its first word,
-+/// after blanks, comments and empty statements.
-+fn changes_rows(mut sql: &[u8]) -> bool {
++/// The table of the busy timeout's pragma.
++const BUSY_TIMEOUT_TABLE: &str = "pragma_busy_timeout";
++
++/// `sql` after blanks, comments and empty statements.
++fn after_blanks(mut sql: &[u8]) -> &[u8] {
 +    loop {
 +        let skip = match sql {
 +            [b'-', b'-', ..] => sql.iter().position(|c| *c == b'\n').unwrap_or(sql.len()),
 +            [b'/', b'*', rest @ ..] => rest.windows(2).position(|w| w == b"*/").map_or(sql.len(), |i| i + 4),
 +            [c, ..] if c.is_ascii_whitespace() || *c == b';' => 1,
-+            _ => break,
++            // (a byte order mark)
++            [0xef, 0xbb, 0xbf, ..] => 3,
++            _ => return sql,
 +        };
 +        sql = &sql[skip..];
 +    }
++}
++
++/// The word or the quoted name `sql` begins with, and what follows it.
++fn first_name(sql: &[u8]) -> (&[u8], &[u8]) {
++    let sql = after_blanks(sql);
++    let quote = match sql {
++        [b'[', ..] => b']',
++        [q @ (b'"' | b'`' | b'\''), ..] => *q,
++        _ => return sql.split_at(sql.iter().position(|c| !c.is_ascii_alphanumeric() && *c != b'_').unwrap_or(sql.len())),
++    };
++    let end = sql[1..].iter().position(|c| *c == quote).map_or(sql.len(), |i| i + 1);
++    (&sql[1..end], sql.get(end + 1..).unwrap_or_default())
++}
++
++/// The name of the pragma that the statement `sql` is (or explains), if it
++/// is one, and whether it is given a value.
++fn pragma(sql: &[u8]) -> Option<(&[u8], bool)> {
++    let (mut word, mut rest) = first_name(sql);
++    while [&b"explain"[..], b"query", b"plan"].iter().any(|w| w.eq_ignore_ascii_case(word)) {
++        (word, rest) = first_name(rest);
++    }
++    if !word.eq_ignore_ascii_case(b"pragma") {
++        return None;
++    }
++    let (mut name, mut rest) = first_name(rest);
++    if let [b'.', of_database @ ..] = after_blanks(rest) {
++        (name, rest) = first_name(of_database);
++    }
++    Some((name, matches!(after_blanks(rest), [b'=' | b'(', ..])))
++}
++
++/// Whether `sql`, a statement that writes, changes rows: by its first word.
++fn changes_rows(sql: &[u8]) -> bool {
++    let sql = after_blanks(sql);
 +    let word = &sql[..sql.iter().position(|c| !c.is_ascii_alphabetic()).unwrap_or(sql.len())];
 +    l1::CHANGES_ROWS.split(' ').any(|w| w.as_bytes().eq_ignore_ascii_case(word))
 +}
@@ -14853,8 +14891,7 @@ index 0000000000..077b9713b7
 +    writes_begun: Cell<u64>,
 +    /// the caller's function for a collation no one added
 +    coll_needed: Cell<Option<CollNeeded>>,
-+    /// the statement of the caller's that is being prepared, if there is
-+    /// such a function
++    /// the statement of the caller's that is being prepared
 +    preparing: Arc<std::sync::Mutex<Option<Preparing>>>,
 +    /// lent to a closure the library calls (`with_lent_connection`): the
 +    /// library's busy handler is the calling connection's
@@ -14872,15 +14909,19 @@ index 0000000000..077b9713b7
 +    /// calls the caller's trace function
 +    tracer: RefCell<Option<trace::Tracer>>,
 +    /// the caller's progress handler, preserved across interrupt-handle calls
-+    progress: RefCell<Option<(c_int, Arc<std::sync::Mutex<Box<dyn FnMut() -> bool + Send>>>)>>,
++    /// (shared with the connection lent to an automatic extension)
++    progress: Arc<std::sync::Mutex<Option<ProgressHandler>>>,
 +}
 +
 +type CollNeeded = fn(&Connection, &str) -> Result<()>;
 +
++/// The steps between two calls of a progress handler, and the handler.
++type ProgressHandler = (c_int, Arc<std::sync::Mutex<Box<dyn FnMut() -> bool + Send>>>);
++
 +/// A statement being prepared, which may need a collation no one added. The
 +/// library asks for it in the middle; the caller's function is called when
 +/// that has ended, with the connection itself and its instance free, and the
-+/// statement is prepared again.
++/// statement is prepared again. So it is after a wait for a lock.
 +#[derive(Default)]
 +struct Preparing {
 +    /// the collations asked for, each once
@@ -14932,6 +14973,8 @@ index 0000000000..077b9713b7
 +struct Waits {
 +    /// the caller has a trace function (else only the runs are looked after)
 +    traced: std::sync::atomic::AtomicBool,
++    /// a call is being made again after a wait
++    again: std::sync::atomic::AtomicBool,
 +    state: std::sync::Mutex<WaitsState>,
 +}
 +
@@ -14951,6 +14994,11 @@ index 0000000000..077b9713b7
 +    again: bool,
 +    /// it ends with a commit of our own (`step_write`)
 +    whole: bool,
++    /// it is a checkpoint: a row it gives as it would wait is not told
++    /// before it waits no more
++    checkpoint: bool,
++    /// there is such a row
++    row: bool,
 +    /// the library told the end of a start that has to wait, and no other
 +    /// since, or the end of one that is to be committed: it is still to be
 +    /// told
@@ -14972,7 +15020,7 @@ index 0000000000..077b9713b7
 +
 +    /// `stmt` is started, not again: `before` is given back to `end`.
 +    fn begin(&self, stmt: l1::Stmt) -> Option<Starting> {
-+        let start = Starting { stmt, since: std::time::Instant::now(), again: false, whole: false, ended: false };
++        let start = Starting { stmt, since: std::time::Instant::now(), again: false, whole: false, checkpoint: false, row: false, ended: false };
 +        self.state().starting.replace(start)
 +    }
 +
@@ -14982,6 +15030,7 @@ index 0000000000..077b9713b7
 +        let WaitsState { starting: Some(s), waited } = &mut *state else { return };
 +        let w = waited.entry(s.stmt).or_default();
 +        w.1 = s.since.elapsed();
++        s.row = false;
 +        // (a COMMIT goes on where it was: it has had its start and its end)
 +        if l1::stmt_busy(l, s.stmt) == 0 {
 +            w.0 += 1;
@@ -14996,14 +15045,31 @@ index 0000000000..077b9713b7
 +        }
 +    }
 +
-+    /// It is started, or will not be. The end that is still to be told.
-+    fn end(&self, before: Option<Starting>) -> Option<(l1::Stmt, i64)> {
++    /// `stmt`, which is being started, is a checkpoint.
++    fn checkpoint(&self, stmt: l1::Stmt) {
++        if let Some(s) = self.state().starting.as_mut().filter(|s| s.stmt == stmt) {
++            s.checkpoint = true;
++        }
++    }
++
++    /// `stmt` is run once more, which the caller does not see. (One that is
++    /// explained counts no runs.)
++    fn run_twice(&self, l: &mut Lib, stmt: l1::Stmt) {
++        if l1::stmt_isexplain(l, stmt) == 0 {
++            self.state().waited.entry(stmt).or_default().0 += 1;
++        }
++    }
++
++    /// It is started, or will not be. The row or the end that is still to be
++    /// told.
++    fn end(&self, before: Option<Starting>) -> Option<capi::TraceEvent> {
 +        let mut state = self.state();
 +        let s = std::mem::replace(&mut state.starting, before)?;
 +        if s.ended {
 +            state.waited.entry(s.stmt).or_default().1 = Default::default();
++            return Some(capi::TraceEvent::Profile { stmt: s.stmt, nanoseconds: nanos(s.since.elapsed()) });
 +        }
-+        s.ended.then(|| (s.stmt, nanos(s.since.elapsed())))
++        s.row.then_some(capi::TraceEvent::Row { stmt: s.stmt })
 +    }
 +
 +    /// The runs of `stmt`, which the library has counted as `runs`.
@@ -15221,6 +15287,9 @@ index 0000000000..077b9713b7
 +    fn open_c(path: &CStr, flags: OpenFlags, vfs: Option<&CStr>) -> Result<Connection> {
 +        let conn = Connection::open_c_only(path, flags, vfs)?;
 +        auto_extension::run(&conn)?;
++        // (rusqlite's default, set once the extensions have run: it takes
++        // the place of what they set, ox-sqlite issue 119)
++        conn.busy_timeout(std::time::Duration::from_secs(5))?;
 +        Ok(conn)
 +    }
 +
@@ -15245,7 +15314,7 @@ index 0000000000..077b9713b7
 +            cache_capacity: Cell::new(0),
 +            interrupt: self.interrupt.clone(),
 +            tracer: RefCell::new(None),
-+            progress: RefCell::new(None),
++            progress: self.progress.clone(),
 +        }
 +    }
 +
@@ -15306,13 +15375,13 @@ index 0000000000..077b9713b7
 +        let busy_wanted = Arc::new(std::sync::atomic::AtomicBool::new(false));
 +        record_busy(&mut lib.borrow_mut(), db, &busy_wanted);
 +        lib.dbs().push(db);
-+        // (rusqlite's default: a busy timeout of 5 seconds)
-+        let busy = Arc::new(std::sync::Mutex::new(Busy::Timeout(std::time::Duration::from_secs(5))));
++        // (as the library opens one: `open_c` sets rusqlite's default)
++        let busy = Arc::new(std::sync::Mutex::new(Busy::No));
 +        Ok(Connection { lib, busy, busy_wanted, own: Default::default(), waits: Default::default(), writes_begun: Cell::new(1), coll_needed: Default::default(), preparing: Default::default(), lent_to_callback: false, db, path, transaction_behavior: Cell::new(TransactionBehavior::Deferred),
 +            closed: Cell::new(false), cache: RefCell::new(Default::default()), cache_capacity: Cell::new(STATEMENT_CACHE_DEFAULT_CAPACITY),
 +            interrupt: Default::default(),
 +            tracer: RefCell::new(None),
-+            progress: RefCell::new(None),
++            progress: Default::default(),
 +        })
 +    }
 +
@@ -15354,6 +15423,13 @@ index 0000000000..077b9713b7
 +            before = self.waits.begin(stmt);
 +        }
 +        let r = self.retrying(|l| {
++            if again && l1::data_count(l, stmt) > 0 {
++                // (a checkpoint, at the row that says it was busy: its end
++                // is one that waits)
++                self.busy_wanted.store(true, std::sync::atomic::Ordering::Relaxed);
++                l1::reset(l, stmt);
++                self.busy_wanted.store(false, std::sync::atomic::Ordering::Relaxed);
++            }
 +            if again && !done.get() {
 +                if !told {
 +                    before = self.waits.begin(stmt);
@@ -15378,8 +15454,8 @@ index 0000000000..077b9713b7
 +        if told {
 +            let mut l = self.lib.borrow_mut();
 +            let ended = self.waits.end(before);
-+            if let (Some((stmt, nanoseconds)), Some(tell)) = (ended, &*self.tracer.borrow()) {
-+                tell(&mut l, capi::TraceEvent::Profile { stmt, nanoseconds });
++            if let (Some(ev), Some(tell)) = (ended, &*self.tracer.borrow()) {
++                tell(&mut l, ev);
 +            }
 +        }
 +        r
@@ -15400,7 +15476,10 @@ index 0000000000..077b9713b7
 +                l.schema_unchanged(self.db);
 +            }
 +        }
-+        call(&mut l)
++        self.waits.again.store(again, std::sync::atomic::Ordering::Relaxed);
++        let r = call(&mut l);
++        self.waits.again.store(false, std::sync::atomic::Ordering::Relaxed);
++        r
 +    }
 +
 +    /// Waits, if the last `attempt` would have: `false` if it would not, or
@@ -15615,13 +15694,13 @@ index 0000000000..077b9713b7
 +        out.expect("the call was made")
 +    }
 +
-+    /// Makes `call`, which prepares or steps a statement that names the
-+    /// busy timeout's pragma, with the connection's timeout in the library:
-+    /// the pragma reads it there. A timeout the pragma sets there becomes
-+    /// the connection's, and the library's busy handler records again. The
-+    /// library could wait itself during `call`, the instance held: `call`
-+    /// is one that has just been made without waiting.
-+    fn showing_timeout(&self, l: &mut Lib, mut call: impl FnMut(&mut Lib) -> i32) -> i32 {
++    /// Makes `call`, which prepares or steps `sql`, a statement that names
++    /// the busy timeout's pragma, with the connection's timeout in the
++    /// library: the pragma reads it there. A timeout the pragma sets there
++    /// becomes the connection's, and the library's busy handler records
++    /// again. The library could wait itself during `call`, the instance
++    /// held: `call` is one that need not wait.
++    fn showing_timeout(&self, l: &mut Lib, sql: &[u8], call: impl FnOnce(&mut Lib) -> i32) -> i32 {
 +        // a timeout nobody sets: a handler reads as 0, so a pragma that
 +        // sets 0 (and so removes the handler) needs another mark
 +        const MARK: i32 = i32::MAX - 1;
@@ -15633,20 +15712,38 @@ index 0000000000..077b9713b7
 +            Busy::Timeout(d) => (i32::try_from(d.as_millis()).unwrap_or(i32::MAX), false),
 +            Busy::Handler(_) => (0, true),
 +        };
-+        let mark = if handler { MARK } else { now };
-+        // (the caller's authorizer and trace have been told of the statement)
-+        let mut call = |l: &mut Lib| self.with_own(l, &mut call);
++        let sets = pragma(sql).is_some_and(|(_, value)| value);
++        let mark = if handler && sets { MARK } else { now };
 +        l1::busy_timeout(l, self.db, mark);
-+        let mut r = call(l);
++        let r = call(l);
 +        let set = self.library_timeout(l).unwrap_or(mark);
 +        if set != mark {
 +            *self.busy() = Busy::up_to(std::time::Duration::from_millis(u64::try_from(set).unwrap_or(0)));
-+        } else if handler {
-+            l1::busy_timeout(l, self.db, now);
-+            r = call(l);
 +        }
 +        record_busy(l, self.db, &self.busy_wanted);
 +        r
++    }
++
++    /// Whether the query `stmt` need not wait for a lock now: the databases
++    /// it reads can be read.
++    fn can_read(&self, l: &mut Lib, stmt: l1::Stmt) -> bool {
++        let read = RefCell::new(Vec::new());
++        self.program_has(l, stmt, |l, op, row| {
++            if op == "Transaction" {
++                let i = instruction_column(l, row, "p1");
++                read.borrow_mut().extend(i32::try_from(l1::column_int64(l, row, i)));
++            }
++            false
++        });
++        read.into_inner().into_iter().all(|i| {
++            let Some(name) = l1::db_name(l, self.db, i).map(|n| n.to_string_lossy().replace('"', "\"\"")) else { return true };
++            let Some(s) = self.prepare_own(l, format!("PRAGMA \"{name}\".schema_version").as_bytes()) else { return true };
++            self.with_own(l, |l| {
++                let r = l1::step(l, s);
++                l1::finalize(l, s);
++                r & 0xff != l1::BUSY
++            })
++        })
 +    }
 +
 +    /// The busy timeout the library has, in milliseconds.
@@ -15809,18 +15906,15 @@ index 0000000000..077b9713b7
 +        let Some(stmt) = stmt else {
 +            return Err(Error::Empty);
 +        };
++        // (each of the others is prepared too: an error in one comes before
++        // that there are several, as in rusqlite)
++        let mut several = false;
 +        while !rest.is_empty() {
-+            match self.prepare_part(rest, 0)? {
-+                (Some(_), _) => return Err(Error::MultipleStatement),
-+                (None, next) => {
-+                    if next.len() >= rest.len() {
-+                        break;
-+                    }
-+                    rest = next;
-+                }
-+            }
++            let (Some(_), next) = self.prepare_part(rest, 0)? else { break };
++            several = true;
++            rest = next;
 +        }
-+        Ok(stmt)
++        if several { Err(Error::MultipleStatement) } else { Ok(stmt) }
 +    }
 +
 +    fn preparing(&self) -> std::sync::MutexGuard<'_, Option<Preparing>> {
@@ -15830,11 +15924,14 @@ index 0000000000..077b9713b7
 +    /// Makes `prepare`, again after each collation the caller's function is
 +    /// asked for.
 +    fn asking_collations(&self, mut prepare: impl FnMut() -> i32) -> i32 {
-+        let Some(needed) = self.coll_needed.get() else { return prepare() };
-+        // (the function may prepare statements of its own)
++        let needed = self.coll_needed.get();
++        // (kept without such a function too: the authorizer is asked once
++        // however often `prepare` has to wait (ox-sqlite issue 113). The
++        // function may prepare statements of its own)
 +        let before = self.preparing().replace(Preparing::default());
 +        let r = loop {
 +            let r = prepare();
++            let Some(needed) = needed else { break r };
 +            let name = self.preparing().as_mut().and_then(|p| std::mem::take(&mut p.wanted).then(|| p.asked.last().cloned())?);
 +            let Some(name) = name else { break r };
 +            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| needed(self, &name)));
@@ -15877,11 +15974,12 @@ index 0000000000..077b9713b7
 +                    return r;
 +                }
 +                // (the pragma sets the timeout when it is prepared)
-+                self.showing_timeout(l, |l| {
++                self.showing_timeout(l, sql, |l| {
 +                    if let Some(s) = stmt.take() {
 +                        l1::finalize(l, s);
 +                    }
-+                    l1::prepare(l, self.db, sql, flags, &mut stmt, &mut tail)
++                    // (the caller's authorizer has been asked)
++                    self.with_own(l, |l| l1::prepare(l, self.db, sql, flags, &mut stmt, &mut tail))
 +                })
 +            })
 +        });
@@ -16026,7 +16124,7 @@ index 0000000000..077b9713b7
 +    fn sync_progress(&self, l: &mut Lib, interrupt_period: c_int, waited: Option<l1::Stmt>) {
 +        let watched = self.interrupt.watched.load(std::sync::atomic::Ordering::Relaxed);
 +        let interrupt = watched.then(|| self.interrupt.clone());
-+        let user = self.progress.borrow().clone();
++        let user = self.progress.lock().unwrap_or_else(|e| e.into_inner()).clone();
 +        let db = self.db;
 +        let own = self.own.clone();
 +        let busy_wanted = self.busy_wanted.clone();
@@ -16060,8 +16158,18 @@ index 0000000000..077b9713b7
 +                                || l1::data_count(l, s) > 0
 +                                || l1::stmt_busy(l, s) == 0
 +                        };
++                        // (refused only the lock to make room in its cache, a
++                        // statement works on (ox-sqlite issue 123). One whose
++                        // commit is refused is undone, or is a COMMIT: that
++                        // writes nothing itself and gives no rows)
++                        let works_on = |l: &mut Lib| {
++                            l1::txn_state(l, db, None) == l1::TXN_WRITE
++                                && running(l, db, |l, s| {
++                                    l1::data_count(l, s) == 0 && (l1::stmt_readonly(l, s) == 0 || l1::column_count(l, s) > 0)
++                                }) > 0
++                        };
 +                        if interrupt.is_raised()
-+                            && !busy_wanted.load(std::sync::atomic::Ordering::Relaxed)
++                            && (!busy_wanted.load(std::sync::atomic::Ordering::Relaxed) || works_on(l))
 +                            && !waited.is_some_and(|s| goes_on(l, s))
 +                        {
 +                            interrupt.give(l, db);
@@ -16583,8 +16691,10 @@ index 0000000000..077b9713b7
 +            let mut l = conn.lib.borrow_mut();
 +            let meta = Self::read_meta(&mut l, stmt);
 +            let writes = l1::stmt_readonly(&mut l, stmt) == 0;
-+            // (a change of rows that only has the pragma's name in it)
-+            if busy_use != BusyUse::Plain && writes && l1::sql(&mut l, stmt).is_some_and(|s| changes_rows(s.to_bytes())) {
++            // (the pragma's name is in what is written: `step_write` waits
++            // for it, and does not run it again. Nor does a BEGIN read it)
++            let query = !writes && meta.columns > 0;
++            if !query && busy_use != BusyUse::Checkpoint {
 +                busy_use = BusyUse::Plain;
 +            }
 +            (meta, writes)
@@ -16847,15 +16957,29 @@ index 0000000000..077b9713b7
 +            BusyUse::Timeout => self.conn.retrying_start(self.stmt, &done, |l| {
 +                let first = l1::stmt_busy(l, self.stmt) == 0;
 +                let r = self.step_in(l);
-+                if !first || r != l1::ROW || l1::stmt_readonly(l, self.stmt) == 0 {
++                if !first || r != l1::ROW {
 +                    return r;
 +                }
 +                // again, reading the timeout (the library prepares a
-+                // pragma again each time it is run)
-+                self.conn.showing_timeout(l, |l| {
-+                    l1::reset(l, self.stmt);
-+                    self.step_in(l)
++                // pragma again each time it is run). The caller's authorizer
++                // and trace have been told of it
++                let sql = l1::sql(l, self.stmt).map(|s| s.to_bytes().to_vec()).unwrap_or_default();
++                self.conn.waits.run_twice(l, self.stmt);
++                self.conn.showing_timeout(l, &sql, |l| {
++                    self.conn.with_own(l, |l| {
++                        l1::reset(l, self.stmt);
++                        self.step_in(l)
++                    })
 +                })
++            }),
++            BusyUse::TimeoutTable => self.conn.retrying_start(self.stmt, &done, |l| {
++                // (it runs once, as it may call functions (ox-sqlite issue
++                // 117). If it has to wait for a lock it calls none yet, and
++                // does not read the timeout; at a row it has its locks)
++                if l1::stmt_busy(l, self.stmt) == 0 && !self.conn.can_read(l, self.stmt) {
++                    return self.step_in(l);
++                }
++                self.conn.showing_timeout(l, &[], |l| self.step_in(l))
 +            }),
 +            BusyUse::Checkpoint => {
 +                // a checkpoint that had to wait is not an error: its row's
@@ -16863,23 +16987,16 @@ index 0000000000..077b9713b7
 +                let mut busy_row = false;
 +                let r = self.conn.retrying_start(self.stmt, &done, |l| {
 +                    let first = l1::stmt_busy(l, self.stmt) == 0;
++                    self.conn.waits.checkpoint(self.stmt);
 +                    let r = self.step_in(l);
 +                    busy_row = first
 +                        && r == l1::ROW
 +                        && self.conn.busy_wanted.load(std::sync::atomic::Ordering::Relaxed)
 +                        && l1::column_int64(l, self.stmt, 0) != 0;
-+                    if busy_row {
-+                        l1::reset(l, self.stmt);
-+                        return l1::BUSY;
-+                    }
-+                    r
++                    if busy_row { l1::BUSY } else { r }
 +                });
-+                if busy_row {
-+                    // (no more waiting: the row)
-+                    let mut l = self.conn.lib.borrow_mut();
-+                    return self.step_in(&mut l);
-+                }
-+                r
++                // (no more waiting: it is at that row)
++                if busy_row { l1::ROW } else { r }
 +            }
 +        }
 +    }
@@ -17634,7 +17751,7 @@ index 0000000000..077b9713b7
 +        cache_capacity: Cell::new(0),
 +        interrupt: Default::default(),
 +        tracer: RefCell::new(None),
-+        progress: RefCell::new(None),
++        progress: Default::default(),
 +    };
 +    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&conn)));
 +    l.rejoin(conn.lib.replace(capi::Library::new()));
@@ -18785,9 +18902,11 @@ index 0000000000..077b9713b7
 +            F: FnMut() -> bool + Send + 'static,
 +        {
 +            // (with an interrupt handle's flag: checked too)
-+            *self.progress.borrow_mut() = handler
++            let handler = handler
 +                .filter(|_| num_ops > 0)
 +                .map(|f| (num_ops, Arc::new(std::sync::Mutex::new(Box::new(f) as Box<dyn FnMut() -> bool + Send>))));
++            // (the old one is dropped with nothing held)
++            let _old = std::mem::replace(&mut *self.progress.lock().unwrap_or_else(|e| e.into_inner()), handler);
 +            self.sync_progress(&mut self.lib.borrow_mut(), INTERRUPT_PERIOD, None);
 +            Ok(())
 +        }
@@ -19028,6 +19147,13 @@ index 0000000000..077b9713b7
 +                        }
 +                    }
 +                    Some(capi::TraceEvent::Profile { stmt, nanoseconds })
++                }
++                capi::TraceEvent::Row { stmt } => {
++                    if let Some(s) = starting.as_mut().filter(|s| busy && s.checkpoint && s.stmt == stmt) {
++                        s.row = true;
++                        return None;
++                    }
++                    Some(ev)
 +                }
 +                _ => Some(ev),
 +            }
@@ -20128,7 +20254,9 @@ index 0000000000..077b9713b7
 +        /// empty memory database beside it: it says whether the source can
 +        /// be read
 +        probe: Cell<Option<(l1::Db, l1::Backup)>>,
-+        /// the statement that reads the source during a step, once made
++        /// the statement that reads the source during a step, once made:
++        /// one that needs no schema, which may be damaged (ox-sqlite issue
++        /// 115). Its row is the source's data version
 +        reader: Cell<Option<l1::Stmt>>,
 +    }
 +
@@ -20315,10 +20443,11 @@ index 0000000000..077b9713b7
 +                    if let Some(reader) = self.reader.take() {
 +                        l1::finalize(l, reader);
 +                    }
-+                    reading = Some(row_of(l, self.from.db, &self.of_source("SELECT EXISTS (SELECT 1 FROM ", "sqlite_schema)"))?);
++                    reading = Some(row_of(l, self.from.db, &self.data_version())?);
 +                    self.reader.set(reading);
 +                }
-+                self.look_reading(l, s, num_pages, pages)
++                let others = reading.map_or(0, |reading| l1::column_int64(l, reading, 0));
++                self.look_reading(l, s, num_pages, pages, others)
 +            });
 +            match (source, reading) {
 +                (Ok(source), Some(reading)) => Ok((source, reading)),
@@ -20331,31 +20460,51 @@ index 0000000000..077b9713b7
 +            }
 +        }
 +
-+        /// "`before` source.name".
-+        fn of_source(&self, before: &str, name: &str) -> Vec<u8> {
-+            let mut sql = before.as_bytes().to_vec();
-+            sql.push(b'"');
++        /// The pragma that reads the source's data version.
++        fn data_version(&self) -> Vec<u8> {
++            let mut sql = b"PRAGMA \"".to_vec();
 +            for &c in self.from_name.to_bytes() {
 +                sql.extend_from_slice(if c == b'"' { b"\"\"" } else { std::slice::from_ref(&c) });
 +            }
 +            sql.extend_from_slice(b"\".");
-+            sql.extend_from_slice(name.as_bytes());
++            sql.extend_from_slice(l1::DATA_VERSION_PRAGMA.as_bytes());
 +            sql
 +        }
 +
-+        /// `look`, the source, of `pages` pages, being read.
-+        fn look_reading(&self, l: &mut Lib, s: &State, num_pages: i32, pages: i32) -> std::result::Result<Source, i32> {
++        /// The source's bytes. The library reads the schema to serialize a
++        /// database, and fails if that is damaged: then its own backup, which
++        /// does not, copies the pages to a memory database beside, whose
++        /// bytes can be had as they are.
++        fn source_bytes(&self, l: &mut Lib) -> std::result::Result<Vec<u8>, i32> {
++            if let Ok(bytes) = serialize::serialize_of(l, self.from.db, &self.from_name) {
++                return Ok(bytes);
++            }
++            let beside = open_in(l, l1::MEMORY_DB, OpenFlags::default().bits(), None).map_err(code_of)?;
++            let mut r = serialize::deserialize_into(l, beside, MAIN_DB, Vec::new(), false);
++            if r == l1::OK {
++                // (else it takes 1 GiB at most)
++                l1::file_control(l, beside, Some(MAIN_DB), l1::fcntl::SizeLimit, &mut i64::MAX.to_ne_bytes());
++                r = match l1::backup_init(l, beside, MAIN_DB, self.from.db, &self.from_name) {
++                    Some(b) => {
++                        let r = l1::backup_step(l, b, -1);
++                        l1::backup_finish(l, b);
++                        r
++                    }
++                    None => l1::errcode(l, beside),
++                };
++            }
++            let mut size = 0;
++            let bytes = if r == l1::DONE { l1::serialize(l, beside, MAIN_DB, Some(&mut size), l1::ser::NOCOPY as u32) } else { None };
++            let bytes = bytes.map(|p| l.alloc_bytes(p, size as usize).to_vec());
++            l1::close(l, beside);
++            bytes.ok_or(if r == l1::DONE { l1::NOMEM } else { r })
++        }
++
++        /// `look`, the source, of `pages` pages and data version `others`,
++        /// being read.
++        fn look_reading(&self, l: &mut Lib, s: &State, num_pages: i32, pages: i32, others: i64) -> std::result::Result<Source, i32> {
 +            let mut all = [0; 4];
 +            l1::file_control(l, self.from.db, Some(&self.from_name), l1::fcntl::DataVersion, &mut all);
-+            let others = match s.version {
-+                Some(v) if v.all == all => v.others,
-+                _ => {
-+                    let version = row_of(l, self.from.db, &self.of_source("PRAGMA ", l1::DATA_VERSION_PRAGMA))?;
-+                    let others = l1::column_int64(l, version, 0);
-+                    l1::finalize(l, version);
-+                    others
-+                }
-+            };
 +            let version = Version { others, all };
 +
 +            let (mut done, mut stale) = (s.done, s.stale);
@@ -20378,7 +20527,7 @@ index 0000000000..077b9713b7
 +            } else if pages == 0 {
 +                Some(Vec::new())
 +            } else {
-+                Some(serialize::serialize_of(l, self.from.db, &self.from_name).map_err(code_of)?)
++                Some(self.source_bytes(l)?)
 +            };
 +            Ok(Source { version, pages, done, stale, bytes })
 +        }
@@ -22157,6 +22306,33 @@ index 0000000000..077b9713b7
 +        })
 +    }
 +
++    /// `xSync`, `xCommit` and `xRollback`, given the table's. The library asks
++    /// each table to sync before it asks for the lock a commit needs, so a
++    /// commit that waits would ask again for each try: a table that has done
++    /// it in its transaction is not asked then (ox-sqlite issue 113).
++    fn synced_once(sync: TxBox, ends: [TxBox; 2], waits: Arc<Waits>) -> [TxBox; 3] {
++        let done = Arc::new(Mutex::new(std::collections::HashSet::new()));
++        let [commit, rollback] = ends.map(|end| -> TxBox {
++            let done = done.clone();
++            Arc::new(move |l: &mut Lib, vt: Option<Handle<capi::sqlite3_vtab>>| {
++                done.lock().unwrap_or_else(|e| e.into_inner()).remove(&vt);
++                end(l, vt)
++            })
++        });
++        let sync = Arc::new(move |l: &mut Lib, vt: Option<Handle<capi::sqlite3_vtab>>| {
++            let again = waits.again.load(std::sync::atomic::Ordering::Relaxed);
++            if again && done.lock().unwrap_or_else(|e| e.into_inner()).contains(&vt) {
++                return l1::OK;
++            }
++            let r = sync(l, vt);
++            if r == l1::OK {
++                done.lock().unwrap_or_else(|e| e.into_inner()).insert(vt);
++            }
++            r
++        });
++        [sync, commit, rollback]
++    }
++
 +    impl Connection {
 +        /// Adds (or replaces) the module `module_name`.
 +        pub fn create_module<T: VTab, M: Name>(&self, module_name: M, module: &'static Module<T>, aux: Option<T::Aux>) -> Result<()> {
@@ -22187,6 +22363,11 @@ index 0000000000..077b9713b7
 +            let (interrupt, db) = (self.interrupt.clone(), self.db);
 +            let connect = constructor(s(&st), T::connect);
 +            let disconnect: TxBox = Arc::new(gone(s(&st), None));
++            let [begin, mut sync, mut commit, mut rollback] = [0, 1, 2, 3].map(|i| module.tx.map(|tx| tx_method(s(&st), tx[i])));
++            sync = sync.filter(|_| module.sync);
++            if let (Some(s), Some(c), Some(r)) = (&sync, &commit, &rollback) {
++                [sync, commit, rollback] = synced_once(s.clone(), [c.clone(), r.clone()], self.waits.clone()).map(Some);
++            }
 +            let m = capi::sqlite3_module {
 +                iVersion: 1,
 +                xCreate: if module.eponymous { Some(connect.clone()) } else { module.create.map(|c| constructor(s(&st), c)) },
@@ -22310,10 +22491,10 @@ index 0000000000..077b9713b7
 +                    }
 +                }) }),
 +                xUpdate: module.update.map(|up| updater(s(&st), up, self.db)),
-+                xBegin: module.tx.map(|tx| tx_method(s(&st), tx[0])),
-+                xSync: module.tx.filter(|_| module.sync).map(|tx| tx_method(s(&st), tx[1])),
-+                xCommit: module.tx.map(|tx| tx_method(s(&st), tx[2])),
-+                xRollback: module.tx.map(|tx| tx_method(s(&st), tx[3])),
++                xBegin: begin,
++                xSync: sync,
++                xCommit: commit,
++                xRollback: rollback,
 +                ..Default::default()
 +            };
 +            let r = {

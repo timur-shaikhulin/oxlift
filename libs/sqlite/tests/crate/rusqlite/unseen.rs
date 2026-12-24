@@ -4,10 +4,12 @@
 #![forbid(unsafe_code)]
 
 use ::ox_rusqlite::backup::Backup;
+use ::ox_rusqlite::functions::FunctionFlags;
 use ::ox_rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use ::ox_rusqlite::trace::{TraceEvent, TraceEventCodes};
-use ::ox_rusqlite::{Connection, Error, ErrorCode, MAIN_DB, Result};
+use ::ox_rusqlite::{Connection, Error, ErrorCode, MAIN_DB, Result, StatementStatus};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -261,5 +263,84 @@ fn a_write_beside_a_blob_that_was_rolled_back() -> Result<()> {
     blob.close()?;
     assert!(b.is_autocommit());
     assert_eq!((int(&a, "SELECT count(*) FROM log"), int(&b, "SELECT count(*) FROM log")), (1, 1));
+    Ok(())
+}
+
+/// A statement that names the busy timeout's pragma, or only seems to, calls
+/// its functions once (ox-sqlite issue 117).
+#[test]
+fn what_names_the_busy_timeout_runs_once() -> Result<()> {
+    let d = Dir::new("names");
+    let (mut c, mut other) = (d.open("t.db"), d.open("t.db"));
+    c.execute_batch(TABLE)?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let k = calls.clone();
+    c.busy_timeout(Duration::from_secs(5))?;
+    c.create_scalar_function("f", 0, FunctionFlags::SQLITE_UTF8, move |_| {
+        k.fetch_add(1, SeqCst);
+        Ok(1)
+    })?;
+    for handler in [false, true] {
+        if handler {
+            c.busy_handler(Some(|_| false))?;
+        }
+        let timeout = if handler { 0 } else { 5000 };
+        for (sql, n) in [
+            ("SELECT f() * timeout FROM pragma_busy_timeout", timeout),
+            ("SELECT f() * timeout FROM \"PRAGMA_busy_timeout\", t", timeout),
+            ("SELECT f(), 'pragma busy_timeout'", 1),
+            ("SELECT f(), 'pragma_busy_timeout'", 1),
+            ("SELECT f(), 'pragma wal_checkpoint'", 1),
+            ("SELECT f() -- PRAGMA busy_timeout", 1),
+            ("/* PRAGMA busy_timeout = 7 */ SELECT f()", 1),
+        ] {
+            assert_eq!((int(&c, sql), calls.swap(0, SeqCst)), (n, 1), "{sql}");
+        }
+        // (at each of its rows)
+        let mut s = c.prepare("SELECT timeout FROM pragma_busy_timeout, t")?;
+        assert_eq!(s.query_map([], |r| r.get::<_, i64>(0))?.collect::<Result<Vec<_>>>()?, [timeout; 3]);
+        // (the pragma itself, each time it is run)
+        let mut s = c.prepare("/* a */ PRAGMA main . [busy_timeout] -- b")?;
+        for n in 1..4 {
+            assert_eq!(s.query_row([], |r| r.get::<_, i64>(0))?, timeout);
+            assert_eq!(s.get_status(StatementStatus::Run), n);
+        }
+    }
+    // a write is not run again as it waits for a reader
+    c.busy_timeout(Duration::from_secs(20))?;
+    for sql in ["CREATE TABLE u AS SELECT f() a, 'pragma busy_timeout' b", "CREATE TABLE w AS SELECT f() a -- PRAGMA wal_checkpoint"] {
+        other.execute_batch("BEGIN; SELECT count(*) FROM t")?;
+        std::thread::scope(|s| {
+            let other = &mut other;
+            s.spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                other.execute_batch("COMMIT").unwrap();
+            });
+            c.execute_batch(sql)
+        })?;
+        assert_eq!(calls.swap(0, SeqCst), 1, "{sql}");
+    }
+    Ok(())
+}
+
+/// A query that reads the timeout from its table waits for its lock with the
+/// instance free, and then reads the connection's.
+#[test]
+fn a_query_of_the_busy_timeout_waits_for_its_lock() -> Result<()> {
+    let d = Dir::new("table");
+    let (a, b) = (d.open("t.db"), d.open("t.db"));
+    a.execute_batch(TABLE)?;
+    b.busy_timeout(Duration::from_secs(5))?;
+    let mut s = b.prepare("SELECT timeout + count(*) FROM pragma_busy_timeout, t")?;
+    a.execute_batch("BEGIN EXCLUSIVE; DELETE FROM t WHERE id = 1")?;
+    let n = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            a.execute_batch("COMMIT").unwrap();
+        });
+        s.query_row([], |r| r.get::<_, i64>(0))
+    })?;
+    assert_eq!(n, 5002);
+    assert_eq!(s.get_status(StatementStatus::Run), 1);
     Ok(())
 }
