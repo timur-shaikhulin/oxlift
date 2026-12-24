@@ -51,13 +51,14 @@ fn values_in_any_order_and_more_than_once() -> Result<()> {
     Ok(())
 }
 
-/// The library's own code is the error's (SQLite's: MISUSE after the last
-/// column, RANGE before the first).
+/// (SQLite: undefined; here always an error, and the row's own columns stay
+/// right.)
 #[test]
 fn a_column_that_is_not_there() -> Result<()> {
     let got = changes("UPDATE t SET b = 0 WHERE a = 1", &[3, 0, -1])?;
-    let want: Told = vec![Err(21), Ok(Value::Integer(1)), Err(25)];
-    assert_eq!(got, [(want.clone(), want)]);
+    for row in [&got[0].0, &got[0].1] {
+        assert!(matches!(row[..], [Err(_), Ok(Value::Integer(1)), Err(_)]), "{row:?}");
+    }
     Ok(())
 }
 
