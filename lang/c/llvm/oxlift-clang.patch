@@ -7518,10 +7518,10 @@ index 0000000000..98fda4d265
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/EmitCapi.cpp b/clang/lib/CIR/Rust/EmitCapi.cpp
 new file mode 100644
-index 0000000000..abdace8897
+index 0000000000..4c42d5a97a
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/EmitCapi.cpp
-@@ -0,0 +1,2636 @@
+@@ -0,0 +1,2646 @@
 +//===- EmitCapi.cpp - Level 1: the C API in safe Rust -------------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -9957,6 +9957,16 @@ index 0000000000..abdace8897
 +                 "            });\n"
 +                 "            match std::panic::catch_unwind(hold) { Ok(r) => r, Err(e) => { engine_fault(m, \"hold_commit\", e); false } }\n"
 +                 "        }\n"
++                 "\n"
++                 "        /// Whether the statement being stepped has given a row, or has called\n"
++                 "        /// something of the program's: started again it would give the row, or\n"
++                 "        /// make the call, once more. (Level 2 sets it.)\n"
++                 "        #[doc(hidden)]\n"
++                 "        pub fn begun(&self) -> bool { self.m.begun }\n"
++                 "\n"
++                 "        /// Sets `begun`; what it was.\n"
++                 "        #[doc(hidden)]\n"
++                 "        pub fn set_begun(&mut self, begun: bool) -> bool { std::mem::replace(&mut self.m.begun, begun) }\n"
 +                 "\n"
 +                 "        /// Whether another library of this process has locked a file that this\n"
 +                 "        /// one has open, and has it open still.\n"
@@ -12937,10 +12947,10 @@ index 0000000000..ed770db01a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..755e0a0a7e
+index 0000000000..92b955d728
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,11162 @@
+@@ -0,0 +1,11157 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -15142,13 +15152,6 @@ index 0000000000..755e0a0a7e
 +/// there were before, and since when.
 +type InCall = Arc<std::sync::Mutex<Option<(i32, Option<std::time::Instant>)>>>;
 +
-+thread_local! {
-+    /// The statement being stepped has given a row, or has called something of
-+    /// the program's: started again it would give the row, or make the call,
-+    /// once more (ox-sqlite issue 164).
-+    static BEGUN: Cell<bool> = const { Cell::new(false) };
-+}
-+
 +/// How long such a statement may wait with the instance held while others
 +/// want it: one of them may have to give the lock back.
 +const LONG: std::time::Duration = std::time::Duration::from_secs(5);
@@ -15184,8 +15187,9 @@ index 0000000000..755e0a0a7e
 +    /// free (`retrying`). But a write that commits when it ends is lost if
 +    /// that is refused; who it waits for then is in no call of this instance
 +    /// (`step_write`), so the wait is here (ox-sqlite issue 129). So it is for
-+    /// a statement that has begun to work (`BEGUN`), unless the lock is one of
-+    /// this instance.
++    /// a statement that has begun to work (`Library::begun`: started again it
++    /// would give a row, or make a call of the program's, once more; ox-sqlite
++    /// issue 164), unless the lock is one of this instance.
 +    fn record_busy(&self, l: &mut Lib) {
 +        let (db, wanted, in_call, busy) = (self.db, self.busy_wanted.clone(), self.in_call.clone(), self.busy.clone());
 +        let (lost, instance) = (self.lost.clone(), Arc::downgrade(&self.lib.0));
@@ -15201,7 +15205,7 @@ index 0000000000..755e0a0a7e
 +            {
 +                return wait(*before + count, start);
 +            }
-+            if BEGUN.get() && instance.upgrade().is_some_and(|i| i.can_wait_in_call(l, db)) {
++            if l.begun() && instance.upgrade().is_some_and(|i| i.can_wait_in_call(l, db)) {
 +                let mut since = since.lock().unwrap_or_else(|e| e.into_inner());
 +                let start = since.filter(|_| count > 0).unwrap_or_else(std::time::Instant::now);
 +                *since = Some(start);
@@ -16113,9 +16117,9 @@ index 0000000000..755e0a0a7e
 +        }
 +        self.waits.again.store(again, std::sync::atomic::Ordering::Relaxed);
 +        // (the statement whose function makes this call may have begun)
-+        let outer = BEGUN.replace(false);
++        let outer = l.set_begun(false);
 +        let r = call(&mut l);
-+        BEGUN.set(outer);
++        l.set_begun(outer);
 +        self.waits.again.store(false, std::sync::atomic::Ordering::Relaxed);
 +        r
 +    }
@@ -17797,11 +17801,11 @@ index 0000000000..755e0a0a7e
 +    /// Steps it once in the library.
 +    fn step_in(&self, l: &mut Lib) -> i32 {
 +        self.conn.interrupt.give(l, self.conn.db);
-+        BEGUN.set(self.given.get());
++        l.set_begun(self.given.get());
 +        let r = l1::step(l, self.stmt);
 +        self.given.set(r == l1::ROW);
 +        // (a COMMIT of our own that follows can be waited for)
-+        if BEGUN.replace(false) && r & 0xff == l1::BUSY {
++        if l.set_begun(false) && r & 0xff == l1::BUSY {
 +            // (it is not started again: refused as if the handler had said no)
 +            self.conn.busy_wanted.store(false, std::sync::atomic::Ordering::Relaxed);
 +        }
@@ -18944,7 +18948,7 @@ index 0000000000..755e0a0a7e
 +            let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
 +            let Accs { aggr, accs, next } = &mut *g;
 +            let k = acc_key(l, ctx, true, next);
-+            BEGUN.set(true);
++            l.set_begun(true);
 +            if k == 0 {
 +                return l1::result_error_code(l, ctx, l1::NOMEM);
 +            }
@@ -18982,7 +18986,7 @@ index 0000000000..755e0a0a7e
 +            let Accs { aggr, accs, next } = &mut *g;
 +            let k = acc_key(l, ctx, false, next);
 +            let acc = accs.remove(&k);
-+            BEGUN.set(true);
++            l.set_begun(true);
 +            let r = {
 +                let mut c = Context::new(l, ctx, &[]);
 +                let c = &mut c;
@@ -19008,7 +19012,7 @@ index 0000000000..755e0a0a7e
 +            let (interrupt, db) = (self.interrupt.clone(), self.db);
 +            let f = move |l: &mut Lib, ctx: Option<l1::Ctx>, args: &[l1::Val]| {
 +                let Some(ctx) = ctx else { return };
-+                BEGUN.set(true);
++                l.set_begun(true);
 +                let r = {
 +                    let mut c = Context::new(l, ctx, args);
 +                    catch_unwind(AssertUnwindSafe(|| {
@@ -19121,7 +19125,7 @@ index 0000000000..755e0a0a7e
 +        let x_compare = std::sync::Mutex::new(x_compare);
 +        let (interrupt, db) = (self.interrupt.clone(), self.db);
 +        let f = move |l: &mut Lib, a: &[u8], b: &[u8]| -> i32 {
-+            BEGUN.set(true);
++            l.set_begun(true);
 +            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
 +                let cmp = x_compare.lock().unwrap_or_else(|e| e.into_inner());
 +                cmp(&String::from_utf8_lossy(a), &String::from_utf8_lossy(b))
@@ -19753,7 +19757,7 @@ index 0000000000..755e0a0a7e
 +                    let db = db.map(|s| s.to_string_lossy()).unwrap_or_default();
 +                    let tbl = tbl.map(|s| s.to_string_lossy()).unwrap_or_default();
 +                    let mut g = f.lock().unwrap_or_else(|e| e.into_inner());
-+                    BEGUN.set(true);
++                    l.set_begun(true);
 +                    let _ = catch_unwind(AssertUnwindSafe(|| g(Action::from(op), &db, &tbl, row_id)));
 +                    interrupt.stops(l, conn);
 +                }) as Box<dyn Fn(&mut Lib, i32, Option<&CStr>, Option<&CStr>, i64) + Send + Sync>
@@ -19789,7 +19793,7 @@ index 0000000000..755e0a0a7e
 +                        let dbn = dbn.map(|s| s.to_string_lossy()).unwrap_or_default();
 +                        let tbl = tbl.map(|s| s.to_string_lossy()).unwrap_or_default();
 +                        let mut g = f.lock().unwrap_or_else(|e| e.into_inner());
-+                        BEGUN.set(true);
++                        l.set_begun(true);
 +                        let _ = catch_unwind(AssertUnwindSafe(|| g(action, &dbn, &tbl, &case)));
 +                        interrupt.stops(l, db);
 +                    },
@@ -21902,7 +21906,8 @@ index 0000000000..755e0a0a7e
 +        lib: Shared,
 +        it: Option<l1::Iter>,
 +        item: Option<ChangesetItem>,
-+        phantom: std::marker::PhantomData<&'changeset ()>,
++        /// (`Cell`: one thread at a time has it, as in rusqlite)
++        phantom: std::marker::PhantomData<(&'changeset (), Cell<()>)>,
 +    }
 +
 +    impl ChangesetIter<'_> {
@@ -23343,8 +23348,8 @@ index 0000000000..755e0a0a7e
 +            let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
 +            let Some(t) = g.tables.get_mut(&vt) else { return l1::MISUSE };
 +            let r = {
++                l.set_begun(true);
 +                let lib = types::lend(l);
-+                BEGUN.set(true);
 +                call(|| up(t, &lib, db, argv))
 +            };
 +            match r {
@@ -23485,6 +23490,7 @@ index 0000000000..755e0a0a7e
 +                    let mut g = st_filter.lock().unwrap_or_else(|e| e.into_inner());
 +                    let Some(c) = g.cursors.get_mut(&cur) else { return l1::MISUSE };
 +                    let r = {
++                        l.set_begun(true);
 +                        let lib = types::lend(l);
 +                        let f = Filters {
 +                            values: Values::new(&lib, argv),
@@ -23493,7 +23499,6 @@ index 0000000000..755e0a0a7e
 +                            #[cfg(feature = "array")]
 +                            arrays,
 +                        };
-+                        BEGUN.set(true);
 +                        call(|| c.filter(idx_num, idx_str.as_deref(), &f))
 +                    };
 +                    match r {

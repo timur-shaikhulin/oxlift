@@ -233,14 +233,15 @@ only a reader in another process: for it the library's own busy handler waits
 at the commit, the instance held, since whoever reads there needs nothing of
 this one (ox-sqlite issue 129).
 
-A statement that has given a row or called something of the caller's (`BEGUN`)
-is not started again: it would give the row, or make the call, twice. If the
-lock it asks for then belongs to another instance or process, the library's
-busy handler waits, the instance held (for 5 seconds at most when others stand
-in line for it); if it belongs to a connection of the same instance, which
-could not end meanwhile, the statement fails with "database is locked" at once,
-where SQLite would wait (issue 164). A busy handler of the caller's that uses a
-connection of the same file during such a wait panics, which counts as "no".
+A statement that has given a row or called something of the caller's
+(`Library::begun`) is not started again: it would give the row, or make the
+call, twice. If the lock it asks for then belongs to another instance or
+process, the library's busy handler waits, the instance held (for 5 seconds at
+most when others stand in line for it); if it belongs to a connection of the
+same instance, which could not end meanwhile, the statement fails with
+"database is locked" at once, where SQLite would wait (issue 164). A busy
+handler of the caller's that uses a connection of the same file during such a
+wait panics, which counts as "no".
 
 The caller's
 authorizer, trace and progress callbacks are told of none of our own
