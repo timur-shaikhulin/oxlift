@@ -291,7 +291,7 @@ fn cmd_mp_wal_crash(dir: &Path) {
 }
 
 /// Whether the locks are ones C's SQLite sees: not `std`'s on Linux.
-const SEEN_BY_C: bool = cfg!(not(target_os = "linux")) || cfg!(feature = "fcntl_locks");
+const SEEN_BY_C: bool = cfg!(not(target_os = "linux")) || cfg!(feature = "byte_range_locks");
 /// What C says of a WAL file that ox-sqlite has open. (Not seen, it is the
 /// index C cannot open.)
 const C_REFUSED: &str = if SEEN_BY_C { "database is locked" } else { "unable to open database file" };

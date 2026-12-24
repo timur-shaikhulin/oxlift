@@ -28,7 +28,7 @@ nix = { version = "0.32.0", default-features = false, optional = true }
 default = ["host"]
 # On Linux the lock of a file is `fcntl`'s, which other programs see (SQLite in
 # C), not std's. Its crate, nix, has `unsafe`.
-fcntl_locks = ["dep:nix", "nix/fs"]
+byte_range_locks = ["dep:nix", "nix/fs"]
 # what only the safe programs call (the module `host`, with `unsafe`), and the
 # tests that ask the system itself: the safe crate is made without it
 host = ["dep:nix", "nix/fs", "nix/user", "nix/hostname"]

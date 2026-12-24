@@ -182,7 +182,7 @@ double` values (clang is told to make none of the first kind:
   in C), the whole of it, with a table of which instance has which range. On
   Linux SQLite in C does not see such a lock, nor this one C's, so `/proc/locks`
   is asked for C's, and the index of a log is put behind a symbolic link, which
-  C refuses to open (`posix::foreign`); with the feature `fcntl_locks` the lock
+  C refuses to open (`posix::foreign`); with the feature `byte_range_locks` the lock
   is `nix`'s `F_OFD_*` there, for the range; on Windows, byte-range
   `file-guard` (`LockFileEx`/`UnlockFileEx` over `Arc<File>`), a virtual-POSIX
   `/C:/...` path codec, synthetic `WinFd::Dir`/`Urandom`, and rename-aside
@@ -294,7 +294,7 @@ What it does not say:
 - Rust's standard library has `unsafe` inside, and the crates stand on it and on
   the compiler. Safe Rust can still panic, and a thread whose stack is full
   ends the process.
-- The optional features (`fcntl_locks`, `chrono`, `time`, `uuid`, ...) bring
+- The optional features (`byte_range_locks`, `chrono`, `time`, `uuid`, ...) bring
   crates with `unsafe`. They are off unless a program asks for them.
 - A program's own `Cargo.lock` may hold other versions than the list. To look at
   them: `core/no_unsafe.sh check CRATES --newest`. The library's repository does

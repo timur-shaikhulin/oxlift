@@ -397,7 +397,7 @@ mod against_the_system {
 
     /// Another program's locks, SQLite's in C (here: this process's own by
     /// `fcntl`), are seen in /proc/locks; `std`'s are none of those.
-    #[cfg(all(target_os = "linux", not(feature = "fcntl_locks")))]
+    #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
     #[test]
     fn locks_by_fcntl_are_found() {
         use super::super::posix::foreign;

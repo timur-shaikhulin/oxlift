@@ -3,7 +3,7 @@
 # Covers 7 groups against ox-sqlite and SQLite translated:
 #   1. mp_wal_crash: 4 processes on one WAL file (one at a time, D40) + 4 threads on one (one instance, D46) + real SIGKILL crash recovery (with C sqlite3 parity)
 #   2. c_interop: two-way C<->ox-sqlite WAL handover (C refused while ox-sqlite holds the file) + PRAGMA mmap_size (as C's) + VACUUM shrink
-#      c_beside: C and ox-sqlite on one file at the same time, in WAL mode and with a rollback journal, by std's lock and with the feature fcntl_locks: whoever has it, the other is refused, and no row is lost
+#      c_beside: C and ox-sqlite on one file at the same time, in WAL mode and with a rollback journal, by std's lock and with the feature byte_range_locks: whoever has it, the other is refused, and no row is lost
 #   3. dbfuzz: fuzzdata1..8.db & dbfuzz2-seed1.db through ox-sqlite public API + the translated dbfuzz/dbfuzz2 vs C
 #   4. oom_ioerr: sqlite3_hard_heap_limit64 OOM sweeps + safe VFS IOERR_WRITE/FULL/SHORT_READ fault sweeps
 #   5. fuzzcheck_deep: 5-mode FUZZCHECK_DEEP=1 (231,955 cases matched vs C)
@@ -226,7 +226,7 @@ cp libs/sqlite/tests/ext/src/main.rs "$out/runner/src/main.rs"
 sed "s|@CRATE_PATH@|$crate|g" libs/sqlite/tests/ext/Cargo.toml > "$out/runner/Cargo.toml"
 (
   export CC=/bin/false CXX=/bin/false CARGO_TARGET_DIR="$out/target"
-  cd "$out/runner" && cargo build --release $CARGO_OFFLINE --quiet --features fcntl_locks &&
+  cd "$out/runner" && cargo build --release $CARGO_OFFLINE --quiet --features byte_range_locks &&
     cp "$CARGO_TARGET_DIR/release/safe_ext" "$out/bin/safe_ext_fcntl" && cargo build --release $CARGO_OFFLINE --quiet
 ) > "$out/runner_build.log" 2>&1 || {
   wait $cpid 2>/dev/null || true

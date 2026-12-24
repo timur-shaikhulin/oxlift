@@ -24,11 +24,11 @@ is not on crates.io yet.
 
 **On Linux, do not open a database that your program is using with another
 SQLite program** (the `sqlite3` tool, Python, any program with SQLite in C),
-unless you turn on the feature `fcntl_locks`. By default the crate locks files
+unless you turn on the feature `byte_range_locks`. By default the crate locks files
 with what Rust's standard library has, and those locks say nothing to SQLite in
 C: with a rollback journal, SQLite's default, both would write at once, which
 can lose or damage data. A file in WAL mode is kept from others (below). With
-`fcntl_locks` the locks are SQLite's own; its price is the crate `nix`, which
+`byte_range_locks` the locks are SQLite's own; its price is the crate `nix`, which
 has `unsafe` code. macOS and Windows are not concerned.
 
 ## A first example
@@ -114,7 +114,7 @@ Each runs with `cargo run --example NAME` in the crate's folder.
   cannot be made, in a directory that cannot be written, even a read fails
   (`SQLITE_READONLY`, or `SQLITE_CANTOPEN` if a log was left there).
 - **Linux: locks other SQLite programs do not see**, unless the feature
-  `fcntl_locks` is on. Processes with this crate see each other's. A file that
+  `byte_range_locks` is on. Processes with this crate see each other's. A file that
   another program has locked when a connection asks for it is refused
   ("database is locked"). A file in WAL mode is kept from programs that come
   later: they get "unable to open database file", because its `-shm` file is a
@@ -175,7 +175,7 @@ Cargo features with rusqlite's names turn on the same optional
 conversions: `chrono`, `time`, `jiff`, `uuid`, `url`, `serde_json`,
 `i128_blob`, the `csvtab`, `array` and `series` virtual tables, and
 waiting for a shared cache's lock (`unlock_notify`); `modern-full` and
-`bundled-full` turn them on, as rusqlite's do. `fcntl_locks`
+`bundled-full` turn them on, as rusqlite's do. `byte_range_locks`
 is this crate's own ("Differences", above). `extra_check` (in
 `modern-full`, too) makes `execute` refuse a query even if it returns no
 row, and the pragma functions a pragma SQLite does not know, which takes a

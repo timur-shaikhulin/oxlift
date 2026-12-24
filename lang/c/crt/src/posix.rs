@@ -19,7 +19,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Default)]
-#[cfg(all(unix, not(all(target_os = "linux", feature = "fcntl_locks"))))]
+#[cfg(all(unix, not(all(target_os = "linux", feature = "byte_range_locks"))))]
 enum LockMode {
     #[default]
     None,
@@ -27,7 +27,7 @@ enum LockMode {
     Exclusive,
 }
 
-#[cfg(all(unix, not(all(target_os = "linux", feature = "fcntl_locks"))))]
+#[cfg(all(unix, not(all(target_os = "linux", feature = "byte_range_locks"))))]
 fn apply_std_lock(file: &File, cur: LockMode, want: LockMode) -> Result<(), i32> {
     if cur == want {
         return Ok(());
@@ -183,8 +183,8 @@ struct MapEntry {
 /// write-ahead log while this process uses it (`hide`), and so not the
 /// database. **A database without a log has no such protection**: nothing
 /// tells a program that comes later that it is in use. The feature
-/// `fcntl_locks` is for who needs that: with it the lock is `fcntl`'s.
-#[cfg(all(target_os = "linux", not(feature = "fcntl_locks")))]
+/// `byte_range_locks` is for who needs that: with it the lock is `fcntl`'s.
+#[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
 pub(super) mod foreign {
     use std::fs::File;
     use std::io::Result;
@@ -477,7 +477,7 @@ pub(super) mod shared {
         /// it may have others from the system, only while an instance has them
         lent: bool,
         index: Index,
-        #[cfg(all(unix, not(all(target_os = "linux", feature = "fcntl_locks"))))]
+        #[cfg(all(unix, not(all(target_os = "linux", feature = "byte_range_locks"))))]
         mode: super::LockMode,
         #[cfg(windows)]
         guards: Vec<Guard>,
@@ -513,13 +513,13 @@ pub(super) mod shared {
 
     impl State {
         /// Takes (or, `F_UNLCK`, gives back) a range from other processes.
-        #[cfg(all(target_os = "linux", feature = "fcntl_locks"))]
+        #[cfg(all(target_os = "linux", feature = "byte_range_locks"))]
         fn os_lock(&mut self, start: i64, end: i64, ty: i32) -> Result<(), i32> {
             use nix::fcntl::{FcntlArg, fcntl};
             fcntl(&self.os, FcntlArg::F_OFD_SETLK(&flock(start, end, ty))).map(|_| ()).map_err(|e| abi::errno_from_host(e as i32))
         }
         /// The type of another process's lock in the way (`F_UNLCK`: none).
-        #[cfg(all(target_os = "linux", feature = "fcntl_locks"))]
+        #[cfg(all(target_os = "linux", feature = "byte_range_locks"))]
         fn os_test(&mut self, start: i64, end: i64, ty: i32, _index: bool) -> Result<i32, i32> {
             use nix::{fcntl::{FcntlArg, fcntl}, libc};
             let mut fl = flock(start, end, ty);
@@ -534,7 +534,7 @@ pub(super) mod shared {
         // (std's lock, flock(2)'s: the whole file, by what the strictest of
         // the locks needs, those asked for and those there are. On macOS it is
         // in the way of `fcntl`'s, on Linux not: `foreign`)
-        #[cfg(all(unix, not(all(target_os = "linux", feature = "fcntl_locks"))))]
+        #[cfg(all(unix, not(all(target_os = "linux", feature = "byte_range_locks"))))]
         fn os_lock(&mut self, _start: i64, _end: i64, ty: i32) -> Result<(), i32> {
             use super::LockMode;
             let want = if ty == abi::F_WRLCK || !self.kept.is_empty() || self.locks.iter().any(Range::exclusive) {
@@ -553,7 +553,7 @@ pub(super) mod shared {
             self.mode = want;
             Ok(())
         }
-        #[cfg(all(unix, not(all(target_os = "linux", feature = "fcntl_locks"))))]
+        #[cfg(all(unix, not(all(target_os = "linux", feature = "byte_range_locks"))))]
         fn os_test(&mut self, _start: i64, _end: i64, ty: i32, index: bool) -> Result<i32, i32> {
             use super::LockMode;
             let had = self.mode;
@@ -808,7 +808,7 @@ pub(super) mod shared {
             if !self.index.parts.is_empty() {
                 r = r.and_then(|()| self.zeros());
             }
-            #[cfg(all(target_os = "linux", not(feature = "fcntl_locks")))]
+            #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
             {
                 r = r.and_then(|()| super::foreign::hide(&self.os).map_err(|_| abi::EAGAIN));
             }
@@ -849,7 +849,7 @@ pub(super) mod shared {
         /// it, so nothing relies on what is here.)
         #[cold]
         fn leave(&mut self) {
-            #[cfg(all(target_os = "linux", not(feature = "fcntl_locks")))]
+            #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
             if !self.kept.is_empty() {
                 super::foreign::show(&self.os);
             }
@@ -912,7 +912,7 @@ pub(super) mod shared {
         #[cold]
         fn lock_by(&mut self, os: OsFile) -> Result<(), i32> {
             let old = std::mem::replace(&mut self.os, os);
-            #[cfg(all(unix, not(all(target_os = "linux", feature = "fcntl_locks"))))]
+            #[cfg(all(unix, not(all(target_os = "linux", feature = "byte_range_locks"))))]
             let mode = std::mem::take(&mut self.mode);
             #[cfg(windows)]
             let guards = std::mem::take(&mut self.guards);
@@ -920,9 +920,9 @@ pub(super) mod shared {
             let r = all.into_iter().try_for_each(|(s, e)| self.os_lock(s, e, abi::F_RDLCK));
             let other = if r.is_ok() { old } else { std::mem::replace(&mut self.os, old) };
             // (closing it is not enough: it is an instance's descriptor too)
-            #[cfg(all(target_os = "linux", feature = "fcntl_locks"))]
+            #[cfg(all(target_os = "linux", feature = "byte_range_locks"))]
             let _ = nix::fcntl::fcntl(&other, nix::fcntl::FcntlArg::F_OFD_SETLK(&flock(0, i64::MAX, abi::F_UNLCK)));
-            #[cfg(all(unix, not(all(target_os = "linux", feature = "fcntl_locks"))))]
+            #[cfg(all(unix, not(all(target_os = "linux", feature = "byte_range_locks"))))]
             {
                 let _ = other.unlock();
                 self.mode = if r.is_ok() { self.mode } else { mode };
@@ -947,7 +947,7 @@ pub(super) mod shared {
         if n == b.len() { Ok(()) } else { Err(std::io::ErrorKind::WriteZero.into()) }
     }
 
-    #[cfg(all(target_os = "linux", feature = "fcntl_locks"))]
+    #[cfg(all(target_os = "linux", feature = "byte_range_locks"))]
     fn flock(start: i64, end: i64, ty: i32) -> nix::libc::flock {
         use nix::libc;
         let l_type = match ty {
@@ -1195,7 +1195,7 @@ pub(super) mod shared {
                 kept: Vec::new(),
                 lent: false,
                 index: Index::default(),
-                #[cfg(all(unix, not(all(target_os = "linux", feature = "fcntl_locks"))))]
+                #[cfg(all(unix, not(all(target_os = "linux", feature = "byte_range_locks"))))]
                 mode: super::LockMode::None,
                 #[cfg(windows)]
                 guards: Vec::new(),
@@ -1279,7 +1279,7 @@ pub(super) mod shared {
         /// the mark too, and be refused what it locks next (`State::own`).
         /// SQLite would wait for one that makes the file, ten seconds.
         fn marks(&self, start: i64, end: i64) -> bool {
-            cfg!(not(all(target_os = "linux", feature = "fcntl_locks"))) && self.is_index() && (start, end) == MARK
+            cfg!(not(all(target_os = "linux", feature = "byte_range_locks"))) && self.is_index() && (start, end) == MARK
         }
 
         /// The memory of an index, not a file (`Key`).
@@ -1949,7 +1949,7 @@ mod plat {
         }
         let r = o.open(&host_path);
         // (an index that this process hides, or one that ended hid)
-        #[cfg(all(target_os = "linux", not(feature = "fcntl_locks")))]
+        #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
         let r = match r {
             Err(e) if errno_of(&e) == abi::ELOOP => match foreign::hidden(&host_path) {
                 Some(p) => o.open(p),
@@ -2219,7 +2219,7 @@ mod plat {
 
     pub fn unlink(m: &mut M, p: Ptr) -> i32 {
         let b = path(m, p);
-        #[cfg(all(target_os = "linux", not(feature = "fcntl_locks")))]
+        #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
         if let Some(p) = foreign::hidden(&os_path_buf(&b)) {
             let _ = std::fs::remove_file(p);
         }

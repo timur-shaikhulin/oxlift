@@ -15,11 +15,11 @@ is reached through `std`, and on Windows also `file-guard` and `jiff`.
 
 **On Linux, do not open a database that your program is using with another
 SQLite program** (the `sqlite3` tool, Python, any program with SQLite in C),
-unless you turn on the feature `fcntl_locks`. By default the crate locks files
+unless you turn on the feature `byte_range_locks`. By default the crate locks files
 with what Rust's standard library has, and those locks say nothing to SQLite in
 C: with a rollback journal, SQLite's default, both would write at once, which
 can lose or damage data. A file in WAL mode is kept from others ("Files", below). With
-`fcntl_locks` the locks are SQLite's own; its price is the crate `nix`, which
+`byte_range_locks` the locks are SQLite's own; its price is the crate `nix`, which
 has `unsafe` code. macOS and Windows are not concerned.
 
 For rusqlite's API over the same engine, use
@@ -89,7 +89,7 @@ stop with a panic; a bug that stays inside the engine's memory can spoil
 the engine's own data, as it would in C, and nothing else.
 There is no `unsafe` code in the crate, the runtime included: files and
 locks go through `std` (its lock is `flock`), and `file-guard` byte-range
-locking on Windows; with the feature `fcntl_locks`, on Linux, through `nix`
+locking on Windows; with the feature `byte_range_locks`, on Linux, through `nix`
 (`F_OFD_*` locks). Local time is the
 runtime's own; on Windows `jiff` and `jiff-tzdb` name the system's zone and
 bring the zones' data. Those are its only dependencies.
@@ -135,7 +135,7 @@ default way: where that cannot be made, in a directory that cannot be
 written, even a read fails (`SQLITE_READONLY`, or `SQLITE_CANTOPEN` if a log
 was left there).
 
-On Linux, without the feature `fcntl_locks`, SQLite programs in C do not see
+On Linux, without the feature `byte_range_locks`, SQLite programs in C do not see
 these locks. A file such a program has locked when a library asks for it is
 refused (SQLITE_BUSY). A file in WAL mode is kept from those that come later:
 they get "unable to open database file", because its `-shm` file is a symbolic

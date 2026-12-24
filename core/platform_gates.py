@@ -574,7 +574,7 @@ def cmd_safe_ext(_args):
         print("pass safe_ext c_interop", flush=True)
         run([safe_ext_bin, "c-beside", "--dir", td_path / "c_beside", "--c-shell", cshell])
         if sys.platform == "linux":
-            run(["cargo", "build", "--release", "--features", "fcntl_locks", "--manifest-path", runner_dir / "Cargo.toml"])
+            run(["cargo", "build", "--release", "--features", "byte_range_locks", "--manifest-path", runner_dir / "Cargo.toml"])
             run([safe_ext_bin, "c-beside", "--dir", td_path / "c_beside_fcntl", "--c-shell", cshell])
         print("pass safe_ext c_beside", flush=True)
 

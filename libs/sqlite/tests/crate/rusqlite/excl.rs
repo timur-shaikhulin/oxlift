@@ -1353,8 +1353,8 @@ fn a_file_opened_by_the_unix_vfs_is_shared_with_other_processes() -> Result<()> 
             db.execute(&format!("INSERT INTO {t} VALUES (2)"), [])?;
             assert_eq!(probe(&path), shared(2), "{mode} {by}");
             // (another process that shares it too reads until the writer needs
-            // the file for itself; without `fcntl_locks` a lock is the whole file's)
-            if cfg!(all(target_os = "linux", feature = "fcntl_locks")) {
+            // the file for itself; without `byte_range_locks` a lock is the whole file's)
+            if cfg!(all(target_os = "linux", feature = "byte_range_locks")) {
                 db.execute_batch(&format!("BEGIN; INSERT INTO {t} VALUES (3)"))?;
                 assert_eq!(probe(Path::new(&uri(&path))), shared(2), "{mode} {by}");
                 assert_eq!(probe(&path), busy, "{mode} {by}"); // (it would keep the file)
@@ -1513,9 +1513,9 @@ fn writers(mode: &str) -> Result<()> {
 
 /// Closing the last connection, SQLite goes from reading the file to having it
 /// alone, copies the log into it and removes that. Nobody else may have the
-/// file in between: the log would be taken from under them. (With `fcntl_locks`
+/// file in between: the log would be taken from under them. (With `byte_range_locks`
 /// the locks of these handles are others than SQLite's.)
-#[cfg(not(all(target_os = "linux", feature = "fcntl_locks")))]
+#[cfg(not(all(target_os = "linux", feature = "byte_range_locks")))]
 #[test]
 fn nobody_has_the_file_as_its_log_is_closed() -> Result<()> {
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -1593,9 +1593,9 @@ fn a_transaction_ends_beside_other_readers() -> Result<()> {
     assert!(lines.any(|l| l.contains("READER reads")));
     let db = Connection::open(&path)?;
     db.busy_timeout(Duration::ZERO)?;
-    // (without `fcntl_locks` a lock is the whole file's, and to write needs
+    // (without `byte_range_locks` a lock is the whole file's, and to write needs
     // all of it)
-    let writes = |r: Result<()>| assert!(r.is_ok() || !cfg!(all(target_os = "linux", feature = "fcntl_locks")) && code(r) & 0xff == 5);
+    let writes = |r: Result<()>| assert!(r.is_ok() || !cfg!(all(target_os = "linux", feature = "byte_range_locks")) && code(r) & 0xff == 5);
     for end in ["ROLLBACK", "COMMIT", "INSERT INTO t VALUES (1); COMMIT"] {
         writes(db.execute_batch("BEGIN IMMEDIATE"));
         let mut s = db.prepare("SELECT x FROM t")?;
