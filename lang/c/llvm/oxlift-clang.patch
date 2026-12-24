@@ -12887,10 +12887,10 @@ index 0000000000..ed770db01a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..30b3baedc2
+index 0000000000..4287209765
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,10719 @@
+@@ -0,0 +1,10724 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -15625,6 +15625,11 @@ index 0000000000..30b3baedc2
 +        let file = l1::db_filename(&mut lib, first, l1::MAIN_DB)
 +            .map(|f| lib.filename_text(f).to_bytes().to_vec())
 +            .unwrap_or_default();
++        // A prototype for ox-sqlite#134: an instance of its own for each
++        // connection to a file. They then share the file's locks only.
++        if !file.is_empty() {
++            return Connection::with(LibCell::new(lib), first);
++        }
 +        let key = if !file.is_empty() {
 +            file_key(file)
 +        } else if let Some(name) = shared_memory_name(path, flags, vfs) {
