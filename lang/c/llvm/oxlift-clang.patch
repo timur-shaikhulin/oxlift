@@ -12887,10 +12887,10 @@ index 0000000000..ed770db01a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..829f23063f
+index 0000000000..943db457ce
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,10672 @@
+@@ -0,0 +1,10673 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -14877,12 +14877,13 @@ index 0000000000..829f23063f
 +
 +/// Opens `path` in `l`: the connection, or the error (as rusqlite: the
 +/// library's message, and the path after it when the file was not opened;
-+/// the path alone when there was no memory for a connection).
-+fn open_in(l: &mut capi::Library, path: &CStr, flags: i32, vfs: Option<&CStr>) -> Result<l1::Db> {
++/// the path alone when there was no memory for a connection). The path is
++/// the caller's, `given`, if `path` was made from one.
++fn open_in(l: &mut capi::Library, path: &CStr, given: Option<&Path>, flags: i32, vfs: Option<&CStr>) -> Result<l1::Db> {
 +    let (mut db, mut message) = (None, None);
 +    let r = l1::open(l, path, &mut db, flags | OpenFlags::SQLITE_OPEN_EXRESCODE.bits(), vfs, &mut message);
 +    if r != l1::OK {
-+        let p = path.to_string_lossy();
++        let p = given.map_or_else(|| path.to_string_lossy(), Path::to_string_lossy);
 +        let message = match message {
 +            Some(m) if ffi::Error::new(r).code == ErrorCode::CannotOpen => format!("{m}: {p}"),
 +            Some(m) if r != l1::NOMEM => m,
@@ -15559,29 +15560,29 @@ index 0000000000..829f23063f
 +    /// Opens the database at `path` with `flags`.
 +    pub fn open_with_flags<P: AsRef<Path>>(path: P, flags: OpenFlags) -> Result<Connection> {
 +        let c = path_to_cstring(path.as_ref())?;
-+        Connection::open_c(&c, flags, None)
++        Connection::open_c(&c, Some(path.as_ref()), flags, None)
 +    }
 +
 +    /// Opens the database at `path` with `flags` and the VFS `vfs`.
 +    pub fn open_with_flags_and_vfs<P: AsRef<Path>, V: Name>(path: P, flags: OpenFlags, vfs: V) -> Result<Connection> {
 +        let c = path_to_cstring(path.as_ref())?;
 +        let v = vfs.as_cstr()?;
-+        Connection::open_c(&c, flags, Some(&v))
++        Connection::open_c(&c, Some(path.as_ref()), flags, Some(&v))
 +    }
 +
 +    /// Opens a new in-memory database with `flags`.
 +    pub fn open_in_memory_with_flags(flags: OpenFlags) -> Result<Connection> {
-+        Connection::open_c(l1::MEMORY_DB, flags, None)
++        Connection::open_c(l1::MEMORY_DB, None, flags, None)
 +    }
 +
 +    /// Opens a new in-memory database with `flags` and the VFS `vfs`.
 +    pub fn open_in_memory_with_flags_and_vfs<V: Name>(flags: OpenFlags, vfs: V) -> Result<Connection> {
 +        let v = vfs.as_cstr()?;
-+        Connection::open_c(l1::MEMORY_DB, flags, Some(&v))
++        Connection::open_c(l1::MEMORY_DB, None, flags, Some(&v))
 +    }
 +
-+    fn open_c(path: &CStr, flags: OpenFlags, vfs: Option<&CStr>) -> Result<Connection> {
-+        let conn = Connection::open_c_only(path, flags, vfs)?;
++    fn open_c(path: &CStr, given: Option<&Path>, flags: OpenFlags, vfs: Option<&CStr>) -> Result<Connection> {
++        let conn = Connection::open_c_only(path, given, flags, vfs)?;
 +        auto_extension::run(&conn)?;
 +        // (rusqlite's default, set once the extensions have run: it takes
 +        // the place of what they set, ox-sqlite issue 119)
@@ -15616,11 +15617,11 @@ index 0000000000..829f23063f
 +        }
 +    }
 +
-+    fn open_c_only(path: &CStr, flags: OpenFlags, vfs: Option<&CStr>) -> Result<Connection> {
++    fn open_c_only(path: &CStr, given: Option<&Path>, flags: OpenFlags, vfs: Option<&CStr>) -> Result<Connection> {
 +        // First in a library of its own: the full path the library gives
 +        // the file says which instance the connection belongs to (D46).
 +        let mut lib = new_library()?;
-+        let first = open_in(&mut lib, path, flags.bits(), vfs)?;
++        let first = open_in(&mut lib, path, given, flags.bits(), vfs)?;
 +        let file = l1::db_filename(&mut lib, first, l1::MAIN_DB)
 +            .map(|f| lib.filename_text(f).to_bytes().to_vec())
 +            .unwrap_or_default();
@@ -15649,7 +15650,7 @@ index 0000000000..829f23063f
 +            None => first,
 +            Some(mut l) => {
 +                l1::close(&mut l, first);
-+                open_in(&mut cell.borrow_mut(), path, flags.bits(), vfs)?
++                open_in(&mut cell.borrow_mut(), path, given, flags.bits(), vfs)?
 +            }
 +        };
 +        Connection::with(cell, db)
@@ -20820,7 +20821,7 @@ index 0000000000..829f23063f
 +    /// Starts a backup to `to_name` of `to` from `bytes`, opened as a
 +    /// database of its own in the same library (none: an empty one).
 +    fn open_image(l: &mut Lib, to: l1::Db, to_name: &CStr, bytes: Vec<u8>) -> Result<(l1::Db, l1::Backup)> {
-+        let image = open_in(l, l1::MEMORY_DB, OpenFlags::default().bits(), None)?;
++        let image = open_in(l, l1::MEMORY_DB, None, OpenFlags::default().bits(), None)?;
 +        let mut r = l1::OK;
 +        if !bytes.is_empty() {
 +            r = serialize::deserialize_into(l, image, MAIN_DB, bytes, false);
@@ -20876,7 +20877,7 @@ index 0000000000..829f23063f
 +        }
 +
 +        fn open_probe(&self, l: &mut Lib) -> Result<l1::Backup> {
-+            let beside = open_in(l, l1::MEMORY_DB, OpenFlags::default().bits(), None)?;
++            let beside = open_in(l, l1::MEMORY_DB, None, OpenFlags::default().bits(), None)?;
 +            let Some(b) = l1::backup_init(l, beside, MAIN_DB, self.from.db, &self.from_name) else {
 +                let code = l1::errcode(l, beside);
 +                let e = error_of(l, beside, code);
@@ -20978,7 +20979,7 @@ index 0000000000..829f23063f
 +            if !quietly && let Ok(bytes) = serialize::serialize_of(l, self.from.db, &self.from_name) {
 +                return Ok(bytes);
 +            }
-+            let beside = open_in(l, l1::MEMORY_DB, OpenFlags::default().bits(), None).map_err(code_of)?;
++            let beside = open_in(l, l1::MEMORY_DB, None, OpenFlags::default().bits(), None).map_err(code_of)?;
 +            let mut r = serialize::deserialize_into(l, beside, MAIN_DB, Vec::new(), false);
 +            if r == l1::OK {
 +                // (else it takes 1 GiB at most)
