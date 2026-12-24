@@ -272,3 +272,59 @@ fn apply_does_not_wait_for_a_reader_its_filter_drops() -> Result<()> {
     let _ = std::fs::remove_dir_all(&d);
     Ok(())
 }
+
+/// A change's values are asked of the library when the program asks: in any
+/// order, more than once, and the same as in a conflict handler, which has
+/// them all (ox-sqlite issue 203).
+#[test]
+fn the_values_of_a_change() -> Result<()> {
+    use ::ox_rusqlite::hooks::Action;
+    use ::ox_rusqlite::types::ValueRef;
+    use ::ox_rusqlite::Error;
+    let c = Connection::open_in_memory()?;
+    c.execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY, x, y); INSERT INTO t VALUES (1, 'old', 2.5), (2, x'00ff', NULL)")?;
+    let mut s = Session::new(&c)?;
+    s.attach(None::<&str>)?;
+    c.execute_batch("UPDATE t SET x = 'new' WHERE id = 1; DELETE FROM t WHERE id = 2")?;
+    let all = s.changeset()?;
+    let code = |r: Result<ValueRef<'_>>| match r {
+        Err(Error::SqliteFailure(e, _)) => e.extended_code,
+        r => panic!("{r:?}"),
+    };
+    let (mut seen, mut changes) = (Vec::new(), all.iter()?);
+    while let Some(i) = changes.next()? {
+        seen.push(i.op()?.code());
+        assert_eq!((i.op()?.table_name(), i.op()?.number_of_columns()), ("t", 3));
+        assert_eq!((code(i.conflict(1)), code(i.conflict(3)), code(i.old_value(3)), code(i.old_value(usize::MAX))), (21, 21, 25, 25));
+        assert!(i.fk_conflicts().is_err());
+        if i.op()?.code() == Action::SQLITE_UPDATE {
+            assert_eq!(i.new_value(1)?, ValueRef::Text(b"new"));
+            assert_eq!((i.old_value(1)?, i.old_value(0)?), (ValueRef::Text(b"old"), ValueRef::Integer(1)));
+            assert_eq!(i.new_value(1)?, ValueRef::Text(b"new"));
+            assert!(matches!(i.new_value(2), Err(Error::InvalidColumnIndex(2))), "it is not changed");
+            assert_eq!(code(i.new_value(3)), 25);
+        } else {
+            assert_eq!((i.old_value(2)?, i.old_value(1)?), (ValueRef::Null, ValueRef::Blob(&[0, 255])));
+            assert_eq!((code(i.new_value(1)), code(i.new_value(3))), (21, 21), "a deleted row has none");
+        }
+        assert_eq!(i.pk()?, [1, 0, 0]);
+    }
+    seen.sort_by_key(|a| *a as i32);
+    assert_eq!(seen, [Action::SQLITE_DELETE, Action::SQLITE_UPDATE]);
+
+    let other = Connection::open_in_memory()?;
+    other.execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY, x, y); INSERT INTO t VALUES (1, 'its own', 2.5), (2, x'00ff', NULL)")?;
+    let conflicts = Arc::new(AtomicU32::new(0));
+    let count = conflicts.clone();
+    other.apply(&all, None::<fn(&str) -> bool>, move |kind, i| {
+        assert!(matches!(kind, ConflictType::SQLITE_CHANGESET_DATA));
+        let values = (i.conflict(1).unwrap(), i.old_value(1).unwrap(), i.new_value(1).unwrap());
+        assert_eq!(values, (ValueRef::Text(b"its own"), ValueRef::Text(b"old"), ValueRef::Text(b"new")));
+        assert_eq!(i.pk().unwrap(), [1, 0, 0]);
+        count.fetch_add(1, SeqCst);
+        ConflictAction::SQLITE_CHANGESET_REPLACE
+    })?;
+    assert_eq!(conflicts.load(SeqCst), 1);
+    assert_eq!(other.query_row("SELECT group_concat(id || x) FROM t", [], |r| r.get::<_, String>(0))?, "1new");
+    Ok(())
+}

@@ -7518,10 +7518,10 @@ index 0000000000..98fda4d265
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/EmitCapi.cpp b/clang/lib/CIR/Rust/EmitCapi.cpp
 new file mode 100644
-index 0000000000..1285b76368
+index 0000000000..abdace8897
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/EmitCapi.cpp
-@@ -0,0 +1,2619 @@
+@@ -0,0 +1,2636 @@
 +//===- EmitCapi.cpp - Level 1: the C API in safe Rust -------------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -9880,6 +9880,23 @@ index 0000000000..1285b76368
 +      "        /// Frees a data struct the library's allocator gave (`alloc_record`).\n"
 +      "        pub fn free_record<R: Struct>(&mut self, h: Handle<R>) { let (mem, m) = self.parts(); " +
 +      (freeOf.empty() ? std::string("m.free(mem, h.ptr)") : "engine::" + freeOf + "(mem, m, h.ptr)") + " }\n\n";
++  if (handles.count("sqlite3_changeset_iter"))
++    accessors += "        /// `sqlite3changeset_start` of bytes that are not given back: the\n"
++                 "        /// library does not change them.\n"
++                 "        #[doc(hidden)]\n"
++                 "        pub fn changeset_from(&mut self, changeset: &[u8]) -> Result<Handle<sqlite3_changeset_iter>, Error> {\n"
++                 "            let (mem, m) = self.parts();\n"
++                 "            if m.is_dead() { return Err(stopped(\"changeset_from\")); }\n"
++                 "            let mut short = false;\n"
++                 "            let pp = place(mem, m, &mut short, Ptr::NULL);\n"
++                 "            let n = i32::try_from(changeset.len()).unwrap_or(i32::MAX);\n"
++                 "            let copy = copied(&mut short, m.new_bytes(mem, changeset));\n"
++                 "            let r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| if short { SQLITE_NOMEM } else { engine::sqlite3changeset_start(mem, m, pp, n, copy) })) { Ok(r) => r, Err(e) => engine_fault(m, \"changeset_from\", e) };\n"
++                 "            let it: Option<Handle<sqlite3_changeset_iter>> = if short { None } else { Handle::of(mem.ld(pp)) };\n"
++                 "            m.free(mem, pp);\n"
++                 "            match it { Some(it) if r == 0 => { m.keep_for(it.ptr, copy); Ok(it) } _ => { m.free(mem, copy); Err(error_at(mem, m, if r == 0 { SQLITE_NOMEM } else { r }, Ptr::NULL, None)) } }\n"
++                 "        }\n"
++                 "\n";
 +  // (what Level 2's own transactions need of the engine)
 +  if (handles.count("sqlite3_stmt"))
 +    accessors += "        /// Rolls back a write whose transaction cannot commit, as the library\n"
@@ -12920,10 +12937,10 @@ index 0000000000..ed770db01a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..8cf9fa5008
+index 0000000000..755e0a0a7e
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,11118 @@
+@@ -0,0 +1,11162 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -21647,6 +21664,7 @@ index 0000000000..8cf9fa5008
 +    use crate::hooks::Action;
 +    use std::io::{Read, Write};
 +    use std::panic::{catch_unwind, AssertUnwindSafe};
++    use std::sync::OnceLock;
 +
 +    /// What a conflict is.
 +    #[allow(non_camel_case_types)]
@@ -21848,7 +21866,7 @@ index 0000000000..8cf9fa5008
 +
 +        /// Its changes, one at a time.
 +        pub fn iter(&self) -> Result<ChangesetIter<'_>> {
-+            ChangesetIter::of(self.cs.clone())
++            ChangesetIter::of(&self.cs)
 +        }
 +
 +        /// Both's changes.
@@ -21881,18 +21899,17 @@ index 0000000000..8cf9fa5008
 +
 +    /// A changeset's changes, one at a time (a `FallibleStreamingIterator`).
 +    pub struct ChangesetIter<'changeset> {
-+        lib: capi::Library<'static>,
++        lib: Shared,
 +        it: Option<l1::Iter>,
 +        item: Option<ChangesetItem>,
 +        phantom: std::marker::PhantomData<&'changeset ()>,
 +    }
 +
 +    impl ChangesetIter<'_> {
-+        fn of<'a>(mut cs: Vec<u8>) -> Result<ChangesetIter<'a>> {
++        fn of<'a>(cs: &[u8]) -> Result<ChangesetIter<'a>> {
 +            let mut lib = new_library()?;
-+            let mut it = None;
-+            check(l1::changeset_start(&mut lib, &mut it, &mut cs))?;
-+            Ok(ChangesetIter { lib, it, item: None, phantom: std::marker::PhantomData })
++            let it = lib.changeset_from(cs).map_err(|e| error_from_code(e.code, None))?;
++            Ok(ChangesetIter { lib: Arc::new(std::sync::Mutex::new(lib)), it: Some(it), item: None, phantom: std::marker::PhantomData })
 +        }
 +
 +        /// The changes of the changeset read from `input`: always an error
@@ -21914,9 +21931,10 @@ index 0000000000..8cf9fa5008
 +                self.item = None;
 +                return Ok(());
 +            };
-+            let r = l1::changeset_next(&mut self.lib, it);
++            let mut l = lock(&self.lib);
++            let r = l1::changeset_next(&mut l, it);
 +            if r == l1::ROW {
-+                self.item = Some(ChangesetItem::of(&mut self.lib, it, false));
++                self.item = Some(ChangesetItem::of(&mut l, it, Some(self.lib.clone())));
 +                Ok(())
 +            } else if r == l1::DONE {
 +                self.item = None;
@@ -21935,7 +21953,7 @@ index 0000000000..8cf9fa5008
 +    impl Drop for ChangesetIter<'_> {
 +        fn drop(&mut self) {
 +            if let Some(it) = self.it.take() {
-+                l1::changeset_finalize(&mut self.lib, it);
++                l1::changeset_finalize(&mut lock(&self.lib), it);
 +            }
 +        }
 +    }
@@ -21974,19 +21992,61 @@ index 0000000000..8cf9fa5008
 +
 +    type Col = std::result::Result<Option<(Value, i32)>, i32>;
 +
-+    /// A change: its values, copied out when it was reached.
-+    #[derive(Debug)]
++    /// The library's function for a kind of values of a change.
++    type OfColumn = fn(&mut Lib, l1::Iter, i32, &mut Option<l1::Val>) -> i32;
++
++    /// The value it gives for column `i`.
++    fn column(l: &mut Lib, it: l1::Iter, of: OfColumn, i: i32) -> Col {
++        let mut v = None;
++        let r = of(l, it, i, &mut v);
++        if r == l1::OK { Ok(v.map(|v| value_of(l, v))) } else { Err(r) }
++    }
++
++    fn fk_conflicts(l: &mut Lib, it: l1::Iter) -> std::result::Result<i32, i32> {
++        let mut n = 0;
++        let r = l1::changeset_fk_conflicts(l, it, &mut n);
++        if r == l1::OK { Ok(n) } else { Err(r) }
++    }
++
++    fn pk(l: &mut Lib, it: l1::Iter) -> std::result::Result<Vec<u8>, i32> {
++        let mut pk = None;
++        let r = l1::changeset_pk(l, it, &mut pk);
++        if r == l1::OK { Ok(pk.map(<[u8]>::to_vec).unwrap_or_default()) } else { Err(r) }
++    }
++
++    /// The library of a `ChangesetIter`, which its item asks too.
++    type Shared = Arc<std::sync::Mutex<capi::Library<'static>>>;
++
++    fn lock(lib: &Shared) -> std::sync::MutexGuard<'_, capi::Library<'static>> {
++        lib.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
++    }
++
++    /// The values of a change's columns that the library gives as one kind,
++    /// each copied out when it is asked for first.
++    type Cols = OnceLock<Box<[OnceLock<Col>]>>;
++
++    /// A change.
 +    pub struct ChangesetItem {
++        it: l1::Iter,
++        /// None: in a conflict handler, where the library is in a call and all
++        /// values have been copied
++        lib: Option<Shared>,
 +        op: std::result::Result<(String, i32, i32, bool), i32>,
-+        old: Vec<Col>,
-+        new: Vec<Col>,
-+        conflict: Vec<Col>,
-+        fk: std::result::Result<i32, i32>,
-+        pk: std::result::Result<Vec<u8>, i32>,
++        old: Cols,
++        new: Cols,
++        conflict: Cols,
++        fk: OnceLock<std::result::Result<i32, i32>>,
++        pk: OnceLock<std::result::Result<Vec<u8>, i32>>,
++    }
++
++    impl std::fmt::Debug for ChangesetItem {
++        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++            f.debug_struct("ChangesetItem").field("op", &self.op).finish_non_exhaustive()
++        }
 +    }
 +
 +    impl ChangesetItem {
-+        fn of(l: &mut Lib, it: l1::Iter, in_conflict: bool) -> ChangesetItem {
++        fn of(l: &mut Lib, it: l1::Iter, lib: Option<Shared>) -> ChangesetItem {
 +            let (mut tab, mut n, mut code, mut ind) = (None, 0, 0, 0);
 +            let r = l1::changeset_op(l, it, &mut tab, &mut n, &mut code, Some(&mut ind));
 +            let op = if r == l1::OK {
@@ -21994,58 +22054,62 @@ index 0000000000..8cf9fa5008
 +            } else {
 +                Err(r)
 +            };
-+            let cols = |l: &mut Lib, which: u8| -> Vec<Col> {
-+                (0..n.max(0))
-+                    .map(|i| {
-+                        let mut v = None;
-+                        let r = match which {
-+                            0 => l1::changeset_old(l, it, i, &mut v),
-+                            1 => l1::changeset_new(l, it, i, &mut v),
-+                            _ => l1::changeset_conflict(l, it, i, &mut v),
-+                        };
-+                        if r == l1::OK { Ok(v.map(|v| value_of(l, v))) } else { Err(r) }
-+                    })
-+                    .collect()
-+            };
-+            let old = cols(l, 0);
-+            let new = cols(l, 1);
-+            let conflict = if in_conflict { cols(l, 2) } else { (0..n.max(0)).map(|_| Err(l1::MISUSE)).collect() };
-+            let mut nfk = 0;
-+            let r = l1::changeset_fk_conflicts(l, it, &mut nfk);
-+            let fk = if r == l1::OK { Ok(nfk) } else { Err(r) };
-+            let mut pk = None;
-+            let r = l1::changeset_pk(l, it, &mut pk);
-+            let pk = if r == l1::OK { Ok(pk.map(<[u8]>::to_vec).unwrap_or_default()) } else { Err(r) };
-+            ChangesetItem { op, old, new, conflict, fk, pk }
++            let all = lib.is_none();
++            let item = ChangesetItem { it, lib, op, old: OnceLock::new(), new: OnceLock::new(), conflict: OnceLock::new(), fk: OnceLock::new(), pk: OnceLock::new() };
++            if all {
++                for (cols, of) in [(&item.old, l1::changeset_old as OfColumn), (&item.new, l1::changeset_new), (&item.conflict, l1::changeset_conflict)] {
++                    let _ = cols.set((0..n.max(0)).map(|i| column(l, it, of, i).into()).collect());
++                }
++                let _ = item.fk.set(fk_conflicts(l, it));
++                let _ = item.pk.set(pk(l, it));
++            }
++            item
 +        }
 +
-+        fn col(cols: &[Col], col: usize) -> Result<ValueRef<'_>> {
-+            match cols.get(col) {
-+                Some(Ok(Some((v, t)))) => Ok(value_ref_of(v, *t)),
-+                Some(Ok(None)) => Err(Error::InvalidColumnIndex(col)),
-+                Some(Err(r)) => Err(error_from_code(*r, None)),
-+                None => Err(error_from_code(l1::RANGE, None)),
++        /// What `cell` holds, or, if it is not here yet, what the library says.
++        fn here<'a, T>(&self, cell: &'a OnceLock<std::result::Result<T, i32>>, ask: impl FnOnce(&mut Lib) -> std::result::Result<T, i32>) -> Result<&'a T> {
++            let said = cell.get_or_init(|| self.lib.as_ref().map_or(Err(l1::MISUSE), |lib| ask(&mut lock(lib))));
++            said.as_ref().map_err(|r| error_from_code(*r, None))
++        }
++
++        fn col<'a>(&self, cols: &'a Cols, of: OfColumn, col: usize) -> Result<ValueRef<'a>> {
++            let n = self.op.as_ref().map_or(0, |op| usize::try_from(op.1).unwrap_or(0));
++            let cols = cols.get_or_init(|| (0..n).map(|_| OnceLock::new()).collect());
++            let ask = |l: &mut Lib| column(l, self.it, of, i32::try_from(col).unwrap_or(i32::MAX));
++            let Some(cell) = cols.get(col) else {
++                // (which of its errors: a change without such values has that
++                // one for every column)
++                let r = match (&self.lib, cols.last().and_then(OnceLock::get)) {
++                    (Some(lib), _) => ask(&mut lock(lib)).err(),
++                    (None, Some(Err(r))) => Some(*r),
++                    (None, _) => None,
++                };
++                return Err(error_from_code(r.unwrap_or(l1::RANGE), None));
++            };
++            match self.here(cell, ask)? {
++                Some((v, t)) => Ok(value_ref_of(v, *t)),
++                None => Err(Error::InvalidColumnIndex(col)),
 +            }
 +        }
 +
 +        /// The conflicting row's value of column `col` (in a conflict handler).
 +        pub fn conflict(&self, col: usize) -> Result<ValueRef<'_>> {
-+            ChangesetItem::col(&self.conflict, col)
++            self.col(&self.conflict, l1::changeset_conflict, col)
 +        }
 +
 +        /// The number of foreign key violations (in a conflict handler).
 +        pub fn fk_conflicts(&self) -> Result<i32> {
-+            self.fk.map_err(|r| error_from_code(r, None))
++            self.here(&self.fk, |l| fk_conflicts(l, self.it)).copied()
 +        }
 +
 +        /// The new value of column `col`.
 +        pub fn new_value(&self, col: usize) -> Result<ValueRef<'_>> {
-+            ChangesetItem::col(&self.new, col)
++            self.col(&self.new, l1::changeset_new, col)
 +        }
 +
 +        /// The old value of column `col`.
 +        pub fn old_value(&self, col: usize) -> Result<ValueRef<'_>> {
-+            ChangesetItem::col(&self.old, col)
++            self.col(&self.old, l1::changeset_old, col)
 +        }
 +
 +        /// Its operation.
@@ -22058,10 +22122,7 @@ index 0000000000..8cf9fa5008
 +
 +        /// Which columns are the primary key.
 +        pub fn pk(&self) -> Result<&[u8]> {
-+            match &self.pk {
-+                Ok(v) => Ok(v),
-+                Err(r) => Err(error_from_code(*r, None)),
-+            }
++            self.here(&self.pk, |l| pk(l, self.it)).map(Vec::as_slice)
 +        }
 +    }
 +
@@ -22156,7 +22217,7 @@ index 0000000000..8cf9fa5008
 +                    let conflict = conflict.clone();
 +                    let ccb = Box::new(move |l: &mut Lib, e: i32, it: Option<l1::Iter>| -> i32 {
 +                        let Some(it) = it else { return l1::cs::SQLITE_CHANGESET_ABORT };
-+                        let item = ChangesetItem::of(l, it, true);
++                        let item = ChangesetItem::of(l, it, None);
 +                        let g = conflict.lock().unwrap_or_else(|e| e.into_inner());
 +                        match catch_unwind(AssertUnwindSafe(|| g(ConflictType::from(e), &item))) {
 +                            Ok(a) => a as i32,
