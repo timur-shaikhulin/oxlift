@@ -17,7 +17,6 @@ cd "$(dirname "$0")/../../.."
 a=$WORK/sqlite/sqlite-amalgamation-$SQLITE_VERSION
 [ -f "$a/sqlite3.c" ] || { echo "fetch first: core/fetch.sh"; exit 2; }
 out=$(realpath -m "${SLT_OUT:-build/sqllogictest}")
-repo=$WORK/sqlite/slt/sqllogictest.fossil
 tree=$WORK/sqlite/slt/${SLT_CHECKIN:0:10}
 [ -f "$tree/src/sqllogictest.c" ] || { echo "fetch first: core/fetch.sh"; exit 2; }
 [ "$(cat "$tree/manifest.uuid")" = "$SLT_CHECKIN" ] || { echo "sqllogictest: $tree is not $SLT_CHECKIN"; exit 1; }
