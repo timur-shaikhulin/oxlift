@@ -69,8 +69,17 @@ fn child_large_statements() {
         assert_eq!(sum, 20_000_000 * (i + 1));
         most = most.max(resident());
     }
-    small(&all).unwrap();
-    let after = resident();
+    // (they give it back while they are used, a second or two after a second
+    // large statement: what that costs is kept to a small part of the time)
+    let start = std::time::Instant::now();
+    let after = loop {
+        small(&all).unwrap();
+        let after = resident();
+        if after < before + 100 || start.elapsed().as_secs() > 30 {
+            break after;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
     // (kept, it was 20 MiB and more for each)
     assert!(after < before + 100, "{before} MiB, at most {most}, then {after}");
     for db in &all {

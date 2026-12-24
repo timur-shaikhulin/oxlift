@@ -98,7 +98,8 @@ double` values (clang is told to make none of the first kind:
   what is in use is copied to a new memory, at the same addresses, and the old
   one is dropped (`Core::give_up`). That is between calls, as when it grows:
   memory freed by the last call stays until the next one. It takes a few
-  hundredths of the time at most: a program that needs as much again and again
+  hundredths of the time at most, so after several large statements it may be a
+  call some seconds later, and a program that needs as much again and again
   keeps it. Where the process has a limit that two memories do not fit, they
   stay as they are.
 * **`Runtime`** is the program's state: `Core` (where the stack and the heap
