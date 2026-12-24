@@ -2372,6 +2372,29 @@ mod tests {
         }
     }
 
+    /// Of two handles used in turn, the one whose block is freed is refused,
+    /// also once a new block has its address; the other stays good.
+    #[test]
+    fn either_of_two_handles_in_turn_is_refused_once_freed() {
+        for (n, freed, last) in [24, 300, 100_000].into_iter().flat_map(|n| [(n, 0, 0), (n, 0, 1), (n, 1, 0), (n, 1, 1)]) {
+            let (mut mem, mut core) = Core::new(&[], 64 << 20);
+            let blocks = [(); 2].map(|()| core.new_bytes(&mut mem, &vec![7; n]));
+            let handles = blocks.map(|p| p.add(8));
+            for k in [last, 1 - last, last, 1 - last, last] {
+                core.live_handle(&mut mem, handles[k]);
+            }
+            core.free(&mut mem, blocks[freed]);
+            let new = core.new_bytes(&mut mem, &vec![7; n]);
+            assert_eq!(new.off(), blocks[freed].off());
+            for _ in 0..2 {
+                assert!(panics(|| core.live_handle(&mut mem, handles[freed])).contains("dangling"), "{n} {freed} {last}");
+                core.stopped();
+                core.live_handle(&mut mem, handles[1 - freed]);
+                core.live_handle(&mut mem, new.add(8));
+            }
+        }
+    }
+
     /// A pointer to a freed large block stays dead whatever becomes of its
     /// chunks: a second free, a realloc and the API's test of a handle stop.
     #[test]
