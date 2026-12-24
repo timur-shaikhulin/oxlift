@@ -13,14 +13,13 @@ database engine and its C API are Rust code, and the crate's root says
 `#![forbid(unsafe_code)]`: no `unsafe` anywhere in it. The operating system
 is reached through `std`, and on Windows also `file-guard` and `jiff`.
 
-**On Linux, do not open a database that your program is using with another
-SQLite program** (the `sqlite3` tool, Python, any program with SQLite in C),
-unless you turn on the feature `byte_range_locks`. By default the crate locks files
-with what Rust's standard library has, and those locks say nothing to SQLite in
-C: with a rollback journal, SQLite's default, both would write at once, which
-can lose or damage data. A file in WAL mode is kept from others ("Files", below). With
-`byte_range_locks` the locks are SQLite's own; its price is the crate `nix`, which
-has `unsafe` code. macOS and Windows are not concerned.
+**On Linux, a database your program is using cannot be opened by another
+SQLite program** (the `sqlite3` tool, Python) until your program closes it:
+it says "unable to open database file". The crate has no `unsafe` code under
+it, so it locks files with what Rust's standard library has, which SQLite in C
+does not see; it keeps such programs out in another way ("Files", below). To
+share files with them by SQLite's own locks, turn on the feature
+`byte_range_locks`; it brings in the crate `nix`, which has `unsafe` code.
 
 For rusqlite's API over the same engine, use
 [ox-rusqlite](@REPO_URL@/tree/main/ox-rusqlite), which is built on this
@@ -135,14 +134,18 @@ default way: where that cannot be made, in a directory that cannot be
 written, even a read fails (`SQLITE_READONLY`, or `SQLITE_CANTOPEN` if a log
 was left there).
 
-On Linux, without the feature `byte_range_locks`, SQLite programs in C do not see
-these locks. A file such a program has locked when a library asks for it is
-refused (SQLITE_BUSY). A file in WAL mode is kept from those that come later:
-they get "unable to open database file", because its `-shm` file is a symbolic
-link meanwhile. If the program is killed, the link stays, until a library opens
-and closes the file, or you delete the `-shm` file. Nothing keeps out a program
-that opens a file with a rollback journal later, or that opens a WAL file in
-SQLite's exclusive locking mode. The lock is on the whole file: of processes
+On Linux, without the feature `byte_range_locks`, other SQLite programs are kept
+out by a link: while a library uses a database, the name of its journal
+(`app.db-journal`) is a symbolic link, at which they give up with "unable to
+open database file", and the library's own journal is `app.db-journal-ox`. A
+file that another program has locked when a library asks for it is refused
+(SQLITE_BUSY). If the program is killed, the link stays, until this crate opens
+the file and closes it again. To use the file with another program first: rename
+`app.db-journal-ox` to `app.db-journal` if it is there, else delete
+`app.db-journal`. Do not delete an `app.db-journal-ox`: it may be needed to
+repair the file, as any SQLite journal. The link does not work in a folder the
+program may not write to, nor against a program in another container that has the
+file open first. The lock is on the whole file: of processes with this crate
 that share one, one writes only while no other reads.
 
 ## Tested

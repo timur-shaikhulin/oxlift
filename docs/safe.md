@@ -180,9 +180,11 @@ double` values (clang is told to make none of the first kind:
   `O_TMPFILE` off Linux with `EOPNOTSUPP`. On Unix a file is locked by `File::try_lock*`
   (`flock(2)`, on the instance's own descriptor, so a database takes as many as
   in C), the whole of it, with a table of which instance has which range. On
-  Linux SQLite in C does not see such a lock, nor this one C's, so `/proc/locks`
-  is asked for C's, and the index of a log is put behind a symbolic link, which
-  C refuses to open (`posix::foreign`); with the feature `byte_range_locks` the lock
+  Linux SQLite in C does not see such a lock, nor this one C's. So `/proc/locks`
+  is asked for C's; and while a database is used, the name of its journal is a
+  symbolic link, which C takes for a journal left by a crash and refuses to
+  open, in every journal mode, while the library's own journal has another name
+  (`posix::foreign`); with the feature `byte_range_locks` the lock
   is `nix`'s `F_OFD_*` there, for the range; on Windows, byte-range
   `file-guard` (`LockFileEx`/`UnlockFileEx` over `Arc<File>`), a virtual-POSIX
   `/C:/...` path codec, synthetic `WinFd::Dir`/`Urandom`, and rename-aside

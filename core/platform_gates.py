@@ -549,10 +549,10 @@ def cmd_safe_ext(_args):
         got_crash = r_crash.stdout.replace("\r\n", "\n").strip()
         if got_crash != f"ok\n{expected}":
             raise AssertionError(f"mp_wal_crash C parity mismatch: got {got_crash!r}, expected {'ok\\n' + expected!r}")
-        # (on Linux C is kept out of a WAL file of ours by a link in the place of
-        # its index, also after a crash: removed, as the README says, it is C's)
-        if (mp_dir / "crash_raw_c.db-shm").is_symlink():
-            (mp_dir / "crash_raw_c.db-shm").unlink()
+        # (on Linux C is kept out of a file of ours by a link in the place of
+        # its journal, also after a crash: removed, as the README says, it is C's)
+        if (mp_dir / "crash_raw_c.db-journal").is_symlink():
+            (mp_dir / "crash_raw_c.db-journal").unlink()
         r_raw = run(
             [
                 cshell,

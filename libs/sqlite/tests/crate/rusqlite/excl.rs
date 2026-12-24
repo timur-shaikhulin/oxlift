@@ -243,6 +243,15 @@ fn a_read_only_connection_never_changes_the_file() -> Result<()> {
     Ok(())
 }
 
+/// Where the journal of a database is now: on Linux, while the database is
+/// used, its name is a link that keeps other programs out, and the journal has
+/// another one.
+fn journal_of(db: &std::path::Path) -> std::path::PathBuf {
+    let named = |end: &str| std::path::PathBuf::from(format!("{}{end}", db.display()));
+    let link = std::fs::symlink_metadata(named("-journal")).is_ok_and(|md| md.is_symlink());
+    named(if link { "-journal-ox" } else { "-journal" })
+}
+
 #[test]
 fn a_read_only_connection_leaves_a_crashed_file_as_it_is() -> Result<()> {
     let d = dir("ro-crashed");
@@ -255,7 +264,7 @@ fn a_read_only_connection_leaves_a_crashed_file_as_it_is() -> Result<()> {
          PRAGMA cache_size = 10; BEGIN; UPDATE t SET b = zeroblob(500);",
     )?;
     std::fs::copy(&live, &hot).unwrap();
-    std::fs::copy(beside(&live, "-journal"), beside(&hot, "-journal")).unwrap();
+    std::fs::copy(journal_of(&live), beside(&hot, "-journal")).unwrap();
     drop(w);
     let before = std::fs::read(&hot).unwrap();
     let ro = Connection::open_with_flags(&hot, OpenFlags::SQLITE_OPEN_READ_ONLY)?;

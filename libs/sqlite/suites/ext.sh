@@ -126,14 +126,14 @@ run_mp_wal_crash() {
     echo "FAIL mp_wal_crash (C parity on crash.db: got [$c_crash], expected [ok / $expected])"
     return 1
   fi
-  # (on Linux C is kept out of a WAL file of ours, also after a crash, by a link
-  # in the place of its index: removed, as the README says, it is C's)
-  if [ -L "$d/crash_raw_c.db-shm" ]; then
+  # (on Linux C is kept out of a file of ours, also after a crash, by a link in
+  # the place of its journal: removed, as the README says, it is C's)
+  if [ -L "$d/crash_raw_c.db-journal" ]; then
     if "$cshell" -batch "$d/crash_raw_c.db" "SELECT count(*) FROM c;" > /dev/null 2>&1; then
       echo "FAIL mp_wal_crash (C was not kept out of crash_raw_c.db)"
       return 1
     fi
-    rm "$d/crash_raw_c.db-shm"
+    rm "$d/crash_raw_c.db-journal"
   fi
   # C recovers uncheckpointed crashed WAL FIRST from crash_raw_c.db, then checks integrity and row contiguity
   local raw_c
