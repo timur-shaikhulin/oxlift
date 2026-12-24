@@ -146,6 +146,38 @@ fn a_refused_drop_counts_no_rows() -> Result<()> {
     Ok(())
 }
 
+/// A write that cannot begin, as another connection has changed the schema,
+/// leaves the counts of the write before it.
+#[test]
+fn a_write_that_could_not_begin_leaves_the_counts() -> Result<()> {
+    let d = Dir::new("begin");
+    for (i, how) in ["alone", "a reader", "a handler", "attached"].iter().enumerate() {
+        for (change, sql, said) in [
+            ("DROP TABLE t", "INSERT INTO t(y) VALUES (1)", "no such table"),
+            ("ALTER TABLE t DROP COLUMN y", "UPDATE t SET y = 2", "no such column"),
+        ] {
+            let name = format!("{i}-{}.db", change.len());
+            let (a, r) = (d.open(&name), d.open(&name));
+            a.execute_batch("CREATE TABLE t(x, y); CREATE TABLE kept(x)")?;
+            let mut b = if *how == "attached" { d.open(&format!("own-{name}")) } else { d.open(&name) };
+            match *how {
+                "attached" => drop(b.execute("ATTACH ?1 AS a", [d.0.join(&name).to_str()])?),
+                "a handler" => b.busy_handler(Some(|n| n < 3))?,
+                _ => {}
+            }
+            assert_eq!(b.execute("INSERT INTO kept VALUES (1), (2), (3)", [])?, 3);
+            a.execute_batch(change)?;
+            if *how == "a reader" {
+                r.execute_batch("BEGIN; SELECT * FROM kept")?;
+            }
+            let e = b.execute(sql, []).unwrap_err().to_string();
+            assert!(e.contains(said), "{how}: {e}");
+            assert_eq!((b.changes(), b.total_changes()), (3, 3), "{how}: {change}");
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn a_commit_hook_that_refuses_beside_a_reader() -> Result<()> {
     let d = Dir::new("hook");

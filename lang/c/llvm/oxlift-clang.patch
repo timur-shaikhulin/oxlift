@@ -10170,10 +10170,10 @@ index 0000000000..4c42d5a97a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/EmitLevel2.cpp b/clang/lib/CIR/Rust/EmitLevel2.cpp
 new file mode 100644
-index 0000000000..c1713f6f7b
+index 0000000000..824732c3fb
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/EmitLevel2.cpp
-@@ -0,0 +1,624 @@
+@@ -0,0 +1,625 @@
 +//===- EmitLevel2.cpp - Level 2: the crate root, rusqlite's shape ---------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -10261,6 +10261,7 @@ index 0000000000..c1713f6f7b
 +    {"column_type", "", "Stmt, i32", "i32"},
 +    {"column_int64", "", "Stmt, i32", "i64"},
 +    {"column_double", "", "Stmt, i32", "f64"},
++    {"column_bytes", "", "Stmt, i32", "i32"},
 +    {"column_text", "", "Stmt, i32", "Option<&CStr>"},
 +    {"column_blob", "", "Stmt, i32", "Option<&[u8]>"},
 +    {"bind_parameter_count", "", "Stmt", "i32"},
@@ -12947,10 +12948,10 @@ index 0000000000..ed770db01a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..92b955d728
+index 0000000000..0ea4edb1f0
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,11157 @@
+@@ -0,0 +1,11217 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -16318,12 +16319,15 @@ index 0000000000..92b955d728
 +    }
 +
 +    /// What the library counted for `stmt`, a write that ended, if it counts
-+    /// its rows; `before` is `total_changes` then.
++    /// its rows and has begun; `before` is what `total_changes` was then.
 +    fn counted(&self, l: &mut Lib, stmt: l1::Stmt, before: i64) -> Option<i64> {
 +        let sql = l1::sql(l, stmt).map(|s| s.to_bytes().to_vec()).unwrap_or_default();
++        let (n, more) = (l1::changes(l, self.db), l1::total_changes(l, self.db) > before);
 +        // (a DROP deletes the rows first where a foreign key refers to them)
-+        let drops = first_name(&sql).0.eq_ignore_ascii_case(b"drop") && l1::total_changes(l, self.db) > before;
-+        (drops || changes_rows(&sql)).then(|| l1::changes(l, self.db))
++        let counts = changes_rows(&sql) || more && first_name(&sql).0.eq_ignore_ascii_case(b"drop");
++        // (no more than before: the rows are of the write before it, as this
++        // one could not begin, its table dropped by another connection say)
++        (counts && (more || n == 0)).then_some(n)
 +    }
 +
 +    /// Commits our own transaction, if there is one, and ends it; it is left
@@ -17436,9 +17440,22 @@ index 0000000000..92b955d728
 +    }
 +}
 +
-+/// The values of a row, each with its type (text as its bytes), copied out
-+/// of the library when first asked for.
-+type RowValues = Vec<OnceCell<(Value, i32)>>;
++/// The values of a row, copied out of the library when first asked for, or
++/// at the step to the row if that of the row before was asked for.
++type RowValues = Vec<RowValue>;
++
++/// A value of a row.
++#[derive(Default)]
++struct RowValue {
++    /// It and its type (text as its bytes).
++    value: OnceCell<(Value, i32)>,
++    /// The program has asked for it.
++    asked: Cell<bool>,
++}
++
++/// The longest text or blob copied before the program asks for it, and the
++/// largest buffer kept for the next row's.
++const SMALL: usize = 4096;
 +
 +/// A prepared statement; finalized when dropped.
 +pub struct Statement<'conn> {
@@ -18020,6 +18037,33 @@ index 0000000000..92b955d728
 +        Ok(self.step_code()? == l1::ROW)
 +    }
 +
++    /// `step` with the values of the row it is at, which become those of the
++    /// next: what the program has asked for here it will ask for there, so it
++    /// is read while the library is held for the step.
++    fn step_row(&self, values: &mut RowValues) -> Result<bool> {
++        if self.writes || self.busy_use != BusyUse::Plain {
++            values.fill_with(RowValue::default);
++            return self.step();
++        }
++        let r = self.conn.retrying_start(self.stmt, &Cell::new(false), |l| {
++            let r = self.step_in(l);
++            if r == l1::ROW {
++                for (i, v) in values.iter_mut().enumerate() {
++                    let last = v.value.take();
++                    if v.asked.replace(false) {
++                        let kept = match last {
++                            Some((Value::Blob(b), _)) if b.capacity() <= SMALL => b,
++                            _ => Vec::new(),
++                        };
++                        v.value = self.value_in(l, i as i32, kept, SMALL).map(OnceCell::from).unwrap_or_default();
++                    }
++                }
++            }
++            r
++        });
++        if r == l1::ROW || r == l1::DONE { Ok(r == l1::ROW) } else { Err(self.conn.error(r)) }
++    }
++
 +    fn reset(&self) -> Result<()> {
 +        self.at_row.set(false);
 +        self.given.set(false);
@@ -18053,31 +18097,31 @@ index 0000000000..92b955d728
 +        Ok(self.conn.changes() as usize)
 +    }
 +
-+    /// The values of the row it was stepped to.
-+    fn row_values(&self) -> RowValues {
-+        let columns = self.current_meta().columns;
-+        self.at_row.set(true);
-+        vec![OnceCell::new(); columns]
-+    }
-+
-+    /// Value `i` of the library's current row and its type.
-+    fn value_in(&self, l: &mut Lib, i: i32) -> (Value, i32) {
++    /// Value `i` of the library's current row and its type; `None` for a text
++    /// or blob longer than `most`. `buffer` is for its bytes.
++    fn value_in(&self, l: &mut Lib, i: i32, mut buffer: Vec<u8>, most: usize) -> Option<(Value, i32)> {
 +        let t = l1::column_type(l, self.stmt, i);
 +        let v = if t == l1::INTEGER {
 +            Value::Integer(l1::column_int64(l, self.stmt, i))
 +        } else if t == l1::FLOAT {
 +            Value::Real(l1::column_double(l, self.stmt, i))
-+        } else if t == l1::TEXT {
-+            // the text (converted to UTF-8 by the library), then its
-+            // bytes: NULs inside kept
-+            let _ = l1::column_text(l, self.stmt, i);
-+            Value::Blob(l1::column_blob(l, self.stmt, i).map(<[u8]>::to_vec).unwrap_or_default())
-+        } else if t == l1::BLOB {
-+            Value::Blob(l1::column_blob(l, self.stmt, i).map(<[u8]>::to_vec).unwrap_or_default())
++        } else if t == l1::TEXT || t == l1::BLOB {
++            if t == l1::TEXT {
++                // the text (converted to UTF-8 by the library), then its
++                // bytes: NULs inside kept
++                let _ = l1::column_text(l, self.stmt, i);
++            }
++            // (asked before the bytes: the library makes a `zeroblob` then)
++            if most < usize::MAX && l1::column_bytes(l, self.stmt, i) as usize > most {
++                return None;
++            }
++            buffer.clear();
++            buffer.extend_from_slice(l1::column_blob(l, self.stmt, i).unwrap_or_default());
++            Value::Blob(buffer)
 +        } else {
 +            Value::Null
 +        };
-+        (v, t)
++        Some((v, t))
 +    }
 +
 +    fn bind_parameter<P: ?Sized + ToSql>(&self, param: &P, ndx: usize) -> Result<()> {
@@ -18381,10 +18425,23 @@ index 0000000000..92b955d728
 +            self.row = None;
 +            return Ok(());
 +        };
-+        stmt.at_row.set(false);
-+        match stmt.step() {
++        // (it may have been reset since)
++        let on = stmt.at_row.replace(false);
++        let mut last = self.row.take().filter(|_| on).map(|r| r.values);
++        let stepped = match &mut last {
++            Some(values) => stmt.step_row(values),
++            None => stmt.step(),
++        };
++        match stepped {
 +            Ok(true) => {
-+                self.row = Some(Row { stmt, values: stmt.row_values() });
++                // (only its first row can be of a statement that was prepared
++                // again: the library is not asked at the others)
++                let values = last.unwrap_or_else(|| {
++                    let columns = stmt.current_meta().columns;
++                    std::iter::repeat_with(RowValue::default).take(columns).collect()
++                });
++                stmt.at_row.set(true);
++                self.row = Some(Row { stmt, values });
 +                Ok(())
 +            }
 +            Ok(false) => {
@@ -18525,9 +18582,13 @@ index 0000000000..92b955d728
 +    }
 +
 +    fn value_ref(&self, idx: usize) -> ValueRef<'_> {
-+        let Some(value) = self.values.get(idx) else { return ValueRef::Null };
++        let Some(RowValue { value, asked }) = self.values.get(idx) else { return ValueRef::Null };
++        asked.set(true);
 +        // (the library stays at this row while it is borrowed)
-+        let (v, t) = value.get_or_init(|| self.stmt.value_in(&mut self.stmt.conn.lib.borrow_mut(), idx as i32));
++        let (v, t) = value.get_or_init(|| {
++            let mut l = self.stmt.conn.lib.borrow_mut();
++            self.stmt.value_in(&mut l, idx as i32, Vec::new(), usize::MAX).unwrap_or((Value::Null, 0))
++        });
 +        value_ref_of(v, *t)
 +    }
 +}
