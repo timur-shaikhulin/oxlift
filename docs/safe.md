@@ -122,7 +122,11 @@ double` values (clang is told to make none of the first kind:
   gives back a lock; what the instance changed is given to the others before
   its next call by which they can see that it went on, a lock of any file, a
   write or a close, whatever locks it has, since SQLite changes an index
-  without a lock on it in `locking_mode=EXCLUSIVE`. The process keeps the
+  without a lock on it in `locking_mode=EXCLUSIVE`. A program that has turned
+  mutexes off (`SQLITE_CONFIG_SINGLETHREAD`) does not show when it looks at the
+  index again: its copy is brought up to date before each call then, so a
+  single long call (`sqlite3_exec` of several statements) does not see what
+  another instance commits meanwhile. The process keeps the
   file locked from others; its header in the file becomes zeros, and
   the file the index when the last instance lets go of it and the file stays),
   qsort (through

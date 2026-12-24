@@ -881,6 +881,47 @@ fn rtree_callbacks() {
     assert_eq!(l.sqlite3_finalize(stmt), Ok(()));
 }
 
+/// A geometry is a function for every encoding: one registered for some of
+/// them before the memory ended works, as in SQLite (ox-sqlite issue 124).
+#[test]
+fn a_geometry_registered_for_some_encodings() {
+    let name = "g".repeat(200);
+    let sql = format!("SELECT count(*) FROM r WHERE id MATCH {name}()");
+    let (mut some, mut done) = (0, false);
+    for k in 0.. {
+        let mut l = Library::new();
+        let db = open(&mut l);
+        exec(&mut l, db, "CREATE VIRTUAL TABLE r USING rtree(id, x0, x1); INSERT INTO r VALUES (1, 0, 10), (2, 20, 30)");
+        let used = l.sqlite3_memory_used();
+        l.sqlite3_hard_heap_limit64(used + 8 * k);
+        let every = |_: &mut Library, _: Option<Handle<sqlite3_rtree_geometry>>, _: &[f64], res: &mut i32| {
+            *res = 1;
+            OK
+        };
+        let r = l.sqlite3_rtree_geometry_callback(db, name.as_str(), Some(Box::new(every)));
+        l.sqlite3_hard_heap_limit64(0);
+        match r {
+            Ok(()) => done = true,
+            Err(e) => assert_eq!(e.code, SQLITE_NOMEM, "{k}"),
+        }
+        match l.sqlite3_prepare_v2(db, Some(sql.as_bytes())) {
+            Ok((s, _)) => {
+                let s = s.unwrap();
+                assert_eq!(l.sqlite3_step(s), Ok(Step::Row), "{k}");
+                assert_eq!(l.sqlite3_column_int64(s, 0), 2, "{k}");
+                l.sqlite3_finalize(s).unwrap();
+                some += !done as i32;
+            }
+            Err(e) => assert!(!done && e.message.as_deref().is_some_and(|m| m.starts_with("no such function")), "{k}: {e:?}"),
+        }
+        l.sqlite3_close(db).unwrap();
+        if done {
+            break;
+        }
+    }
+    assert!(some > 0, "never registered in part");
+}
+
 fn ext_answer(l: &mut Library, db: Option<Handle<sqlite3>>, _err: &mut Option<std::ffi::CString>) -> i32 {
     exec(l, db.unwrap(), "CREATE TEMP TABLE ext(x); INSERT INTO ext VALUES (42)");
     OK

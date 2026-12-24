@@ -1603,12 +1603,23 @@ impl Core {
 
     fn set_grow_at(&mut self, at: usize) {
         self.grow_at = at;
-        self.look_at = if self.giving_up.is_some() { 0 } else { at };
+        self.look_again();
+    }
+
+    /// Whether the next calls have more to look at than how much is in use.
+    fn look_again(&mut self) {
+        let more = self.giving_up.is_some() || self.posix.catches_up_by_calls();
+        self.look_at = if more { 0 } else { self.grow_at };
     }
 
     #[cold]
     #[inline(never)]
     fn resize(&mut self, mem: &mut Vec<u8>) {
+        if self.posix.catches_up_by_calls() {
+            posix::catch_up(mem, self);
+        } else {
+            self.look_again();
+        }
         if let Some(calls) = self.giving_up {
             let early = |t: std::time::Instant| t.saturating_duration_since(std::time::Instant::now()).as_secs() > 0;
             self.giving_up = if calls > 0 {
@@ -4360,6 +4371,30 @@ mod tests {
         ] {
             set_env(m, "TZ", tz.as_bytes());
             assert_eq!([start - 1, start, end - 1, end].map(|t| local(m, t).0), [std, dst, dst, std], "{tz}");
+        }
+        // which has only the dates before its rule's (ox-sqlite issue 126), and
+        // may have no summer time any more
+        let berlin = [(828_234_000, 1), (846_378_000, 0)];
+        let types = [(3600, 0, 0), (7200, 1, 4)];
+        for (rule, tz, std, dst, start, end) in [
+            ("CET-1CEST,M3.5.0,M10.5.0/3", "CET-1CEST", 3600, 7200, 1_711_846_800, 1_729_990_800),
+            ("CET-1CEST,M3.5.0,M10.5.0/3", "XYZ-2XYS", 7200, 10800, 1_711_843_200, 1_729_987_200),
+            ("CET-1", "CET-1CEST", 3600, 3600, 1_711_846_800, 1_729_990_800),
+            ("", "CET-1CEST", 3600, 3600, 1_711_846_800, 1_729_990_800),
+        ] {
+            std::fs::write(dir.join("us").join("posixrules"), zone_file(&berlin, &types, b"CET\0CEST\0", rule)).unwrap();
+            // (read again: another value for the same zone)
+            set_env(m, "TZ", b"UTC0");
+            local(m, 0);
+            set_env(m, "TZ", tz.as_bytes());
+            assert_eq!([start - 1, start, end - 1, end].map(|t| local(m, t).0), [std, dst, dst, std], "{rule} {tz}");
+        }
+        // empty: the file Universal, but a colon alone names none (ox-sqlite issue 127)
+        let kolkata = zone_file(&[], &[(19800, 0, 0)], b"IST\0", "IST-5:30");
+        std::fs::write(dir.join("us").join("Universal"), kolkata).unwrap();
+        for (tz, offset) in [("", if cfg!(windows) { 0 } else { 19800 }), (":", 0)] {
+            set_env(m, "TZ", tz.as_bytes());
+            assert_eq!(local(m, 0), (offset, 0), "{tz:?}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
