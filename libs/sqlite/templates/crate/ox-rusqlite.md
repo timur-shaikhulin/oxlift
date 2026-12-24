@@ -123,6 +123,12 @@ Each runs with `cargo run --example NAME` in the crate's folder.
 - **Connections are `Send`**, so values held by a virtual table must be
   `Send` too. The `array` module's `Rc` stays with the statement; SQLite
   gets a copy of its values.
+- **Stricter or milder in two places.** A NUL byte in the SQL of
+  `execute_batch`, or in the name of a savepoint, a schema or a parameter,
+  is `Error::NulError`: SQLite would ignore the text after it. A transaction
+  or savepoint with `DropBehavior::Panic` panics when it is dropped open, but
+  not when its `commit` fails (that is the error, and it is rolled back), and
+  not during another panic, where rusqlite ends the process.
 
 Every one of rusqlite's tests that safe Rust can express passes
 (@RUSQLITE_PASS@ of @RUSQLITE_APPLICABLE@). Two cannot: SQLite writing
@@ -132,11 +138,14 @@ Cargo features with rusqlite's names turn on the same optional
 conversions: `chrono`, `time`, `jiff`, `uuid`, `url`, `serde_json`,
 `i128_blob`, the `csvtab`, `array` and `series` virtual tables, and
 waiting for a shared cache's lock (`unlock_notify`); `modern-full` and
-`bundled-full` turn them on, as rusqlite's do. rusqlite's other features
+`bundled-full` turn them on, as rusqlite's do. `extra_check` (in
+`modern-full`, too) makes `execute` refuse a query even if it returns no
+row, and the pragma functions a pragma SQLite does not know, which takes a
+query of the database before each. rusqlite's other features
 (`bundled`, `modern_sqlite`, `functions`, `vtab`, `backup`, `blob`,
 `session`, `preupdate_hook`, `hooks`, `trace`, `limits`, `serialize`,
 `column_metadata`, `column_decltype`, `collation`, `cache`, `wal`,
-`window`, `extra_check` and `fallible_uint`) are accepted, and change
+`window` and `fallible_uint`) are accepted, and change
 nothing: the engine always has what they turn on.
 
 `chrono` is here for programs that already use it with rusqlite. Its authors

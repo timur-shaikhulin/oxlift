@@ -373,11 +373,12 @@ fn iterators_cache_pragmas_batches() -> Result<()> {
     }
     db.set_prepared_statement_cache_capacity(0);
     db.flush_prepared_statement_cache();
-    // pragmas, the name checked
+    // pragmas (one the library does not know: nothing, or an error with
+    // `extra_check`, as rusqlite)
     assert_eq!(db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?, 0);
     db.pragma_update(None, "user_version", 7)?;
     assert_eq!(db.pragma_query_one::<i64>(None, "user_version")?, 7);
-    assert!(db.pragma_update(None, "no_such_pragma", 1).is_err());
+    assert_eq!(db.pragma_update(None, "no_such_pragma", 1).is_err(), cfg!(feature = "extra_check"));
     let mut cols = Vec::new();
     db.pragma(None, "table_info", "t", |r| {
         cols.push(r.get::<_, String>(1)?);
