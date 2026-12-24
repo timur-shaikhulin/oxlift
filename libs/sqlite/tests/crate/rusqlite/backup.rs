@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use ::ox_rusqlite::backup::{Backup, Progress, StepResult};
-use ::ox_rusqlite::{Connection, OpenFlags, Result, MAIN_DB};
+use ::ox_rusqlite::{Connection, OpenFlags, Result, TransactionState, MAIN_DB};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use StepResult::{Busy, Done, More};
@@ -351,6 +351,92 @@ fn a_database_with_a_damaged_schema_is_copied() -> Result<()> {
                 assert_eq!(dst.query_row("SELECT x FROM more", [], |r| r.get::<_, i64>(0))?, 7);
             }
         }
+    }
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+/// In a transaction that has read nothing, and beside a query of another
+/// database (ox-sqlite issue 136).
+#[test]
+fn a_step_leaves_its_source_unread() -> Result<()> {
+    let d = dir("unread");
+    for (i, (src, path)) in kinds(&d, "s").into_iter().enumerate() {
+        src.execute_batch(FILL)?;
+        src.execute_batch("ATTACH ':memory:' AS m; CREATE TABLE m.u AS SELECT 1 UNION ALL SELECT 2")?;
+        let mut n = 3;
+        for begin in [true, false] {
+            let mut query = src.prepare("SELECT * FROM m.u")?;
+            let mut open = query.query([])?;
+            if begin {
+                src.execute_batch("BEGIN")?;
+            } else {
+                open.next()?;
+            }
+            for pages in [-1, 5] {
+                let mut dst = open_in(&d, &format!("d{i}-{begin}-{pages}.db"));
+                {
+                    let b = Backup::new(&src, &mut dst)?;
+                    loop {
+                        let r = b.step(pages)?;
+                        assert_eq!(src.transaction_state(Some(MAIN_DB))?, TransactionState::None, "{i} {begin} {pages}");
+                        if r == Done {
+                            break;
+                        }
+                        assert_eq!(r, More);
+                    }
+                }
+                assert_eq!(rows(&dst), n);
+                // others go on writing, and the source sees it
+                if let Some(path) = &path {
+                    open_in(&d, path.to_str().unwrap()).execute_batch("INSERT INTO t VALUES (1)")?;
+                    n += 1;
+                }
+            }
+            drop(open);
+            drop(query);
+            if begin {
+                assert_eq!(src.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0))?, n);
+                src.execute_batch("INSERT INTO t VALUES (2); COMMIT")?;
+                n += 1;
+            }
+        }
+        // one that has read stays as it was
+        src.execute_batch("BEGIN; SELECT count(*) FROM t")?;
+        let mut dst = Connection::open_in_memory()?;
+        assert_eq!(Backup::new(&src, &mut dst)?.step(-1)?, Done);
+        assert_eq!(src.transaction_state(Some(MAIN_DB))?, TransactionState::Read);
+        assert_eq!(rows(&dst), n);
+        src.execute_batch("COMMIT")?;
+    }
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+/// `name` in `d` (a whole path stays one).
+fn open_in(d: &Path, name: &str) -> Connection {
+    open(&d.join(name))
+}
+
+/// What others change between the steps of such a backup is in the copy.
+#[test]
+fn a_backup_in_a_transaction_follows_the_changes_of_others() -> Result<()> {
+    let d = dir("follows");
+    for (i, (src, path)) in kinds(&d, "s").into_iter().enumerate() {
+        let Some(path) = path else { continue };
+        src.execute_batch(FILL)?;
+        let other = open(&path);
+        src.execute_batch("BEGIN")?;
+        let mut dst = open_in(&d, &format!("d{i}.db"));
+        {
+            let b = Backup::new(&src, &mut dst)?;
+            assert_eq!(b.step(5)?, More);
+            other.execute_batch("INSERT INTO t VALUES (1)")?;
+            assert_eq!(b.step(5)?, More);
+            other.execute_batch("INSERT INTO t VALUES (2)")?;
+            assert_eq!(b.step(-1)?, Done);
+        }
+        assert_eq!(rows(&dst), 5);
     }
     let _ = std::fs::remove_dir_all(&d);
     Ok(())

@@ -314,3 +314,44 @@ fn a_refused_tokenizer_is_dropped() {
     l.sqlite3_close(db).unwrap();
     assert_eq!(Arc::strong_count(&held), 1);
 }
+
+/// A tokenizer there is no memory for: SQLITE_NOMEM, its closures dropped
+/// (ox-sqlite issue 125).
+#[test]
+fn no_memory_for_a_tokenizer() {
+    for v2 in [false, true] {
+        let mut l = Library::new();
+        let db = open(&mut l);
+        let api = fts5_api_of(&mut l, db);
+        let held = Arc::new(());
+        let mut failed = 0;
+        // (8 bytes more each time, until the call succeeds)
+        for k in 0.. {
+            let h = held.clone();
+            let delete = move |_: &mut Library, _: Option<Handle<Fts5Tokenizer>>| {
+                let _ = &h;
+            };
+            let used = l.sqlite3_memory_used();
+            l.sqlite3_hard_heap_limit64(used + 8 * k);
+            let r = if v2 {
+                let t = fts5_tokenizer_v2 { iVersion: 2, xDelete: Some(Arc::new(delete)), ..Default::default() };
+                l.fts5_api_xCreateTokenizer_v2(api, api, c"t", t)
+            } else {
+                let t = fts5_tokenizer { xDelete: Some(Arc::new(delete)), ..words_tokenizer() };
+                l.fts5_api_xCreateTokenizer(api, api, c"t", t)
+            };
+            l.sqlite3_hard_heap_limit64(0);
+            if r == OK {
+                break;
+            }
+            assert_eq!(r, SQLITE_NOMEM, "{k}");
+            assert_eq!(Arc::strong_count(&held), 1, "{k}");
+            assert_eq!(l.sqlite3_memory_used(), used, "{k}");
+            failed += 1;
+        }
+        assert!(failed > 0);
+        assert_eq!(Arc::strong_count(&held), 2);
+        l.sqlite3_close(db).unwrap();
+        assert_eq!(Arc::strong_count(&held), 1);
+    }
+}

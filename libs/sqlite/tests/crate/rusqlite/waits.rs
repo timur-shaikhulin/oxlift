@@ -415,3 +415,246 @@ mod a_table_synced_once {
         Ok(())
     }
 }
+
+/// Who holds a lock may be in no instance the connection knows of: a file is
+/// also the attached one of another connection. Here every reader ends when
+/// the busy handler asks it to, in the wait itself.
+mod for_a_stranger {
+    use super::*;
+    use ::ox_rusqlite::{ffi, Error, MAIN_DB};
+    use std::sync::{Arc, Mutex};
+
+    /// A connection to another file, with `w.db` attached.
+    fn stranger(d: &std::path::Path) -> Result<Connection> {
+        let c = Connection::open(d.join("other.db"))?;
+        c.execute_batch(&format!("ATTACH '{}' AS w", d.join("w.db").display()))?;
+        Ok(c)
+    }
+
+    type Reader = Arc<Mutex<Option<Connection>>>;
+
+    fn read(from: Result<Connection>) -> Option<Connection> {
+        let c = from.unwrap();
+        c.execute_batch("BEGIN; SELECT count(*) FROM t").unwrap();
+        Some(c)
+    }
+
+    /// `c` waits by ending the reader; the handler's calls, and whether
+    /// there was one to end. With none, or `stay`, it gives up.
+    fn ends(c: &mut Connection, stay: bool) -> Result<(Reader, Receiver<i32>)> {
+        let reader = Reader::default();
+        let (ask, asked) = channel();
+        let r = reader.clone();
+        c.busy_handler(Some(move |n| {
+            let _ = ask.send(n);
+            !stay && r.lock().unwrap().take().is_some()
+        }))?;
+        Ok((reader, asked))
+    }
+
+    fn count(c: &Connection) -> Result<i64> {
+        c.query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+    }
+
+    /// (ox-sqlite issue 129)
+    #[test]
+    fn a_write_runs_once() -> Result<()> {
+        for stay in [false, true] {
+            for alone in [true, false] {
+                let (d, a, mut b) = two(&format!("stranger-{stay}-{alone}"))?;
+                let idle = (!alone).then_some(a);
+                b.execute_batch("CREATE TABLE log(x)")?;
+                let (reader, asked) = ends(&mut b, stay)?;
+                let (call, calls) = channel();
+                let (r, path) = (reader.clone(), d.clone());
+                // the reader begins while the write runs
+                b.create_scalar_function("f", 0, Default::default(), move |_| {
+                    r.lock().unwrap().get_or_insert_with(|| read(stranger(&path)).unwrap());
+                    Ok(call.send(()).is_ok())
+                })?;
+                for before in [true, false] {
+                    if before {
+                        *reader.lock().unwrap() = read(stranger(&d));
+                    }
+                    let r = b.execute("INSERT INTO t VALUES (f())", []);
+                    assert_eq!(calls.try_iter().count(), 1, "{stay} {alone} {before}");
+                    assert_eq!(asked.try_iter().collect::<Vec<_>>(), [0]);
+                    assert_eq!(reader.lock().unwrap().take().is_some(), stay);
+                    match r {
+                        Ok(n) => assert!(!stay && n == 1),
+                        Err(e) => assert!(stay && e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy), "{e:?}"),
+                    }
+                }
+                assert_eq!(count(&b)?, if stay { 2 } else { 4 });
+                assert!(b.is_autocommit());
+                drop((idle, b));
+                let _ = std::fs::remove_dir_all(&d);
+            }
+        }
+        Ok(())
+    }
+
+    /// While it waits for one of this process, or by the program's handler,
+    /// the other connections to its file can be used.
+    #[test]
+    fn a_wait_leaves_the_others_free() -> Result<()> {
+        for handler in [true, false] {
+            let (d, a, mut b) = two(&format!("free-{handler}"))?;
+            let reader = Mutex::new(read(stranger(&d)));
+            let (call, calls) = channel();
+            b.create_scalar_function("f", 0, Default::default(), move |_| Ok(call.send(()).is_ok()))?;
+            // (the reader uses the writer's file before it ends)
+            let use_a = move || {
+                let r = a.query_row("SELECT 1", [], |r| r.get::<_, i64>(0));
+                reader.lock().unwrap().take();
+                r
+            };
+            let r = if handler {
+                b.busy_handler(Some(move |n| n == 0 && use_a().is_ok()))?;
+                b.execute("INSERT INTO t VALUES (f())", [])
+            } else {
+                b.busy_timeout(Duration::from_secs(60))?;
+                let other = std::thread::spawn(move || {
+                    calls.recv().unwrap();
+                    let r = use_a();
+                    (r, calls)
+                });
+                let r = b.execute("INSERT INTO t VALUES (f())", []);
+                let (one, calls) = other.join().unwrap();
+                assert_eq!((one?, calls.try_iter().count()), (1, 0));
+                r
+            };
+            assert_eq!(r?, 1);
+            drop(b);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+        Ok(())
+    }
+
+    /// What ends a write of a blob, with who reads the file meanwhile: a
+    /// stranger, or a connection to the same file (ox-sqlite issue 132).
+    #[test]
+    fn a_blob_is_written() -> Result<()> {
+        for known in [false, true] {
+            for (how, stay) in ["close", "drop", "no row", "no blob", "row"].into_iter().flat_map(|h| [(h, false), (h, true)]) {
+                let (d, a, mut b) = two(&format!("blob-{known}-{stay}-{}", how.replace(' ', "-")))?;
+                drop(a);
+                b.execute_batch("INSERT INTO t VALUES (zeroblob(4)), (zeroblob(4))")?;
+                let (reader, asked) = ends(&mut b, stay)?;
+                let what = format!("{known} {how} {stay}");
+                {
+                    let mut blob = b.blob_open(MAIN_DB, "t", "x", 3, false)?;
+                    blob.write_at(b"data", 0)?;
+                    *reader.lock().unwrap() = read(if known { Connection::open(d.join("w.db")) } else { stranger(&d) });
+                    let busy = |r: &Result<()>| r.as_ref().is_err_and(|e| e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy));
+                    match how {
+                        "close" => {
+                            let r = blob.close();
+                            assert!(if stay { busy(&r) } else { r.is_ok() }, "{what} {r:?}");
+                        }
+                        "drop" => drop(blob),
+                        "row" => {
+                            // (it goes on: the end is at the close)
+                            blob.reopen(4)?;
+                            assert_eq!(asked.try_iter().count(), 0, "{what}");
+                            blob.write_at(b"more", 0)?;
+                            let r = blob.close();
+                            assert!(if stay { busy(&r) } else { r.is_ok() }, "{what} {r:?}");
+                        }
+                        _ => {
+                            let r = blob.reopen(if how == "no row" { 99 } else { 1 });
+                            let none = matches!(&r, Err(Error::SqliteFailure(e, Some(_))) if e.extended_code == ffi::SQLITE_ERROR);
+                            // (SQLite does not tell that it could not commit then)
+                            assert!(if stay && how == "no row" { busy(&r) } else { none }, "{what} {r:?}");
+                        }
+                    }
+                }
+                assert_eq!(asked.try_iter().count(), 1, "{what}");
+                assert!(b.is_autocommit());
+                drop(reader.lock().unwrap().take());
+                let x = |k| b.query_row("SELECT x FROM t WHERE rowid = ?", [k], |r| r.get::<_, Vec<u8>>(0));
+                assert_eq!(x(3)?, if stay { b"\0\0\0\0" } else { b"data" }, "{what}");
+                assert_eq!(x(4)?, if how == "row" && !stay { b"more" } else { b"\0\0\0\0" }, "{what}");
+                // nothing is left open
+                assert_eq!(b.execute("INSERT INTO t VALUES (1)", [])?, 1);
+                drop(b);
+                let _ = std::fs::remove_dir_all(&d);
+            }
+        }
+        Ok(())
+    }
+
+    /// (ox-sqlite issue 137)
+    #[test]
+    fn a_cache_flush_waits() -> Result<()> {
+        for known in [false, true] {
+            let (d, a, mut b) = two(&format!("flush-{known}"))?;
+            drop(a);
+            let (reader, asked) = ends(&mut b, false)?;
+            *reader.lock().unwrap() = read(if known { Connection::open(d.join("w.db")) } else { stranger(&d) });
+            b.execute_batch("BEGIN IMMEDIATE; INSERT INTO t VALUES (3)")?;
+            b.cache_flush()?;
+            assert_eq!(asked.try_iter().collect::<Vec<_>>(), [0]);
+            b.execute_batch("COMMIT")?;
+            assert_eq!(count(&b)?, 3);
+            drop(b);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn a_writer_with_the_file_attached_has_its_turn() -> Result<()> {
+    // Its connection is in another library instance than the file's readers.
+    // While it waits for one that reads, no other begins (ox-sqlite issue 133),
+    // or there may be one at any time.
+    use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
+    static WRITER: AtomicI32 = AtomicI32::new(0);
+    static READER: AtomicI32 = AtomicI32::new(0);
+    fn waits(count: &AtomicI32) -> bool {
+        count.fetch_add(1, SeqCst);
+        std::thread::sleep(Duration::from_millis(1));
+        true
+    }
+    let (d, a, mut b) = two("turn")?;
+    let mut w = Connection::open(d.join("other.db"))?;
+    w.execute("ATTACH ?1 AS x", [d.join("w.db").to_str().unwrap()])?;
+    w.busy_handler(Some(|_| waits(&WRITER)))?;
+    b.execute("ATTACH ?1 AS y", [d.join("third.db").to_str().unwrap()])?;
+    b.execute_batch("CREATE TABLE y.u(x)")?;
+    let count = |c: &Connection, table: &str| c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_, i64>(0));
+    std::thread::scope(|s| -> Result<()> {
+        let mut reads = a.prepare("SELECT x FROM t")?;
+        let mut rows = reads.query([])?;
+        rows.next()?;
+        let writes = s.spawn(move || w.execute("INSERT INTO x.t VALUES (3)", []));
+        // (the first time it asked for the lock without a transaction)
+        while WRITER.load(SeqCst) < 3 {
+            std::thread::yield_now();
+        }
+        // one that does not wait any longer reads, and one that reads other
+        // files does not wait; nor do the ones that read already
+        b.busy_timeout(Duration::from_millis(20))?;
+        assert_eq!(count(&b, "t")?, 2);
+        b.busy_handler(Some(|_| waits(&READER)))?;
+        assert_eq!((count(&b, "u")?, count(&a, "t")?, READER.load(SeqCst)), (0, 2, 0));
+        let (read, has_read) = channel();
+        s.spawn(move || read.send(count(&b, "t")));
+        let first = loop {
+            match has_read.recv_timeout(Duration::from_millis(1)) {
+                Ok(n) => break Some(n),
+                Err(_) if READER.load(SeqCst) > 0 => break None,
+                Err(_) => {}
+            }
+        };
+        assert_eq!(first, None);
+        drop(rows);
+        assert_eq!(writes.join().unwrap()?, 1);
+        assert_eq!(has_read.recv().unwrap()?, 3);
+        Ok(())
+    })?;
+    drop(a);
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}

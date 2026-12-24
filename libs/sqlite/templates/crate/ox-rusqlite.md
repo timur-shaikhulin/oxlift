@@ -106,7 +106,10 @@ Each runs with `cargo run --example NAME` in the crate's folder.
   (`SQLITE_READONLY`, or `SQLITE_CANTOPEN` if a log was left there).
 - **Connections take turns.** The connections of one database file share
   one instance of SQLite, and each call holds it for the call: a pool and
-  threads work, one at a time. Other files and in-memory databases have
+  threads work, one at a time. A function, hook or other callback of yours
+  runs in the middle of such a call, so it must not wait (for a lock, a
+  channel or a thread's end) for another thread that uses the same database
+  file: both would wait for ever. Other files and in-memory databases have
   instances of their own. A file can be open in one connection and attached
   to another: they wait for each other's locks, as in rusqlite. A shared
   in-memory database cannot be attached to a connection of another one.

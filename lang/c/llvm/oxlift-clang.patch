@@ -7518,10 +7518,10 @@ index 0000000000..98fda4d265
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/EmitCapi.cpp b/clang/lib/CIR/Rust/EmitCapi.cpp
 new file mode 100644
-index 0000000000..93e8045747
+index 0000000000..abdf196438
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/EmitCapi.cpp
-@@ -0,0 +1,2574 @@
+@@ -0,0 +1,2586 @@
 +//===- EmitCapi.cpp - Level 1: the C API in safe Rust -------------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -9029,8 +9029,15 @@ index 0000000000..93e8045747
 +          pre.insert(pre.begin(), "let __own = " + ownerIn + ";");
 +          pre.insert(pre.begin() + 1, "let key = format!(\"" + fmt + "\", " + join(keyParts, ", ") + ");");
 +          std::string hold = "m.hold_for(key, __own, " + list + ");";
-+          post.push_back(rt->kind == Kind::Int ? "if r == 0 { " + hold + " } else { for o in " + list + " { m.free_object(o); } }"
-+                                               : hold);
++          std::string failed = "{ for o in " + list + " { m.free_object(o); } }";
++          // SQLITE_ANY is one encoding after another: a call that failed may
++          // have registered some, so what they call is held
++          std::string more = "{ m.hold_more(key, __own, " + list + "); }";
++          if (cn == "sqlite3_create_function" || cn == "sqlite3_create_function16")
++            failed = "if (" + args[5] + ") & 7 == 5 " + more + " else " + failed;
++          else if (cn == "sqlite3_rtree_geometry_callback")   // (always SQLITE_ANY)
++            failed = more;
++          post.push_back(rt->kind == Kind::Int ? "if r == 0 { " + hold + " } else " + failed : hold);
 +        } else if (!emptyObjs) {
 +          if (objs.empty())
 +            objs.push_back(tableBlocks[0]);   // (a key of its own: the table's block)
@@ -9442,8 +9449,8 @@ index 0000000000..93e8045747
 +               (limit.empty() ? "refused(mem, m, d, " + noMemory + ")" : "let c = " + code(limit) + "; refused(mem, m, d, c)");
 +        if (destructor >= 0 && buf >= 0)
 +          none = "let r = " + callWith({{buf, "Ptr::NULL"}, {sliceLen.at(buf), "0"}}) + "; if r != 0 { r } else { " + none + " }";
-+      } else if (isCode && !noMemory.empty()) {
-+        none = noMemory;
++      } else if ((isCode || (c.table == "fts5_api" && rt->kind == Kind::Int)) && !noMemory.empty()) {
++        none = noMemory;   // (the functions of `fts5_api` give a code too, as an `int`)
 +      } else if (!ctxExpr.empty() && rt->kind == Kind::Void && !failFn.empty() && !noMemory.empty()) {
 +        // a function's result: the call fails with the code (its value
 +        // NULL first: a value would be the error's message)
@@ -9910,6 +9917,11 @@ index 0000000000..93e8045747
 +                 "            });\n"
 +                 "            match std::panic::catch_unwind(hold) { Ok(r) => r, Err(e) => { engine_fault(m, \"hold_commit\", e); false } }\n"
 +                 "        }\n"
++                 "\n"
++                 "        /// Whether another library of this process has locked a file that this\n"
++                 "        /// one has open, and has it open still.\n"
++                 "        #[doc(hidden)]\n"
++                 "        pub fn shares_files(&mut self) -> bool { self.parts().1.shares_files() }\n"
 +                 "\n"
 +                 "        /// The end of the last write that runs commits (again).\n"
 +                 "        #[doc(hidden)]\n"
@@ -12867,10 +12879,10 @@ index 0000000000..ed770db01a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..b600e166db
+index 0000000000..6aac8bf28d
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,10169 @@
+@@ -0,0 +1,10650 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -14565,6 +14577,18 @@ index 0000000000..b600e166db
 +    /// the engine stopped with a panic in it (`Library::is_dead`): its
 +    /// connections give errors, a new one gets another instance
 +    dead: std::sync::atomic::AtomicBool,
++    /// connections dropped in a call of the instance (a callback's, or one
++    /// that a closure owned which the call dropped), with the statements
++    /// they kept: closed as the call lets go of `lib`
++    put_off: std::sync::Mutex<Vec<(l1::Db, Vec<l1::Stmt>)>>,
++    /// there are some
++    any_put_off: std::sync::atomic::AtomicBool,
++    /// the threads that wait for `lib`, in the order they came
++    line: std::sync::Mutex<std::collections::VecDeque<Arc<std::sync::Condvar>>>,
++    /// the first in line sleeps: to be woken when `lib` is free
++    asleep: std::sync::atomic::AtomicBool,
++    /// the first in line has waited for a `TURN`: `lib` is left to it
++    overdue: std::sync::atomic::AtomicBool,
 +}
 +
 +/// The instance a connection uses.
@@ -14574,7 +14598,8 @@ index 0000000000..b600e166db
 +/// (`Connection::capi`).
 +pub struct LibraryGuard<'a> {
 +    g: std::sync::MutexGuard<'a, capi::Library<'static>>,
-+    of: &'a Instance,
++    /// (dropped after `g`)
++    of: WakeFirst<'a>,
 +}
 +
 +impl std::ops::Deref for LibraryGuard<'_> {
@@ -14590,12 +14615,118 @@ index 0000000000..b600e166db
 +    }
 +}
 +
-+impl Drop for LibraryGuard<'_> {
-+    fn drop(&mut self) {
-+        if self.g.is_dead() {
-+            self.of.dead.store(true, std::sync::atomic::Ordering::Release);
++impl LibraryGuard<'_> {
++    /// Closes the connections dropped during the call.
++    #[cold]
++    fn close_put_off(&mut self) {
++        let of = self.of.0;
++        let next = || of.put_off.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pop();
++        // (closing one can drop another, which a closure of it owned)
++        while let Some((db, kept)) = next() {
++            // (a panic, of what a closure owned, stops the engine and is no
++            // matter of the call that ends here)
++            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++                for stmt in kept {
++                    l1::finalize(&mut self.g, stmt);
++                }
++                l1::close(&mut self.g, db);
++            }));
++            of.dbs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|d| *d != db);
 +        }
-+        self.of.holder.store(0, std::sync::atomic::Ordering::Release);
++        of.any_put_off.store(false, std::sync::atomic::Ordering::Relaxed);
++    }
++}
++
++impl Drop for LibraryGuard<'_> {
++    #[inline]
++    fn drop(&mut self) {
++        // (only this thread sets it while it holds the library)
++        if self.of.0.any_put_off.load(std::sync::atomic::Ordering::Relaxed) {
++            self.close_put_off();
++        }
++        if self.g.is_dead() {
++            self.of.0.dead.store(true, std::sync::atomic::Ordering::Release);
++        }
++        self.of.0.holder.store(0, std::sync::atomic::Ordering::Release);
++    }
++}
++
++/// Wakes the first in line, once the guard's lock on the library is gone.
++struct WakeFirst<'a>(&'a Instance);
++
++impl Drop for WakeFirst<'_> {
++    #[inline]
++    fn drop(&mut self) {
++        if self.0.asleep.load(std::sync::atomic::Ordering::Relaxed) {
++            self.0.wake_first();
++        }
++    }
++}
++
++/// How long others may still take the instance before the first in line. The
++/// mutex alone lets a thread that calls without a pause take it again and
++/// again (ox-sqlite issue 138); handing it over at every call would cost
++/// short calls more than they take themselves.
++const TURN: std::time::Duration = std::time::Duration::from_millis(1);
++
++impl Instance {
++    fn line(&self) -> std::sync::MutexGuard<'_, std::collections::VecDeque<Arc<std::sync::Condvar>>> {
++        self.line.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
++    }
++
++    #[cold]
++    fn wake_first(&self) {
++        let line = self.line();
++        self.asleep.store(false, std::sync::atomic::Ordering::Relaxed);
++        if let Some(first) = line.front() {
++            first.notify_one();
++        }
++    }
++
++    /// The library, if it is free.
++    #[inline]
++    fn try_lib(&self) -> Option<std::sync::MutexGuard<'_, capi::Library<'static>>> {
++        match self.lib.try_lock() {
++            Ok(g) => Some(g),
++            Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
++            Err(std::sync::TryLockError::WouldBlock) => None,
++        }
++    }
++
++    /// Waits in line for the library.
++    #[cold]
++    fn wait_in_line(&self) -> std::sync::MutexGuard<'_, capi::Library<'static>> {
++        use std::sync::PoisonError;
++        use std::sync::atomic::Ordering::Relaxed;
++        let me = Arc::new(std::sync::Condvar::new());
++        let mut line = self.line();
++        line.push_back(me.clone());
++        line = me.wait_while(line, |line| !Arc::ptr_eq(&line[0], &me)).unwrap_or_else(PoisonError::into_inner);
++        let start = std::time::Instant::now();
++        let g = loop {
++            // (if the thread that has the library misses this, the first
++            // in line sleeps to the end of the turn, and not longer)
++            self.asleep.store(true, Relaxed);
++            if let Some(g) = self.try_lib() {
++                break g;
++            }
++            let Some(left) = TURN.checked_sub(start.elapsed()).filter(|t| !t.is_zero()) else {
++                self.asleep.store(false, Relaxed);
++                self.overdue.store(true, Relaxed);
++                drop(line);
++                let g = self.lib.lock().unwrap_or_else(PoisonError::into_inner);
++                line = self.line();
++                break g;
++            };
++            line = me.wait_timeout(line, left).unwrap_or_else(PoisonError::into_inner).0;
++        };
++        self.asleep.store(false, Relaxed);
++        self.overdue.store(false, Relaxed);
++        line.pop_front();
++        if let Some(next) = line.front() {
++            next.notify_one();
++        }
++        g
 +    }
 +}
 +
@@ -14613,7 +14744,17 @@ index 0000000000..b600e166db
 +            dbs: Default::default(),
 +            holder: std::sync::atomic::AtomicU64::new(0),
 +            dead: std::sync::atomic::AtomicBool::new(false),
++            put_off: Default::default(),
++            any_put_off: std::sync::atomic::AtomicBool::new(false),
++            line: Default::default(),
++            asleep: std::sync::atomic::AtomicBool::new(false),
++            overdue: std::sync::atomic::AtomicBool::new(false),
 +        }))
++    }
++
++    /// The instance, by its address.
++    fn id(&self) -> usize {
++        Arc::as_ptr(&self.0) as usize
 +    }
 +
 +    /// The connections open in the instance.
@@ -14628,25 +14769,27 @@ index 0000000000..b600e166db
 +    /// matter here: one of the program's own, in a callback, was an error of
 +    /// that call; after one of the engine the library refuses every call and
 +    /// has let its files go.
++    #[inline]
 +    fn borrow_mut(&self) -> LibraryGuard<'_> {
 +        use std::sync::atomic::Ordering;
-+        use std::sync::TryLockError;
 +        let me = thread_token();
-+        let g = match self.0.lib.try_lock() {
-+            Ok(g) => g,
-+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
-+            Err(TryLockError::WouldBlock) => {
-+                if self.0.holder.load(Ordering::Acquire) == me {
-+                    panic!(
-+                        "a connection was called while this thread was in a call of another connection \
-+                         to the same database file (a callback): the connections of a file take turns"
-+                    );
-+                }
-+                self.0.lib.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
++        let free = if self.0.overdue.load(Ordering::Relaxed) { None } else { self.0.try_lib() };
++        let g = free.unwrap_or_else(|| {
++            if self.in_call() {
++                panic!(
++                    "a connection was called while this thread was in a call of another connection \
++                     to the same database file (a callback): the connections of a file take turns"
++                );
 +            }
-+        };
++            self.0.wait_in_line()
++        });
 +        self.0.holder.store(me, Ordering::Release);
-+        LibraryGuard { g, of: &self.0 }
++        LibraryGuard { g, of: WakeFirst(&self.0) }
++    }
++
++    /// Whether this thread is in a call of the instance.
++    fn in_call(&self) -> bool {
++        self.0.holder.load(std::sync::atomic::Ordering::Acquire) == thread_token()
 +    }
 +
 +    /// Puts `lib` in the instance's place, giving back what was there.
@@ -14662,6 +14805,18 @@ index 0000000000..b600e166db
 +    static ALL: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<Vec<u8>, std::sync::Weak<Instance>>>> =
 +        std::sync::OnceLock::new();
 +    ALL.get_or_init(Default::default)
++}
++
++/// By what a database file is told from others: its name in the library. On
++/// Windows letters count alike there, and what `ATTACH` was given (`C:\a.db`)
++/// may follow the current directory.
++fn file_key(mut file: Vec<u8>) -> Vec<u8> {
++    if cfg!(windows) {
++        file = file.iter().map(|c| if *c == b'\\' { b'/' } else { c.to_ascii_lowercase() }).collect();
++        let drive = file.windows(4).rposition(|w| w[0] == b'/' && w[1].is_ascii_alphabetic() && &w[2..] == b":/");
++        file.drain(..drive.unwrap_or(0));
++    }
++    file
 +}
 +
 +/// The name another connection may share the memory database `path` by (a
@@ -14742,17 +14897,104 @@ index 0000000000..b600e166db
 +    fn up_to(timeout: std::time::Duration) -> Busy {
 +        if timeout.is_zero() { Busy::No } else { Busy::Timeout(timeout) }
 +    }
++
++    /// Waits before the next try (`count` waits so far, since `start`,
++    /// which the first sets), or says to give up.
++    fn wait(&mut self, count: i32, start: &mut Option<std::time::Instant>) -> bool {
++        // the delays of the library's own busy timeout, in milliseconds
++        const DELAYS: [u64; 12] = [1, 2, 5, 10, 15, 20, 25, 25, 25, 50, 50, 100];
++        match self {
++            Busy::No => false,
++            Busy::Timeout(limit) => {
++                let spent = start.get_or_insert_with(std::time::Instant::now).elapsed();
++                if spent >= *limit {
++                    return false;
++                }
++                let d = std::time::Duration::from_millis(DELAYS[(count as usize).min(DELAYS.len() - 1)]);
++                std::thread::sleep(d.min(*limit - spent));
++                true
++            }
++            Busy::Handler(f) => matches!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(count))), Ok(true)),
++        }
++    }
 +}
 +
-+/// Gives the library a busy handler that only records in `wanted` that it
-+/// would wait: the connection waits itself, with the instance free
-+/// (`Connection::retrying`).
-+fn record_busy(l: &mut Lib, db: l1::Db, wanted: &Arc<std::sync::atomic::AtomicBool>) {
-+    let w = wanted.clone();
-+    l1::busy_handler(l, db, Some(Box::new(move |_l: &mut Lib, _count: i32| -> i32 {
-+        w.store(true, std::sync::atomic::Ordering::Relaxed);
-+        0
-+    })));
++/// The files a connection waits to write while others read them
++/// (`Connection::retrying`), each with the instance it is in. In one instance,
++/// as in one of SQLite's processes, new readers wait then, or a writer may
++/// never have its turn; but an instance that reads the file already takes no
++/// lock for one more reader, and does not see another instance's
++/// (ox-sqlite issue 133).
++struct Writers {
++    /// how many there are, which each start of a statement looks at
++    count: std::sync::atomic::AtomicUsize,
++    files: std::sync::Mutex<Vec<(usize, Vec<u8>)>>,
++}
++
++static WRITERS: Writers = Writers { count: std::sync::atomic::AtomicUsize::new(0), files: std::sync::Mutex::new(Vec::new()) };
++
++impl Writers {
++    fn any(&self) -> bool {
++        self.count.load(std::sync::atomic::Ordering::Relaxed) > 0
++    }
++
++    fn change(&self, f: impl FnOnce(&mut Vec<(usize, Vec<u8>)>)) {
++        let mut files = self.files.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
++        f(&mut files);
++        self.count.store(files.len(), std::sync::atomic::Ordering::Relaxed);
++    }
++
++    /// Whether another instance than `lib` has one for `file`.
++    fn has(&self, lib: usize, file: &[u8]) -> bool {
++        self.files.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().any(|(l, f)| *l != lib && f == file)
++    }
++}
++
++/// Files of `WRITERS`, while their writer waits.
++struct Waiting(Vec<(usize, Vec<u8>)>);
++
++impl Waiting {
++    fn new(files: Vec<(usize, Vec<u8>)>) -> Waiting {
++        WRITERS.change(|all| all.extend_from_slice(&files));
++        Waiting(files)
++    }
++}
++
++impl Drop for Waiting {
++    fn drop(&mut self) {
++        WRITERS.change(|all| {
++            for f in &self.0 {
++                if let Some(i) = all.iter().position(|a| a == f) {
++                    all.swap_remove(i);
++                }
++            }
++        });
++    }
++}
++
++/// The waits of a write that cannot be begun again, while it runs: how many
++/// there were before, and since when.
++type InCall = Arc<std::sync::Mutex<Option<(i32, Option<std::time::Instant>)>>>;
++
++impl Connection {
++    /// Gives the library a busy handler that only records in `busy_wanted`
++    /// that it would wait: the connection waits itself, with the instance
++    /// free (`retrying`). But a write that commits when it ends is lost if
++    /// that is refused; who it waits for then is in no call of this instance
++    /// (`step_write`), so the wait is here (ox-sqlite issue 129).
++    fn record_busy(&self, l: &mut Lib) {
++        let (db, wanted, in_call, busy) = (self.db, self.busy_wanted.clone(), self.in_call.clone(), self.busy.clone());
++        l1::busy_handler(l, db, Some(Box::new(move |l: &mut Lib, count: i32| -> i32 {
++            if let Some((before, start)) = &mut *in_call.lock().unwrap_or_else(|e| e.into_inner())
++                && l1::get_autocommit(l, db) != 0
++                && l1::txn_state(l, db, None) == l1::TXN_WRITE
++            {
++                return i32::from(busy.lock().unwrap_or_else(|e| e.into_inner()).wait(*before + count, start));
++            }
++            wanted.store(true, std::sync::atomic::Ordering::Relaxed);
++            0
++        })));
++    }
 +}
 +
 +/// A transaction of our own around a write (`Connection::begin_own`).
@@ -14812,6 +15054,36 @@ index 0000000000..b600e166db
 +            _ => return sql,
 +        };
 +        sql = &sql[skip..];
++    }
++}
++
++/// The end of the first statement of `sql`, after its `;`, or of a later one.
++/// `None`: not found, or not sure. Never too early, by SQLite's tokenizer and
++/// grammar: a `;` that is a token ends every statement but a trigger's
++/// (`CREATE TRIGGER`) and a module's arguments (`CREATE VIRTUAL TABLE`), and
++/// one before a statement ends none.
++fn statement_end(sql: &[u8]) -> Option<usize> {
++    let (mut i, mut begun) = (0, false);
++    loop {
++        let rest = &sql[i..];
++        let past = |end: &[u8], from: usize| Some(rest.get(from..)?.windows(end.len()).position(|w| w == end)? + from + end.len());
++        i += match rest {
++            [b';', ..] if begun => return Some(i + 1),
++            [b'-', b'-', ..] => past(b"\n", 2)?,
++            [b'/', b'*', ..] => past(b"*/", 2)?,
++            // (a doubled quote: two texts side by side)
++            [q @ (b'\'' | b'"' | b'`'), ..] => past(&[*q], 1)?,
++            [b'[', ..] => past(b"]", 1)?,
++            // (a variable's name can have any character in parentheses)
++            [b'$' | b'@' | b'#' | b':', ..] => return None,
++            [b't' | b'T', ..] if rest.get(..7).is_some_and(|w| w.eq_ignore_ascii_case(b"trigger")) => return None,
++            [b'v' | b'V', ..] if rest.get(..7).is_some_and(|w| w.eq_ignore_ascii_case(b"virtual")) => return None,
++            [c, ..] => {
++                begun |= c.is_ascii_alphanumeric();
++                1
++            }
++            [] => return None,
++        };
 +    }
 +}
 +
@@ -14882,6 +15154,10 @@ index 0000000000..b600e166db
 +    busy: Arc<std::sync::Mutex<Busy>>,
 +    /// set by the library's busy handler: it would have waited
 +    busy_wanted: Arc<std::sync::atomic::AtomicBool>,
++    /// set while the library's busy handler is to wait itself
++    in_call: InCall,
++    /// the waits before the try that is made, and since when (`retrying`)
++    tries: Cell<(i32, Option<std::time::Instant>)>,
 +    /// a statement of our own is being made or run: the caller's
 +    /// authorizer, trace and progress callbacks are not told
 +    own: Arc<std::sync::atomic::AtomicBool>,
@@ -15218,6 +15494,15 @@ index 0000000000..b600e166db
 +        if self.closed.get() {
 +            return;
 +        }
++        if self.lib.in_call() {
++            // (it cannot be closed now, and a panic here would go through
++            // the engine, ox-sqlite issue 135)
++            let of = &self.lib.0;
++            let kept = self.cache.get_mut().drain(..).map(|(_, kept)| kept.stmt).collect();
++            of.put_off.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((self.db, kept));
++            of.any_put_off.store(true, std::sync::atomic::Ordering::Relaxed);
++            return;
++        }
 +        self.flush_prepared_statement_cache();
 +        let mut l = self.lib.borrow_mut();
 +        let _ = l1::close(&mut l, self.db);
@@ -15300,6 +15585,8 @@ index 0000000000..b600e166db
 +            lib: LibCell(self.lib.0.clone()),
 +            busy: self.busy.clone(),
 +            busy_wanted: self.busy_wanted.clone(),
++            in_call: self.in_call.clone(),
++            tries: Cell::new((0, None)),
 +            own: self.own.clone(),
 +            waits: self.waits.clone(),
 +            writes_begun: Cell::new(1),
@@ -15327,14 +15614,7 @@ index 0000000000..b600e166db
 +            .map(|f| lib.filename_text(f).to_bytes().to_vec())
 +            .unwrap_or_default();
 +        let key = if !file.is_empty() {
-+            #[cfg(windows)]
-+            {
-+                file.iter().map(|c| if *c == b'\\' { b'/' } else { c.to_ascii_lowercase() }).collect::<Vec<u8>>()
-+            }
-+            #[cfg(not(windows))]
-+            {
-+                file
-+            }
++            file_key(file)
 +        } else if let Some(name) = shared_memory_name(path, flags, vfs) {
 +            [b"memory:", &name[..]].concat()
 +        } else {
@@ -15373,16 +15653,17 @@ index 0000000000..b600e166db
 +            l1::db_filename(&mut l, db, l1::MAIN_DB).and_then(|f| l.filename_text(f).to_str().ok().map(str::to_owned))
 +        };
 +        let busy_wanted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-+        record_busy(&mut lib.borrow_mut(), db, &busy_wanted);
 +        lib.dbs().push(db);
 +        // (as the library opens one: `open_c` sets rusqlite's default)
 +        let busy = Arc::new(std::sync::Mutex::new(Busy::No));
-+        Ok(Connection { lib, busy, busy_wanted, own: Default::default(), waits: Default::default(), writes_begun: Cell::new(1), coll_needed: Default::default(), preparing: Default::default(), lent_to_callback: false, db, path, transaction_behavior: Cell::new(TransactionBehavior::Deferred),
++        let conn = Connection { lib, busy, busy_wanted, in_call: Default::default(), tries: Cell::new((0, None)), own: Default::default(), waits: Default::default(), writes_begun: Cell::new(1), coll_needed: Default::default(), preparing: Default::default(), lent_to_callback: false, db, path, transaction_behavior: Cell::new(TransactionBehavior::Deferred),
 +            closed: Cell::new(false), cache: RefCell::new(Default::default()), cache_capacity: Cell::new(STATEMENT_CACHE_DEFAULT_CAPACITY),
 +            interrupt: Default::default(),
 +            tracer: RefCell::new(None),
 +            progress: Default::default(),
-+        })
++        };
++        conn.record_busy(&mut conn.lib.borrow_mut());
++        Ok(conn)
 +    }
 +
 +    /// Makes `call` (a step, a prepare, ...) in the instance, again while the
@@ -15391,22 +15672,93 @@ index 0000000000..b600e166db
 +    /// instance free, so the connection of the same file that holds the
 +    /// lock can go on (oxlift D46). An answer the library gives without
 +    /// asking to wait (a deadlock it sees) is returned as it is.
-+    fn retrying(&self, mut call: impl FnMut(&mut LibraryGuard<'_>) -> i32) -> i32 {
-+        let (mut start, mut count) = (None, 0);
++    fn retrying(&self, call: impl FnMut(&mut LibraryGuard<'_>) -> i32) -> i32 {
++        self.retrying_from((0, None), call)
++    }
++
++    /// `retrying` after so many waits, since then.
++    fn retrying_from(&self, (mut count, mut start): (i32, Option<std::time::Instant>), mut call: impl FnMut(&mut LibraryGuard<'_>) -> i32) -> i32 {
++        let mut again = false;
++        let mut waiting: Option<Waiting> = None;
 +        loop {
-+            let r = self.attempt(count > 0, &mut call);
++            self.tries.set((count, start));
++            let r = self.attempt(again, &mut call);
 +            // a shared cache's table another connection holds:
 +            // waited for as rusqlite's `unlock_notify` waits, the instance
 +            // released; a statement halted by it starts again on the retry
 +            #[cfg(feature = "unlock_notify")]
-+            if r == l1::notify::LOCKED_SHAREDCACHE && self.wait_unlock() {
-+                continue;
++            if r == l1::notify::LOCKED_SHAREDCACHE {
++                match self.wait_unlock() {
++                    l1::OK => continue,
++                    r => return r,
++                }
 +            }
-+            if r & 0xff != l1::BUSY || !self.wait_wanted(count, &mut start) {
++            if r & 0xff != l1::BUSY {
++                return r;
++            }
++            // (before the first wait that has the lock which keeps new readers
++            // out of a file)
++            if waiting.is_none() && self.busy_wanted.load(std::sync::atomic::Ordering::Relaxed) {
++                let mut l = self.lib.borrow_mut();
++                // (SQLITE_LOCK_PENDING)
++                let files = self.files(&mut l, |lock| lock == 3);
++                waiting = (!files.is_empty()).then(|| Waiting::new(files.into_iter().map(|(_, f)| (self.lib.id(), f)).collect()));
++            }
++            if !self.wait_wanted(count, &mut start) {
 +                return r;
 +            }
 +            count += 1;
++            again = true;
 +        }
++    }
++
++    /// The database files (`file_key`) of the connection whose lock
++    /// (`SQLITE_LOCK_*`) `is` says yes to, with their number among its
++    /// databases.
++    fn files(&self, l: &mut Lib, is: impl Fn(i32) -> bool) -> Vec<(i32, Vec<u8>)> {
++        let mut files = Vec::new();
++        for i in 0.. {
++            let Some(name) = l1::db_name(l, self.db, i).map(CStr::to_owned) else { break };
++            if is(lock_state(l, self.db, Some(&name))) {
++                let file = l1::db_filename(l, self.db, &name).map(|f| l.filename_text(f).to_bytes().to_vec());
++                files.extend(file.filter(|f| !f.is_empty()).map(|f| (i, file_key(f))));
++            }
++        }
++        files
++    }
++
++    /// Waits, before the query `stmt` starts, while another instance's
++    /// connection waits to write a file that this one would begin to read
++    /// (`Writers`), as long as it would wait for a lock; then the query starts
++    /// all the same. How many waits there were, since when.
++    fn let_writers(&self, stmt: l1::Stmt) -> (i32, Option<std::time::Instant>) {
++        let (mut count, mut start) = (0, None);
++        if self.lent_to_callback {
++            return (count, start);
++        }
++        let mut files = {
++            let mut l = self.lib.borrow_mut();
++            // (a query: a write may wait for that writer anyway, and `EXPLAIN`
++            // does what some pragmas say)
++            if l1::stmt_busy(&mut l, stmt) != 0
++                || l1::stmt_readonly(&mut l, stmt) == 0
++                || l1::sql(&mut l, stmt).is_none_or(|s| pragma(s.to_bytes()).is_some())
++            {
++                return (count, start);
++            }
++            let mut files = self.files(&mut l, |lock| lock == 0);
++            files.retain(|(_, f)| WRITERS.has(self.lib.id(), f));
++            if !files.is_empty() {
++                let read = self.reads(&mut l, stmt);
++                files.retain(|(i, _)| read.contains(i));
++            }
++            files
++        };
++        while !files.is_empty() && self.busy().wait(count, &mut start) {
++            count += 1;
++            files.retain(|(_, f)| WRITERS.has(self.lib.id(), f));
++        }
++        (count, start)
 +    }
 +
 +    /// `retrying` for a call that starts `stmt`. An interrupt does not end a
@@ -15422,7 +15774,8 @@ index 0000000000..b600e166db
 +        if told {
 +            before = self.waits.begin(stmt);
 +        }
-+        let r = self.retrying(|l| {
++        let waited = if WRITERS.any() { self.let_writers(stmt) } else { (0, None) };
++        let r = self.retrying_from(waited, |l| {
 +            if again && l1::data_count(l, stmt) > 0 {
 +                // (a checkpoint, at the row that says it was busy: its end
 +                // is one that waits)
@@ -15469,7 +15822,7 @@ index 0000000000..b600e166db
 +        if again && !self.lent_to_callback {
 +            // (the library asks a handler that has said no again only in a
 +            // step or a prepare)
-+            record_busy(&mut l, self.db, &self.busy_wanted);
++            self.record_busy(&mut l);
 +            // (the library, which would have waited in the middle of reading
 +            // the schema, takes what it had read for a change of it)
 +            if l1::txn_state(&mut l, self.db, None) < 2 {
@@ -15485,18 +15838,20 @@ index 0000000000..b600e166db
 +    /// Waits, if the last `attempt` would have: `false` if it would not, or
 +    /// there is no time left.
 +    fn wait_wanted(&self, count: i32, start: &mut Option<std::time::Instant>) -> bool {
-+        self.busy_wanted.load(std::sync::atomic::Ordering::Relaxed) && self.wait(count, start)
++        self.busy_wanted.load(std::sync::atomic::Ordering::Relaxed) && self.busy().wait(count, start)
++    }
++
++    /// Whether another connection of the instance reads, or holds a lock
++    /// without reading (`locking_mode=EXCLUSIVE`).
++    fn others_hold(&self, l: &mut Lib) -> bool {
++        Arc::strong_count(&self.lib.0) > 1
++            && self.lib.dbs().iter().any(|db| *db != self.db && (l1::txn_state(l, *db, None) > 0 || holds_lock(l, *db)))
 +    }
 +
 +    /// Whether a write outside a transaction may have to wait at its commit
-+    /// for a reader, which only a rollback journal makes it do: another
-+    /// connection of the instance reads, or holds a lock without reading
-+    /// (`locking_mode=EXCLUSIVE`; `waited`: this write has waited already,
-+    /// maybe for one not known here).
-+    fn commit_may_wait(&self, l: &mut Lib, waited: bool) -> bool {
-+        if self.lent_to_callback
-+            || !waited && !self.lib.dbs().iter().any(|db| *db != self.db && (l1::txn_state(l, *db, None) > 0 || holds_lock(l, *db)))
-+        {
++    /// for a reader, which only a rollback journal makes it do.
++    fn commit_may_wait(&self, l: &mut Lib) -> bool {
++        if self.lent_to_callback {
 +            return false;
 +        }
 +        for i in 0.. {
@@ -15533,6 +15888,16 @@ index 0000000000..b600e166db
 +            }
 +        }
 +        false
++    }
++
++    /// Makes `call`, in which the library itself waits if else a write would
++    /// be lost (`record_busy`).
++    fn waiting_in_call<R>(&self, call: impl FnOnce() -> R) -> R {
++        let set = |tries| *self.in_call.lock().unwrap_or_else(|e| e.into_inner()) = tries;
++        set(Some(self.tries.get()));
++        let r = call();
++        set(None);
++        r
 +    }
 +
 +    /// Makes `call`, which prepares or steps a statement of our own.
@@ -15679,6 +16044,50 @@ index 0000000000..b600e166db
 +        end
 +    }
 +
++    /// Makes `call` once, which reads the databases `names`, with their locks
++    /// to read taken before: a wait is for these, since a session is of no
++    /// use any more once a call of it was refused one.
++    fn reading(&self, names: &[&CStr], call: impl FnOnce(&mut Lib) -> i32) -> i32 {
++        let (mut own, mut call) = (None, Some(call));
++        let mut result = l1::OK;
++        let r = self.retrying(|l| {
++            let l = &mut **l;
++            if own.is_none() && self.own_may_begin(l) {
++                own = self.begin_transaction(l);
++            }
++            for name in names {
++                let name = name.to_bytes().iter().flat_map(|&b| std::iter::repeat_n(b, if b == b'"' { 2 } else { 1 }));
++                let sql: Vec<u8> = b"PRAGMA \"".iter().copied().chain(name).chain(*b"\".schema_version").collect();
++                let r = self.with_own(l, |l| {
++                    let (mut stmt, mut tail) = (None, &[][..]);
++                    let r = l1::prepare(l, self.db, &sql, 0, &mut stmt, &mut tail);
++                    let Some(stmt) = stmt else { return r };
++                    l1::step(l, stmt);
++                    l1::finalize(l, stmt)
++                });
++                if r & 0xff == l1::BUSY {
++                    return r;
++                }
++            }
++            if let Some(call) = call.take() {
++                result = call(l);
++            }
++            l1::OK
++        });
++        if own.is_some() {
++            self.end_own(&mut self.lib.borrow_mut(), &mut own);
++        }
++        if r == l1::OK { result } else { r }
++    }
++
++    /// Whether a transaction of our own can be begun, and ended after a call.
++    fn own_may_begin(&self, l: &mut Lib) -> bool {
++        !self.lent_to_callback
++            && l1::get_autocommit(l, self.db) != 0
++            && l1::txn_state(l, self.db, None) != l1::TXN_WRITE
++            && active_writes(l, self.db) == 0
++    }
++
 +    /// `retrying` for a call that gives a `Result`.
 +    fn retrying_result<T>(&self, mut call: impl FnMut(&mut LibraryGuard<'_>) -> Result<T>) -> Result<T> {
 +        let mut out = None;
@@ -15720,13 +16129,12 @@ index 0000000000..b600e166db
 +        if set != mark {
 +            *self.busy() = Busy::up_to(std::time::Duration::from_millis(u64::try_from(set).unwrap_or(0)));
 +        }
-+        record_busy(l, self.db, &self.busy_wanted);
++        self.record_busy(l);
 +        r
 +    }
 +
-+    /// Whether the query `stmt` need not wait for a lock now: the databases
-+    /// it reads can be read.
-+    fn can_read(&self, l: &mut Lib, stmt: l1::Stmt) -> bool {
++    /// The numbers of the databases the query `stmt` reads.
++    fn reads(&self, l: &mut Lib, stmt: l1::Stmt) -> Vec<i32> {
 +        let read = RefCell::new(Vec::new());
 +        self.program_has(l, stmt, |l, op, row| {
 +            if op == "Transaction" {
@@ -15735,7 +16143,13 @@ index 0000000000..b600e166db
 +            }
 +            false
 +        });
-+        read.into_inner().into_iter().all(|i| {
++        read.into_inner()
++    }
++
++    /// Whether the query `stmt` need not wait for a lock now: the databases
++    /// it reads can be read.
++    fn can_read(&self, l: &mut Lib, stmt: l1::Stmt) -> bool {
++        self.reads(l, stmt).into_iter().all(|i| {
 +            let Some(name) = l1::db_name(l, self.db, i).map(|n| n.to_string_lossy().replace('"', "\"\"")) else { return true };
 +            let Some(s) = self.prepare_own(l, format!("PRAGMA \"{name}\".schema_version").as_bytes()) else { return true };
 +            self.with_own(l, |l| {
@@ -15762,9 +16176,10 @@ index 0000000000..b600e166db
 +
 +    /// Waits, the instance released, until the connection that holds a
 +    /// shared cache's table ends its transaction (`sqlite3_unlock_notify`);
-+    /// `false` when waiting would never end (a deadlock).
++    /// the library's code, `SQLITE_LOCKED` when waiting would never end (a
++    /// deadlock).
 +    #[cfg(feature = "unlock_notify")]
-+    fn wait_unlock(&self) -> bool {
++    fn wait_unlock(&self) -> i32 {
 +        let fired = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
 +        let f = fired.clone();
 +        let r = {
@@ -15780,34 +16195,14 @@ index 0000000000..b600e166db
 +            )
 +        };
 +        if r != l1::OK {
-+            return false;
++            return r;
 +        }
 +        let (m, c) = &*fired;
 +        let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
 +        while !*g {
 +            g = c.wait(g).unwrap_or_else(|e| e.into_inner());
 +        }
-+        true
-+    }
-+
-+    /// Waits before the next try (`count` waits so far, since `start`,
-+    /// which the first sets), or says to give up.
-+    fn wait(&self, count: i32, start: &mut Option<std::time::Instant>) -> bool {
-+        // the delays of the library's own busy timeout, in milliseconds
-+        const DELAYS: [u64; 12] = [1, 2, 5, 10, 15, 20, 25, 25, 25, 50, 50, 100];
-+        match &mut *self.busy() {
-+            Busy::No => false,
-+            Busy::Timeout(limit) => {
-+                let spent = start.get_or_insert_with(std::time::Instant::now).elapsed();
-+                if spent >= *limit {
-+                    return false;
-+                }
-+                let d = std::time::Duration::from_millis(DELAYS[(count as usize).min(DELAYS.len() - 1)]);
-+                std::thread::sleep(d.min(*limit - spent));
-+                true
-+            }
-+            Busy::Handler(f) => matches!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(count))), Ok(true)),
-+        }
++        l1::OK
 +    }
 +
 +    /// Level 1 (`capi`): the library of this connection's instance, held
@@ -15940,11 +16335,34 @@ index 0000000000..b600e166db
 +        r
 +    }
 +
++    /// What `prepare_part` gives the library of a long `sql`: its first
++    /// statement (`statement_end`). The library copies all it is given, so a
++    /// script of many statements would be copied once for each of them
++    /// (ox-sqlite issue 131).
++    fn first_part<'s>(&self, sql: &'s [u8]) -> &'s [u8] {
++        if sql.len() < 4096 {
++            return sql;
++        }
++        // (a statement that is a good part of `sql` is not worth the search)
++        let Some(end) = statement_end(&sql[..sql.len() / 4]) else { return sql };
++        // (one that is too long as a whole is refused as a whole)
++        let longest = l1::limit(&mut self.lib.borrow_mut(), self.db, l1::limit::SQLITE_LIMIT_SQL_LENGTH, -1);
++        if sql.len() as i64 > i64::from(longest) { sql } else { &sql[..end] }
++    }
++
 +    /// The first statement of `sql` (none: blanks or comments) and the rest.
 +    fn prepare_part<'s>(&self, sql: &'s [u8], flags: u32) -> Result<(Option<Statement<'_>>, &'s [u8])> {
 +        if i32::try_from(sql.len()).is_err() {
 +            return Err(error_from_code(l1::TOOBIG, None));
 +        }
++        let part = self.first_part(sql);
++        let prepare = |l: &mut Lib, stmt: &mut _, tail: &mut &'s [u8]| {
++            let r = l1::prepare(l, self.db, part, flags, stmt, tail);
++            if r == l1::OK {
++                *tail = &sql[part.len() - tail.len()..];
++            }
++            r
++        };
 +        let mut stmt = None;
 +        let mut tail: &[u8] = &[];
 +        let mut busy_use = BusyUse::Plain;
@@ -15957,7 +16375,7 @@ index 0000000000..b600e166db
 +                    p.answered = 0;
 +                }
 +                self.interrupt.give(l, self.db);
-+                let r = l1::prepare(l, self.db, sql, flags, &mut stmt, &mut tail);
++                let r = prepare(l, &mut stmt, &mut tail);
 +                busy_use = BusyUse::of(if r == l1::OK { &sql[..sql.len() - tail.len()] } else { sql });
 +                if busy_use != BusyUse::Timeout {
 +                    return r;
@@ -15965,7 +16383,7 @@ index 0000000000..b600e166db
 +                if r != l1::OK {
 +                    // (the pragma may have set it before the error)
 +                    if !self.lent_to_callback {
-+                        record_busy(l, self.db, &self.busy_wanted);
++                        self.record_busy(l);
 +                    }
 +                    return r;
 +                }
@@ -15979,7 +16397,7 @@ index 0000000000..b600e166db
 +                        l1::finalize(l, s);
 +                    }
 +                    // (the caller's authorizer has been asked)
-+                    self.with_own(l, |l| l1::prepare(l, self.db, sql, flags, &mut stmt, &mut tail))
++                    self.with_own(l, |l| prepare(l, &mut stmt, &mut tail))
 +                })
 +            })
 +        });
@@ -16009,6 +16427,10 @@ index 0000000000..b600e166db
 +    pub fn close(self) -> std::result::Result<(), (Connection, Error)> {
 +        if self.closed.get() {
 +            // (a connection lent to a closure: its owner closes it)
++            return Ok(());
++        }
++        if self.lib.in_call() {
++            // (dropped here, it is closed when that call ends)
 +            return Ok(());
 +        }
 +        self.flush_prepared_statement_cache();
@@ -16066,10 +16488,14 @@ index 0000000000..b600e166db
 +    }
 +    /// Writes dirty pages of open transactions to the database file.
 +    pub fn cache_flush(&self) -> Result<()> {
-+        let r = {
-+            let mut l = self.lib.borrow_mut();
-+            l1::db_cacheflush(&mut l, self.db)
-+        };
++        let r = self.retrying(|l| {
++            // (the library asks a handler that has said no again only in a
++            // step or a prepare: a write may have been refused room before)
++            if !self.lent_to_callback {
++                self.record_busy(l);
++            }
++            l1::db_cacheflush(l, self.db)
++        });
 +        self.decode(r)
 +    }
 +
@@ -17014,8 +17440,6 @@ index 0000000000..b600e166db
 +        let mut own = None;
 +        let mut waited = false;
 +        let done = Cell::new(false);
-+        // (one without rows, alone in its instance, is only stepped)
-+        let alone = self.meta.columns == 0 && Arc::strong_count(&conn.lib.0) == 1;
 +        if self.going_on.get().is_some() {
 +            return self.go_on(false);
 +        }
@@ -17025,14 +17449,23 @@ index 0000000000..b600e166db
 +                // (before a transaction of our own holds it)
 +                conn.interrupt.give(l, conn.db);
 +                error = None;
-+                if (!alone || waited) && l1::get_autocommit(l, conn.db) != 0 && conn.commit_may_wait(l, waited) {
++                let others = conn.others_hold(l);
++                // (`waited`: maybe for one not in this instance. A wait for one
++                // of this process, or by a handler of the program's, leaves
++                // the instance free: they may use it before the lock is
++                // given back)
++                let asks = matches!(*conn.busy(), Busy::Handler(_));
++                if (others || waited || asks || l.shares_files()) && l1::get_autocommit(l, conn.db) != 0 && conn.commit_may_wait(l) {
 +                    own = conn.begin_own(l, self.stmt);
 +                    if own.is_some() {
 +                        conn.waits.whole();
 +                    }
 +                }
 +                waited = true;
-+                let r = self.step_in(l);
++                // (nobody of this process has a lock. But one of another may
++                // have, or get it while this runs, and is not kept from
++                // ending: the library waits)
++                let r = if own.is_none() && !others && !asks { self.conn.waiting_in_call(|| self.step_in(l)) } else { self.step_in(l) };
 +                if r != l1::ROW && r != l1::DONE {
 +                    error = Some(error_of(l, conn.db, r));
 +                }
@@ -17121,6 +17554,14 @@ index 0000000000..b600e166db
 +            let mut l = self.conn.lib.borrow_mut();
 +            error = Some(error_of(&mut l, self.conn.db, end));
 +            self.conn.end_own(&mut l, &mut own);
++        }
++        // (a wait for a shared cache's table would never end, which is known
++        // after the step: the code says so)
++        #[cfg(feature = "unlock_notify")]
++        if let Some(Error::SqliteFailure(e, _)) = &mut error {
++            if e.extended_code == l1::notify::LOCKED_SHAREDCACHE {
++                *e = ffi::Error::new(end);
++            }
 +        }
 +        error.map_or(Ok(end), Err)
 +    }
@@ -17737,6 +18178,8 @@ index 0000000000..b600e166db
 +        lib: LibCell::new(lib),
 +        busy: Arc::new(std::sync::Mutex::new(Busy::No)),
 +        busy_wanted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
++        in_call: Default::default(),
++        tries: Cell::new((0, None)),
 +        own: Default::default(),
 +        waits: Default::default(),
 +        writes_begun: Cell::new(1),
@@ -18616,7 +19059,7 @@ index 0000000000..b600e166db
 +                (c, Some(table_name), _) if c == a::Analyze => Self::Analyze { table_name },
 +                (c, Some(table_name), Some(module_name)) if c == a::CreateVtable => Self::CreateVtable { table_name, module_name },
 +                (c, Some(table_name), Some(module_name)) if c == a::DropVtable => Self::DropVtable { table_name, module_name },
-+                (c, Some(function_name), _) if c == a::Function => Self::Function { function_name },
++                (c, _, Some(function_name)) if c == a::Function => Self::Function { function_name },
 +                (c, Some(operation_str), Some(savepoint_name)) if c == a::Savepoint => {
 +                    Self::Savepoint { operation: TransactionOperation::from_str(operation_str), savepoint_name }
 +                }
@@ -19829,6 +20272,8 @@ index 0000000000..b600e166db
 +        blob: Option<l1::Blob>,
 +        write: bool,
 +        pos: i32,
++        /// the COMMIT for what was written, once there was a use for it
++        commit: Option<l1::Stmt>,
 +    }
 +
 +    /// A blob of this many zeros (a parameter).
@@ -19856,7 +20301,7 @@ index 0000000000..b600e166db
 +                if r != l1::OK && self.busy_wanted.load(std::sync::atomic::Ordering::Relaxed) { l1::BUSY } else { r }
 +            });
 +            self.decode(r)?;
-+            Ok(Blob { conn: self, blob, write: !read_only, pos: 0 })
++            Ok(Blob { conn: self, blob, write: !read_only, pos: 0, commit: None })
 +        }
 +    }
 +
@@ -19867,12 +20312,11 @@ index 0000000000..b600e166db
 +
 +        /// Moves to the same column of another row.
 +        pub fn reopen(&mut self, row: i64) -> Result<()> {
-+            let r = {
-+                let mut l = self.conn.lib.borrow_mut();
-+                self.conn.interrupt.give(&mut l, self.conn.db);
-+                l1::blob_reopen(&mut l, self.h(), row)
-+            };
-+            self.conn.decode(r)?;
++            let blob = self.h();
++            self.committing(|l, conn| {
++                conn.interrupt.give(l, conn.db);
++                l1::blob_reopen(l, blob, row)
++            })?;
 +            self.pos = 0;
 +            Ok(())
 +        }
@@ -19903,38 +20347,53 @@ index 0000000000..b600e166db
 +
 +        fn close_(&mut self) -> Result<()> {
 +            let Some(b) = self.blob.take() else { return Ok(()) };
++            let done = self.committing(|l, conn| {
++                conn.interrupt.hold(true);
++                l1::blob_close(l, b)
++            });
++            if let Some(commit) = self.commit.take() {
++                l1::finalize(&mut self.conn.lib.borrow_mut(), commit);
++            }
++            done
++        }
++
++        /// Makes `call`, which may end the blob's statement. Outside a
++        /// transaction that commits what was written, and what the library
++        /// cannot commit at once it rolls back: such an end cannot wait. So
++        /// the commit is a statement of its own, which can.
++        fn committing(&mut self, call: impl FnOnce(&mut Lib, &Connection) -> i32) -> Result<()> {
 +            let conn = self.conn;
-+            // Outside a transaction, closing it commits what was written,
-+            // and what the library cannot commit at once it rolls back: a
-+            // close cannot wait. So the commit is a statement of its own,
-+            // which can. (A connection alone in its instance has nobody to
-+            // wait for.)
-+            conn.interrupt.hold(true);
 +            let mut own = None;
-+            let r = {
++            let (r, mut done) = {
 +                let mut l = conn.lib.borrow_mut();
-+                if self.write
-+                    && Arc::strong_count(&conn.lib.0) > 1
-+                    && l1::get_autocommit(&mut l, conn.db) != 0
-+                    && active_writes(&mut l, conn.db) == 1
-+                {
-+                    own = conn.begin_transaction(&mut l);
-+                }
-+                let r = l1::blob_close(&mut l, b);
-+                // (the one write that runs was another: this blob could not
-+                // be written any more)
-+                if own.is_some() && active_writes(&mut l, conn.db) > 0 {
-+                    if let Some(commit) = conn.leave_own(&mut l, &mut own) {
-+                        l1::finalize(&mut l, commit);
++                let l = &mut *l;
++                if self.write && conn.end_may_wait(l) && l.hold_commit(conn.db) {
++                    let commit = self.commit.take().or_else(|| conn.prepare_own(l, l1::COMMIT.as_bytes()));
++                    own = commit.map(|commit| OwnTransaction { commit, changes: 0, counted: None, end: l1::OK });
++                    if own.is_none() {
++                        l.let_commit(conn.db);
 +                    }
 +                }
-+                r
++                let r = call(l, conn);
++                let done = if r == l1::OK { Ok(()) } else { Err(error_of(l, conn.db, r)) };
++                // (it goes on, or the one write that runs is another: this
++                // blob could not be written any more)
++                if own.is_some() && active_writes(l, conn.db) > 0 {
++                    self.commit = conn.leave_own(l, &mut own);
++                }
++                (r, done)
 +            };
-+            let mut done = conn.decode(r);
 +            if let Some(commit) = own.as_ref().map(|o| o.commit) {
-+                if done.is_ok() {
++                conn.interrupt.hold(true);
++                // (SQLITE_ERROR: there is no such row or value. It has ended
++                // as well, and commits)
++                if r == l1::OK || r == l1::ERROR {
 +                    let r = conn.retrying(|l| conn.with_own(l, |l| l1::step(l, commit)));
-+                    done = if r == l1::DONE { Ok(()) } else { Err(conn.error(r)) };
++                    // (at a value that is no blob, the library does not tell)
++                    let no_blob = matches!(&done, Err(Error::SqliteFailure(_, Some(m))) if m.starts_with("cannot open value"));
++                    if r != l1::DONE && !no_blob {
++                        done = Err(conn.error(r));
++                    }
 +                }
 +                conn.end_own(&mut conn.lib.borrow_mut(), &mut own);
 +            }
@@ -20212,7 +20671,8 @@ index 0000000000..b600e166db
 +/// changed, the pages already copied are copied again, from a new image
 +/// that the last step makes: until then the destination shows nothing of
 +/// the copy, so the steps between only count. The two instances are never
-+/// held at once; the source stays locked for reading while a step copies.
++/// held at once; the source stays locked for reading while a step copies (but
++/// in a transaction that has read nothing, which a step leaves so).
 +pub mod backup {
 +    use super::*;
 +    use std::time::Duration;
@@ -20283,7 +20743,7 @@ index 0000000000..b600e166db
 +    #[derive(Clone, Copy, PartialEq, Eq)]
 +    struct Version {
 +        /// changes with every change but this connection's own commits
-+        others: i64,
++        others: Option<i64>,
 +        /// changes with every change
 +        all: [u8; 4],
 +    }
@@ -20420,9 +20880,17 @@ index 0000000000..b600e166db
 +        }
 +
 +        /// Looks at the source for a step of `num_pages`, and leaves it
-+        /// read by the statement given back; or gives the library's result
-+        /// (it is locked, or being written).
-+        fn look(&self, l: &mut Lib, s: &State, num_pages: i32) -> std::result::Result<(Source, l1::Stmt), i32> {
++        /// read by the statement given back, if any; or gives the library's
++        /// result (it is locked, or being written).
++        fn look(&self, l: &mut Lib, s: &State, num_pages: i32) -> std::result::Result<(Source, Option<l1::Stmt>), i32> {
++            // (inside a BEGIN, or beside other statements, the read a
++            // statement begins does not end with it. The library's backup
++            // ends its own there (ox-sqlite issue 136))
++            let db = self.from.db;
++            if l1::txn_state(l, db, Some(&self.from_name)) == 0 && (l1::get_autocommit(l, db) == 0 || running(l, db, |_, _| true) > 0) {
++                let pages = self.count_pages(l)?;
++                return Ok((self.look_reading(l, s, num_pages, pages, None)?, None));
++            }
 +            // (reading until this statement is reset, once the
 +            // destination is locked: two backups each way cannot each lock
 +            // the other's source, and wait for ever)
@@ -20447,10 +20915,10 @@ index 0000000000..b600e166db
 +                    self.reader.set(reading);
 +                }
 +                let others = reading.map_or(0, |reading| l1::column_int64(l, reading, 0));
-+                self.look_reading(l, s, num_pages, pages, others)
++                self.look_reading(l, s, num_pages, pages, Some(others))
 +            });
 +            match (source, reading) {
-+                (Ok(source), Some(reading)) => Ok((source, reading)),
++                (Ok(source), Some(reading)) => Ok((source, Some(reading))),
 +                (r, reading) => {
 +                    if let Some(reading) = reading {
 +                        l1::reset(l, reading);
@@ -20474,9 +20942,10 @@ index 0000000000..b600e166db
 +        /// The source's bytes. The library reads the schema to serialize a
 +        /// database, and fails if that is damaged: then its own backup, which
 +        /// does not, copies the pages to a memory database beside, whose
-+        /// bytes can be had as they are.
-+        fn source_bytes(&self, l: &mut Lib) -> std::result::Result<Vec<u8>, i32> {
-+            if let Ok(bytes) = serialize::serialize_of(l, self.from.db, &self.from_name) {
++        /// bytes can be had as they are. (`quietly`: that backup at once, as
++        /// serializing reads by a statement too.)
++        fn source_bytes(&self, l: &mut Lib, quietly: bool) -> std::result::Result<Vec<u8>, i32> {
++            if !quietly && let Ok(bytes) = serialize::serialize_of(l, self.from.db, &self.from_name) {
 +                return Ok(bytes);
 +            }
 +            let beside = open_in(l, l1::MEMORY_DB, OpenFlags::default().bits(), None).map_err(code_of)?;
@@ -20501,19 +20970,19 @@ index 0000000000..b600e166db
 +        }
 +
 +        /// `look`, the source, of `pages` pages and data version `others`,
-+        /// being read.
-+        fn look_reading(&self, l: &mut Lib, s: &State, num_pages: i32, pages: i32, others: i64) -> std::result::Result<Source, i32> {
++        /// being read (`None`: by no statement).
++        fn look_reading(&self, l: &mut Lib, s: &State, num_pages: i32, pages: i32, others: Option<i64>) -> std::result::Result<Source, i32> {
 +            let mut all = [0; 4];
 +            l1::file_control(l, self.from.db, Some(&self.from_name), l1::fcntl::DataVersion, &mut all);
 +            let version = Version { others, all };
 +
 +            let (mut done, mut stale) = (s.done, s.stale);
 +            let mut anew = false;
-+            if s.version != Some(version) {
++            if s.version.is_none_or(|v| v.all != version.all || v.others.zip(version.others).is_some_and(|(a, b)| a != b)) {
 +                // The library's backup follows its source connection's own
 +                // commits to a file, and starts again after others.
 +                let file = l1::db_filename(l, self.from.db, &self.from_name).is_some_and(|f| !l.filename_text(f).is_empty());
-+                if !file || s.version.is_none_or(|v| v.others != version.others) {
++                if !file || s.version.is_none_or(|v| v.others.is_none() || v.others != version.others) {
 +                    done = 0;
 +                }
 +                stale = s.locked;
@@ -20527,7 +20996,7 @@ index 0000000000..b600e166db
 +            } else if pages == 0 {
 +                Some(Vec::new())
 +            } else {
-+                Some(self.source_bytes(l)?)
++                Some(self.source_bytes(l, others.is_none())?)
 +            };
 +            Ok(Source { version, pages, done, stale, bytes })
 +        }
@@ -20570,7 +21039,7 @@ index 0000000000..b600e166db
 +                    Err(r) => r,
 +                });
 +                let Some((source, reading)) = found else { return r };
-+                let reading = Reading(self.from, reading);
++                let reading = reading.map(|r| Reading(self.from, r));
 +                let r = self.copy_from(s, source, num_pages, count > 0);
 +                drop(reading);
 +                // (the wait for the destination, with the source's lock
@@ -20756,6 +21225,8 @@ index 0000000000..b600e166db
 +    pub struct Session<'conn> {
 +        conn: &'conn Connection,
 +        s: l1::Session,
++        /// the database it watches
++        name: std::ffi::CString,
 +    }
 +
 +    impl Session<'_> {
@@ -20773,7 +21244,7 @@ index 0000000000..b600e166db
 +                l1::session_create(&mut l, db.db, &name, &mut s)
 +            };
 +            check(r)?;
-+            Ok(Session { conn: db, s: s.expect("a session") })
++            Ok(Session { conn: db, name: (*name).to_owned(), s: s.expect("a session") })
 +        }
 +
 +        /// Records only the tables `filter` accepts.
@@ -20803,8 +21274,7 @@ index 0000000000..b600e166db
 +        /// The changes recorded.
 +        pub fn changeset(&mut self) -> Result<Changeset> {
 +            let mut out = None;
-+            let mut l = self.conn.lib.borrow_mut();
-+            check(l1::session_changeset(&mut l, self.s, Some(&mut out)))?;
++            check(self.conn.reading(&[&self.name], |l| l1::session_changeset(l, self.s, Some(&mut out))))?;
 +            Ok(Changeset { cs: out.unwrap_or_default() })
 +        }
 +
@@ -20817,8 +21287,7 @@ index 0000000000..b600e166db
 +        /// The changes recorded, as a patchset.
 +        pub fn patchset(&mut self) -> Result<Changeset> {
 +            let mut out = None;
-+            let mut l = self.conn.lib.borrow_mut();
-+            check(l1::session_patchset(&mut l, self.s, Some(&mut out)))?;
++            check(self.conn.reading(&[&self.name], |l| l1::session_patchset(l, self.s, Some(&mut out))))?;
 +            Ok(Changeset { cs: out.unwrap_or_default() })
 +        }
 +
@@ -20832,8 +21301,7 @@ index 0000000000..b600e166db
 +        pub fn diff<F: Name, T: Name>(&mut self, from: F, table: T) -> Result<()> {
 +            let (from, table) = (from.as_cstr()?, table.as_cstr()?);
 +            let mut err = None;
-+            let mut l = self.conn.lib.borrow_mut();
-+            let r = l1::session_diff(&mut l, self.s, Some(&from), Some(&table), Some(&mut err));
++            let r = self.conn.reading(&[&self.name, &from], |l| l1::session_diff(l, self.s, Some(&from), Some(&table), Some(&mut err)));
 +            if r == l1::OK {
 +                Ok(())
 +            } else {
@@ -21170,29 +21638,54 @@ index 0000000000..b600e166db
 +            F: Fn(&str) -> bool + Send + 'static,
 +            C: Fn(ConflictType, &ChangesetItem) -> ConflictAction + Send + 'static,
 +        {
-+            let mut v = cs.cs.clone();
-+            let fcb = filter.map(|f| {
-+                let f = std::sync::Mutex::new(f);
-+                Box::new(move |_l: &mut Lib, t: Option<&CStr>| -> i32 {
-+                    let t = t.map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-+                    let g = f.lock().unwrap_or_else(|e| e.into_inner());
-+                    i32::from(catch_unwind(AssertUnwindSafe(|| g(&t))).unwrap_or_default())
-+                }) as Box<dyn Fn(&mut Lib, Option<&CStr>) -> i32 + Send + Sync>
-+            });
-+            let conflict = std::sync::Mutex::new(conflict);
-+            let ccb = Box::new(move |l: &mut Lib, e: i32, it: Option<l1::Iter>| -> i32 {
-+                let Some(it) = it else { return l1::cs::SQLITE_CHANGESET_ABORT };
-+                let item = ChangesetItem::of(l, it, true);
-+                let g = conflict.lock().unwrap_or_else(|e| e.into_inner());
-+                match catch_unwind(AssertUnwindSafe(|| g(ConflictType::from(e), &item))) {
-+                    Ok(a) => a as i32,
-+                    Err(_) => l1::cs::SQLITE_CHANGESET_ABORT,
++            // (what the filter said, which a call made again is told: it is
++            // asked once about a table)
++            let filter = filter.map(|f| Arc::new(std::sync::Mutex::new((f, Vec::<bool>::new()))));
++            let conflict = Arc::new(std::sync::Mutex::new(conflict));
++            let (mut own, mut applied) = (None, false);
++            let r = self.retrying(|l| {
++                let l = &mut **l;
++                if !applied {
++                    // The library commits as it ends, and undoes what it
++                    // cannot commit at once: so in a transaction of our own.
++                    if own.is_none() && self.own_may_begin(l) {
++                        own = self.begin_transaction(l);
++                    }
++                    let fcb = filter.clone().map(|f| {
++                        let asked = std::sync::atomic::AtomicUsize::new(0);
++                        Box::new(move |_l: &mut Lib, t: Option<&CStr>| -> i32 {
++                            let n = asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                            let mut g = f.lock().unwrap_or_else(|e| e.into_inner());
++                            let (f, said) = &mut *g;
++                            if said.len() <= n {
++                                let t = t.map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
++                                let yes = catch_unwind(AssertUnwindSafe(|| f(&t))).unwrap_or_default();
++                                said.push(yes);
++                            }
++                            i32::from(said[n])
++                        }) as Box<dyn Fn(&mut Lib, Option<&CStr>) -> i32 + Send + Sync>
++                    });
++                    let conflict = conflict.clone();
++                    let ccb = Box::new(move |l: &mut Lib, e: i32, it: Option<l1::Iter>| -> i32 {
++                        let Some(it) = it else { return l1::cs::SQLITE_CHANGESET_ABORT };
++                        let item = ChangesetItem::of(l, it, true);
++                        let g = conflict.lock().unwrap_or_else(|e| e.into_inner());
++                        match catch_unwind(AssertUnwindSafe(|| g(ConflictType::from(e), &item))) {
++                            Ok(a) => a as i32,
++                            Err(_) => l1::cs::SQLITE_CHANGESET_ABORT,
++                        }
++                    }) as Box<dyn Fn(&mut Lib, i32, Option<l1::Iter>) -> i32 + Send + Sync>;
++                    let r = l1::changeset_apply(l, self.db, &mut cs.cs.clone(), fcb, Some(ccb));
++                    if r != l1::OK {
++                        return r;
++                    }
++                    applied = true;
 +                }
-+            }) as Box<dyn Fn(&mut Lib, i32, Option<l1::Iter>) -> i32 + Send + Sync>;
-+            let r = {
-+                let mut l = self.lib.borrow_mut();
-+                l1::changeset_apply(&mut l, self.db, &mut v, fcb, Some(ccb))
-+            };
++                self.commit_own(l, &mut own)
++            });
++            if own.is_some() {
++                self.end_own(&mut self.lib.borrow_mut(), &mut own);
++            }
 +            check(r)
 +        }
 +

@@ -774,6 +774,69 @@ fn a_refused_closure_is_dropped() {
     assert_eq!(Arc::strong_count(&held), 1);
 }
 
+/// A function for every encoding is registered for one after another: where
+/// the memory ends between them, the call fails and the function works, as in
+/// SQLite (ox-sqlite issue 124).
+#[test]
+fn a_function_registered_for_some_encodings() {
+    type Function = Box<dyn Fn(&mut Library, Option<Handle<sqlite3_context>>, &[Handle<sqlite3_value>]) + Send + Sync>;
+    let name = "n".repeat(200);
+    let name16: Vec<u16> = name.encode_utf16().collect();
+    let sql = std::ffi::CString::new(format!("SELECT {name}()")).unwrap();
+    let any = FunctionFlags(SQLITE_ANY as _);
+    for case in ["function", "function16", "over another"] {
+        // (8 bytes more each time, until the call succeeds)
+        let (mut some, mut done) = (0, false);
+        for k in 0.. {
+            let mut l = Library::new();
+            let db = open(&mut l);
+            let held = Arc::new(());
+            let f = |n: i32| -> Option<Function> {
+                let h = held.clone();
+                Some(Box::new(move |l, c, _| {
+                    let _ = &h;
+                    l.sqlite3_result_int(c.unwrap(), n)
+                }))
+            };
+            if case == "over another" {
+                l.sqlite3_create_function(db, name.as_str(), 0, FunctionFlags::SQLITE_UTF8, f(1), None, None).unwrap();
+            }
+            let used = l.sqlite3_memory_used();
+            l.sqlite3_hard_heap_limit64(used + 8 * k);
+            let r = match case {
+                "function16" => l.sqlite3_create_function16(db, Some(&name16), 0, any, f(2), None, None),
+                _ => l.sqlite3_create_function(db, name.as_str(), 0, any, f(2), None, None),
+            };
+            l.sqlite3_hard_heap_limit64(0);
+            let there = l.sqlite3_exec(db, &sql, None).is_ok();
+            if there {
+                let n = one(&mut l, db, &sql);
+                assert!(n == "2" || (n == "1" && r.is_err()), "{case} {k}: {n}");
+            }
+            match r {
+                Ok(()) => done = true,
+                Err(e) => assert_eq!(e.code, SQLITE_NOMEM, "{case} {k}"),
+            }
+            assert!(there || !done, "{case} {k}");
+            some += (there && !done) as i32;
+            // registered again, the closures of the failed call go
+            if case != "over another" {
+                l.sqlite3_create_function(db, name.as_str(), 0, any, f(3), None, None).unwrap();
+                assert_eq!(one(&mut l, db, &sql), "3");
+                if case == "function" {
+                    assert_eq!(Arc::strong_count(&held), 2, "{case} {k}");
+                }
+            }
+            l.sqlite3_close(db).unwrap();
+            assert_eq!(Arc::strong_count(&held), 1, "{case} {k}");
+            if done {
+                break;
+            }
+        }
+        assert!(some > 0, "{case}: never registered in part");
+    }
+}
+
 /// An error text there is no memory for: the call fails without it (ox-sqlite
 /// issue 78).
 #[test]

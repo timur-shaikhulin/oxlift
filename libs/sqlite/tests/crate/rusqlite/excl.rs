@@ -532,6 +532,144 @@ fn a_callback_using_another_connection_of_its_file_fails_and_does_not_hang() -> 
     Ok(())
 }
 
+/// A WAL database with one row, and a connection to it that keeps a
+/// prepared statement.
+fn wal_with_kept(path: &Path) -> Result<Connection> {
+    let c = Connection::open(path)?;
+    c.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0))?;
+    c.execute_batch("CREATE TABLE IF NOT EXISTS t(x); DELETE FROM t; INSERT INTO t VALUES (1)")?;
+    c.prepare_cached("SELECT x FROM t")?.query_row([], |r| r.get::<_, i64>(0))?;
+    Ok(c)
+}
+
+#[test]
+fn a_closure_dropped_by_the_library_closes_the_connection_it_owns() -> Result<()> {
+    // The library drops it in the middle of a call of the same instance
+    // (ox-sqlite issue 135).
+    use ::ox_rusqlite::functions::FunctionFlags;
+    let d = dir("owned");
+    for how in ["close", "drop", "replace", "remove"] {
+        let path = d.join(format!("{how}.db"));
+        let mut outer = Some(Connection::open(&path)?);
+        let a = outer.as_ref().unwrap();
+        // (one that owns another in the same way)
+        let (inner, innermost) = (wal_with_kept(&path)?, wal_with_kept(&path)?);
+        inner.create_scalar_function("f", 0, FunctionFlags::default(), move |_| Ok(innermost.path().is_some()))?;
+        let beside = Connection::open(&path)?;
+        let own = std::sync::Arc::new(());
+        let held = std::sync::Arc::downgrade(&own);
+        a.create_scalar_function("f", 0, FunctionFlags::default(), move |_| {
+            let _own = &own;
+            Ok(inner.path().is_some())
+        })?;
+        assert!(a.query_row("SELECT f()", [], |r| r.get::<_, bool>(0))?);
+        match how {
+            "replace" => a.create_scalar_function("f", 0, FunctionFlags::default(), |_| Ok(7))?,
+            "remove" => a.remove_function("f", 0)?,
+            "close" => outer.take().unwrap().close().map_err(|(_, e)| e)?,
+            _ => outer = None,
+        }
+        assert!(held.upgrade().is_none(), "{how}");
+        // the others go on, and those two are closed: the last of the others
+        // is the last of the file, and removes the log
+        assert_eq!(count(&beside)?, 1, "{how}");
+        beside.execute("INSERT INTO t VALUES (2)", [])?;
+        drop((beside, outer));
+        assert!(!beside_exists(&path, "-wal"), "{how}");
+        assert_eq!(probe_released(&path), "ok 2", "{how}");
+    }
+    // the inner one is the last of its file
+    let path = d.join("last.db");
+    let (a, inner) = (Connection::open(&path)?, wal_with_kept(&path)?);
+    a.create_scalar_function("f", 0, FunctionFlags::default(), move |_| Ok(inner.path().is_some()))?;
+    assert!(beside_exists(&path, "-wal"));
+    drop(a);
+    assert!(!beside_exists(&path, "-wal"));
+    assert_eq!(probe_released(&path), "ok 1");
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+/// Whether the file `path` with one of SQLite's suffixes is there.
+fn beside_exists(path: &Path, suffix: &str) -> bool {
+    beside(path, suffix).exists()
+}
+
+#[test]
+fn a_connection_closed_in_a_callback_is_closed_after_the_call() -> Result<()> {
+    use ::ox_rusqlite::functions::FunctionFlags;
+    let d = dir("closed-in-callback");
+    let path = d.join("a.db");
+    let a = wal_with_kept(&path)?;
+    let given = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let g = given.clone();
+    a.create_scalar_function("f", 1, FunctionFlags::default(), move |ctx| {
+        let c: Connection = g.lock().unwrap().take().unwrap();
+        match ctx.get::<i64>(0)? {
+            0 => drop(c),
+            1 => c.close().map_err(|(_, e)| e)?,
+            // (an error, as every call here: the connection is dropped as
+            // the panic goes out)
+            _ => return count(&c),
+        }
+        Ok(0)
+    })?;
+    for way in 0..3 {
+        *given.lock().unwrap() = Some(wal_with_kept(&path)?);
+        let r = a.query_row("SELECT f(?)", [way], |r| r.get::<_, i64>(0));
+        assert_eq!(r.is_ok(), way < 2, "{way}: {r:?}");
+        assert_eq!(count(&a)?, 1);
+    }
+    drop(a);
+    assert!(!beside_exists(&path, "-wal"));
+    assert_eq!(probe_released(&path), "ok 1");
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+#[test]
+fn a_waiting_thread_gets_its_turn() -> Result<()> {
+    // Beside threads that call without a pause, a call waits for a few of
+    // theirs, not for hundreds (ox-sqlite issue 138). Counted, not timed.
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+    let d = dir("turns");
+    let path = d.join("a.db");
+    let c = Connection::open(&path)?;
+    c.execute_batch("CREATE TABLE t(x)")?;
+    let (calls, stop) = (AtomicU64::new(0), AtomicBool::new(false));
+    let waited = std::thread::scope(|s| {
+        for _ in 0..3 {
+            s.spawn(|| {
+                let c = Connection::open(&path).unwrap();
+                let mut q = c.prepare("WITH RECURSIVE i(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM i WHERE x < 3000) SELECT count(*) FROM i").unwrap();
+                while !stop.load(SeqCst) {
+                    q.query_row([], |r| r.get::<_, i64>(0)).unwrap();
+                    calls.fetch_add(1, SeqCst);
+                }
+            });
+        }
+        while calls.load(SeqCst) < 10 {
+            std::thread::yield_now();
+        }
+        let waits: Vec<u64> = (0..50)
+            .map(|_| {
+                let before = calls.load(SeqCst);
+                assert!(c.is_autocommit());
+                let waited = calls.load(SeqCst) - before;
+                std::thread::sleep(Duration::from_millis(1));
+                waited
+            })
+            .collect();
+        stop.store(true, SeqCst);
+        waits
+    });
+    // (some 3 for each, in the middle)
+    assert!(waited.iter().sum::<u64>() < 50 * 20, "{waited:?}");
+    drop(c);
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
 #[test]
 fn a_waiting_connection_lets_the_holder_go_on() -> Result<()> {
     // One connection holds a write transaction across calls on one thread;

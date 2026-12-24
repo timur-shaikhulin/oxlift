@@ -863,3 +863,75 @@ fn an_index_left_behind_is_what_c_leaves() {
     assert_eq!((count(&mut other, db), integrity_ok(&mut other, db).as_str()), (2, "ok"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn single_thread_libraries_see_each_other_s_commits() {
+    // SQLite takes no mutex then, where it otherwise sees that another
+    // library changed the WAL's index (ox-sqlite issue 130).
+    let dir = std::env::temp_dir().join(format!("ox-sqlite-l1-single-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = CString::new(dir.join("a.db").to_str().unwrap()).unwrap();
+    let single = || {
+        let mut l = Library::new();
+        assert_eq!(l.sqlite3_config(Config::SQLITE_CONFIG_SINGLETHREAD, &mut []), Ok(()));
+        l
+    };
+    let (mut l, mut other) = (single(), single());
+    let a = l.sqlite3_open(&path).unwrap();
+    exec(&mut l, a, c"PRAGMA journal_mode = WAL; CREATE TABLE t(b); INSERT INTO t VALUES (1)");
+    let (b, c) = (other.sqlite3_open(&path).unwrap(), other.sqlite3_open(&path).unwrap());
+    assert_eq!((count(&mut other, b), count(&mut other, c)), (1, 1));
+    // beside a connection with the same read lock, which costs no system call then
+    exec(&mut other, b, c"BEGIN; SELECT count(*) FROM t");
+    for n in [2, 4, 6] {
+        exec(&mut l, a, c"INSERT INTO t VALUES (2)");
+        assert_eq!((count(&mut other, c), count(&mut other, b)), (n, 1));
+        exec(&mut l, a, c"INSERT INTO t VALUES (3)");
+        assert_eq!(count(&mut other, c), n + 1);
+        // (one that writes does not take what it reads for old)
+        exec(&mut l, a, c"DELETE FROM t WHERE b = 3");
+        exec(&mut other, c, c"INSERT INTO t VALUES (4)");
+        assert_eq!(count(&mut l, a), n + 1);
+    }
+    exec(&mut other, b, c"COMMIT");
+    assert_eq!(count(&mut other, b), 7);
+    // a log that the other library copied is started again
+    for _ in 0..2 {
+        let (log, copied) = other.sqlite3_wal_checkpoint_v2(c, None, CheckpointMode::SQLITE_CHECKPOINT_PASSIVE).unwrap();
+        assert_eq!(log, copied);
+        exec(&mut l, a, c"INSERT INTO t VALUES (5)");
+        assert_eq!(l.sqlite3_wal_checkpoint_v2(a, None, CheckpointMode::SQLITE_CHECKPOINT_PASSIVE), Ok((1, 1)));
+        assert_eq!(l.sqlite3_wal_checkpoint_v2(a, None, CheckpointMode::SQLITE_CHECKPOINT_TRUNCATE), Ok((0, 0)));
+        exec(&mut l, a, c"INSERT INTO t VALUES (6), (7)");
+    }
+    assert_eq!((count(&mut l, a), count(&mut other, b)), (13, 13));
+    assert_eq!(integrity_ok(&mut other, c), "ok");
+    drop((l, other));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn another_library_is_no_external_reader() {
+    // That is one of another process (ox-sqlite issue 128), and none has a WAL
+    // file at the same time (D50).
+    let dir = std::env::temp_dir().join(format!("ox-sqlite-l1-external-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = CString::new(dir.join("a.db").to_str().unwrap()).unwrap();
+    let external = |l: &mut Library, db| {
+        let mut is = 7i32.to_ne_bytes();
+        assert_eq!(l.sqlite3_file_control(db, Some("main"), FileControl::SQLITE_FCNTL_EXTERNAL_READER, &mut is), Ok(()));
+        i32::from_ne_bytes(is)
+    };
+    let (mut l, mut other) = (Library::new(), Library::new());
+    let unix = |l: &mut Library| l.sqlite3_open_v2(&path, OpenFlags(SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE), Some("unix")).unwrap();
+    let a = unix(&mut l);
+    exec(&mut l, a, c"PRAGMA journal_mode = WAL; CREATE TABLE t(b); INSERT INTO t VALUES (1)");
+    let b = unix(&mut other);
+    assert_eq!(external(&mut l, a), 0);
+    exec(&mut other, b, c"BEGIN; SELECT * FROM t");
+    assert_eq!((external(&mut l, a), external(&mut other, b)), (0, 0));
+    drop((l, other));
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -213,6 +213,13 @@ impl Runtime {
         }
     }
 
+    /// Like `hold_for`, for a registration that failed when a part of it was
+    /// made: the program calls these objects, and in the part not made those
+    /// held before (ox-sqlite issue 124).
+    pub fn hold_more(&mut self, key: String, owner: Ptr, objs: Vec<Ptr>) {
+        self.objects.held.entry(key).or_insert_with(|| (owner, Vec::new())).1.extend(objs);
+    }
+
     /// Keeps the block p (`new_bytes`) until `release_held_for(owner)`.
     pub fn keep_for(&mut self, owner: Ptr, p: Ptr) {
         self.objects.kept.push((owner, p));

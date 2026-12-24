@@ -206,7 +206,9 @@ could not go on. Its busy handler only records that it would wait;
 `Connection::retrying` then waits with the instance free and makes the call
 again. Every call that can meet a lock goes through it: a step, a prepare,
 `blob_open`, `serialize`, both sides of a backup, `wal_checkpoint_v2`, a
-table's metadata. Two pragmas need more. `PRAGMA busy_timeout` reads and sets
+table's metadata, a changeset's `apply` (the caller's filter is asked once
+about a table). A session keeps the first error it is given, so the locks its
+calls read under are waited for before the call. Two pragmas need more. `PRAGMA busy_timeout` reads and sets
 the timeout inside the library, so it runs with the connection's timeout put
 there, and what it sets becomes the connection's; a query of its table
 (`pragma_busy_timeout`) does so too, once the databases it reads can be read,
@@ -215,15 +217,21 @@ could not finish says so in its row, not by a result code, so it is run again
 until the time is up, and the row is told to the trace once. A virtual table
 that has done its `sync` is not asked again as the commit waits. A commit made by a
 reset or a close cannot be made again, because the library has rolled back
-by then: so a written blob is closed in a transaction that `COMMIT` ends, and
+by then: so a written blob is closed, or moved to another row, in a
+transaction that `COMMIT` ends, and
 a write that gives rows (`RETURNING`) outside a transaction stays at its row
 as SQLite's does, uncommitted, and where its end may have to wait the library
 is kept from committing there (`Library::hold_commit`) and a `COMMIT` of our
 own, prepared before, is asked for instead. The same holds for any write whose
 commit has to wait for a reader (rollback journal): running it again would
 run its functions and hooks again and let new readers in. So when another
-connection of the instance reads, or the write has waited once, it runs in a
-transaction of our own and only its `COMMIT` is asked for again; the caller's
+connection of the instance reads, or the write has waited once, or another
+instance of the process has used one of the connection's files, or the caller
+has a busy handler of its own, it runs in a
+transaction of our own and only its `COMMIT` is asked for again. That leaves
+only a reader in another process: for it the library's own busy handler waits
+at the commit, the instance held, since whoever reads there needs nothing of
+this one (ox-sqlite issue 129). The caller's
 authorizer, trace and progress callbacks are told of none of our own
 statements. If that commit fails for good, the write is undone as SQLite
 undoes one that cannot commit (`Library::undo_write`): the connection's open
@@ -236,12 +244,31 @@ the original:
 - an `OR FAIL` whose commit waits too long says "database is locked", not the
   constraint's text; with a trigger that has `RAISE(FAIL)`, a constraint that
   aborts waits for the reader first;
-- a reader outside the instance (another process, `vfs=unix`) makes the write
-  run twice;
 - `VACUUM` and `PRAGMA journal_mode` are run again as they wait;
+- an `apply` whose commit waits too long leaves no transaction open (SQLite
+  leaves one, with nothing in it);
 - the progress handler counts the steps of each try of a statement that waits.
 
 The timeout is counted from the first wait.
+
+Turns: threads that call connections of one instance stand in a line. A
+thread that calls without a pause may still take the instance before the
+first in line, for one millisecond (`TURN`), then not any more: to hand it
+over at each call would cost short calls more than they take (ox-sqlite issue
+138). Who waits to write a file that others read has its turn in SQLite, since
+its PENDING lock keeps new readers out. An instance that reads the file
+already takes no lock for one more reader, so it would not see another
+instance's writer: such writers are in a list (`WRITERS`), and a query that
+would begin to read their file waits first, as long as its connection waits
+for a lock, and then runs (issue 133).
+
+A connection that is dropped or closed while its thread is in a call of the
+same instance (by a callback, or with a closure the library lets go of) is
+closed when that call ends, and gives no error then (issue 135).
+
+The library copies the text it is given to prepare. So of a long script it is
+given the first statement only, where its end is found without doubt
+(`statement_end`; issue 131).
 
 An interrupt from a handle is given to the library where the library would
 look for one: before a step, a prepare, a blob's opening and a checkpoint,

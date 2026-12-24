@@ -402,13 +402,11 @@ impl Zone {
     /// A rule; `posixrules` gives the file with the dates of a summer time
     /// that has none, if there is one.
     pub fn rule(text: &[u8], posixrules: impl FnOnce() -> Option<File>) -> Zone {
-        let (rule, undated) = Rule::read(text);
+        let (mut rule, undated) = Rule::read(text);
         let Some(file) = undated.then(posixrules).flatten().filter(|f| f.types.len() > 1) else {
             return Zone::Rule(rule);
         };
-        // (glibc's own sums, not the same hour of the day as there; its one
-        // fault not taken over: after the file's last change, in 2037, it has
-        // the offsets of the United States)
+        // (glibc's own sums, not the same hour of the day as there)
         let to = file.changes.iter().map(|c| &file.types[c.1 as usize]);
         let std = to.chain(&file.types).find(|t| !t.summer).map_or(0, |t| t.offset);
         let mut summer = false;
@@ -427,7 +425,18 @@ impl Zone {
             let h = &rule.0[summer as usize];
             Type { offset: h.offset, summer, name: h.name.clone(), standard: false, universal: false }
         });
-        Zone::File(File { types: types.into(), changes, leaps: file.leaps, rule: Some(rule) })
+        // After the file's last change its rule has the dates, if it has a
+        // summer time: a file names only the changes before the rule's (`zic -b
+        // slim`), so that may be all of today's (ox-sqlite issue 126). (glibc's
+        // one fault not taken over: then it has the file's offsets and names too)
+        let dates = file.rule.filter(|Rule([std, dst])| (std.offset, &std.name) != (dst.offset, &dst.name));
+        let rule = dates.map(|dates| {
+            for (half, of) in rule.0.iter_mut().zip(dates.0) {
+                (half.date, half.secs) = (of.date, of.secs);
+            }
+            rule
+        });
+        Zone::File(File { types: types.into(), changes, leaps: file.leaps, rule })
     }
     pub fn at(&self, secs: i64) -> Local<'_> {
         match self {

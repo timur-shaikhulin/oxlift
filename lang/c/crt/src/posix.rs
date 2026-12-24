@@ -118,6 +118,8 @@ pub struct State {
     kept_fds: Vec<i32>,
     /// the instance's copies of the indexes it shares
     indexes: Vec<IndexCopy>,
+    /// how many mutexes there are (`catches_up_by_calls`)
+    mutexes: usize,
     /// the open descriptor whose file the program asked about last (`fstat`)
     asked: Option<i32>,
     /// the descriptors opened since, each with that one (`index_of`)
@@ -250,6 +252,8 @@ pub(super) mod shared {
     /// The byte whoever adds to the log has an exclusive lock on
     /// (WAL_WRITE_LOCK).
     const WRITER: i64 = 120;
+    /// The bytes who reads the log has a shared lock on one of (WAL_READ_LOCK).
+    const READERS: (i64, i64) = (123, 128);
     /// Page numbers in a part; the hash table's slots are after them.
     const PAGES: usize = 4096;
     const SLOTS: usize = 8192;
@@ -1063,6 +1067,11 @@ pub(super) mod shared {
             Arc::ptr_eq(&self.file, &other.file)
         }
 
+        /// Whether another instance uses the file too.
+        pub fn is_shared(&self) -> bool {
+            Arc::strong_count(&self.file) > 1
+        }
+
         /// Whether this is a child's copy of its parent's: the locks are the
         /// parent's, who may be there no more (a daemon's).
         fn is_copy(&self) -> bool {
@@ -1158,7 +1167,10 @@ pub(super) mod shared {
         /// `F_GETLK`: the type of a lock in the way (`F_UNLCK`: none).
         pub fn test(&self, start: i64, end: i64, ty: i32) -> Result<i32, i32> {
             let mut st = locked(&self.file.state);
-            if let Some(r) = st.conflict(self.owner, start, end, ty) {
+            // (only SQLITE_FCNTL_EXTERNAL_READER asks who reads the log, and
+            // means other processes: ox-sqlite issue 128)
+            let others_only = self.is_index() && (start, end) == READERS;
+            if let Some(r) = st.conflict(self.owner, start, end, ty).filter(|_| !others_only) {
                 return Ok(if r.write { abi::F_WRLCK } else { abi::F_RDLCK });
             }
             for (s, e) in st.not_kept(start, end) {
@@ -1359,7 +1371,7 @@ impl shared::Copied for Parts<'_> {
 }
 
 /// Brings the instance's copies up to what others made of the indexes.
-fn catch_up(mem: &mut [u8], m: &mut Core) {
+pub(super) fn catch_up(mem: &mut [u8], m: &mut Core) {
     for c in m.posix.indexes.iter_mut().filter(|c| c.used.changed(&c.seen)) {
         c.used.catch_up(&mut Parts { mem, at: &c.parts }, &mut c.seen);
     }
@@ -1382,6 +1394,15 @@ impl Drop for State {
 }
 
 impl State {
+    /// Whether the instance sees what others made of its indexes at the start
+    /// of each call (`Core::grown`). SQLite reads an index again after a memory
+    /// barrier, which only the mutex it takes there shows; and a program that
+    /// turned mutexes off has none (ox-sqlite issue 130). It is as if the call
+    /// had looked at the index at once.
+    pub(super) fn catches_up_by_calls(&self) -> bool {
+        self.mutexes == 0 && !self.indexes.is_empty()
+    }
+
     /// Lets go of every file, as the end of a process does (`Core::stopped`, and
     /// the instance's end): what it did to its indexes since its last call is
     /// not published, its locks are gone, and its descriptors are no more. It
@@ -1824,6 +1845,11 @@ mod plat {
             None if (0..=2).contains(&fd) => 0,
             None => fail(m, abi::EBADF),
         }
+    }
+
+    /// The files the instance has locked or shared.
+    pub fn uses(s: &State) -> impl Iterator<Item = &Arc<shared::Use>> {
+        s.fd_files.iter().filter_map(|(_, f)| f.used.as_ref())
     }
 
     /// The use of fd's file, if the instance has locked or shared it, and
@@ -2327,6 +2353,11 @@ mod plat {
     fn entry(s: &State, fd: i32) -> Option<(&WinOpenFile, usize, bool)> {
         let WinFd::File { idx, writable, .. } = s.win_fds.get(&fd)? else { return None };
         Some((s.win_files.get(*idx)?.as_ref()?, *idx, *writable))
+    }
+
+    /// The files the instance has locked or shared.
+    pub fn uses(s: &State) -> impl Iterator<Item = &Arc<shared::Use>> {
+        s.win_fds.values().filter_map(|f| if let WinFd::File { used, .. } = f { used.as_ref() } else { None })
     }
 
     /// The use of fd's file, if the instance has locked or shared it, and
@@ -3114,6 +3145,14 @@ mod plat {
     }
 }
 
+impl Core {
+    /// Whether another instance of the process uses (has locked) a file that
+    /// this one has open.
+    pub fn shares_files(&self) -> bool {
+        plat::uses(&self.posix).any(|u| u.is_shared())
+    }
+}
+
 // =========================================================================
 // Public POSIX interface dispatching to `plat`
 // =========================================================================
@@ -3497,7 +3536,12 @@ fn windows_zone(_: Option<&[u8]>) -> Option<zone::File> {
 /// The time zone for a value of TZ, as glibc finds it: a zone file, else
 /// a rule, of which holds what can be read.
 fn read_zone(m: &Core, of: Option<Vec<u8>>) -> Zone {
-    let name = of.as_deref().map(|v| v.strip_prefix(b":").unwrap_or(v));
+    let name = match of.as_deref() {
+        // (glibc's name for it, a file that may count leap seconds:
+        // ox-sqlite issue 127)
+        Some(b"") => Some(&b"Universal"[..]),
+        v => v.map(|v| v.strip_prefix(b":").unwrap_or(v)),
+    };
     let file = windows_zone(name).or_else(|| zone_file(m, name.unwrap_or(b"/etc/localtime")));
     let zone = match (file, name) {
         (Some(file), _) => zone::Zone::File(file),
@@ -3619,10 +3663,12 @@ pub fn raise(mem: &mut [u8], m: &mut Core, sig: i32) -> i32 {
 
 // ---- threads: one thread
 
-pub fn pthread_mutex_init(_mem: &mut [u8], _m: &mut Core, _mu: Ptr, _a: Ptr) -> i32 {
+pub fn pthread_mutex_init(_mem: &mut [u8], m: &mut Core, _mu: Ptr, _a: Ptr) -> i32 {
+    m.posix.mutexes += 1;
     0
 }
-pub fn pthread_mutex_destroy(_mem: &mut [u8], _m: &mut Core, _mu: Ptr) -> i32 {
+pub fn pthread_mutex_destroy(_mem: &mut [u8], m: &mut Core, _mu: Ptr) -> i32 {
+    m.posix.mutexes = m.posix.mutexes.saturating_sub(1);
     0
 }
 /// (Taking a mutex shows what others did to shared memory, here other
@@ -3702,10 +3748,12 @@ pub fn mmap64(mem: &mut [u8], m: &mut Core, _a: Ptr, n: u64, prot: i32, flags: i
         return failed;
     }
     if flags & abi::MAP_SHARED != 0 {
-        return map_index(m, n as usize, prot, fd, off).unwrap_or_else(|e| {
+        let at = map_index(m, n as usize, prot, fd, off).unwrap_or_else(|e| {
             m.set_errno(e);
             failed
         });
+        m.look_again();
+        return at;
     }
     let Some(id) = file_id(m, fd) else {
         m.set_errno(abi::EBADF);
