@@ -146,7 +146,8 @@ Callbacks: SQL functions, aggregates and window functions,
 collations, the busy handler, hooks (commit, rollback, update, preupdate,
 progress, authorizer, write-ahead log) and `trace_v2` are Level 1
 closures wrapped in rusqlite's types. A closure is given what it needs
-copied out of the library (a function's arguments, a preupdate's row);
+copied out of the library (a function's arguments; of a preupdate's row
+each value when it is first asked for);
 `collation_needed`'s `&Connection` is the connection itself: the library
 asks for the collation in the middle of preparing a statement, the
 function is called after that, with the instance free, and the statement

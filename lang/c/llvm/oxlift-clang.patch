@@ -12995,10 +12995,10 @@ index 0000000000..9905cd351a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..fe3c6edd04
+index 0000000000..105aabf952
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,11645 @@
+@@ -0,0 +1,11666 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -19748,24 +19748,24 @@ index 0000000000..fe3c6edd04
 +
 +    /// What a change about to be made does (the preupdate hook).
 +    #[derive(Debug)]
-+    pub enum PreUpdateCase {
++    pub enum PreUpdateCase<'a> {
 +        /// A row inserted.
-+        Insert(PreUpdateNewValueAccessor),
++        Insert(PreUpdateNewValueAccessor<'a>),
 +        /// A row deleted.
-+        Delete(PreUpdateOldValueAccessor),
++        Delete(PreUpdateOldValueAccessor<'a>),
 +        /// A row updated.
 +        Update {
 +            /// The row's values before the update.
-+            old_value_accessor: PreUpdateOldValueAccessor,
++            old_value_accessor: PreUpdateOldValueAccessor<'a>,
 +            /// The row's values after it.
-+            new_value_accessor: PreUpdateNewValueAccessor,
++            new_value_accessor: PreUpdateNewValueAccessor<'a>,
 +        },
 +        /// Another code.
 +        Unknown,
 +    }
 +
-+    impl From<PreUpdateCase> for Action {
-+        fn from(puc: PreUpdateCase) -> Action {
++    impl From<PreUpdateCase<'_>> for Action {
++        fn from(puc: PreUpdateCase<'_>) -> Action {
 +            match puc {
 +                PreUpdateCase::Insert(_) => Action::SQLITE_INSERT,
 +                PreUpdateCase::Delete(_) => Action::SQLITE_DELETE,
@@ -19775,23 +19775,22 @@ index 0000000000..fe3c6edd04
 +        }
 +    }
 +
-+    /// The row a change replaces: its values (copied out when the hook is
-+    /// called).
++    /// The row a change replaces: each of its values is copied out when the
++    /// hook first asks for it.
 +    #[derive(Debug)]
-+    pub struct PreUpdateOldValueAccessor {
-+        values: Vec<Option<(Value, i32)>>,
-+        depth: i32,
++    pub struct PreUpdateOldValueAccessor<'a> {
++        row: ChangedRow<'a>,
 +        old_row_id: i64,
 +    }
 +
-+    impl PreUpdateOldValueAccessor {
++    impl PreUpdateOldValueAccessor<'_> {
 +        /// The number of columns.
 +        pub fn get_column_count(&self) -> i32 {
-+            self.values.len() as i32
++            self.row.count()
 +        }
 +        /// How deep in triggers the change is.
 +        pub fn get_query_depth(&self) -> i32 {
-+            self.depth
++            l1::preupdate_depth(&mut self.row.lib.borrow_mut(), self.row.db)
 +        }
 +        /// The row's rowid.
 +        pub fn get_old_row_id(&self) -> i64 {
@@ -19799,27 +19798,26 @@ index 0000000000..fe3c6edd04
 +        }
 +        /// Column `i`'s value.
 +        pub fn get_old_column_value(&self, i: i32) -> Result<ValueRef<'_>> {
-+            column_of(&self.values, i)
++            self.row.value(i)
 +        }
 +    }
 +
-+    /// The row a change makes: its values (copied out when the hook is
-+    /// called).
++    /// The row a change makes: each of its values is copied out when the
++    /// hook first asks for it.
 +    #[derive(Debug)]
-+    pub struct PreUpdateNewValueAccessor {
-+        values: Vec<Option<(Value, i32)>>,
-+        depth: i32,
++    pub struct PreUpdateNewValueAccessor<'a> {
++        row: ChangedRow<'a>,
 +        new_row_id: i64,
 +    }
 +
-+    impl PreUpdateNewValueAccessor {
++    impl PreUpdateNewValueAccessor<'_> {
 +        /// The number of columns.
 +        pub fn get_column_count(&self) -> i32 {
-+            self.values.len() as i32
++            self.row.count()
 +        }
 +        /// How deep in triggers the change is.
 +        pub fn get_query_depth(&self) -> i32 {
-+            self.depth
++            l1::preupdate_depth(&mut self.row.lib.borrow_mut(), self.row.db)
 +        }
 +        /// The row's rowid.
 +        pub fn get_new_row_id(&self) -> i64 {
@@ -19827,27 +19825,47 @@ index 0000000000..fe3c6edd04
 +        }
 +        /// Column `i`'s value.
 +        pub fn get_new_column_value(&self, i: i32) -> Result<ValueRef<'_>> {
-+            column_of(&self.values, i)
++            self.row.value(i)
 +        }
 +    }
 +
-+    fn column_of(values: &[Option<(Value, i32)>], i: i32) -> Result<ValueRef<'_>> {
-+        match usize::try_from(i).ok().and_then(|i| values.get(i)) {
-+            Some(Some((v, t))) => Ok(value_ref_of(v, *t)),
-+            _ => Err(error_from_code(l1::RANGE, None)),
++    /// The old or the new row of the change being made: each value, or the
++    /// code of the library's refusal, once it was asked for.
++    struct ChangedRow<'a> {
++        lib: super::types::LentLib<'a>,
++        db: l1::Db,
++        new: bool,
++        values: std::cell::OnceCell<Vec<std::cell::OnceCell<std::result::Result<(Value, i32), i32>>>>,
++    }
++
++    impl ChangedRow<'_> {
++        fn count(&self) -> i32 {
++            l1::preupdate_count(&mut self.lib.borrow_mut(), self.db)
++        }
++
++        fn copied(&self, i: i32) -> std::result::Result<(Value, i32), i32> {
++            let (l, mut v) = (&mut *self.lib.borrow_mut(), None);
++            let r = if self.new { l1::preupdate_new(l, self.db, i, &mut v) } else { l1::preupdate_old(l, self.db, i, &mut v) };
++            match v {
++                Some(v) if r == l1::OK => Ok(value_of(l, v)),
++                _ => Err(if r == l1::OK { l1::RANGE } else { r }),
++            }
++        }
++
++        fn value(&self, i: i32) -> Result<ValueRef<'_>> {
++            let values = self.values.get_or_init(|| (0..self.count()).map(|_| Default::default()).collect());
++            let r = match usize::try_from(i).ok().and_then(|k| values.get(k)) {
++                Some(c) => c.get_or_init(|| self.copied(i)).as_ref().map_err(|&r| r),
++                None => Err(self.copied(i).err().unwrap_or(l1::RANGE)),
++            };
++            r.map(|(v, t)| value_ref_of(v, *t)).map_err(|r| error_from_code(r, None))
 +        }
 +    }
 +
-+    /// The old or new values of the change being made.
-+    fn preupdate_values(l: &mut Lib, db: l1::Db, new: bool) -> Vec<Option<(Value, i32)>> {
-+        let n = l1::preupdate_count(l, db).max(0);
-+        (0..n)
-+            .map(|i| {
-+                let mut v = None;
-+                let r = if new { l1::preupdate_new(l, db, i, &mut v) } else { l1::preupdate_old(l, db, i, &mut v) };
-+                if r == l1::OK { v.map(|v| value_of(l, v)) } else { None }
-+            })
-+            .collect()
++    impl std::fmt::Debug for ChangedRow<'_> {
++        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++            f.debug_struct("ChangedRow").field("new", &self.new).finish_non_exhaustive()
++        }
 +    }
 +
 +    /// A write-ahead log, as a hook sees it.
@@ -19938,7 +19956,7 @@ index 0000000000..fe3c6edd04
 +        /// the row's values.
 +        pub fn preupdate_hook<F>(&mut self, hook: Option<F>) -> Result<()>
 +        where
-+            F: FnMut(Action, &str, &str, &PreUpdateCase) + Send + 'static,
++            F: FnMut(Action, &str, &str, &PreUpdateCase<'_>) + Send + 'static,
 +        {
 +            type P = Box<dyn Fn(&mut Lib, Option<l1::Db>, i32, Option<&CStr>, Option<&CStr>, i64, i64) + Send + Sync>;
 +            let interrupt = self.interrupt.clone();
@@ -19948,20 +19966,23 @@ index 0000000000..fe3c6edd04
 +                    move |l: &mut Lib, db: Option<l1::Db>, code: i32, dbn: Option<&CStr>, tbl: Option<&CStr>, old: i64, new: i64| {
 +                        let Some(db) = db else { return };
 +                        let action = Action::from(code);
-+                        let depth = l1::preupdate_depth(l, db);
-+                        let old_acc = |l: &mut Lib| PreUpdateOldValueAccessor { values: preupdate_values(l, db, false), depth, old_row_id: old };
-+                        let new_acc = |l: &mut Lib| PreUpdateNewValueAccessor { values: preupdate_values(l, db, true), depth, new_row_id: new };
-+                        let case = match action {
-+                            Action::SQLITE_INSERT => PreUpdateCase::Insert(new_acc(l)),
-+                            Action::SQLITE_DELETE => PreUpdateCase::Delete(old_acc(l)),
-+                            Action::SQLITE_UPDATE => PreUpdateCase::Update { old_value_accessor: old_acc(l), new_value_accessor: new_acc(l) },
-+                            Action::UNKNOWN => PreUpdateCase::Unknown,
-+                        };
 +                        let dbn = dbn.map(|s| s.to_string_lossy()).unwrap_or_default();
 +                        let tbl = tbl.map(|s| s.to_string_lossy()).unwrap_or_default();
 +                        let mut g = f.lock().unwrap_or_else(|e| e.into_inner());
 +                        l.set_begun(true);
-+                        let _ = catch_unwind(AssertUnwindSafe(|| g(action, &dbn, &tbl, &case)));
++                        {
++                            let lib = super::types::lend(l);
++                            let row = |new| ChangedRow { lib: lib.clone(), db, new, values: Default::default() };
++                            let old_acc = || PreUpdateOldValueAccessor { row: row(false), old_row_id: old };
++                            let new_acc = || PreUpdateNewValueAccessor { row: row(true), new_row_id: new };
++                            let case = match action {
++                                Action::SQLITE_INSERT => PreUpdateCase::Insert(new_acc()),
++                                Action::SQLITE_DELETE => PreUpdateCase::Delete(old_acc()),
++                                Action::SQLITE_UPDATE => PreUpdateCase::Update { old_value_accessor: old_acc(), new_value_accessor: new_acc() },
++                                Action::UNKNOWN => PreUpdateCase::Unknown,
++                            };
++                            let _ = catch_unwind(AssertUnwindSafe(|| g(action, &dbn, &tbl, &case)));
++                        }
 +                        interrupt.stops(l, db);
 +                    },
 +                ) as P
