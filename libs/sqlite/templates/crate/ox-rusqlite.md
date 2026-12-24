@@ -22,6 +22,15 @@ This is an unofficial translation of [SQLite](https://sqlite.org). It is not
 affiliated with or endorsed by the SQLite developers, nor with rusqlite. It
 is not on crates.io yet.
 
+**On Linux, do not open a database that your program is using with another
+SQLite program** (the `sqlite3` tool, Python, any program with SQLite in C),
+unless you turn on the feature `fcntl_locks`. By default the crate locks files
+with what Rust's standard library has, and those locks say nothing to SQLite in
+C: with a rollback journal, SQLite's default, both would write at once, which
+can lose or damage data. A file in WAL mode is kept from others (below). With
+`fcntl_locks` the locks are SQLite's own; its price is the crate `nix`, which
+has `unsafe` code. macOS and Windows are not concerned.
+
 ## A first example
 
 ```rust
@@ -91,7 +100,7 @@ Each runs with `cargo run --example NAME` in the crate's folder.
 - **One process per database file.** While a connection has a file open,
   another process (the `sqlite3` tool included) is refused it. WAL works
   inside the process. A file that is not in WAL mode is shared with others,
-  by SQLite's own locks, where it is opened read-only or with the `unix` VFS
+  by its locks, where it is opened read-only or with the `unix` VFS
   (`file:PATH?vfs=unix`) and no other connection of the process has it open
   in the default way.
   Unlike in SQLite, a file in WAL mode that is open is refused by another
@@ -104,6 +113,17 @@ Each runs with `cargo run --example NAME` in the crate's folder.
   As in SQLite, a file in WAL mode has a `-shm` file beside it: where that
   cannot be made, in a directory that cannot be written, even a read fails
   (`SQLITE_READONLY`, or `SQLITE_CANTOPEN` if a log was left there).
+- **Linux: locks other SQLite programs do not see**, unless the feature
+  `fcntl_locks` is on. Processes with this crate see each other's. A file that
+  another program has locked when a connection asks for it is refused
+  ("database is locked"). A file in WAL mode is kept from programs that come
+  later: they get "unable to open database file", because its `-shm` file is a
+  symbolic link meanwhile. If your program is killed, the link stays, until a
+  connection of this crate opens and closes the file, or you delete the `-shm`
+  file. Nothing keeps out a program that opens a file with a rollback journal
+  later, or that opens a WAL file in SQLite's exclusive locking mode. The lock
+  is on the whole file: of processes that share one (`vfs=unix`), one writes
+  only while no other reads.
 - **Connections take turns.** The connections of one database file share
   one instance of SQLite, and each call holds it for the call: a pool and
   threads work, one at a time. A function, hook or other callback of yours
@@ -155,7 +175,8 @@ Cargo features with rusqlite's names turn on the same optional
 conversions: `chrono`, `time`, `jiff`, `uuid`, `url`, `serde_json`,
 `i128_blob`, the `csvtab`, `array` and `series` virtual tables, and
 waiting for a shared cache's lock (`unlock_notify`); `modern-full` and
-`bundled-full` turn them on, as rusqlite's do. `extra_check` (in
+`bundled-full` turn them on, as rusqlite's do. `fcntl_locks`
+is this crate's own ("Differences", above). `extra_check` (in
 `modern-full`, too) makes `execute` refuse a query even if it returns no
 row, and the pragma functions a pragma SQLite does not know, which takes a
 query of the database before each. rusqlite's other features

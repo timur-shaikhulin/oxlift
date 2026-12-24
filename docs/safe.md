@@ -8,8 +8,7 @@ also compiled to ClangIR, and `cir-rust`, which knows C's types, writes
 the API over those functions ("A library", below). The crate is
 `#![forbid(unsafe_code)]` and depends on the runtime `crt`
 (`lang/c/crt`), whose library part has no `unsafe` either: the operating
-system comes through `std`, on Linux also `nix`, and on Windows `file-guard`
-and `jiff`. Only crt's module `host`,
+system comes through `std`, and on Windows also `file-guard` and `jiff`. Only crt's module `host`,
 which the test programs alone use (the terminal, resource limits, ...),
 calls C with `unsafe`; a library crate such as `ox-sqlite` holds crt
 without `host` (as `src/crt/`) and forbids `unsafe_code` at its root.
@@ -131,8 +130,8 @@ double` values (clang is told to make none of the first kind:
   the file the index when the last instance lets go of it and the file stays),
   qsort (through
   the program's dispatch), what SQLite's shell and fuzzcheck call. File
-  locks are an instance's own, as a process's (open file description
-  locks, `F_OFD_*`, through one description per file and process, and a table
+  locks are an instance's own, as a process's (the lock of an open file
+  description, one per file and process, and a table
   of which instance has what): two instances in one process exclude each
   other (D31). A file whose descriptor was opened within `Runtime::keeping`
   is the process's alone from when an instance has it, that is, when it gives
@@ -170,7 +169,7 @@ double` values (clang is told to make none of the first kind:
   keeps the file to it: a connection the child opens beside it is refused until
   the copy is closed. A daemon opens its databases after the `fork`.
 * **The operating system** (D47; 2026-12-20): through
-  `std`, on Linux `nix` (the file lock), and on Windows `file-guard`, `jiff` (the
+  `std`, and on Windows `file-guard`, `jiff` (the
   name of the system's time zone) and `jiff-tzdb` (the zones' files), with no
   `unsafe`. What `std` has no function for is found out in another way: the
   user is who owns a pipe just made, and whether a file may be written is
@@ -178,10 +177,13 @@ double` values (clang is told to make none of the first kind:
   constants and errnos onto every supported host (`x86_64-unknown-linux-gnu`,
   `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`,
   `x86_64-pc-windows-msvc`, and `aarch64-pc-windows-msvc`), rejecting
-  `O_TMPFILE` off Linux with `EOPNOTSUPP`. On Linux, file locks use `nix`'s
-  `F_OFD_*` on the instance's own descriptor (so a database takes as many as in
-  C); on macOS, OFD-scoped `File::try_lock*`
-  (`flock(2)`) with per-file range tracking; on Windows, byte-range
+  `O_TMPFILE` off Linux with `EOPNOTSUPP`. On Unix a file is locked by `File::try_lock*`
+  (`flock(2)`, on the instance's own descriptor, so a database takes as many as
+  in C), the whole of it, with a table of which instance has which range. On
+  Linux SQLite in C does not see such a lock, nor this one C's, so `/proc/locks`
+  is asked for C's, and the index of a log is put behind a symbolic link, which
+  C refuses to open (`posix::foreign`); with the feature `fcntl_locks` the lock
+  is `nix`'s `F_OFD_*` there, for the range; on Windows, byte-range
   `file-guard` (`LockFileEx`/`UnlockFileEx` over `Arc<File>`), a virtual-POSIX
   `/C:/...` path codec, synthetic `WinFd::Dir`/`Urandom`, and rename-aside
   open-file `unlink`. `stat` is glibc's struct layout; local time is
@@ -264,9 +266,8 @@ This is a commitment to the crates' users: with the default features, no
 `unsafe` in the crates **and none in any crate they depend on**. It is kept for
 the crates' own source, which forbids it. It is **not yet kept for what they
 depend on**: the operating system's calls still come through crates that use
-`unsafe` on Linux (`nix` with `libc`, for the file lock) and on Windows
-(`file-guard` with `winapi`, and `jiff` for the name of the time zone). They are
-being replaced. On macOS it is kept.
+`unsafe` on Windows (`file-guard` with `winapi`, and `jiff` for the name of the
+time zone). They are being replaced. On Linux and macOS it is kept.
 
 Where it stands is a list, not a promise:
 [libs/sqlite/unsafe.txt](../libs/sqlite/unsafe.txt) names every crate of the
@@ -293,8 +294,8 @@ What it does not say:
 - Rust's standard library has `unsafe` inside, and the crates stand on it and on
   the compiler. Safe Rust can still panic, and a thread whose stack is full
   ends the process.
-- The optional features (`chrono`, `time`, `uuid`, ...) bring crates with
-  `unsafe`. They are off unless a program asks for them.
+- The optional features (`fcntl_locks`, `chrono`, `time`, `uuid`, ...) bring
+  crates with `unsafe`. They are off unless a program asks for them.
 - A program's own `Cargo.lock` may hold other versions than the list. To look at
   them: `core/no_unsafe.sh check CRATES --newest`. The library's repository does
   so every night with the newest versions, and asks the RustSec database for

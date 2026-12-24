@@ -269,12 +269,12 @@ def run(cmd, code, cwd=None):
 
 
 def crt_dependencies(crt):
-    """The safe runtime's own [dependencies] and [target.'cfg(...)'.dependencies]
-    lines (lang/c/crt/Cargo.toml: nix on Linux, file-guard and jiff on Windows):
-    a library crate that folds crt in depends on what crt does, but for the
-    feature `host`'s, which is not in it.
-    Returns (plain_lines, target_sections)."""
-    plain, target_blocks = [], []
+    """The safe runtime's own [dependencies], [target.'cfg(...)'.dependencies]
+    and [features] lines (lang/c/crt/Cargo.toml: on Windows file-guard and
+    jiff, nix by a feature): a library crate that folds crt in depends on what
+    crt does and has its features, but for `host`, which is not in it.
+    Returns (plain_lines, target_sections, features: {name: its line})."""
+    plain, target_blocks, features = [], [], {}
     section = None
     cur_target = None
     with open(os.path.join(crt, "Cargo.toml")) as f:
@@ -288,17 +288,16 @@ def crt_dependencies(crt):
                 if re.fullmatch(r"\[target\..+\.dependencies\]", section):
                     cur_target = [section]
                 continue
-            if "optional = true" in line:
-                continue
+            m = re.match(r"(\w+) = \[", line)
+            if section == "[features]" and m and m[1] not in ("default", "host"):
+                features[m[1]] = line
             if section == "[dependencies]" and line.strip():
                 plain.append(line)
             elif cur_target is not None and line.strip():
                 cur_target.append(line)
     if cur_target is not None:
         target_blocks.append("\n".join(cur_target))
-    # (a section of nothing else is left out)
-    target_blocks = [b for b in target_blocks if any(re.match(r"[\w-]+ =", x) for x in b.splitlines())]
-    return "\n".join(plain), "\n\n".join(target_blocks)
+    return "\n".join(plain), "\n\n".join(target_blocks), features
 
 
 def main():
@@ -469,12 +468,12 @@ def readme(path, out, code, opt):
                   r'#![doc = include_str!("../README.md")]\n#![\1(unsafe_code)]\n#![deny(missing_docs)]', code, count=1, flags=re.M)
 
 
-def generated_deps(rs):
+def generated_deps(rs, more=()):
     """A crate's other dependencies: what the generated code names in
     `// oxlift:dependency NAME = SPEC` lines (Level 2's pattern; an optional
     one is a feature of its own: rusqlite's names), and its plain features
-    from `// oxlift:feature NAME = [...]` lines: manifest text."""
-    deps, feat_lines = "", []
+    from `// oxlift:feature NAME = [...]` lines, and `more`: manifest text."""
+    deps, feat_lines = "", list(more)
     with open(rs) as f:
         for line in f:
             line = line.strip()
@@ -585,6 +584,9 @@ def level2_package(a, l2, engine_out, engine_pkg, engine_meta, target):
         sys.exit(f"oxlift: --level2-name: '{pkg}'")
     rel = os.path.relpath(engine_out, l2)
     engine_dep = f'{engine_pkg} = {{ version = "={a.package_version.split("+")[0]}", path = "{rel}" }}'
+    # (the runtime's features are the engine's: passed on to it)
+    _, _, features = crt_dependencies(os.environ.get("OXLIFT_RUNTIME") or os.path.join(HERE, "crt"))
+    more = [f'{x} = ["{engine_pkg}/{x}"]' for x in features]
     with open(os.path.join(l2, "Cargo.toml"), "w") as f:
         f.write(f"""[package]
 name = "{pkg}"
@@ -593,7 +595,7 @@ edition = "2024"
 {meta}
 [dependencies]
 {engine_dep}
-{generated_deps(rs)}
+{generated_deps(rs, more)}
 [profile.release]
 debug = false
 {docs_rs_meta(target) if target else ""}""")
@@ -800,8 +802,10 @@ def cargo(e, out, name, src, rs, c_objs, a, l2):
         prof = "" if a.lib else 'panic = "abort"\n'
         crt_path = os.environ.get("OXLIFT_RUNTIME") or os.path.join(HERE, "crt")
         if a.lib:
-            crt_dep, crt_target_deps = crt_dependencies(crt_path)
+            crt_dep, crt_target_deps, features = crt_dependencies(crt_path)
             target_sec = (crt_target_deps + "\n\n") if crt_target_deps else ""
+            if features:
+                target_sec += "[features]\n" + "".join(x + "\n" for x in features.values()) + "\n"
         else:
             crt_dep, target_sec = f'crt = {{ path = "{crt_path}" }}', ""
         docs_rs = docs_rs_meta(target) if a.lib and target else ""

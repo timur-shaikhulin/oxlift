@@ -9,12 +9,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 REPO_URL = "https://github.com/timur-shaikhulin/ox-sqlite"
 # The safe crates' only dependencies (D39), the first ones
-# required, the engine first: ox-sqlite, the operating system (on Linux nix; on Windows file-guard, jiff);
+# required, the engine first: ox-sqlite, the operating system (on Windows file-guard, jiff; nix by the feature fcntl_locks only);
 # ox-rusqlite, the engine, rusqlite's iterators and flag sets
 # (bitflags) and the optional conversions of D34. Gate `crate`
 # (core/crate.sh) checks them.
 SAFE_DEPS = {
-    "ox-sqlite": (("jiff", "jiff-tzdb", "nix", "file-guard"), ()),
+    "ox-sqlite": (("jiff", "jiff-tzdb", "file-guard"), ("nix",)),
     "ox-rusqlite": (("ox-sqlite",), ("fallible-iterator", "fallible-streaming-iterator", "bitflags", "chrono", "time",
                                      "jiff", "uuid", "url", "serde_json", "csv")),
 }

@@ -11,8 +11,16 @@ gates. Keep it plain: it is the first thing a new user reads.
 SQLite @SQLITE_VERSION@, translated to safe Rust, with SQLite's own API. The
 database engine and its C API are Rust code, and the crate's root says
 `#![forbid(unsafe_code)]`: no `unsafe` anywhere in it. The operating system
-is reached through `std`, plus `nix` on Linux, and `file-guard` and `jiff`
-on Windows.
+is reached through `std`, and on Windows also `file-guard` and `jiff`.
+
+**On Linux, do not open a database that your program is using with another
+SQLite program** (the `sqlite3` tool, Python, any program with SQLite in C),
+unless you turn on the feature `fcntl_locks`. By default the crate locks files
+with what Rust's standard library has, and those locks say nothing to SQLite in
+C: with a rollback journal, SQLite's default, both would write at once, which
+can lose or damage data. A file in WAL mode is kept from others ("Files", below). With
+`fcntl_locks` the locks are SQLite's own; its price is the crate `nix`, which
+has `unsafe` code. macOS and Windows are not concerned.
 
 For rusqlite's API over the same engine, use
 [ox-rusqlite](@REPO_URL@/tree/main/ox-rusqlite), which is built on this
@@ -80,8 +88,9 @@ access outside that memory and a handle used after its object was freed
 stop with a panic; a bug that stays inside the engine's memory can spoil
 the engine's own data, as it would in C, and nothing else.
 There is no `unsafe` code in the crate, the runtime included: files and
-locks go through `std` (on macOS the lock is `flock`), `nix` on Linux
-(`F_OFD_*` locks), `file-guard` byte-range locking on Windows. Local time is the
+locks go through `std` (its lock is `flock`), and `file-guard` byte-range
+locking on Windows; with the feature `fcntl_locks`, on Linux, through `nix`
+(`F_OFD_*` locks). Local time is the
 runtime's own; on Windows `jiff` and `jiff-tzdb` name the system's zone and
 bring the zones' data. Those are its only dependencies.
 Nothing in the crate is written by hand. A new SQLite release is a new run
@@ -103,11 +112,13 @@ its methods. It covers @API_TYPED@ functions, every function of `sqlite3.h`
 that this configuration builds, and each one is called by a test. Use it
 when you are porting C code, or need what rusqlite's API does not offer.
 
+### Files
+
 One process uses a database file at a time: while a `Library` has a file
 open, another process (the `sqlite3` tool included) is refused it. Inside
 the process any number of libraries can have it open, or attached, in WAL
 mode too: they wait for each other's locks as processes do. A file that is
-not in WAL mode is shared with other processes, by SQLite's own locks, where
+not in WAL mode is shared with other processes, by its locks, where
 it is opened read-only or with the `unix` VFS, and no connection of the
 process has it open in the default way.
 
@@ -123,6 +134,16 @@ As in SQLite, a file in WAL mode has a `-shm` file beside it, also in the
 default way: where that cannot be made, in a directory that cannot be
 written, even a read fails (`SQLITE_READONLY`, or `SQLITE_CANTOPEN` if a log
 was left there).
+
+On Linux, without the feature `fcntl_locks`, SQLite programs in C do not see
+these locks. A file such a program has locked when a library asks for it is
+refused (SQLITE_BUSY). A file in WAL mode is kept from those that come later:
+they get "unable to open database file", because its `-shm` file is a symbolic
+link meanwhile. If the program is killed, the link stays, until a library opens
+and closes the file, or you delete the `-shm` file. Nothing keeps out a program
+that opens a file with a rollback journal later, or that opens a WAL file in
+SQLite's exclusive locking mode. The lock is on the whole file: of processes
+that share one, one writes only while no other reads.
 
 ## Tested
 
@@ -156,8 +177,7 @@ an FTS5 tokenizer and a page cache written in safe Rust.
   the engine with `opt-level = 1` (`[profile.dev.package.ox-sqlite]`).
 - Self-contained: the safe runtime (`crt`) is folded inside `src/crt/` (with
   its Linux x86-64 guest ABI mapping in `src/crt/linux_abi.rs`). Only
-  `nix` on Linux, and `file-guard`, `jiff` and `jiff-tzdb` (local time) on
-  Windows are required.
+  `file-guard`, `jiff` and `jiff-tzdb` (local time) on Windows are required.
 
 ## Configuration
 
