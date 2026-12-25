@@ -4618,9 +4618,11 @@ mod plat {
     /// differ in a set-user-id program only.)
     pub fn access(m: &mut M, p: Ptr, mode: i32) -> i32 {
         let b = path(m, p);
-        match on(&own_path(m, &b, false), |p| may(p, mode)) {
-            Ok(()) => 0,
-            Err(e) => fail(m, errno_of(&e)),
+        match on(&own_path(m, &b, false), |p| may(p, mode)).map_err(|e| errno_of(&e)) {
+            // (`may` opens what it is asked about, access(2) nothing: that there
+            // is no descriptor left forbids nothing, and is said to who opens it)
+            Ok(()) | Err(abi::EMFILE | abi::ENFILE) => 0,
+            Err(e) => fail(m, e),
         }
     }
 
