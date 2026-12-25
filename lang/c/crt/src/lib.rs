@@ -2775,6 +2775,45 @@ mod tests {
         if r == 0 { Ok(ty) } else { Err(m.ld::<i32>(m.errno())) }
     }
 
+    /// A database without pages: a program in C that has committed while the
+    /// journal was brought to the disk keeps what it wrote, also when the journal
+    /// is rolled back later; the instance's own first pages are in nobody's way.
+    #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+    #[test]
+    fn the_first_pages_are_not_written_over_anothers() {
+        let _p = processes();
+        use libc::{F_RDLCK, F_SETLK, F_WRLCK, O_CREAT, O_RDWR};
+        let path = std::env::temp_dir().join(format!("crt-first-pages-{}", std::process::id()));
+        for (theirs, by) in [(false, posix::fsync as fn(&mut [u8], &mut Core, i32) -> i32), (true, posix::fsync), (true, posix::fdatasync)] {
+            std::fs::write(&path, "").unwrap();
+            let mut a = instance(&path, O_RDWR);
+            for (ty, at, n) in [(F_RDLCK, 2, 510), (F_WRLCK, 1, 1), (F_WRLCK, 2, 510)] {
+                assert_eq!(lock(&mut a, F_SETLK, ty, 0x4000_0000 + at, n), Ok(ty));
+            }
+            let (mem, core) = (&mut a.0, &mut a.1.core);
+            let name = core.new_cstr(mem, format!("{}-journal", path.display()).as_bytes());
+            let mode = core.malloc(mem, 8);
+            mem.st(mode, 0o600i32);
+            let journal = posix::open(mem, core, name, O_RDWR | O_CREAT, mode);
+            assert!(journal >= 0);
+            let page = core.malloc(mem, 512);
+            assert_eq!(posix::pwrite64(mem, core, journal, page, 512, 0), 512);
+            if theirs {
+                std::fs::write(&path, [7; 512]).unwrap();
+            }
+            assert_eq!(by(mem, core, journal), if theirs { -1 } else { 0 });
+            let own = std::fs::read_dir(format!("{}-journal", path.display())).unwrap().next().unwrap().unwrap();
+            assert_eq!(own.metadata().unwrap().len(), if theirs { 0 } else { 512 });
+            if !theirs {
+                assert_eq!(posix::pwrite64(mem, core, a.2, page, 512, 0), 512);
+                assert_eq!(by(mem, core, journal), 0);
+            }
+            drop(a);
+        }
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(format!("{}-journal", path.display()));
+    }
+
     #[test]
     fn a_librarys_instances_lock_a_file_as_processes() {
         let _p = processes();

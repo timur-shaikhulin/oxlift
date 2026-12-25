@@ -3221,6 +3221,19 @@ pub(super) mod shared {
             if came || self.begun && !begins { Err(abi::EAGAIN) } else { Ok(()) }
         }
 
+        /// The instance `owner` has its journal on the disk, which took a while,
+        /// and is about to write to the database. If that had no pages a program
+        /// may have come since the lock (`guard_without_pages`). An error then: no
+        /// wait helps, as SQLite has gone too far.
+        #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+        fn may_begin(&mut self, owner: u64) -> Result<(), i32> {
+            if self.guard.is_none() || self.begun || !self.writing(owner, 0, i64::MAX) {
+                return Ok(());
+            }
+            let came = super::foreign::locks_of(self.id, true)?;
+            if came || self.has_pages() { Err(abi::EIO) } else { Ok(()) }
+        }
+
         /// Puts the guard there, and looks for programs that began before: also
         /// for those that only read, which have looked for the journal already
         /// and may write next. Refused, there is none: it would be taken for
@@ -4157,6 +4170,21 @@ pub(super) mod shared {
         #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
         pub fn is_of_log(&self, read: impl Fn(u64) -> Option<[u8; 8]>) -> bool {
             locked(&self.file.state).index.parts.first().is_none_or(|p| is_logs(&p[..HEAD], read))
+        }
+
+        /// `State::may_begin`.
+        #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+        pub fn may_begin(&self) -> Result<(), i32> {
+            if self.is_copy() { Ok(()) } else { locked(&self.file.state).may_begin(self.owner) }
+        }
+
+        /// The instance has written to the file: the pages of a database are its
+        /// own.
+        #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+        pub fn has_written(&self) {
+            if !self.is_index() {
+                locked(&self.file.state).begun = true;
+            }
         }
 
         /// Where the library's journal of the database is, whose name for
@@ -5207,6 +5235,10 @@ mod plat {
         let r = if off < 0 { Err(abi::EINVAL) } else { with_file(m, fd, |f| f.write_at(&v, off as u64)) };
         if let Ok(k) = r {
             sync_maps(m, fd, off, &v[..k]);
+            #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+            if let Some((u, _)) = in_use(&m.posix, fd) {
+                u.has_written();
+            }
         }
         ret_n(m, r)
     }
@@ -5290,8 +5322,26 @@ mod plat {
             let r = sync_folder(m, fd, &dir);
             return ret0(m, r);
         }
-        let r = with_file(m, fd, |f| f.sync_all());
+        let r = with_file(m, fd, |f| f.sync_all()).and_then(|()| journal_synced(m, fd));
         ret0(m, r)
+    }
+
+    /// The file was synced. If it is the library's journal, the database is
+    /// written next: not if another program has come (`shared::Use::may_begin`).
+    /// The journal says then that the database had no pages, and is emptied: it is
+    /// needed for nothing, and never to take the other program's away.
+    fn journal_synced(m: &Core, fd: i32) -> Result<(), i32> {
+        #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+        if let Some((_, name)) = m.posix.names.iter().find(|(f, _)| *f == fd)
+            && let Some(db) = name.strip_suffix(foreign::JOURNAL.as_bytes())
+            && let Some(u) = used_by_name(m, db)
+        {
+            return u.may_begin().inspect_err(|_| {
+                let _ = with_file(m, fd, |f| f.set_len(0));
+            });
+        }
+        let _ = (m, fd);
+        Ok(())
     }
 
     /// SQLite syncs the folder its journal is in, for the names in it. The
@@ -5318,7 +5368,7 @@ mod plat {
     }
 
     pub fn fdatasync(m: &mut M, fd: i32) -> i32 {
-        let r = with_file(m, fd, |f| f.sync_data());
+        let r = with_file(m, fd, |f| f.sync_data()).and_then(|()| journal_synced(m, fd));
         ret0(m, r)
     }
 
