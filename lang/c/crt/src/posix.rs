@@ -209,6 +209,9 @@ pub struct State {
     /// synced (`fsync`)
     #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
     changed: Vec<std::path::PathBuf>,
+    /// the folder that was synced before SQLite asks for it (`journal_synced`)
+    #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+    synced: Option<std::path::PathBuf>,
     /// journals in a guard that another build left, by their names for SQLite
     #[cfg(all(target_os = "linux", feature = "byte_range_locks"))]
     journals: Vec<(Vec<u8>, std::path::PathBuf)>,
@@ -3221,13 +3224,19 @@ pub(super) mod shared {
             if came || self.begun && !begins { Err(abi::EAGAIN) } else { Ok(()) }
         }
 
+        /// Whether the instance `owner` writes to a database that has no pages.
+        #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+        fn begins_pages(&self, owner: u64) -> bool {
+            self.guard.is_some() && !self.begun && self.writing(owner, 0, i64::MAX)
+        }
+
         /// The instance `owner` has its journal on the disk, which took a while,
         /// and is about to write to the database. If that had no pages a program
         /// may have come since the lock (`guard_without_pages`). An error then: no
         /// wait helps, as SQLite has gone too far.
         #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
         fn may_begin(&mut self, owner: u64) -> Result<(), i32> {
-            if self.guard.is_none() || self.begun || !self.writing(owner, 0, i64::MAX) {
+            if !self.begins_pages(owner) {
                 return Ok(());
             }
             let came = super::foreign::locks_of(self.id, true)?;
@@ -4176,6 +4185,11 @@ pub(super) mod shared {
         #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
         pub fn is_of_log(&self, read: impl Fn(u64) -> Option<[u8; 8]>) -> bool {
             locked(&self.file.state).index.parts.first().is_none_or(|p| is_logs(&p[..HEAD], read))
+        }
+
+        #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+        pub fn begins_pages(&self) -> bool {
+            !self.is_copy() && locked(&self.file.state).begins_pages(self.owner)
         }
 
         /// `State::may_begin`.
@@ -5321,11 +5335,12 @@ mod plat {
 
     pub fn fsync(m: &mut M, fd: i32) -> i32 {
         #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
-        if !m.posix.changed.is_empty()
+        if (!m.posix.changed.is_empty() || m.posix.synced.is_some())
             && let Some(dir) = m.posix.names.iter().find(|(f, _)| *f == fd).map(|(_, n)| os_path_buf(n))
             && with_file(m, fd, |f| f.metadata()).is_ok_and(|md| md.is_dir())
         {
-            let r = sync_folder(m, fd, &dir);
+            let early = m.posix.synced.take().is_some_and(|d| d == dir);
+            let r = if early && m.posix.changed.is_empty() { Ok(()) } else { lock_file(m, fd).and_then(|f| sync_folder(m, &f, &dir)) };
             return ret0(m, r);
         }
         let r = with_file(m, fd, |f| f.sync_all()).and_then(|()| journal_synced(m, fd));
@@ -5336,12 +5351,21 @@ mod plat {
     /// written next: not if another program has come (`shared::Use::may_begin`).
     /// The journal says then that the database had no pages, and is emptied: it is
     /// needed for nothing, and never to take the other program's away.
-    fn journal_synced(m: &Core, fd: i32) -> Result<(), i32> {
+    ///
+    /// SQLite syncs a new journal's folder after it, does not ask whether that
+    /// failed, and writes the database next. So that is done before the look.
+    fn journal_synced(m: &mut Core, fd: i32) -> Result<(), i32> {
         #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
         if let Some((_, name)) = m.posix.names.iter().find(|(f, _)| *f == fd)
             && let Some(db) = name.strip_suffix(foreign::JOURNAL.as_bytes())
-            && let Some(u) = used_by_name(m, db)
+            && let Some(u) = used_by_name(m, db).filter(|u| u.begins_pages()).cloned()
         {
+            if !m.posix.changed.is_empty()
+                && let Some(dir) = os_path_buf(name).parent().map(|d| d.to_owned())
+                && File::open(&dir).is_ok_and(|f| sync_folder(m, &f, &dir).is_ok())
+            {
+                m.posix.synced = Some(dir);
+            }
             return u.may_begin().inspect_err(|_| {
                 let _ = with_file(m, fd, |f| f.set_len(0));
             });
@@ -5354,7 +5378,7 @@ mod plat {
     /// journal is in a folder in that one (`foreign`): so that is synced, and
     /// the other one only if something changed there too.
     #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
-    fn sync_folder(m: &mut Core, fd: i32, dir: &std::path::Path) -> Result<(), i32> {
+    fn sync_folder(m: &mut Core, f: &File, dir: &std::path::Path) -> Result<(), i32> {
         let is_guard = |d: &std::path::Path| d.as_os_str().as_encoded_bytes().ends_with(foreign::JOURNAL.as_bytes());
         let mut only = false;
         for d in m.posix.changed.iter().filter(|d| is_guard(d)) {
@@ -5366,7 +5390,7 @@ mod plat {
             }
         }
         if !only || m.posix.changed.iter().any(|d| d == dir) {
-            with_file(m, fd, |f| f.sync_all())?;
+            f.sync_all().map_err(|e| errno_of(&e))?;
             uses(&m.posix).for_each(|u| u.is_lasting(dir));
         }
         m.posix.changed.retain(|d| d != dir && !is_guard(d));

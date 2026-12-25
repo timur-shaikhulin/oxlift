@@ -231,8 +231,12 @@ things under one name are kept apart or are an error too. The gate
   same is looked at each time its journal has been synced, which takes
   milliseconds after the last lock: that sync fails then, before SQLite writes the
   database, and the journal, by which the pages would be rolled back to none, is
-  emptied. What is left is C coming between that look and the first page
-  written.) A journal that C
+  emptied. The journal's folder is synced before that look, not when SQLite asks
+  for it, since SQLite does not ask whether that failed. What is left is C coming
+  between that look and the first page written, a kill between C's commit and the
+  look, which leaves a journal that says there were no pages, and
+  `locking_mode=EXCLUSIVE`, where a transaction after one that was rolled back
+  asks for no lock.) A journal that C
   left is taken into such a folder in one step, by a link that is renamed over
   the journal (`app.db-journal` leads to the folder `app.db-ox-jrn0` then); what
   has `-ox-` in its name so and nothing leads to was left by a crash in that step,
