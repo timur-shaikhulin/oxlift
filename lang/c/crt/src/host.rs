@@ -520,10 +520,10 @@ mod against_the_system {
             nix::fcntl::fcntl(&g, nix::fcntl::FcntlArg::F_OFD_SETLK(&fl)).unwrap();
         };
         f.try_lock().unwrap();
-        assert!(!foreign::locks(&f, true));
+        assert_eq!(foreign::locks(&f, true), Ok(false));
         for (ty, reading, any) in [(nix::libc::F_RDLCK, false, true), (nix::libc::F_WRLCK, true, true), (nix::libc::F_UNLCK, false, false)] {
             lock(ty);
-            assert_eq!((foreign::locks(&f, false), foreign::locks(&f, true)), (reading, any), "{ty}");
+            assert_eq!((foreign::locks(&f, false), foreign::locks(&f, true)), (Ok(reading), Ok(any)), "{ty}");
         }
         std::fs::remove_file(&p).unwrap();
         // a file system whose files have another device there than `stat` says

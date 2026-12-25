@@ -237,7 +237,9 @@ things under one name are kept apart or are an error too. The gate
   same is so of a journal kept for the next transaction (`journal_mode=PERSIST`),
   which is set aside there for a moment. A program that has come and gone is known
   by the time at which the database was written, where the file system's clock is
-  as fine as it seems (parts of a second, else two seconds). Not seen, so not to be shared without the feature, is a program in
+  as fine as it seems (parts of a second, else two seconds). Where the system
+  cannot be asked for locks, as no descriptor is left, nobody goes on, and it is
+  an error at once (SQLITE_IOERR_LOCK), not a lock to wait for. Not seen, so not to be shared without the feature, is a program in
   another container, or on the host of one: /proc/locks has only the processes of
   one's own namespace of numbers, and a database file mounted alone has another
   folder beside it. Nothing tells such a database from one that a container keeps

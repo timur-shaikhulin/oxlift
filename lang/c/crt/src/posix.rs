@@ -307,29 +307,45 @@ pub(super) mod foreign {
         Ok(String::from_utf8_lossy(&all).into_owned())
     }
 
+    /// What one of the next says, or the errno with which it could not look: no
+    /// descriptor is left, say. Then nobody goes on as if there were no lock;
+    /// but it is no lock either, for which SQLite would wait.
+    type Known = std::result::Result<bool, i32>;
+
     /// Whether another program has a lock by `fcntl` on the file, one that
     /// writes or (`any`) also one that reads. Not known where there is no
-    /// /proc, and not of programs whose processes this one cannot see. (/proc
-    /// cannot be read now: it has.)
+    /// /proc, and not of programs whose processes this one cannot see.
     #[cold]
-    pub fn locks(f: &File, any: bool) -> bool {
-        f.metadata().is_ok_and(|md| locks_of((md.dev(), md.ino()), any))
+    pub fn locks(f: &File, any: bool) -> Known {
+        let md = f.metadata().map_err(not_seen)?;
+        locks_of((md.dev(), md.ino()), any)
     }
 
     /// `locks` on the file `id`.
     #[cold]
-    pub fn locks_of(id: (u64, u64), any: bool) -> bool {
-        proc_locks().map_or(true, |all| found(&all, id.0, id.1, std::process::id(), any))
+    pub fn locks_of(id: (u64, u64), any: bool) -> Known {
+        let all = proc_locks().map_err(not_seen)?;
+        Ok(found(&all, id.0, id.1, std::process::id(), any))
     }
 
     /// Whether another process of this library's has a lock on the file, of
-    /// which this one has one to read. (Not known: it has.)
+    /// which this one has one to read.
     #[cold]
-    pub fn shares(f: &File) -> bool {
-        let (Ok(md), Ok(all)) = (f.metadata(), proc_locks()) else { return true };
+    pub fn shares(f: &File) -> Known {
+        let md = f.metadata().map_err(not_seen)?;
+        let all = proc_locks().map_err(not_seen)?;
         let own = format!(" {} ", std::process::id());
         let ours = |l: &&str| l.contains(" FLOCK ") && l.contains(&format!(":{} ", md.ino()));
-        all.lines().filter(ours).any(|l| !l.contains(&own))
+        Ok(all.lines().filter(ours).any(|l| !l.contains(&own)))
+    }
+
+    /// The errno of `Known`: none that says that a lock was refused.
+    fn not_seen(e: std::io::Error) -> i32 {
+        match abi::errno_from_io(&e) {
+            abi::EMFILE => abi::EMFILE,
+            abi::ENFILE => abi::ENFILE,
+            _ => abi::EIO,
+        }
     }
 
     /// `locks` in the text of /proc/locks, whose lines are
@@ -928,7 +944,7 @@ pub(super) mod foreign {
     fn replace(db: &File, at: &Path, alone: bool) -> std::result::Result<bool, i32> {
         use std::os::unix::fs::OpenOptionsExt;
         let Some(was) = stamp(db) else { return Ok(true) };
-        if locks(db, true) {
+        if locks(db, true)? {
             return Err(abi::EAGAIN);
         }
         let mut o = std::fs::OpenOptions::new();
@@ -1018,7 +1034,7 @@ pub(super) mod foreign {
         let Ok(barred) = Barred::new(journal, at) else { return Ok(true) };
         step("cold: barred");
         if barred.holds {
-            if locks(db, true) {
+            if locks(db, true)? {
                 return Err(abi::EAGAIN);
             }
             // (one that is gone by now may have used it: then it is not cold any
@@ -1037,7 +1053,8 @@ pub(super) mod foreign {
         }
         step("cold: aside");
         let made = std::fs::create_dir(at).is_ok();
-        if locks(db, true) || is_needed(&aside, db) {
+        // (not known: one may have)
+        if locks(db, true).unwrap_or(true) || is_needed(&aside, db) {
             // (a program came meanwhile, and may have opened it for its own; or
             // it was killed since)
             if made {
@@ -1097,7 +1114,8 @@ pub(super) mod foreign {
         // who has: until the end of this function)
         let _barred = Barred::new(journal, at);
         step("hot: barred");
-        let came = || locks(db, true) || stamp(db) != Some(was);
+        // (not known: one may have)
+        let came = || locks(db, true).unwrap_or(true) || stamp(db) != Some(was);
         let before = came();
         let is_it = journal.metadata().is_ok_and(|md| is_same(at, &md));
         step("hot: looked");
@@ -1290,11 +1308,11 @@ pub(super) mod foreign {
                     f
                 })
                 .collect();
-            assert!(proc_locks().unwrap().len() > 3 * 4096 && !locks(&open(&a), true));
+            assert!(proc_locks().unwrap().len() > 3 * 4096 && locks(&open(&a), true) == Ok(false));
             let c = c_locks(&a, nix::libc::F_RDLCK);
-            assert!(locks(&open(&a), true) && !locks(&open(&a), false));
+            assert_eq!((locks(&open(&a), true), locks(&open(&a), false)), (Ok(true), Ok(false)));
             drop((c, held));
-            assert!(!locks(&open(&a), true));
+            assert_eq!(locks(&open(&a), true), Ok(false));
         }
 
         /// The name says of a file whose number was given again that it is
@@ -2278,7 +2296,7 @@ pub(super) mod shared {
                 // is in the middle of reading. So who can write a database has
                 // it for itself from the start, also to read; and one that a
                 // reader has is asked for only if nobody else has it.
-                if self.mode == LockMode::Shared && want == LockMode::Exclusive && super::foreign::shares(&self.os) {
+                if self.mode == LockMode::Shared && want == LockMode::Exclusive && super::foreign::shares(&self.os)? {
                     return Err(abi::EAGAIN);
                 }
                 if want == LockMode::None {
@@ -2316,9 +2334,12 @@ pub(super) mod shared {
                 // another program that reads. A database's first lock: after
                 // the guard is there, `keep_out`)
                 let later = self.database && self.guard.is_none() && super::foreign::is_database(start, end);
-                if needs > self.needs && !later && super::foreign::locks(&self.os, needs == LockMode::Exclusive) {
-                    let _ = super::apply_std_lock(&self.os, want, self.mode);
-                    return Err(abi::EAGAIN);
+                if needs > self.needs && !later {
+                    let r = super::foreign::locks(&self.os, needs == LockMode::Exclusive);
+                    if r != Ok(false) {
+                        let _ = super::apply_std_lock(&self.os, want, self.mode);
+                        return Err(r.err().unwrap_or(abi::EAGAIN));
+                    }
                 }
                 self.needs = needs;
             }
@@ -2335,7 +2356,7 @@ pub(super) mod shared {
             // journal may be the one it writes, and is not to be rolled back)
             #[cfg(target_os = "linux")]
             if self.database && self.guard.is_none() && had != LockMode::None && super::foreign::is_database(start, end)
-                && super::foreign::locks(&self.os, false)
+                && super::foreign::locks(&self.os, false)?
             {
                 return Err(abi::EIO);
             }
@@ -2360,7 +2381,7 @@ pub(super) mod shared {
             }
             let want = if ty == abi::F_RDLCK { LockMode::Shared } else { LockMode::Exclusive };
             #[cfg(target_os = "linux")]
-            if super::foreign::locks(&self.os, want == LockMode::Exclusive) {
+            if super::foreign::locks(&self.os, want == LockMode::Exclusive)? {
                 return Ok(abi::F_WRLCK);
             }
             match super::apply_std_lock(&self.os, had, want) {
@@ -2519,9 +2540,12 @@ pub(super) mod shared {
                 use super::{foreign, LockMode};
                 super::apply_std_lock(&self.os, LockMode::None, self.mode)?;
                 self.guard.take_if(|g| !g.reopen());
-                if self.needs != LockMode::None && foreign::locks(&self.os, true) {
-                    let _ = self.os.unlock();
-                    return Err(abi::EAGAIN);
+                if self.needs != LockMode::None {
+                    let r = foreign::locks(&self.os, true);
+                    if r != Ok(false) {
+                        let _ = self.os.unlock();
+                        return Err(r.err().unwrap_or(abi::EAGAIN));
+                    }
                 }
                 Ok(())
             }
@@ -2822,7 +2846,7 @@ pub(super) mod shared {
                     if !self.begun {
                         self.begun = self.os.metadata().is_ok_and(|md| md.len() > 0);
                     }
-                    if write && (!self.begun || g.linked) && foreign::locks_of(self.id, true) { Err(abi::EAGAIN) } else { Ok(()) }
+                    if write && (!self.begun || g.linked) && foreign::locks_of(self.id, true)? { Err(abi::EAGAIN) } else { Ok(()) }
                 }
                 None => self.guard_anew(alone),
             }
@@ -2838,7 +2862,7 @@ pub(super) mod shared {
             use super::foreign;
             // (a program that writes would be in trouble by a guard that comes
             // and goes: where there was one, it is looked for first)
-            if self.met && foreign::locks_of(self.id, true) {
+            if self.met && foreign::locks_of(self.id, true)? {
                 return Err(abi::EAGAIN);
             }
             // (no name: no other program opens it)
@@ -2849,10 +2873,11 @@ pub(super) mod shared {
                 self.guard = foreign::Guard::take(&self.os, &md, at.as_ref(), alone).inspect_err(|_| self.met = true)?;
                 self.left = self.guard.is_none() && !alone && std::path::Path::new(&at).is_file();
             }
-            self.met = foreign::locks_of(self.id, true);
+            let known = foreign::locks_of(self.id, true);
+            self.met = known != Ok(false);
             if self.met {
                 self.let_in();
-                return Err(abi::EAGAIN);
+                return Err(known.err().unwrap_or(abi::EAGAIN));
             }
             Ok(())
         }
