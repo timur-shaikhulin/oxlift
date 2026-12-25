@@ -12995,10 +12995,10 @@ index 0000000000..9905cd351a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..105aabf952
+index 0000000000..a8b2026b77
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,11666 @@
+@@ -0,0 +1,11674 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -23533,12 +23533,14 @@ index 0000000000..105aabf952
 +            self.idx_num = idx_num;
 +        }
 +
-+        /// The plan's text (a copy in the library's memory).
++        /// The plan's text (a copy in the library's memory; a NUL in it
++        /// becomes `␀`, as in rusqlite).
 +        pub fn set_idx_str(&mut self, idx_str: &str) {
-+            self.idx_str = Some(CString::new(idx_str.replace('\0', "")).unwrap_or_default());
++            self.idx_str = Some(CString::new(idx_str.replace('\0', "␀")).unwrap_or_default());
 +        }
 +
-+        /// The plan's text (a copy in the library's memory).
++        /// The plan's text (a copy in the library's memory). `filter` gets it
++        /// as a `&str`: what is not UTF-8 in it becomes `U+FFFD`.
 +        pub fn set_idx_cstr(&mut self, idx_str: &'static CStr) {
 +            self.idx_str = Some(idx_str.to_owned());
 +        }
@@ -23800,6 +23802,12 @@ index 0000000000..105aabf952
 +        catch_unwind(AssertUnwindSafe(f)).unwrap_or(Err(Error::UnwindingPanic))
 +    }
 +
++    /// An error's text for the library: a NUL in it becomes `␀`, as in
++    /// rusqlite.
++    fn error_text(msg: &str) -> CString {
++        CString::new(msg.replace('\0', "␀")).unwrap_or_default()
++    }
++
 +    /// An error as the table's message, and its code.
 +    fn vtab_error(l: &mut Lib, vt: Option<Handle<capi::sqlite3_vtab>>, err: Error) -> i32 {
 +        let (code, msg) = match err {
@@ -23811,7 +23819,7 @@ index 0000000000..105aabf952
 +                l1::free(l, Some(prev.cast()));
 +                l.view_mut(vt).set_zErrMsg(None);
 +            }
-+            let b = CString::new(msg.replace('\0', "")).unwrap_or_default();
++            let b = error_text(&msg);
 +            let b = b.as_bytes_with_nul();
 +            if let Some(p) = l1::malloc64(l, b.len() as u64) {
 +                l.alloc_bytes(p, b.len()).copy_from_slice(b);
@@ -23875,7 +23883,7 @@ index 0000000000..105aabf952
 +                        Error::SqliteFailure(e, s) => (e.extended_code, s),
 +                        e => (l1::ERROR, Some(e.to_string())),
 +                    };
-+                    *err = msg.and_then(|m| CString::new(m).ok());
++                    *err = msg.map(|m| error_text(&m));
 +                    code
 +                }
 +            }
@@ -24035,7 +24043,7 @@ index 0000000000..105aabf952
 +                        .iter()
 +                        .map(|&v| l1::value_pointer(l, v, Some(array::ARRAY_TYPE)).and_then(|p| p.downcast_ref::<Arc<Vec<Value>>>()).cloned())
 +                        .collect();
-+                    let idx_str = idx_str.and_then(|s| s.to_str().ok()).map(str::to_owned);
++                    let idx_str = idx_str.map(|s| s.to_string_lossy().into_owned());
 +                    let mut g = st_filter.lock().unwrap_or_else(|e| e.into_inner());
 +                    let Some(c) = g.cursors.get_mut(&cur) else { return l1::MISUSE };
 +                    let r = {
