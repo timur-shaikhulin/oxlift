@@ -12995,10 +12995,10 @@ index 0000000000..9905cd351a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..a07833b041
+index 0000000000..21ad06cc4c
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,11719 @@
+@@ -0,0 +1,11724 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -19142,6 +19142,11 @@ index 0000000000..a07833b041
 +    }
 +
 +    fn acc_key(l: &mut Lib, ctx: l1::Ctx, make: bool, next: &mut u64) -> u64 {
++        // (to ask for memory makes it, and a group with memory is finalized: by a
++        // size of 0 only what a step has made is found)
++        if !make && l1::aggregate_context(l, ctx, 0).is_none() {
++            return 0;
++        }
 +        let Some(b) = l1::aggregate_context(l, ctx, 8) else { return 0 };
 +        let Some(k) = b.get(..8).map(|x| u64::from_le_bytes(x.try_into().unwrap())) else { return 0 };
 +        if k == 0 && make {

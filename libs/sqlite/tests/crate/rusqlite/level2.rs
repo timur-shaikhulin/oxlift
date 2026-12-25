@@ -408,6 +408,68 @@ fn scalar_aggregate_and_window_functions() -> Result<()> {
     Ok(())
 }
 
+/// `finalize` is not called for a partition whose frames are all empty, as in
+/// rusqlite, and is for one with rows and for an aggregate over none
+/// (ox-sqlite issue 259).
+#[test]
+fn a_window_without_rows_is_not_finalized() -> Result<()> {
+    use ::ox_rusqlite::functions::{Aggregate, Context, FunctionFlags, WindowAggregate};
+    use std::sync::{Arc, Mutex};
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<String>>>);
+    impl Log {
+        fn say(&self, s: String) {
+            self.0.lock().unwrap().push(s);
+        }
+    }
+    impl Aggregate<i64, Option<i64>> for Log {
+        fn init(&self, _: &mut Context<'_>) -> Result<i64> {
+            Ok(0)
+        }
+        fn step(&self, ctx: &mut Context<'_>, acc: &mut i64) -> Result<()> {
+            *acc += ctx.get::<i64>(0)?;
+            self.say(format!("step {acc}"));
+            Ok(())
+        }
+        fn finalize(&self, _: &mut Context<'_>, acc: Option<i64>) -> Result<Option<i64>> {
+            self.say(format!("end {acc:?}"));
+            Ok(acc)
+        }
+    }
+    impl WindowAggregate<i64, Option<i64>> for Log {
+        fn value(&self, acc: Option<&mut i64>) -> Result<Option<i64>> {
+            self.say(format!("value {acc:?}"));
+            Ok(acc.copied())
+        }
+        fn inverse(&self, ctx: &mut Context<'_>, acc: &mut i64) -> Result<()> {
+            *acc -= ctx.get::<i64>(0)?;
+            self.say(format!("back {acc}"));
+            Ok(())
+        }
+    }
+    let db = conn();
+    let log = Log::default();
+    db.create_window_function("w", 1, FunctionFlags::default(), log.clone())?;
+    db.execute_batch("CREATE TABLE t(p, i, x); INSERT INTO t VALUES (1, 1, 10), (2, 1, 20), (2, 2, 30)")?;
+    for (sql, gives, calls) in [
+        ("SELECT w(x) OVER (ORDER BY i ROWS BETWEEN 3 FOLLOWING AND 4 FOLLOWING) FROM t WHERE p = 2",
+         vec![None, None], "value None, value None"),
+        ("SELECT w(x) FILTER (WHERE x > 100) OVER (ORDER BY i) FROM t WHERE p = 2",
+         vec![None, None], "value None, value None"),
+        ("SELECT w(x) OVER (PARTITION BY p ORDER BY i ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING) FROM t ORDER BY p, i",
+         vec![None, None, Some(20)], "value None, value None, step 20, value Some(20), end Some(20)"),
+        ("SELECT w(x) OVER (ORDER BY i ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM t WHERE p = 2",
+         vec![Some(20), Some(30)], "step 20, value Some(20), back 0, step 30, value Some(30), end Some(30)"),
+        ("SELECT w(x) FROM t WHERE 0", vec![None], "end None"),
+        ("SELECT w(x) FROM t GROUP BY p ORDER BY p", vec![Some(10), Some(50)], "step 10, end Some(10), step 20, step 50, end Some(50)"),
+    ] {
+        log.0.lock().unwrap().clear();
+        let got: Vec<Option<i64>> = db.prepare(sql)?.query_map([], |r| r.get(0))?.collect::<Result<_>>()?;
+        assert_eq!((got, log.0.lock().unwrap().join(", ")), (gives, calls.to_owned()), "{sql}");
+    }
+    Ok(())
+}
+
 #[test]
 fn collations_and_hooks() -> Result<()> {
     use ::ox_rusqlite::hooks::{Action, AuthAction, Authorization};
