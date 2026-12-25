@@ -52,6 +52,20 @@ fn a_second_library_is_refused_the_name() -> Result<()> {
             refused(attach(&b, &name), &name);
             // (also written into the statement, each time, and in a script)
             refused(b.execute(&format!("attach database '{name}' as m"), []), &name);
+            let hex: String = name.bytes().map(|b| format!("{b:02x}")).collect();
+            let (start, end) = name.split_at(7);
+            for named in [
+                format!("[{name}]"), format!("`{name}`"), format!("('{name}')"), format!("x'{hex}'"), format!("CAST(x'{hex}' AS TEXT)"),
+                format!("'{start}' /* AS */ || '{end}'"), format!("(SELECT '{name}' AS n)"), format!("printf('%s', '{name}')"),
+            ] {
+                refused(b.execute(&format!("ATTACH DATABASE {named} AS m"), []), &name);
+            }
+            refused(b.execute("ATTACH ?1 AS m", [name.as_bytes()]), &name);
+            refused(b.execute("ATTACH ?1 || ?2 AS m", [start, end]), &name);
+            let mut again = b.prepare("ATTACH :name AS m")?;
+            refused(again.execute([&name]), &name);
+            refused(again.execute([&name]), &name);
+            drop(again);
             refused(b.execute_batch(&format!("CREATE TABLE IF NOT EXISTS f(x); ATTACH \"{name}\" AS m; CREATE TABLE m.t(x)")), &name);
             refused(Connection::open(&name), &name);
             assert_eq!((count(&a, "m.t")?, count(&b, "f")?), (1, 0));
@@ -88,6 +102,16 @@ fn a_name_however_it_is_written() -> Result<()> {
     // a connection opened with a shared cache attaches with one
     let c = Connection::open_with_flags("file:none?mode=memory", OpenFlags::default() | OpenFlags::SQLITE_OPEN_SHARED_CACHE)?;
     refused(attach(&c, "file:writ?mode=memory"), "writ");
+    // and by the VFS and the flags it was opened with
+    attach(&a, "file:/vfs?vfs=memdb").unwrap_err();
+    a.execute_batch("DETACH m; ATTACH 'file:/vfs?vfs=memdb' AS m")?;
+    let d = Connection::open_with_flags_and_vfs("/other", OpenFlags::default(), "memdb")?;
+    refused(attach(&d, "/vfs"), "/vfs");
+    refused(attach(&Connection::open("file:/third?vfs=memdb")?, "/vfs"), "/vfs");
+    a.execute_batch("DETACH m; ATTACH 'file:flag?mode=memory&cache=shared' AS m")?;
+    let flags = OpenFlags::default() | OpenFlags::SQLITE_OPEN_SHARED_CACHE | OpenFlags::SQLITE_OPEN_MEMORY;
+    refused(Connection::open_with_flags("file:flag", flags), "flag");
+    drop(Connection::open_with_flags("flag", flags)?);
     Ok(())
 }
 

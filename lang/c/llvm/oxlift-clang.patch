@@ -13060,10 +13060,10 @@ index 0000000000..9905cd351a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..36cfd63114
+index 0000000000..d0c6e2b2a1
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,12140 @@
+@@ -0,0 +1,12239 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -15167,30 +15167,30 @@ index 0000000000..36cfd63114
 +
 +/// By what the database that the library opens as `path` is shared, if it is one
 +/// in memory that others can have: the kind of sharing and its name. As the library
-+/// reads an address: its last parameter of a name counts, `%hh` is a byte.
-+fn memory_key(path: &CStr, shared_cache: bool, vfs: Option<&CStr>) -> Option<Vec<u8>> {
-+    let shares = OpenFlags::SQLITE_OPEN_SHARED_CACHE;
-+    let name = shared_memory_name(path, if shared_cache { shares } else { OpenFlags::empty() }, vfs)?;
-+    let p = path.to_bytes();
-+    let (mut mode, mut cache, mut in_vfs) = (None, None, vfs.map(|v| v.to_bytes().to_vec()));
-+    let is_uri = p.starts_with(b"file:");
-+    let query = p.split(|c| *c == b'#').next().and_then(|p| p.splitn(2, |c| *c == b'?').nth(1)).filter(|_| is_uri);
-+    for parameter in query.unwrap_or_default().split(|c| *c == b'&') {
-+        let (what, value) = parameter.split_at(parameter.iter().position(|c| *c == b'=').unwrap_or(parameter.len()));
-+        let value = decoded(value.strip_prefix(b"=").unwrap_or_default());
-+        match &decoded(what)[..] {
-+            b"mode" => mode = Some(value),
-+            b"cache" => cache = Some(value),
-+            b"vfs" => in_vfs = Some(value),
-+            _ => {}
-+        }
-+    }
-+    if in_vfs.is_some_and(|v| v == l1::SHARED_MEMORY_VFS.as_bytes()) {
++/// reads an address.
++fn memory_key(path: &CStr, flags: OpenFlags, vfs: Option<&CStr>) -> Option<Vec<u8>> {
++    let name = shared_memory_name(path, flags, vfs)?;
++    if vfs_of(path, vfs).is_some_and(|v| *v == *l1::SHARED_MEMORY_VFS.as_bytes()) {
 +        return name.starts_with(b"/").then(|| [b"vfs ", &name[..]].concat());
 +    }
-+    let is_memory = is_uri && (mode.is_some_and(|m| m == b"memory") || name == l1::MEMORY_DB.to_bytes());
-+    let is_shared = cache.map_or(shared_cache, |c| c == b"shared");
-+    (is_memory && is_shared).then(|| [b"cache ", &name[..]].concat())
++    let is = |what: &[u8], value: &[u8], flag| parameter(path, what).map_or(flags.contains(flag), |v| v == value);
++    let is_memory = path.to_bytes().starts_with(b"file:") && (is(b"mode", b"memory", OpenFlags::SQLITE_OPEN_MEMORY) || name == l1::MEMORY_DB.to_bytes());
++    (is_memory && is(b"cache", b"shared", OpenFlags::SQLITE_OPEN_SHARED_CACHE)).then(|| [b"cache ", &name[..]].concat())
++}
++
++/// The parameter `what` of the address `path`: the last of that name counts.
++fn parameter(path: &CStr, what: &[u8]) -> Option<Vec<u8>> {
++    let address = path.to_bytes().strip_prefix(b"file:")?.split(|c| *c == b'#').next()?;
++    let parameters = &address[address.iter().position(|c| *c == b'?')? + 1..];
++    parameters.rsplit(|c| *c == b'&').find_map(|p| {
++        let (name, value) = p.split_at(p.iter().position(|c| *c == b'=').unwrap_or(p.len()));
++        (decoded(name) == what).then(|| decoded(value.strip_prefix(b"=").unwrap_or_default()))
++    })
++}
++
++/// The name of the VFS that `path` is opened by, if it or the caller names one.
++fn vfs_of(path: &CStr, vfs: Option<&CStr>) -> Option<Vec<u8>> {
++    parameter(path, b"vfs").or_else(|| vfs.map(|v| v.to_bytes().to_vec()))
 +}
 +
 +/// `%hh` made the byte it is; a zero byte is the end.
@@ -15211,24 +15211,41 @@ index 0000000000..36cfd63114
 +    to
 +}
 +
-+/// What `sql`, an `ATTACH` with the parameters' values in it, attaches, if that is
-+/// written as a text.
-+fn attached_path(sql: &[u8]) -> Option<CString> {
++/// The expression by which `sql`, an `ATTACH`, names what it attaches: up to the
++/// `AS`.
++fn attached_expression(sql: &[u8]) -> &[u8] {
 +    let (_, rest) = first_name(sql);
 +    let (word, after) = first_name(rest);
-+    let rest = after_blanks(if word.eq_ignore_ascii_case(b"database") { after } else { rest });
-+    let (quote, mut text) = rest.split_first().filter(|(q, _)| matches!(q, b'\'' | b'"'))?;
++    let expression = after_blanks(if word.eq_ignore_ascii_case(b"database") { after } else { rest });
++    let (mut rest, mut depth) = (expression, 0);
++    while let Some(&c) = after_blanks(rest).first() {
++        rest = after_blanks(rest);
++        let (word, after) = first_name(rest);
++        if depth == 0 && matches!(c, b'a' | b'A') && word.eq_ignore_ascii_case(b"as") {
++            break;
++        }
++        depth += i32::from(c == b'(') - i32::from(c == b')');
++        rest = if after.len() < rest.len() { after } else { &rest[1..] };
++    }
++    &expression[..expression.len() - rest.len()]
++}
++
++/// `expression`, if it is one text or name in quotes: what is in them.
++fn quoted(expression: &[u8]) -> Option<CString> {
++    let (&quote, mut text) = expression.split_first().filter(|(q, _)| matches!(q, b'\'' | b'"' | b'`' | b'['))?;
++    let quote = if quote == b'[' { b']' } else { quote };
 +    let mut path = Vec::new();
 +    loop {
-+        let end = text.iter().position(|c| c == quote)?;
++        let end = text.iter().position(|c| *c == quote)?;
 +        path.extend_from_slice(&text[..end]);
 +        text = &text[end + 1..];
-+        if text.first() != Some(quote) {
-+            return CString::new(path).ok();
++        if quote == b']' || text.first() != Some(&quote) {
++            break;
 +        }
-+        path.push(*quote);
++        path.push(quote);
 +        text = &text[1..];
 +    }
++    if after_blanks(text).is_empty() { CString::new(path).ok() } else { None }
 +}
 +
 +/// What each process has one of. A child made by `fork` never touches its copy
@@ -15356,6 +15373,15 @@ index 0000000000..36cfd63114
 +        if timeout.is_zero() { Busy::No } else { Busy::Timeout(timeout) }
 +    }
 +
++    /// `wait` in a call of the library, which works between two waits: `spent`
++    /// is the time they took, without that work.
++    fn wait_in_call(&mut self, count: i32, spent: &mut std::time::Duration) -> bool {
++        let mut start = std::time::Instant::now().checked_sub(*spent);
++        let again = self.wait(count, &mut start);
++        *spent = start.map_or(*spent, |start| start.elapsed());
++        again
++    }
++
 +    /// Waits before the next try (`count` waits so far, since `start`,
 +    /// which the first sets), or says to give up.
 +    fn wait(&mut self, count: i32, start: &mut Option<std::time::Instant>) -> bool {
@@ -15457,8 +15483,8 @@ index 0000000000..36cfd63114
 +}
 +
 +/// The waits of a write that cannot be begun again, while it runs: how many
-+/// there were before, and since when.
-+type InCall = Arc<std::sync::Mutex<Option<(i32, Option<std::time::Instant>)>>>;
++/// there were before, and how long they and its own took.
++type InCall = Arc<std::sync::Mutex<Option<(i32, std::time::Duration)>>>;
 +
 +/// How long such a statement may wait with the instance held while others
 +/// want it: one of them may have to give the lock back.
@@ -15530,15 +15556,18 @@ index 0000000000..36cfd63114
 +        let (db, wanted, in_call, busy) = (self.db, self.busy_wanted.clone(), self.in_call.clone(), self.busy.clone());
 +        let (lost, instance) = (self.lost.clone(), Arc::downgrade(&self.lib.0));
 +        let (outside, interrupt) = (self.waits_outside.clone(), self.interrupt.clone());
-+        let since = std::sync::Mutex::new(None);
++        let spent = std::sync::Mutex::new(std::time::Duration::ZERO);
 +        l1::busy_handler(l, db, Some(Box::new(move |l: &mut Lib, count: i32| -> i32 {
-+            let wait = |count, start: &mut _| i32::from(busy.lock().unwrap_or_else(|e| e.into_inner()).wait(count, start));
-+            if !outside.load(std::sync::atomic::Ordering::Relaxed) {
-+                let mut since = since.lock().unwrap_or_else(|e| e.into_inner());
++            let wait = |count, spent: &mut std::time::Duration| i32::from(busy.lock().unwrap_or_else(|e| e.into_inner()).wait_in_call(count, spent));
++            let spent = || {
++                let mut spent = spent.lock().unwrap_or_else(|e| e.into_inner());
 +                if count == 0 {
-+                    *since = None;
++                    *spent = std::time::Duration::ZERO;
 +                }
-+                let again = wait(count, &mut since);
++                spent
++            };
++            if !outside.load(std::sync::atomic::Ordering::Relaxed) {
++                let again = wait(count, &mut spent());
 +                // (an interrupt does not end a wait, but the statement when it
 +                // has its lock)
 +                interrupt.give(l, db);
@@ -15547,20 +15576,18 @@ index 0000000000..36cfd63114
 +            // (the files of which a call that ends now gives the lock up that
 +            // keeps others out)
 +            let giving_up = files_of(l, db, |l, name, lock| lock == PENDING && l1::txn_state(l, db, Some(name)) != l1::TXN_WRITE);
-+            if let Some((before, start)) = &mut *in_call.lock().unwrap_or_else(|e| e.into_inner())
++            if let Some((before, spent)) = &mut *in_call.lock().unwrap_or_else(|e| e.into_inner())
 +                && (l1::get_autocommit(l, db) != 0 && l1::txn_state(l, db, None) == l1::TXN_WRITE
 +                    || !giving_up.is_empty() && !l.shares_files())
 +            {
-+                return wait(*before + count, start);
++                return wait(*before + count, spent);
 +            }
 +            if l.begun() && instance.upgrade().is_some_and(|i| i.can_wait_in_call(l, db)) {
-+                let mut since = since.lock().unwrap_or_else(|e| e.into_inner());
-+                let start = since.filter(|_| count > 0).unwrap_or_else(std::time::Instant::now);
-+                *since = Some(start);
-+                if start.elapsed() >= LONG && instance.upgrade().is_some_and(|i| !i.line().is_empty()) {
++                let mut spent = spent();
++                if *spent >= LONG && instance.upgrade().is_some_and(|i| !i.line().is_empty()) {
 +                    return 0;
 +                }
-+                return wait(count, &mut Some(start));
++                return wait(count, &mut spent);
 +            }
 +            *lost.lock().unwrap_or_else(|e| e.into_inner()) = giving_up.into_iter().map(|(_, f)| f).collect();
 +            wanted.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -15793,8 +15820,8 @@ index 0000000000..36cfd63114
 +    /// library's busy handler is the calling connection's
 +    lent_to_callback: bool,
 +    db: l1::Db,
-+    /// it was opened with a shared cache for each database (`memory_key`)
-+    shared_cache: bool,
++    /// the flags and the VFS it was opened with, by which it attaches others
++    opened: (OpenFlags, Option<CString>),
 +    path: Option<String>,
 +    transaction_behavior: Cell<TransactionBehavior>,
 +    closed: Cell<bool>,
@@ -16271,7 +16298,7 @@ index 0000000000..36cfd63114
 +            coll_needed: self.coll_needed.clone(),
 +            preparing: self.preparing.clone(),
 +            lent_to_callback: self.lent_to_callback,
-+            shared_cache: self.shared_cache,
++            opened: self.opened.clone(),
 +            db: self.db,
 +            path: self.path.clone(),
 +            transaction_behavior: Cell::new(self.transaction_behavior.get()),
@@ -16304,12 +16331,13 @@ index 0000000000..36cfd63114
 +        // one each)
 +        let crowded = !file.is_empty() && !lib.room_for_more();
 +        let key = shared_name(path, flags, vfs, file.clone()).or_else(|| crowded.then(|| file_key(file)));
-+        let shared_cache = flags.contains(OpenFlags::SQLITE_OPEN_SHARED_CACHE);
++        // (what it attaches is opened as it is)
++        let opened = (flags, vfs_of(path, vfs).and_then(|v| CString::new(v).ok()));
 +        let Some(key) = key else {
-+            return Connection::with(LibCell::new(lib, false), first, shared_cache);
++            return Connection::with(LibCell::new(lib, false), first, opened);
 +        };
 +        // (that of a memory database others can have, as the library has it)
-+        let shared = if key.starts_with(b"memory:") { memory_key(path, shared_cache, vfs) } else { None };
++        let shared = if key.starts_with(b"memory:") { memory_key(path, flags, vfs) } else { None };
 +        let mut mine = Some(lib);
 +        let cell = {
 +            let mut all = instances().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -16338,7 +16366,7 @@ index 0000000000..36cfd63114
 +                open_in(&mut l, path, given, flags.bits(), vfs)?
 +            }
 +        };
-+        let conn = Connection::with(cell, db, shared_cache)?;
++        let conn = Connection::with(cell, db, opened)?;
 +        opening.done(db);
 +        Ok(conn)
 +    }
@@ -16352,16 +16380,30 @@ index 0000000000..36cfd63114
 +            let mut l = self.lib.borrow_mut();
 +            let word = l1::sql(&mut l, stmt).map(|s| first_name(s.to_bytes()).0.to_ascii_lowercase()).unwrap_or_default();
 +            match &word[..] {
-+                b"attach" => l1::expanded_sql(&mut l, stmt).and_then(|s| attached_path(s.to_bytes())),
++                b"attach" => {
++                    let sql = l1::expanded_sql(&mut l, stmt).map(|s| s.to_bytes().to_vec()).unwrap_or_default();
++                    let expression = attached_expression(&sql);
++                    quoted(expression).or_else(|| self.value_of_expression(&mut l, expression))
++                }
 +                b"detach" => None,
 +                _ => return Ok(None),
 +            }
 +        };
-+        let key = path.and_then(|p| memory_key(&p, self.shared_cache, None));
++        let key = path.and_then(|p| memory_key(&p, self.opened.0, self.opened.1.as_deref()));
 +        if let Some(key) = &key {
 +            use_memory(key, &self.lib.0, Some(self.db))?;
 +        }
 +        Ok(Some(key))
++    }
++
++    /// The text that `expression` gives, one with no names of columns.
++    fn value_of_expression(&self, l: &mut Lib, expression: &[u8]) -> Option<CString> {
++        let stmt = self.prepare_own(l, &[b"SELECT ", expression].concat())?;
++        self.with_own(l, |l| {
++            let text = if l1::step(l, stmt) == l1::ROW { l1::column_text(l, stmt, 0).map(CStr::to_owned) } else { None };
++            l1::finalize(l, stmt);
++            text
++        })
 +    }
 +
 +    /// After that (`ok`: it did it): the use has the name it is attached as, or has
@@ -16384,7 +16426,7 @@ index 0000000000..36cfd63114
 +    }
 +
 +    /// The connection `db` in `lib`'s instance.
-+    fn with(lib: LibCell, db: l1::Db, shared_cache: bool) -> Result<Connection> {
++    fn with(lib: LibCell, db: l1::Db, opened: (OpenFlags, Option<CString>)) -> Result<Connection> {
 +        let path = {
 +            let mut l = lib.borrow_mut();
 +            l1::extended_result_codes(&mut l, db, 1);
@@ -16398,7 +16440,7 @@ index 0000000000..36cfd63114
 +        let waits_outside = Arc::new(std::sync::atomic::AtomicBool::new(lib.0.shared));
 +        // (as the library opens one: `open_c` sets rusqlite's default)
 +        let busy = Arc::new(std::sync::Mutex::new(Busy::No));
-+        let conn = Connection { lib, busy, busy_wanted, busy_set: Cell::new(false), lost: Default::default(), waits_outside, in_call: Default::default(), more_memory: Cell::new(false), tries: Cell::new((0, None)), own: Default::default(), waits: Default::default(), writes_begun: Cell::new(1), coll_needed: Default::default(), preparing: Default::default(), lent_to_callback: false, db, shared_cache, path, transaction_behavior: Cell::new(TransactionBehavior::Deferred),
++        let conn = Connection { lib, busy, busy_wanted, busy_set: Cell::new(false), lost: Default::default(), waits_outside, in_call: Default::default(), more_memory: Cell::new(false), tries: Cell::new((0, None)), own: Default::default(), waits: Default::default(), writes_begun: Cell::new(1), coll_needed: Default::default(), preparing: Default::default(), lent_to_callback: false, db, opened, path, transaction_behavior: Cell::new(TransactionBehavior::Deferred),
 +            closed: Cell::new(false), cache: RefCell::new(Default::default()), cache_capacity: Cell::new(STATEMENT_CACHE_DEFAULT_CAPACITY),
 +            interrupt: Default::default(),
 +            tracer: RefCell::new(None),
@@ -16685,7 +16727,8 @@ index 0000000000..36cfd63114
 +    /// be lost (`record_busy`).
 +    fn waiting_in_call<R>(&self, call: impl FnOnce() -> R) -> R {
 +        let set = |tries| *self.in_call.lock().unwrap_or_else(|e| e.into_inner()) = tries;
-+        set(Some(self.tries.get()));
++        let (count, start) = self.tries.get();
++        set(Some((count, start.map_or(std::time::Duration::ZERO, |start| start.elapsed()))));
 +        let r = call();
 +        set(None);
 +        r
@@ -19276,7 +19319,7 @@ index 0000000000..36cfd63114
 +        coll_needed: Default::default(),
 +        preparing: Default::default(),
 +        lent_to_callback: true,
-+        shared_cache: false,
++        opened: (OpenFlags::default(), None),
 +        db,
 +        path: None,
 +        transaction_behavior: Cell::new(TransactionBehavior::Deferred),
@@ -22116,6 +22159,8 @@ index 0000000000..36cfd63114
 +        stale: bool,
 +        /// the step has to copy from a new image
 +        anew: bool,
++        /// that is all of the source, as one call of the library read it
++        at_once: bool,
 +    }
 +
 +    /// The statement that keeps the source read, its instance free, until
@@ -22322,12 +22367,14 @@ index 0000000000..36cfd63114
 +                    let pages = self.count_pages(l)?;
 +                    let all = self.any_version(l);
 +                    let source = self.look_reading(l, s, num_pages, whole, pages, None);
-+                    if !self.has_changed(l, all)? {
++                    if matches!(&source, Ok(source) if source.at_once) || !self.has_changed(l, all)? {
 +                        return source.map(|source| (source, None));
 +                    }
 +                    s.version = None;
 +                }
-+                return Err(l1::backup::BUSY);
++                // (a writer that does not rest: all of it at once then)
++                let pages = self.count_pages(l)?;
++                return self.look_reading(l, s, num_pages, true, pages, None).map(|source| (source, None));
 +            }
 +            // (reading until this statement is reset, once the
 +            // destination is locked: two backups each way cannot each lock
@@ -22459,6 +22506,46 @@ index 0000000000..36cfd63114
 +            Ok(())
 +        }
 +
++        /// Gives all of the source, whose number of pages it is, from its first, in
++        /// one call of the library: one state, though others may write before and
++        /// after it.
++        fn give_all(&self, l: &mut Lib, s: &mut State) -> std::result::Result<i32, i32> {
++            s.close_sink(l);
++            s.page_size = self.page_size(l)?;
++            let first = self.first_page(l, s.page_size)?;
++            s.pieces = Arc::default();
++            let beside = open_pieces(l, &s.pieces, |p| p.written).map_err(code_of)?;
++            let Some(b) = l1::backup_init(l, beside, MAIN_DB, self.from.db, &self.from_name) else {
++                let r = l1::errcode(l, beside);
++                l1::close(l, beside);
++                return Err(r);
++            };
++            s.sink = Some((beside, b));
++            let r = l1::backup_step(l, b, -1);
++            let pages = l1::backup_pagecount(l, b);
++            if r != l1::DONE {
++                s.close_sink(l);
++                return Err(if r == l1::OK { l1::backup::BUSY } else { plain(r) });
++            }
++            if pages == 0 {
++                s.close_sink(l);
++                return Ok(0);
++            }
++            let mut p = lock(&s.pieces);
++            let size = p.piece.get(16..18).map_or(0, |n| u16::from_be_bytes([n[0], n[1]]));
++            s.page_size = if size == 1 { 1 << 16 } else { size as usize };
++            // (the end of the library's backup has changed the first page's
++            // counters: they are those of the page as it was before, if that is
++            // the same else)
++            let counters = [24..28, 40..44, 92..100];
++            let same = |a: &[u8], b: &[u8]| a.len() == b.len() && a.iter().zip(b).enumerate().all(|(i, (a, b))| a == b || counters.iter().any(|c| c.contains(&i)));
++            let copied = p.piece[..s.page_size.min(p.piece.len())].to_vec();
++            p.first = if same(&first, &copied) { first } else { copied };
++            p.size = pages as u64 * s.page_size as u64;
++            s.given = pages;
++            Ok(pages)
++        }
++
 +        /// `look`, the source, of `pages` pages and data version `others`,
 +        /// being read (`None`: by no statement), and the first pages of the
 +        /// step (all of them, if `whole`, from a new image).
@@ -22480,6 +22567,15 @@ index 0000000000..36cfd63114
 +            if whole || stale && (num_pages < 0 || done.saturating_add(num_pages) >= pages) {
 +                anew = true;
 +            }
++            if anew && others.is_none() && (whole || num_pages < 0 || num_pages >= pages || stale) {
++                // (nothing keeps the source as it is between two calls)
++                let r = self.give_all(l, s);
++                let (Ok(pages), all) = (r, self.any_version(l)) else {
++                    s.version = None;
++                    return Err(r.err().unwrap_or(l1::ERROR));
++                };
++                return Ok(Source { version: Version { others, all }, pages, done, stale, anew, at_once: true });
++            }
 +            if anew && let Err(r) = self.start(l, s, pages) {
 +                s.version = None;
 +                return Err(r);
@@ -22491,7 +22587,7 @@ index 0000000000..36cfd63114
 +                s.taken = taken;
 +                r?;
 +            }
-+            Ok(Source { version, pages, done, stale, anew })
++            Ok(Source { version, pages, done, stale, anew, at_once: false })
 +        }
 +
 +        /// Whether the source has changed since `any_version` gave `all`.
@@ -22546,6 +22642,9 @@ index 0000000000..36cfd63114
 +                    Err(r) => r,
 +                });
 +                let Some((source, reading)) = found else { return plain(r) };
++                // (the library would count the waits of the next step on from
++                // these; but once refused, it does not ask again)
++                self.from.busy_set.set(true);
 +                let reading = reading.map(|r| Reading(self.from, r));
 +                let r = self.copy_from(s, source, num_pages, count > 0, reading.is_some());
 +                drop(reading);
@@ -22571,7 +22670,7 @@ index 0000000000..36cfd63114
 +        /// `None`: all was to be copied, but the source, which is not `kept`
 +        /// from changing between two pieces, has changed.
 +        fn copy_from(&self, s: &mut State, source: Source, num_pages: i32, again: bool, kept: bool) -> Option<i32> {
-+            let Source { version, pages, done, stale, mut anew } = source;
++            let Source { version, pages, done, stale, mut anew, .. } = source;
 +            s.version = Some(version);
 +            s.stale = stale;
 +            if stale && !anew {

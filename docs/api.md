@@ -220,8 +220,9 @@ A shared memory database lives in one instance. Its name belongs to the instance
 that uses it first (`memory_uses`), by a connection that opened it or attached it,
 until the last of them has closed or detached it; a connection of another
 instance is refused, as it would have an empty database of its own.
-`ATTACH`'s name is read from the statement with its parameters written in, so an
-expression there is not seen.
+`ATTACH`'s name is read from the statement with its parameters written in; an
+expression there is evaluated by itself first, so a function in it is called
+twice.
 
 An instance that one connection uses has no record of the thread that is in a
 call of it, which costs time at each call: a `Connection` is not `Sync` and the

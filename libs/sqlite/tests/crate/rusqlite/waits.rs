@@ -1340,3 +1340,39 @@ fn what_is_aborted_does_not_wait() -> Result<()> {
     let _ = std::fs::remove_dir_all(&d);
     Ok(())
 }
+
+/// A busy timeout is the time spent waiting, not that since the first wait: a
+/// statement that waited a moment at its start, and works longer than the timeout,
+/// still waits for a reader at its commit.
+#[test]
+fn a_long_write_that_has_waited_waits_at_its_commit() -> Result<()> {
+    let p = std::env::temp_dir().join(format!("ox-waits-long-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&p);
+    let (a, b) = (Connection::open(&p)?, Connection::open(&p)?);
+    a.busy_timeout(Duration::from_millis(500))?;
+    a.execute_batch("CREATE TABLE t(x)")?;
+    let (work, begin) = std::sync::mpsc::channel::<()>();
+    let (reads, read) = std::sync::mpsc::channel::<()>();
+    a.create_scalar_function("work", 0, ::ox_rusqlite::functions::FunctionFlags::SQLITE_UTF8, move |_| {
+        std::thread::sleep(Duration::from_millis(800));
+        work.send(()).unwrap();
+        read.recv().unwrap();
+        Ok(1)
+    })?;
+    b.execute_batch("BEGIN IMMEDIATE")?;
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            b.execute_batch("COMMIT").unwrap();
+            begin.recv().unwrap();
+            b.execute_batch("BEGIN; SELECT * FROM t").unwrap();
+            reads.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            b.execute_batch("COMMIT").unwrap();
+        });
+        assert_eq!(a.execute("INSERT INTO t SELECT work()", []), Ok(1));
+    });
+    drop(a);
+    let _ = std::fs::remove_file(p);
+    Ok(())
+}

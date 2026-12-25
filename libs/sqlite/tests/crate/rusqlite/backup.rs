@@ -732,3 +732,103 @@ fn pieces_beside_a_writer() -> Result<()> {
     std::fs::remove_dir_all(&d).unwrap();
     Ok(())
 }
+
+/// A whole copy ends beside a connection that does not rest, also where no
+/// statement keeps the source as it is: in a `BEGIN` that has read nothing, and
+/// beside a query of nothing in it. It is one state.
+#[test]
+fn a_whole_copy_that_nothing_keeps_ends_beside_a_writer() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let d = std::env::temp_dir().join(format!("ox-backup-restless-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    for mode in ["wal", "delete"] {
+        let path = d.join(format!("{mode}.db"));
+        let open = || -> Result<Connection> {
+            let c = Connection::open(&path)?;
+            c.busy_timeout(Duration::from_secs(20))?;
+            c.execute_batch("PRAGMA synchronous=OFF")?;
+            Ok(c)
+        };
+        let (w, from) = (open()?, open()?);
+        w.pragma_update_and_check(None, "journal_mode", mode, |_| Ok(()))?;
+        w.execute_batch(
+            "CREATE TABLE t(a INTEGER PRIMARY KEY, n, b);
+             WITH RECURSIVE i(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM i WHERE i < 4000) INSERT INTO t SELECT i, 0, zeroblob(3900) FROM i",
+        )?;
+        let same = |c: &Connection| {
+            c.query_row("SELECT (SELECT n FROM t WHERE a = 1) = (SELECT n FROM t WHERE a = 4000)", [], |r| r.get::<_, bool>(0))
+        };
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let (w, stopped) = (w, &stop);
+            s.spawn(move || {
+                while !stopped.load(Relaxed) {
+                    w.execute_batch("UPDATE t SET n = n + 1 WHERE a IN (1, 4000)").unwrap();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+                for beside in [false, true] {
+                    let mut query = from.prepare("SELECT 1 UNION ALL SELECT 2")?;
+                    let mut rows = query.query([])?;
+                    if beside {
+                        rows.next()?;
+                    } else {
+                        from.execute_batch("BEGIN")?;
+                    }
+                    let mut to = Connection::open_in_memory()?;
+                    let r = Backup::new(&from, &mut to)?.step(-1)?;
+                    assert_eq!(r, StepResult::Done, "{mode} {beside}");
+                    assert!(same(&to)?);
+                    let out = d.join(format!("{mode}-{beside}.db"));
+                    from.backup("main", &out, None::<fn(Progress)>)?;
+                    let copy = Connection::open(&out)?;
+                    assert!(same(&copy)?);
+                    assert_eq!(copy.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))?, "ok");
+                    drop(rows);
+                    if !beside {
+                        from.execute_batch("COMMIT")?;
+                    }
+                }
+                Ok(())
+            }));
+            stop.store(true, Relaxed);
+            r.unwrap()
+        })?;
+    }
+    let _ = std::fs::remove_dir_all(d);
+    Ok(())
+}
+
+/// Each step waits for the source as long as the busy timeout says.
+#[test]
+fn every_step_has_the_whole_busy_timeout() -> Result<()> {
+    let p = std::env::temp_dir().join(format!("ox-backup-each-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&p);
+    let from = Connection::open(&p)?;
+    from.execute_batch("CREATE TABLE t(x); WITH RECURSIVE i(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM i WHERE i < 400) INSERT INTO t SELECT zeroblob(3000) FROM i")?;
+    from.busy_timeout(Duration::from_millis(500))?;
+    for begin in ["", "BEGIN"] {
+        from.execute_batch(begin)?;
+        let mut to = Connection::open_in_memory()?;
+        let b = Backup::new(&from, &mut to)?;
+        for i in 0..8 {
+            let other = Connection::open(&p)?;
+            other.execute_batch("BEGIN EXCLUSIVE")?;
+            let ends = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                other.execute_batch("COMMIT").unwrap();
+            });
+            assert_eq!(b.step(10)?, StepResult::More, "{begin} {i}");
+            ends.join().unwrap();
+        }
+        drop(b);
+        if !begin.is_empty() {
+            from.execute_batch("COMMIT")?;
+        }
+    }
+    drop(from);
+    let _ = std::fs::remove_file(p);
+    Ok(())
+}
