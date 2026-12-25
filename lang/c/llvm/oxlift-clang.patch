@@ -13060,10 +13060,10 @@ index 0000000000..9905cd351a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..8e82258adf
+index 0000000000..36cfd63114
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,11921 @@
+@@ -0,0 +1,12140 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -15105,6 +15105,132 @@ index 0000000000..8e82258adf
 +    ALL.get()
 +}
 +
++/// A use of a shared memory database: by a connection that has opened it by its
++/// name, or attached it.
++struct MemoryUse {
++    /// `memory_key`
++    key: Vec<u8>,
++    instance: std::sync::Weak<Instance>,
++    /// the connection; `None` while it is being opened
++    db: Option<l1::Db>,
++    /// what it is attached as; `None`: opened, or being attached
++    schema: Option<CString>,
++}
++
++impl MemoryUse {
++    /// The instance that has the database. `None`: this use has ended, with the
++    /// connection, or the engine has stopped.
++    fn instance(&self) -> Option<Arc<Instance>> {
++        let i = self.instance.upgrade()?;
++        let dead = i.dead.load(std::sync::atomic::Ordering::Acquire);
++        let open = self.db.is_none_or(|db| i.dbs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().any(|(d, _)| *d == db));
++        (open && !dead).then_some(i)
++    }
++}
++
++/// The uses of shared memory databases. Such a database lives in one instance: a
++/// connection of another one that opened or attached it would get an empty one of
++/// its own, without a word (ox-sqlite issue 258). So it is the instance's that uses
++/// its name first, until the last of its uses has ended, and refused to others.
++#[derive(Default)]
++struct MemoryUses(Vec<MemoryUse>);
++
++fn memory_uses() -> std::sync::MutexGuard<'static, MemoryUses> {
++    static ALL: OfProcess<std::sync::Mutex<MemoryUses>> = OfProcess::new();
++    ALL.get().lock().unwrap_or_else(std::sync::PoisonError::into_inner)
++}
++
++/// `instance` uses `key` from now on, unless another one does.
++fn use_memory(key: &[u8], instance: &Arc<Instance>, db: Option<l1::Db>) -> Result<()> {
++    // (let go of after the lock: the last to have an instance ends it)
++    let mut held = Vec::new();
++    let mut uses = memory_uses();
++    uses.0.retain(|u| u.instance().map(|i| held.push(i)).is_some());
++    if uses.0.iter().any(|u| u.key == key && !std::ptr::eq(u.instance.as_ptr(), Arc::as_ptr(instance))) {
++        let name = String::from_utf8_lossy(&key[key.iter().position(|c| *c == b' ').map_or(0, |i| i + 1)..]).into_owned();
++        let e = format!(
++            "the shared in-memory database \"{name}\" is in use by a connection with another main database, and cannot be \
++             reached from this one: open it by its name first, in each connection, and attach the other databases to it"
++        );
++        return Err(error_from_code(l1::vfs::CANTOPEN, Some(e)));
++    }
++    uses.0.push(MemoryUse { key: key.to_vec(), instance: Arc::downgrade(instance), db, schema: None });
++    Ok(())
++}
++
++impl MemoryUses {
++    /// The last use that `instance` has added for `key` and `db`.
++    fn last(&mut self, key: &[u8], instance: &Arc<Instance>, db: Option<l1::Db>) -> Option<usize> {
++        self.0.iter().rposition(|u| u.key == key && u.db == db && u.schema.is_none() && std::ptr::eq(u.instance.as_ptr(), Arc::as_ptr(instance)))
++    }
++}
++
++/// By what the database that the library opens as `path` is shared, if it is one
++/// in memory that others can have: the kind of sharing and its name. As the library
++/// reads an address: its last parameter of a name counts, `%hh` is a byte.
++fn memory_key(path: &CStr, shared_cache: bool, vfs: Option<&CStr>) -> Option<Vec<u8>> {
++    let shares = OpenFlags::SQLITE_OPEN_SHARED_CACHE;
++    let name = shared_memory_name(path, if shared_cache { shares } else { OpenFlags::empty() }, vfs)?;
++    let p = path.to_bytes();
++    let (mut mode, mut cache, mut in_vfs) = (None, None, vfs.map(|v| v.to_bytes().to_vec()));
++    let is_uri = p.starts_with(b"file:");
++    let query = p.split(|c| *c == b'#').next().and_then(|p| p.splitn(2, |c| *c == b'?').nth(1)).filter(|_| is_uri);
++    for parameter in query.unwrap_or_default().split(|c| *c == b'&') {
++        let (what, value) = parameter.split_at(parameter.iter().position(|c| *c == b'=').unwrap_or(parameter.len()));
++        let value = decoded(value.strip_prefix(b"=").unwrap_or_default());
++        match &decoded(what)[..] {
++            b"mode" => mode = Some(value),
++            b"cache" => cache = Some(value),
++            b"vfs" => in_vfs = Some(value),
++            _ => {}
++        }
++    }
++    if in_vfs.is_some_and(|v| v == l1::SHARED_MEMORY_VFS.as_bytes()) {
++        return name.starts_with(b"/").then(|| [b"vfs ", &name[..]].concat());
++    }
++    let is_memory = is_uri && (mode.is_some_and(|m| m == b"memory") || name == l1::MEMORY_DB.to_bytes());
++    let is_shared = cache.map_or(shared_cache, |c| c == b"shared");
++    (is_memory && is_shared).then(|| [b"cache ", &name[..]].concat())
++}
++
++/// `%hh` made the byte it is; a zero byte is the end.
++fn decoded(mut s: &[u8]) -> Vec<u8> {
++    let mut to = Vec::with_capacity(s.len());
++    let hex = |c: Option<&u8>| c.and_then(|c| char::from(*c).to_digit(16)).map(|d| d as u8);
++    while let Some((&c, after)) = s.split_first() {
++        s = after;
++        match (c, hex(after.first()), hex(after.get(1))) {
++            (b'%', Some(0), Some(0)) => break,
++            (b'%', Some(h), Some(l)) => {
++                to.push(h << 4 | l);
++                s = &after[2..];
++            }
++            _ => to.push(c),
++        }
++    }
++    to
++}
++
++/// What `sql`, an `ATTACH` with the parameters' values in it, attaches, if that is
++/// written as a text.
++fn attached_path(sql: &[u8]) -> Option<CString> {
++    let (_, rest) = first_name(sql);
++    let (word, after) = first_name(rest);
++    let rest = after_blanks(if word.eq_ignore_ascii_case(b"database") { after } else { rest });
++    let (quote, mut text) = rest.split_first().filter(|(q, _)| matches!(q, b'\'' | b'"'))?;
++    let mut path = Vec::new();
++    loop {
++        let end = text.iter().position(|c| c == quote)?;
++        path.extend_from_slice(&text[..end]);
++        text = &text[end + 1..];
++        if text.first() != Some(quote) {
++            return CString::new(path).ok();
++        }
++        path.push(*quote);
++        text = &text[1..];
++    }
++}
++
 +/// What each process has one of. A child made by `fork` never touches its copy
 +/// of the parent's: a thread that is not in the child may have had it, or an
 +/// instance in it, locked at the fork, for ever then (ox-sqlite issue 167).
@@ -15360,6 +15486,33 @@ index 0000000000..8e82258adf
 +            let has = |theirs: &[(i32, Vec<u8>)], mine: &[(i32, Vec<u8>)]| theirs.iter().any(|(_, f)| mine.iter().any(|(_, m)| m == f));
 +            has(&any, &writes) || has(&all, &reads)
 +        })
++    }
++}
++
++/// A shared memory database's use by a connection that is being opened.
++struct Opening(Option<(Vec<u8>, Arc<Instance>)>);
++
++impl Opening {
++    /// It is open: the connection `db`'s.
++    fn done(mut self, db: l1::Db) {
++        if let Some((key, instance)) = self.0.take() {
++            let mut uses = memory_uses();
++            if let Some(i) = uses.last(&key, &instance, None) {
++                uses.0[i].db = Some(db);
++            }
++        }
++    }
++}
++
++impl Drop for Opening {
++    /// It was not opened.
++    fn drop(&mut self) {
++        if let Some((key, instance)) = self.0.take() {
++            let mut uses = memory_uses();
++            if let Some(i) = uses.last(&key, &instance, None) {
++                uses.0.remove(i);
++            }
++        }
 +    }
 +}
 +
@@ -15640,6 +15793,8 @@ index 0000000000..8e82258adf
 +    /// library's busy handler is the calling connection's
 +    lent_to_callback: bool,
 +    db: l1::Db,
++    /// it was opened with a shared cache for each database (`memory_key`)
++    shared_cache: bool,
 +    path: Option<String>,
 +    transaction_behavior: Cell<TransactionBehavior>,
 +    closed: Cell<bool>,
@@ -16116,6 +16271,7 @@ index 0000000000..8e82258adf
 +            coll_needed: self.coll_needed.clone(),
 +            preparing: self.preparing.clone(),
 +            lent_to_callback: self.lent_to_callback,
++            shared_cache: self.shared_cache,
 +            db: self.db,
 +            path: self.path.clone(),
 +            transaction_behavior: Cell::new(self.transaction_behavior.get()),
@@ -16148,23 +16304,29 @@ index 0000000000..8e82258adf
 +        // one each)
 +        let crowded = !file.is_empty() && !lib.room_for_more();
 +        let key = shared_name(path, flags, vfs, file.clone()).or_else(|| crowded.then(|| file_key(file)));
++        let shared_cache = flags.contains(OpenFlags::SQLITE_OPEN_SHARED_CACHE);
 +        let Some(key) = key else {
-+            return Connection::with(LibCell::new(lib, false), first);
++            return Connection::with(LibCell::new(lib, false), first, shared_cache);
 +        };
++        // (that of a memory database others can have, as the library has it)
++        let shared = if key.starts_with(b"memory:") { memory_key(path, shared_cache, vfs) } else { None };
 +        let mut mine = Some(lib);
 +        let cell = {
 +            let mut all = instances().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
 +            all.retain(|_, w| w.strong_count() > 0);
 +            let there = all.get(&key).and_then(std::sync::Weak::upgrade);
-+            match there.filter(|i| !i.dead.load(std::sync::atomic::Ordering::Acquire)) {
++            let cell = match there.filter(|i| !i.dead.load(std::sync::atomic::Ordering::Acquire)) {
 +                Some(i) => LibCell::of(i),
-+                None => {
-+                    let c = LibCell::new(mine.take().expect("the library"), true);
-+                    all.insert(key, Arc::downgrade(&c.0));
-+                    c
-+                }
++                None => LibCell::new(mine.take().expect("the library"), true),
++            };
++            if let Some(shared) = &shared {
++                use_memory(shared, &cell.0, None)?;
 +            }
++            all.insert(key, Arc::downgrade(&cell.0));
++            cell
 +        };
++        // (this one's use of it, until it is open: then the connection's)
++        let opening = Opening(shared.map(|shared| (shared, cell.0.clone())));
 +        let db = match mine {
 +            None => first,
 +            Some(mut l) => {
@@ -16176,11 +16338,53 @@ index 0000000000..8e82258adf
 +                open_in(&mut l, path, given, flags.bits(), vfs)?
 +            }
 +        };
-+        Connection::with(cell, db)
++        let conn = Connection::with(cell, db, shared_cache)?;
++        opening.done(db);
++        Ok(conn)
++    }
++
++    /// Before `stmt` runs, which writes nothing and gives no row. If it attaches a
++    /// memory database that others can have, that is this instance's from now on
++    /// (`Some`, its key), or refused. What `has_attached` is to be told; `None`: it
++    /// is no `ATTACH` nor `DETACH`.
++    fn attaching(&self, stmt: l1::Stmt) -> Result<Option<Option<Vec<u8>>>> {
++        let path = {
++            let mut l = self.lib.borrow_mut();
++            let word = l1::sql(&mut l, stmt).map(|s| first_name(s.to_bytes()).0.to_ascii_lowercase()).unwrap_or_default();
++            match &word[..] {
++                b"attach" => l1::expanded_sql(&mut l, stmt).and_then(|s| attached_path(s.to_bytes())),
++                b"detach" => None,
++                _ => return Ok(None),
++            }
++        };
++        let key = path.and_then(|p| memory_key(&p, self.shared_cache, None));
++        if let Some(key) = &key {
++            use_memory(key, &self.lib.0, Some(self.db))?;
++        }
++        Ok(Some(key))
++    }
++
++    /// After that (`ok`: it did it): the use has the name it is attached as, or has
++    /// ended; and so have those of what is attached no more.
++    fn has_attached(&self, key: Option<Vec<u8>>, ok: bool) {
++        let schemas: Vec<CString> = {
++            let mut l = self.lib.borrow_mut();
++            (0..).map_while(|i| l1::db_name(&mut l, self.db, i).map(CStr::to_owned)).collect()
++        };
++        let mut uses = memory_uses();
++        if let Some(i) = key.and_then(|key| uses.last(&key, &self.lib.0, Some(self.db))) {
++            if ok {
++                uses.0[i].schema = schemas.last().cloned();
++            } else {
++                uses.0.remove(i);
++            }
++        }
++        let ours = |u: &MemoryUse| u.db == Some(self.db) && std::ptr::eq(u.instance.as_ptr(), Arc::as_ptr(&self.lib.0));
++        uses.0.retain(|u| !ours(u) || u.schema.as_ref().is_none_or(|s| schemas.contains(s)));
 +    }
 +
 +    /// The connection `db` in `lib`'s instance.
-+    fn with(lib: LibCell, db: l1::Db) -> Result<Connection> {
++    fn with(lib: LibCell, db: l1::Db, shared_cache: bool) -> Result<Connection> {
 +        let path = {
 +            let mut l = lib.borrow_mut();
 +            l1::extended_result_codes(&mut l, db, 1);
@@ -16188,11 +16392,13 @@ index 0000000000..8e82258adf
 +            l1::db_filename(&mut l, db, l1::MAIN_DB).and_then(|f| l.filename_text(f).to_str().ok().map(file_path))
 +        };
 +        let busy_wanted = Arc::new(std::sync::atomic::AtomicBool::new(false));
++        // (a connection that is closed may have been at the same place: its uses end)
++        memory_uses().0.retain(|u| u.db != Some(db) || !std::ptr::eq(u.instance.as_ptr(), Arc::as_ptr(&lib.0)));
 +        lib.dbs().push((db, lib.1.clone()));
 +        let waits_outside = Arc::new(std::sync::atomic::AtomicBool::new(lib.0.shared));
 +        // (as the library opens one: `open_c` sets rusqlite's default)
 +        let busy = Arc::new(std::sync::Mutex::new(Busy::No));
-+        let conn = Connection { lib, busy, busy_wanted, busy_set: Cell::new(false), lost: Default::default(), waits_outside, in_call: Default::default(), more_memory: Cell::new(false), tries: Cell::new((0, None)), own: Default::default(), waits: Default::default(), writes_begun: Cell::new(1), coll_needed: Default::default(), preparing: Default::default(), lent_to_callback: false, db, path, transaction_behavior: Cell::new(TransactionBehavior::Deferred),
++        let conn = Connection { lib, busy, busy_wanted, busy_set: Cell::new(false), lost: Default::default(), waits_outside, in_call: Default::default(), more_memory: Cell::new(false), tries: Cell::new((0, None)), own: Default::default(), waits: Default::default(), writes_begun: Cell::new(1), coll_needed: Default::default(), preparing: Default::default(), lent_to_callback: false, db, shared_cache, path, transaction_behavior: Cell::new(TransactionBehavior::Deferred),
 +            closed: Cell::new(false), cache: RefCell::new(Default::default()), cache_capacity: Cell::new(STATEMENT_CACHE_DEFAULT_CAPACITY),
 +            interrupt: Default::default(),
 +            tracer: RefCell::new(None),
@@ -18110,8 +18316,20 @@ index 0000000000..8e82258adf
 +        if self.writes && self.busy_use == BusyUse::Plain && self.conn.lib.0.shared {
 +            return self.step_write();
 +        }
++        let attaching = if self.writes || self.meta.columns > 0 { None } else { self.conn.attaching(self.stmt)? };
 +        let r = self.step_waiting();
-+        if r == l1::ROW || r == l1::DONE { Ok(r) } else { Err(self.conn.error(r)) }
++        if r == l1::ROW || r == l1::DONE {
++            if let Some(key) = attaching {
++                self.conn.has_attached(key, true);
++            }
++            return Ok(r);
++        }
++        // (the error first: what follows asks the library)
++        let e = self.conn.error(r);
++        if let Some(key) = attaching {
++            self.conn.has_attached(key, false);
++        }
++        Err(e)
 +    }
 +
 +    /// Steps it once in the library.
@@ -19058,6 +19276,7 @@ index 0000000000..8e82258adf
 +        coll_needed: Default::default(),
 +        preparing: Default::default(),
 +        lent_to_callback: true,
++        shared_cache: false,
 +        db,
 +        path: None,
 +        transaction_behavior: Cell::new(TransactionBehavior::Deferred),

@@ -216,6 +216,13 @@ a memory database that is attached to it; and beyond 32 of these the connections
 of a file share one. (`Library::count_memory`: for tests,
 elsewhere too.)
 
+A shared memory database lives in one instance. Its name belongs to the instance
+that uses it first (`memory_uses`), by a connection that opened it or attached it,
+until the last of them has closed or detached it; a connection of another
+instance is refused, as it would have an empty database of its own.
+`ATTACH`'s name is read from the statement with its parameters written in, so an
+expression there is not seen.
+
 An instance that one connection uses has no record of the thread that is in a
 call of it, which costs time at each call: a `Connection` is not `Sync` and the
 guard of the library not `Send`, so if the library is locked, the caller is the

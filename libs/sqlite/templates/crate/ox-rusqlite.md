@@ -217,8 +217,18 @@ Each runs with `cargo run --example NAME` in the crate's folder.
   set aside (`ulimit -v`, `vm.overcommit_memory` 2; Windows, beyond 32
   connections). A function, hook or other callback of yours runs in the middle
   of such a call, so there it must not use, nor wait for a thread that uses,
-  another connection that shares it. A shared in-memory database cannot be
-  attached to a connection of another one.
+  another connection that shares it.
+- **A shared in-memory database cannot be attached beside another main
+  database.** `file:m?mode=memory&cache=shared`, `file:/m?vfs=memdb` and
+  `file::memory:?cache=shared` live in one instance, that of the connection
+  which uses the name first. A connection with another main database, also one
+  to the same file, that attaches or opens it gets an error ("the shared
+  in-memory database "m" is in use ...", `SQLITE_CANTOPEN`), until the first
+  has detached or closed it. To share one beside a file, open it by its name in
+  each connection, and attach the file to that:
+  `Connection::open("file:m?mode=memory&cache=shared")?.execute("ATTACH
+  'app.db' AS app", [])`. (Not seen where the name is put together in the
+  `ATTACH`, as `'file:m' || ?1`: write it whole, or give it as one parameter.)
 - **A connection's memory grows between its calls, not in one.** Each connection
   has room for 4 GiB from the start, as address space, not as memory in use; less
   on a machine with less than 8 GB, under a limit (`ulimit -v`), and on Windows,
