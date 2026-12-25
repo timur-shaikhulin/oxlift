@@ -67,6 +67,7 @@ before the subcommand names the library (default `libs/DEFAULT`: sqlite).
 | the external suite: processes, threads, crashes, faults, fuzzing | `./oxlift run ext` |
 | rusqlite's tests against ox-rusqlite | `./oxlift report rusqlite-api [--check \| --write]` |
 | the translator's C tests | `./oxlift run c-tests` (lang/c/test.sh) |
+| what the translator refuses, a planted case of each kind | `./oxlift run refusals [WORD]` (lang/c/refusals.py) |
 | the examples: each translated, built, compared with its C build and with its committed Rust | `examples/run.sh [NAME ...]`; `--write` after a change of the translator (examples/README.md) |
 | lit: the rules, policy, idioms, record views | `./oxlift run lit [path ...]` |
 | the translation twice, compared | `./oxlift det` (core/determinism.sh) |
@@ -130,6 +131,7 @@ paths it reads (`inputs`) and, for a build, the folder its dependants read
 | `api` | the coverage of SQLite's C API and the pointer facts match the committed lists |
 | `api_ux` | the friendliness report of the two APIs (D56) and each crate's public API as text match the committed lists |
 | `safe` | the C programs in `lang/c/tests` behave as their C builds |
+| `refusals` | each kind of thing the translator has no rule for, planted in a small program, stops the translation with an error that names it |
 | `examples` | the programs in `examples/` behave as their C builds, their Rust is the committed `NAME.rs`, and the README shows `list.rs` as it is |
 | `crt` | `lang/c/crt`'s own tests pass |
 | `lit` | the rule files, the rules engine and the record views pass their lit tests |

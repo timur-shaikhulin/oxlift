@@ -311,7 +311,8 @@ The SQLite crates and every test:
   [docs/safe.md](docs/safe.md), "Speed".
 - Only SQLite, tinyhash, the programs in `examples/` and the test programs
   in `lang/c/tests/` are known to translate. Other C code may use something the translator refuses: `setjmp`,
-  inline assembly other than `rdtsc`, vector types, atomics, `long double`.
+  inline assembly other than `rdtsc`, vector types, some atomics, `long double`
+  (`lang/c/refusals.py` has a case of each kind).
 
 ## Repository layout
 

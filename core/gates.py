@@ -13,7 +13,7 @@ owns the machine and runs every gate's job from one queue.
 
 The groups (docs/ci-gates.md) are the library's gates as its repository's
 CI runs them, one group a runner. The gates that test the translator
-itself are in none (TRANSLATOR_GATES: lit, det, examples, confidential).
+itself are in none (TRANSLATOR_GATES: lit, det, examples, refusals, confidential).
 
 Each job reserves cores and memory, and starts when both fit; it is told
 how many cores to use (JOBS and the scripts' own knobs), which may be more
@@ -75,7 +75,7 @@ BENCH = os.path.join(ROOT, "build", "benches")
 # is set: the aim is D65's)
 BENCH_MAX = None
 # the gates of oxlift itself: in no CI group of a library
-TRANSLATOR_GATES = ("lit", "det", "examples", "confidential")
+TRANSLATOR_GATES = ("lit", "det", "examples", "refusals", "confidential")
 
 
 def libraries():

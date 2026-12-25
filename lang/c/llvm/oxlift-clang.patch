@@ -6962,10 +6962,10 @@ index 0000000000..73b6d57836
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/EmitApiFacts.cpp b/clang/lib/CIR/Rust/EmitApiFacts.cpp
 new file mode 100644
-index 0000000000..98fda4d265
+index 0000000000..11e18b0bdb
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/EmitApiFacts.cpp
-@@ -0,0 +1,550 @@
+@@ -0,0 +1,551 @@
 +//===- EmitApiFacts.cpp - The API's pointer facts --------------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -7114,7 +7114,8 @@ index 0000000000..98fda4d265
 +        auto [t, f] = x.split('=');
 +        if (f.trim().empty())
 +          throw Unsupported("rule " + a.source + " for " + cn + ": \"" + x.str() + "\" is not TARGET=FACT");
-+        m[t.trim().str()] = Fact{f.trim().str(), "rule " + a.source};
++        if (!m.insert({t.trim().str(), Fact{f.trim().str(), "rule " + a.source}}).second)
++          throw Unsupported("rule " + a.source + " for " + cn + ": two facts for " + t.trim().str());
 +      }
 +      return m;
 +    };
@@ -7518,10 +7519,10 @@ index 0000000000..98fda4d265
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/EmitCapi.cpp b/clang/lib/CIR/Rust/EmitCapi.cpp
 new file mode 100644
-index 0000000000..065432b530
+index 0000000000..e2c9831b5b
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/EmitCapi.cpp
-@@ -0,0 +1,2664 @@
+@@ -0,0 +1,2649 @@
 +//===- EmitCapi.cpp - Level 1: the C API in safe Rust -------------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -7708,7 +7709,8 @@ index 0000000000..065432b530
 +                       (finits.empty() ? "" : " { " + join(finits, ", ") + " }"));
 +      }
 +      defn += "        /// Another code.\n        Other(i64),\n    }\n\n";
-+      capiEvents[en.str()] = defn;
++      if (capiEvents.insert({en.str(), defn}).first->second != defn)
++        throw Unsupported("api.event " + cn + ": " + en.str() + " is defined twice, differently");
 +      std::vector<std::string> eps2 = {"mem: &mut [u8], m: &mut Runtime"};
 +      for (size_t j = 0; j < n; ++j)
 +        eps2.push_back((usedArg.count(j) ? "a" : "_a") + std::to_string(j) + ": " + rust(cb->params[j]));
@@ -8354,7 +8356,8 @@ index 0000000000..065432b530
 +        auto [gi, fresh] = groups.insert({ty, g});
 +        if (!fresh && (gi->second.members != g.members || gi->second.flags != g.flags))
 +          throw Unsupported("api.constants: " + ty + " is defined twice, differently (" + cn + ")");
-+        typedAt[cn][target.trim().str()] = ty;
++        if (!typedAt[cn].insert({target.trim().str(), ty}).second)
++          throw Unsupported("api.constants " + cn + ": two types for " + target.trim().str());
 +      }
 +    }
 +  for (const Callable &c : callables) {
@@ -9310,7 +9313,8 @@ index 0000000000..065432b530
 +        }
 +        payT.insert(payT.begin(), shape.enumName);
 +        payE.insert(payE.begin(), "match r { " + arms + "_ => unreachable!(\"" + cn + ": a code of success\") }");
-+        capiEnums[shape.enumName] = shape.ok;
++        if (capiEnums.insert({shape.enumName, shape.ok}).first->second != shape.ok)
++          throw Unsupported("api.result " + cn + ": " + shape.enumName + " is defined twice, differently");
 +      }
 +      std::string db = !dbName.empty() ? dbName + "_v.map_or(Ptr::NULL, |h| h.ptr)" : !dbExpr.empty() ? dbExpr : "Ptr::NULL";
 +      if (dbName.empty() && dbExpr.empty() && !stmtExpr.empty() && !dbOfFn.empty()) {
@@ -11819,10 +11823,10 @@ index 0000000000..a01442514f
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/EmitSafe.cpp b/clang/lib/CIR/Rust/EmitSafe.cpp
 new file mode 100644
-index 0000000000..142417653d
+index 0000000000..d8ea0e7096
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/EmitSafe.cpp
-@@ -0,0 +1,849 @@
+@@ -0,0 +1,858 @@
 +//===- EmitSafe.cpp - Safe mode: C memory in safe Rust ---------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -12085,7 +12089,8 @@ index 0000000000..142417653d
 +void Emitter::ckGlobal(const Op *o) {
 +  std::string name = sym(P(o, "sym_name"));
 +  Ty t = T.parse(P(o, "sym_type"));
-+  globalTypes[name] = t;
++  if (fnTypes.count(name) || !globalTypes.insert({name, t}).second)
++    throw Unsupported("two symbols of the name " + name);
 +  const AttrMap &p = o->props;
 +  if (!p.count("initial_value") &&
 +      linkageOf(o->prop("linkage")) == "external")
@@ -12463,6 +12468,13 @@ index 0000000000..142417653d
 +
 +// ---- the module
 +
++// What the program carries beside its types is not looked at here: attributes,
++// calling conventions, linkage, sections, thread_local, volatile, atomics and
++// alignment are the functions' and the globals', which are ir-rust's, and
++// ir-rust refuses what it has no rule for (its `refuse`). A type without a rule
++// is Unsupported (Types.cpp), and so is a second, different thing of one name:
++// a record, a symbol, an event, an enum of codes, a rule's target. A function
++// that takes or returns a record by value is written as a panic that says so.
 +std::string Emitter::ckRun() {
 +  const std::vector<Op *> &ops = module.ops;
 +  memberNames();
@@ -12472,7 +12484,8 @@ index 0000000000..142417653d
 +    if (o->name != "cir.func")
 +      continue;
 +    std::string name = sym(P(o, "sym_name"));
-+    fnTypes[name] = T.parse(P(o, "function_type"));
++    if (!fnTypes.insert({name, T.parse(P(o, "function_type"))}).second)
++      throw Unsupported("two symbols of the name " + name);
 +    funcOps[name] = o;
 +    if (o->hasProp("aliasee"))
 +      throw Unsupported("checked: an alias");
@@ -12674,10 +12687,10 @@ index 0000000000..142417653d
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/EmitSource.cpp b/clang/lib/CIR/Rust/EmitSource.cpp
 new file mode 100644
-index 0000000000..ed770db01a
+index 0000000000..9905cd351a
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/EmitSource.cpp
-@@ -0,0 +1,286 @@
+@@ -0,0 +1,299 @@
 +//===- EmitSource.cpp - ClangIR to Rust: the source as it was written -----===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -12757,7 +12770,7 @@ index 0000000000..ed770db01a
 +/// A use of a named constant: its type and value there. A name used with
 +/// several (C++ enumerators: the enum's type, and int in a switch) is
 +/// defined with the most frequent (the first of those); a use with
-+/// another type or value keeps its number.
++/// another type keeps its number. A name of two values is not defined.
 +bool Emitter::noteConst(const std::string &name, const std::string &type, const std::string &value) {
 +  if (badConsts.count(name))
 +    return false;
@@ -12835,10 +12848,15 @@ index 0000000000..ed770db01a
 +  }
 +  for (auto &[name, uses] : constUses) {
 +    const std::pair<NamedConst, int> *best = nullptr;
-+    for (auto &u : uses)
++    bool one = true;
++    for (auto &u : uses) {
++      one = one && nosfx(unparen(u.first.value)) == nosfx(unparen(uses[0].first.value));
 +      if (!best || u.second > best->second)
 +        best = &u;
-+    if (best)
++    }
++    if (!one)
++      badConsts.insert(name);
++    else if (best)
 +      namedConsts[name] = best->first;
 +  }
 +}
@@ -12907,6 +12925,14 @@ index 0000000000..ed770db01a
 +    out.insert(out.end(), aliases.begin(), aliases.end());
 +    out.push_back("");
 +  }
++  // (an enumerator of two enums with two values: neither)
++  std::map<std::string, std::string> valueOf;
++  for (auto &[ename, es] : module.enumSource)
++    for (auto &[cn, cv] : es.consts)
++      if (valueOf.insert({cn, cv}).first->second != cv) {
++        badConsts.insert(cn);
++        namedConsts.erase(cn);
++      }
 +  std::set<std::string> defined;
 +  auto value = [](const std::string &v) { return unparen(nosfx(v)); };
 +  for (auto &[ename, es] : module.enumSource) {
@@ -25656,10 +25682,10 @@ index 0000000000..d6ede83301
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Types.cpp b/clang/lib/CIR/Rust/Types.cpp
 new file mode 100644
-index 0000000000..60f86da8ef
+index 0000000000..0c47a65095
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Types.cpp
-@@ -0,0 +1,520 @@
+@@ -0,0 +1,529 @@
 +//===- Types.cpp - ClangIR types for the ClangIR to Rust translator -------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -25971,6 +25997,15 @@ index 0000000000..60f86da8ef
 +      key = (kAnonPrefix + sha256Hex(shape, 20)).str();
 +    }
 +    auto it = T.records.find(key);
++    if (it != T.records.end() && it->second.members && members) {
++      // (one name, one layout: ClangIR gives another struct of the name another)
++      const Record &h = it->second;
++      bool same = h.kind == kind && h.packed == packed && h.padding == padding && h.members->size() == members->size();
++      for (size_t k = 0; same && k < members->size(); ++k)
++        same = (*h.members)[k].kind == (*members)[k].kind && (*h.members)[k].type == (*members)[k].type;
++      if (!same)
++        throw Unsupported("two records of the name " + key + " with different members");
++    }
 +    if (it == T.records.end() || !it->second.members) {
 +      Record r;
 +      r.kind = kind;
@@ -26522,10 +26557,10 @@ index 0000000000..a4aef704cb
 +}
 diff --git a/clang/tools/ir-rust/CMakeLists.txt b/clang/tools/ir-rust/CMakeLists.txt
 new file mode 100644
-index 0000000000..0e83849880
+index 0000000000..f3e54041dd
 --- /dev/null
 +++ b/clang/tools/ir-rust/CMakeLists.txt
-@@ -0,0 +1,14 @@
+@@ -0,0 +1,15 @@
 +set(LLVM_LINK_COMPONENTS
 +  Analysis
 +  BitReader
@@ -26533,6 +26568,7 @@ index 0000000000..0e83849880
 +  IRReader
 +  Linker
 +  Passes
++  ScalarOpts
 +  Support
 +  TransformUtils
 +  )
@@ -26542,10 +26578,10 @@ index 0000000000..0e83849880
 +  )
 diff --git a/clang/tools/ir-rust/ir-rust.cpp b/clang/tools/ir-rust/ir-rust.cpp
 new file mode 100644
-index 0000000000..431dcc5cea
+index 0000000000..55d2a52594
 --- /dev/null
 +++ b/clang/tools/ir-rust/ir-rust.cpp
-@@ -0,0 +1,2911 @@
+@@ -0,0 +1,3175 @@
 +//===- ir-rust.cpp - the optimized program to safe Rust over crt ----------===//
 +//
 +// oxlift (its docs/safe.md): the C program as
@@ -26608,6 +26644,7 @@ index 0000000000..431dcc5cea
 +#include "llvm/Analysis/LoopInfo.h"
 +#include "llvm/IR/Dominators.h"
 +#include "llvm/IR/InlineAsm.h"
++#include "llvm/IR/InstIterator.h"
 +#include "llvm/IR/GetElementPtrTypeIterator.h"
 +#include "llvm/IR/Instructions.h"
 +#include "llvm/IR/IntrinsicInst.h"
@@ -26625,6 +26662,8 @@ index 0000000000..431dcc5cea
 +#include "llvm/Support/Path.h"
 +#include "llvm/Support/SourceMgr.h"
 +#include "llvm/Support/raw_ostream.h"
++#include "llvm/Transforms/Scalar/DCE.h"
++#include "llvm/Transforms/Scalar/Scalarizer.h"
 +#include "llvm/Transforms/Utils/FixIrreducible.h"
 +#include "llvm/Transforms/Utils/LowerSwitch.h"
 +#include <map>
@@ -26654,8 +26693,14 @@ index 0000000000..431dcc5cea
 +
 +unsigned Errors = 0;
 +void err(const Twine &T) {
-+  if (Errors++ < 60)
++  static StringSet<> Said;
++  if (Said.insert(T.str()).second && Errors++ < 60)
 +    errs() << "ir-rust: " << T << "\n";
++}
++std::string text(const Type *T) {
++  std::string N;
++  raw_string_ostream(N) << *T;
++  return N;
 +}
 +
 +unsigned cw(unsigned W) {
@@ -26876,7 +26921,8 @@ index 0000000000..431dcc5cea
 +        else if (E[I] == ')' && --D == 0)
 +          break;
 +      }
-+      if (I != E.size() - 1 || E.compare(0, 2, "()") == 0)
++      // (a tuple's are its own: it is written `(a, b, )`)
++      if (I != E.size() - 1 || E.compare(0, 2, "()") == 0 || StringRef(E).ends_with(", )"))
 +        break;
 +      E = E.substr(1, E.size() - 2);
 +    }
@@ -26940,9 +26986,7 @@ index 0000000000..431dcc5cea
 +        R += rty(E) + ", ";
 +      return R + ")";
 +    }
-+    std::string N;
-+    raw_string_ostream(N) << *T;
-+    err("type " + N + " is not handled");
++    err("type " + text(T) + " is not handled");
 +    return "()";
 +  }
 +
@@ -27295,8 +27339,8 @@ index 0000000000..431dcc5cea
 +      // (as the machine's conversion gives it where the value does not
 +      // fit: crt's ops, as C's own build on x86-64, not Rust's saturating `as`)
 +      bool Signed = Op == Instruction::FPToSI;
-+      if (TW == 1)
-+        return "(" + A + " != 0.0)";
++      if (TW == 1)                                   // (0.5 is 0; signed, true is -1)
++        return "(" + A + (Signed ? " <= -1.0)" : " >= 1.0)");
 +      if (cw(TW) == TW && TW <= 64 && (From->isFloatTy() || From->isDoubleTy())) {
 +        std::string F = std::string("crt::ops::") + (From->isFloatTy() ? "f32" : "f64") + "_to_" +
 +                        (Signed ? "i" : "u") + S(TW) + "(" + bare(A) + ")";
@@ -27338,7 +27382,7 @@ index 0000000000..431dcc5cea
 +  // The access is then written `mem.read(p, record::field)`, the constants
 +  // in a module for each record.
 +  StringMap<std::vector<const DICompositeType *>> Records;
-+  std::map<std::string, std::map<std::string, uint64_t>> FieldConsts;
++  std::map<std::string, std::map<std::string, uint64_t>> FieldConsts;   // (a name keeps its first offset: fieldOf)
 +  void collectRecords() {
 +    DebugInfoFinder Fi;
 +    Fi.processModule(M);
@@ -27383,6 +27427,19 @@ index 0000000000..431dcc5cea
 +    }
 +    return false;
 +  }
++  // Whether the record C is the one a TBAA node describes: its members are at
++  // the same offsets. (C has a struct's name for one file or block: a program
++  // may have several of one name.)
++  static bool sameLayout(const DICompositeType *C, const MDNode *Base) {
++    std::set<uint64_t> A, B;
++    for (unsigned I = 2; I < Base->getNumOperands(); I += 2)
++      if (auto *Off = mdconst::dyn_extract_or_null<ConstantInt>(Base->getOperand(I)))
++        A.insert(Off->getZExtValue());
++    for (const DINode *E : C->getElements())
++      if (auto *Mb = dyn_cast<DIDerivedType>(E); Mb && Mb->getTag() == dwarf::DW_TAG_member && !Mb->isStaticMember())
++        B.insert(Mb->getOffsetInBits() / 8);
++    return A == B;
++  }
 +  // The record and field of an access at offset O of its base, if C named them.
 +  bool fieldOf(const Instruction *I, int64_t O, std::string &Rec, std::string &Field) {
 +    MDNode *Tag = I ? I->getMetadata(LLVMContext::MD_tbaa) : nullptr;
@@ -27392,33 +27449,47 @@ index 0000000000..431dcc5cea
 +    auto *Off = mdconst::dyn_extract_or_null<ConstantInt>(Tag->getOperand(2));
 +    if (!Base || !Off || Base == Tag->getOperand(1) || Base->getNumOperands() < 3 || Off->getZExtValue() != (uint64_t)O)
 +      return false;
-+    auto *Name = dyn_cast_or_null<MDString>(Base->getOperand(0));
-+    if (!Name)
++    auto *RecName = dyn_cast_or_null<MDString>(Base->getOperand(0));
++    if (!RecName)
 +      return false;
-+    auto It = Records.find(Name->getString());
++    auto It = Records.find(RecName->getString());
 +    if (It == Records.end())
 +      return false;
-+    for (const DICompositeType *C : It->second)
-+      if (fieldAt(C, (uint64_t)O * 8, Field)) {
-+        Rec = ident(Name->getString());
-+        // (a module's name is a type's name too: not one of those in scope)
-+        static const char *Taken[] = {"f",     "g",    "call",  "obj",   "crt",  "ir",   "std",  "core", "self",
-+                                      "super", "crate", "frame", "Global", "Ptr", "Reloc", "Target", "Va",  "Runtime",
-+                                      "Cv",    "Access", "bool", "char",  "str",  "u8",   "u16",  "u32",  "u64",
-+                                      "u128",  "usize", "i8",   "i16",   "i32",  "i64",  "i128", "isize", "f32",
-+                                      "f64",   "Option", "Some", "None",  "Vec",  "String", "Box",  "Result"};
-+        for (const char *T : Taken)
-+          if (Rec == T)
-+            Rec += "_";
-+        if (keyword(Rec) || (Rec.size() > 1 && Rec[0] == 'f' && Rec.find_first_not_of("0123456789", 1) == std::string::npos))
-+          Rec += "_";
-+        Field = ident(Field);
-+        if (keyword(Field))
-+          Field += "_";
-+        FieldConsts[Rec][Field] = (uint64_t)O;
-+        return true;
-+      }
-+    return false;
++    // (two of one name and one layout may name the field differently: then it
++    // is not named)
++    Field.clear();
++    for (const DICompositeType *C : It->second) {
++      std::string F;
++      if ((It->second.size() > 1 && !sameLayout(C, Base)) || !fieldAt(C, (uint64_t)O * 8, F) || F == Field)
++        continue;
++      if (!Field.empty())
++        return false;
++      Field = F;
++    }
++    if (Field.empty())
++      return false;
++    Rec = ident(RecName->getString());
++    // (a module's name is a type's name too: not one of those in scope)
++    static const char *Taken[] = {"f",     "g",    "call",  "obj",   "crt",  "ir",   "std",  "core", "self",
++                                  "super", "crate", "frame", "Global", "Ptr", "Reloc", "Target", "Va",  "Runtime",
++                                  "Cv",    "Access", "bool", "char",  "str",  "u8",   "u16",  "u32",  "u64",
++                                  "u128",  "usize", "i8",   "i16",   "i32",  "i64",  "i128", "isize", "f32",
++                                  "f64",   "Option", "Some", "None",  "Vec",  "String", "Box",  "Result"};
++    for (const char *T : Taken)
++      if (Rec == T)
++        Rec += "_";
++    if (keyword(Rec) || (Rec.size() > 1 && Rec[0] == 'f' && Rec.find_first_not_of("0123456789", 1) == std::string::npos))
++      Rec += "_";
++    Field = ident(Field);
++    if (keyword(Field))
++      Field += "_";
++    // (another struct's field of this name, or `a.b` beside `a_b`, is
++    // elsewhere: then this one is `Field_2`)
++    auto &Fields = FieldConsts[Rec];
++    std::string First = Field;
++    for (unsigned K = 2; Fields.insert({Field, (uint64_t)O}).first->second != (uint64_t)O; ++K)
++      Field = First + "_" + S(K);
++    return true;
 +  }
 +
 +  // An access's pointer as a base value and a constant offset from it. (A
@@ -27496,7 +27567,7 @@ index 0000000000..431dcc5cea
 +    }
 +    if (T->isFloatTy() || T->isDoubleTy() || T->isPointerTy())
 +      return Ld(rty(T), Infer);
-+    err("a load of a type that is not handled");
++    err("a load of type " + text(T) + " is not handled, in " + Cur->getName());
 +    return zero(T);
 +  }
 +
@@ -27511,7 +27582,7 @@ index 0000000000..431dcc5cea
 +      else if (cw(W) != W || W > 64)
 +        return "stn::<" + S(N) + ">(mem, " + bval(P) + ", " + X + " as u128);";
 +    } else if (!(T->isFloatTy() || T->isDoubleTy() || T->isPointerTy())) {
-+      err("a store of a type that is not handled");
++      err("a store of type " + text(T) + " is not handled, in " + Cur->getName());
 +      return "";
 +    }
 +    // (a literal keeps its type here: it is what says how many bytes)
@@ -27551,6 +27622,9 @@ index 0000000000..431dcc5cea
 +        N += "_" + tcode(P);
 +      if (FT->isVarArg())
 +        N += "_va";
++      for (auto &[Other, D] : Sigs)
++        if (D.first == N)
++          err("signatures " + Other + " and " + K + " have one name");
 +      It = Sigs.insert({K, {N, FT}}).first;
 +    }
 +    return "call::" + It->second.first;
@@ -27611,6 +27685,12 @@ index 0000000000..431dcc5cea
 +      return true;
 +    }
 +    Stmt = false;
++    // (these count or move the bits of Rust's type: of an int it has no type
++    // for they would be wrong)
++    if (W && (cw(W) != W || (W > 64 && Is("llvm.umulh."))) &&
++        (Is("llvm.bswap.") || Is("llvm.ctlz.") || Is("llvm.cttz.") || Is("llvm.umulh.") ||
++         (W == 1 && (Is("llvm.ctpop.") || Is("llvm.abs.") || Is("llvm.smax.") || Is("llvm.smin.")))))
++      return false;
 +    if (Is("llvm.stacksave"))
 +      E = "rt.stack_mark()";
 +    else if (Is("llvm.bswap."))
@@ -27622,10 +27702,10 @@ index 0000000000..431dcc5cea
 +    else if (Is("llvm.ctpop."))
 +      E = "(" + A(0) + ".count_ones() as " + U + ")";
 +    else if (Is("llvm.abs."))
-+      E = "(" + sx(A(0), W) + ".wrapping_abs() as " + U + ")";
++      E = mask("(" + sx(A(0), W) + ".wrapping_abs() as " + U + ")", W);
 +    else if (Is("llvm.smax.") || Is("llvm.smin.")) {
 +      std::string B = isLit(A(1)) ? slit(A(1), W) : bare(sx(A(1), W));
-+      E = "(" + sx(A(0), W) + (Is("llvm.smax.") ? ".max(" : ".min(") + B + ") as " + U + ")";
++      E = mask("(" + sx(A(0), W) + (Is("llvm.smax.") ? ".max(" : ".min(") + B + ") as " + U + ")", W);
 +    } else if (Is("llvm.umax.") || Is("llvm.umin."))
 +      E = A(0) + (Is("llvm.umax.") ? ".max(" : ".min(") + unsuf(BA(1)) + ")";
 +    else if (Is("llvm.fabs."))
@@ -27648,8 +27728,11 @@ index 0000000000..431dcc5cea
 +      E = "crt::c::exp(mem, rt, " + BA(0) + ")";
 +    else if (Is("llvm.pow."))
 +      E = "crt::c::pow(mem, rt, " + A(0) + ", " + A(1) + ")";
-+    else if (Is("llvm.fmuladd."))
-+      E = "(" + A(0) + " * " + A(1) + " + " + A(2) + ")";
++    else if (Is("llvm.fmuladd.")) {
++      // (one rounding or two, as the target has it: two on the baseline x86-64)
++      if (!Cur->getFnAttribute("target-features").getValueAsString().contains("+fma"))
++        E = "(" + A(0) + " * " + A(1) + " + " + A(2) + ")";
++    }
 +    else if (Is("llvm.fshl.") || Is("llvm.fshr.")) {
 +      bool Left = Is("llvm.fshl.");
 +      if (CB.getArgOperand(0) == CB.getArgOperand(1) && cw(W) == W)
@@ -27786,7 +27869,7 @@ index 0000000000..431dcc5cea
 +        else if (T->isPointerTy())
 +          Va += std::string(Va.empty() ? "" : ", ") + "Va::P(" + bval(V) + ")";
 +        else
-+          err("a variadic argument of a type that is not handled, in " + Cur->getName());
++          err("a variadic argument of type " + text(T) + " is not handled, in " + Cur->getName());
 +      }
 +      A.push_back("va__");
 +    }
@@ -28006,7 +28089,9 @@ index 0000000000..431dcc5cea
 +      case AtomicRMWInst::Or:  Op = Instruction::Or; break;
 +      case AtomicRMWInst::Xor: Op = Instruction::Xor; break;
 +      case AtomicRMWInst::Xchg: break;
-+      default: err("an atomic operation that is not handled"); break;
++      default:
++        err("atomicrmw " + AtomicRMWInst::getOperationName(RMW->getOperation()) + " is not handled, in " + Cur->getName());
++        break;
 +      }
 +      def(&I, Old);
 +      std::string New = Op ? binExpr(Op, T, val(&I), val(RMW->getValOperand())) : val(RMW->getValOperand());
@@ -28828,7 +28913,7 @@ index 0000000000..431dcc5cea
 +    if (auto *CE = dyn_cast<ConstantExpr>(C))
 +      if (CE->getOpcode() == Instruction::PtrToInt || CE->getOpcode() == Instruction::PtrToAddr)
 +        P = CE->getOperand(0);
-+    if (P->getType()->isPointerTy()) {
++    if (P->getType()->isPointerTy() && DL.getTypeStoreSize(T).getFixedValue() == 8) {
 +      APInt O(64, 0);
 +      const Value *Base = P->stripAndAccumulateConstantOffsets(DL, O, true);
 +      if (auto *GA = dyn_cast<GlobalAlias>(Base))
@@ -29371,6 +29456,219 @@ index 0000000000..431dcc5cea
 +
 +} // namespace
 +
++// ---- what is refused ----
++//
++// Whatever the IR carries is one of three things: written as it means
++// (Emitter), known to be harmless and listed here with the reason, or an
++// error that names it. What is on no list is the third.
++//
++// Not looked at, and why that is right:
++// - nsw, nuw, exact, inbounds, nneg, disjoint, samesign; fast-math flags:
++//   promises. Where one is broken C has no defined result, and wrapping,
++//   IEEE arithmetic is among those allowed. What clang made of them is in
++//   the program already.
++// - volatile, atomic orderings, fences, sync scopes: every load and store is
++//   written, in order, and one thread runs an instance at a time (crt starts
++//   none and installs no signal handler).
++// - alignment of a load or a store: crt reads any address. Of a global: kept.
++// - metadata: LLVM's rule is that a program means the same without it. The
++//   TBAA tags and the debug information are used for names only.
++// - private, internal, weak, linkonce, common, available_externally: the
++//   linker has chosen among the definitions; comdat, visibility, unnamed_addr:
++//   the object file's. A section: only a place, but for those named below;
++//   its __start_ and __stop_ are variables crt does not have.
++// An instruction, a constant or an intrinsic without a rule is refused where
++// it is written (inst, term, cexpr, flatten, intrinsic).
++
++/// An attribute that changes nothing here.
++static bool harmless(Attribute A) {
++  if (A.isStringAttribute()) {
++    // how the machine code is made, and what fast-math allows (above)
++    return StringSwitch<bool>(A.getKindAsString())
++        .Cases({"target-cpu", "tune-cpu", "target-features", "min-legal-vector-width", "prefer-vector-width"}, true)
++        .Cases({"frame-pointer", "stackrealign", "no-jump-tables", "no-inline-line-tables", "zero-call-used-regs"}, true)
++        .Cases({"stack-protector-buffer-size", "probe-stack", "stack-probe-size", "warn-stack-size"}, true)
++        .Cases({"no-trapping-math", "strict-float-cast-overflow", "less-precise-fpmad"}, true)
++        .Cases({"no-nans-fp-math", "no-infs-fp-math", "no-signed-zeros-fp-math", "unsafe-fp-math", "approx-func-fp-math"}, true)
++        .Cases({"alloc-family", "alloc-variant-zeroed", "function-inline-cost-multiplier", "disable-tail-calls"}, true)
++        .Default(A.getKindAsString().starts_with("no-builtin"));
++  }
++  switch (A.getKindAsEnum()) {
++  // written as they mean, or refused by place: byval (copyByVal, refuse)
++  case Attribute::ByVal:
++  // promises about the program: breaking one is undefined in C too
++  case Attribute::Alignment: case Attribute::AllocAlign: case Attribute::AllocKind: case Attribute::AllocatedPointer:
++  case Attribute::AllocSize: case Attribute::Captures: case Attribute::DeadOnReturn: case Attribute::DeadOnUnwind:
++  case Attribute::Dereferenceable: case Attribute::DereferenceableOrNull: case Attribute::Initializes:
++  case Attribute::Memory: case Attribute::MustProgress: case Attribute::NoAlias: case Attribute::NoCallback:
++  case Attribute::NoCreateUndefOrPoison: case Attribute::NoFPClass: case Attribute::NoFree: case Attribute::NoFreeObj:
++  case Attribute::NonNull: case Attribute::NoRecurse: case Attribute::NoReturn: case Attribute::NoSync:
++  case Attribute::NoUndef: case Attribute::NoUnwind: case Attribute::Range: case Attribute::ReadNone:
++  case Attribute::ReadOnly: case Attribute::Returned: case Attribute::Speculatable: case Attribute::WillReturn:
++  case Attribute::Writable: case Attribute::WriteOnly:
++  // for the optimizer and the code generator
++  case Attribute::AlwaysInline: case Attribute::Builtin: case Attribute::Cold: case Attribute::Flatten:
++  case Attribute::Hot: case Attribute::ImmArg: case Attribute::InlineHint: case Attribute::LikelyModuleLocal:
++  case Attribute::MinSize: case Attribute::NoBuiltin: case Attribute::NoDuplicate: case Attribute::NoImplicitFloat:
++  case Attribute::NoInline: case Attribute::NoIPA: case Attribute::NonLazyBind: case Attribute::NoMerge:
++  case Attribute::NoOutline: case Attribute::NoProfile: case Attribute::NoRedZone: case Attribute::OptForFuzzing:
++  case Attribute::OptimizeForDebugging: case Attribute::OptimizeForSize: case Attribute::OptimizeNone:
++  case Attribute::SkipProfile: case Attribute::StackAlignment: case Attribute::UWTable:
++  // guards of a memory this one replaces: crt checks every access
++  case Attribute::NoCfCheck: case Attribute::StackProtect: case Attribute::StackProtectReq:
++  case Attribute::StackProtectStrong:
++  // an access at null: crt stops there, whatever this allows
++  case Attribute::NullPointerIsValid:
++  // in which register, how widened: a value here has its own type
++  case Attribute::InReg: case Attribute::NoExt: case Attribute::SExt: case Attribute::StructRet: case Attribute::ZExt:
++    return true;
++  default:
++    return false;
++  }
++}
++
++/// Whether a value of type T is one the translation has: the integers up to
++/// 128 bits, float, double, a pointer of the one memory, and structs of them.
++static bool hasRustType(const Type *T) {
++  if (auto *ST = dyn_cast<StructType>(T))
++    return !ST->isOpaque() && all_of(ST->elements(), hasRustType);
++  if (auto *PT = dyn_cast<PointerType>(T))
++    return PT->getAddressSpace() == 0;
++  return T->isIntegerTy() ? T->getIntegerBitWidth() <= 128 : T->isFloatTy() || T->isDoubleTy();
++}
++
++/// A module of another machine, before it is linked (the linker only warns).
++static void refuseTarget(const Module &M, StringRef In) {
++  const DataLayout &DL = M.getDataLayout();
++  const Triple &T = M.getTargetTriple();
++  if (T.getArch() != Triple::x86_64 || !T.isOSLinux() || !DL.isLittleEndian() || DL.getPointerSizeInBits(0) != 64)
++    err("target " + T.str() + " is not handled, in " + In + ": x86_64 Linux is");
++}
++
++static void refuse(const Module &M) {
++  auto Attrs = [&](const AttributeList &AL, const Twine &Where) {
++    for (AttributeSet AS : AL)
++      for (Attribute A : AS)
++        if (A.hasAttribute(Attribute::ReturnsTwice))
++          err("a function that returns twice (setjmp, vfork) has no safe Rust, " + Where);
++        else if (!harmless(A))
++          err("attribute " + A.getAsString() + " is not handled, " + Where);
++  };
++  auto Conv = [&](CallingConv::ID CC, const Twine &Where) {
++    // (these differ in registers only)
++    if (CC != CallingConv::C && CC != CallingConv::Fast && CC != CallingConv::Cold && CC != CallingConv::PreserveMost &&
++        CC != CallingConv::PreserveAll && CC != CallingConv::PreserveNone && CC != CallingConv::X86_64_SysV)
++      err("calling convention " + Twine(CC) + " is not handled, " + Where);
++  };
++
++  if (!M.getModuleInlineAsm().empty())
++    err("inline assembly outside a function");
++  for (const GlobalIFunc &G : M.ifuncs())
++    err("ifunc " + G.getName() + " is not handled");
++  for (const GlobalAlias &G : M.aliases())
++    if (!isa<GlobalObject>(G.getAliasee()->stripPointerCasts()) && !isa<GlobalAlias>(G.getAliasee()->stripPointerCasts()))
++      err("alias " + G.getName() + " into the middle of an object is not handled");
++  for (const GlobalValue &G : M.global_values()) {
++    if (G.hasExternalWeakLinkage())
++      err("weak symbol " + G.getName() + " is not defined: whether it exists is not known");
++    if (G.getAddressSpace() != 0)
++      err("address space " + Twine(G.getAddressSpace()) + " is not handled: " + G.getName());
++    if (auto *O = dyn_cast<GlobalObject>(&G); O && O->hasSection()) {
++      // (sections whose contents the system runs or reads by itself)
++      StringRef Sec = O->getSection();
++      for (StringRef X : {".init", ".fini", ".preinit_array", ".ctors", ".dtors"})
++        if (Sec.starts_with(X))
++          err("section " + Sec + " is not handled: " + G.getName());
++    }
++  }
++  for (const GlobalVariable &G : M.globals()) {
++    if (G.getName().starts_with("llvm.")) {
++      // (notes to the linker; the others run or mean something)
++      if (G.getName() != "llvm.used" && G.getName() != "llvm.compiler.used" && G.getName() != "llvm.global.annotations")
++        err(G.getName() + (G.getName() == "llvm.global_ctors"   ? " is not handled: functions that run before main"
++                           : G.getName() == "llvm.global_dtors" ? " is not handled: functions that run after main"
++                                                                : " is not handled"));
++      continue;
++    }
++    // (a program has one thread; a library's instance may be used from several)
++    if (G.isThreadLocal() && Lib)
++      err("thread_local variable " + G.getName() + " is not handled in a library");
++    if (G.isExternallyInitialized())
++      err("externally initialized variable " + G.getName() + " is not handled");
++    if (G.isDeclaration() && !G.use_empty() && G.getName() != "stdin" && G.getName() != "stdout" && G.getName() != "stderr")
++      err("variable " + G.getName() + " is defined nowhere: crt has stdin, stdout and stderr");
++  }
++
++  for (const Function &F : M) {
++    std::string In = ("in " + F.getName()).str();
++    if (!F.isIntrinsic())
++      Attrs(F.getAttributes(), "of " + F.getName());
++    Conv(F.getCallingConv(), "of " + F.getName());
++    if (F.hasGC() || F.hasPrefixData() || F.hasPrologueData())
++      err("data before a function, or a garbage collector, is not handled, " + In);
++    if (F.isDeclaration())
++      for (const Argument &A : F.args())
++        if (A.hasByValAttr())
++          err("a struct passed by value to " + F.getName() + ", which is not the program's, is not handled");
++    for (const Instruction &I : instructions(F)) {
++      if (!I.getType()->isVoidTy() && !hasRustType(I.getType()))
++        err("type " + text(I.getType()) + " is not handled, " + In);
++      for (const Use &U : I.operands()) {
++        const Type *T = U->getType();
++        if (!T->isMetadataTy() && !T->isLabelTy() && !hasRustType(T))
++          err("type " + text(T) + " is not handled, " + In);
++      }
++      if (auto *AI = dyn_cast<AllocaInst>(&I)) {
++        // (crt's stack is aligned to 16 bytes)
++        if (AI->getAlign().value() > 16)
++          err("a local aligned to " + Twine(AI->getAlign().value()) + " bytes is not handled, " + In);
++        if (AI->isUsedWithInAlloca() || AI->isSwiftError())
++          err("an alloca of this kind is not handled, " + In);
++      }
++      auto *CB = dyn_cast<CallBase>(&I);
++      if (!CB)
++        continue;
++      const Function *Callee = CB->getCalledFunction();
++      std::string To = Callee ? ("in a call of " + Callee->getName() + ", ").str() : std::string("in a call, ");
++      Attrs(CB->getAttributes(), To + In);
++      Conv(CB->getCallingConv(), To + In);
++      if (CB->isMustTailCall())
++        err("a call that must be a tail call is not handled, " + In);
++      if (CB->hasOperandBundles() && !isa<AssumeInst>(CB))
++        err("operand bundle " + CB->getOperandBundleAt(0).getTagName() + " is not handled, " + In);
++      for (unsigned K = CB->getFunctionType()->getNumParams(); K < CB->arg_size(); ++K)
++        if (CB->isByValArgument(K))
++          err("a struct as a variadic argument, passed in memory, is not handled, " + In);
++    }
++  }
++}
++
++/// Small vectors clang makes though it is told to make none: SROA takes a run
++/// of equal fields of a local struct for one (oxlift issue 54). LLVM's own
++/// pass writes each as its elements; what it leaves is refused.
++static void scalarize(Module &M) {
++  PassBuilder PB(M.getContext());
++  LoopAnalysisManager LAM;
++  FunctionAnalysisManager FAM;
++  CGSCCAnalysisManager CGAM;
++  ModuleAnalysisManager MAM;
++  PB.registerModuleAnalyses(MAM);
++  PB.registerCGSCCAnalyses(CGAM);
++  PB.registerFunctionAnalyses(FAM);
++  PB.registerLoopAnalyses(LAM);
++  PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
++  ScalarizerPassOptions Opts;
++  Opts.ScalarizeLoadStore = true;
++  FunctionPassManager FPM;
++  FPM.addPass(ScalarizerPass(Opts));
++  FPM.addPass(DCEPass());
++  for (Function &F : M)
++    if (any_of(instructions(F), [](const Instruction &I) {
++          return I.getType()->isVectorTy() || any_of(I.operands(), [](const Use &U) { return U->getType()->isVectorTy(); });
++        }))
++      FPM.run(F, FAM);
++}
++
 +/// A struct a function gets by value in memory is a pointer marked `byval`:
 +/// the bytes behind it are the function's own, a copy nobody else sees, that
 +/// a target's calling convention makes. Here the function makes it before
@@ -29379,11 +29677,6 @@ index 0000000000..431dcc5cea
 +static void copyByVal(Module &M) {
 +  for (Function &F : M)
 +    for (Argument &A : F.args()) {
-+      if (A.hasInAllocaAttr() || A.hasPreallocatedAttr() || (A.hasByValAttr() && F.isDeclaration())) {
-+        errs() << "ir-rust: " << F.getName() << ": a parameter passed in memory in a way that is not supported\n";
-+        ++Errors;
-+        continue;
-+      }
 +      if (!A.hasByValAttr() || A.use_empty())
 +        continue;
 +      const DataLayout &DL = M.getDataLayout();
@@ -29410,12 +29703,19 @@ index 0000000000..431dcc5cea
 +      Diag.print(argv[0], errs());
 +      return 1;
 +    }
++    refuseTarget(*One, In);
 +    if (!M)
 +      M = std::move(One);
 +    else if (Linker::linkModules(*M, std::move(One))) {
 +      errs() << "ir-rust: cannot link " << In << "\n";
 +      return 1;
 +    }
++  }
++  scalarize(*M);
++  refuse(*M);
++  if (Errors) {                    // (what the rest would write of it is not to be trusted)
++    errs() << "ir-rust: " << Errors << " errors\n";
++    return 1;
 +  }
 +  copyByVal(*M);
 +  Emitter E(*M);
