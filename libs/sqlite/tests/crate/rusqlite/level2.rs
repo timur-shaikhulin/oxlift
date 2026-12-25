@@ -191,6 +191,58 @@ fn blob_read_at_every_offset() -> Result<()> {
     Ok(())
 }
 
+/// Files have the names the system gives them, whatever way they were given
+/// (ox-sqlite issue 183), and are the same ones by them.
+#[cfg(windows)]
+#[test]
+fn a_file_has_the_name_windows_gives_it() -> Result<()> {
+    let dir = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("ox-names-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    let dir = dir.to_str().unwrap().strip_prefix(r"\\?\").unwrap().to_owned();
+    let list = |c: &Connection| -> Result<Vec<String>> {
+        c.prepare("PRAGMA database_list")?.query_map([], |r| r.get(2))?.collect()
+    };
+    let [a, b] = ["a.db", "b.db"].map(|n| format!(r"{dir}\{n}"));
+    let slashes = b.replace('\\', "/");
+    for (first, second) in [
+        (a.clone(), b.clone()),
+        (a.replace('\\', "/"), slashes.clone()),
+        (format!(r"{dir}\sub\..\a.db"), format!("file:/{slashes}?cache=private")),
+        (format!(r"\\?\{a}"), format!(r"{dir}\sub\..\b.db")),
+    ] {
+        let db = Connection::open(&first)?;
+        db.execute("ATTACH ?1 AS b", [&second])?;
+        assert_eq!((db.path(), list(&db)?), (Some(&*a), vec![a.clone(), b.clone()]), "{first} {second}");
+        // a commit in both, by journals or by logs, that another one sees
+        let mode = if first == a { "DELETE" } else { "WAL" };
+        db.execute_batch(&format!("PRAGMA main.journal_mode={mode}; PRAGMA b.journal_mode={mode}"))?;
+        db.execute_batch(
+            "BEGIN; CREATE TABLE IF NOT EXISTS main.t(a); CREATE TABLE IF NOT EXISTS b.u(a);
+             INSERT INTO t VALUES (1); INSERT INTO u VALUES (1); COMMIT",
+        )?;
+        let other = Connection::open(&b)?;
+        let count = |c: &Connection| c.query_row("SELECT count(*) FROM u", [], |r| r.get::<_, i64>(0));
+        assert_eq!(count(&other)?, count(&db)?);
+        assert_eq!(std::path::Path::new(&format!("{a}-wal")).exists(), mode == "WAL");
+    }
+    // by a relative name
+    let here = std::env::current_dir().unwrap();
+    let name = format!("ox-names-{}.db", std::process::id());
+    let db = Connection::open(&name)?;
+    let whole = here.join(&name).to_str().unwrap().to_owned();
+    assert_eq!((db.path(), list(&db)?), (Some(&*whole), vec![whole.clone()]));
+    db.execute_batch("CREATE TABLE t(a)")?;
+    drop(db);
+    std::fs::remove_file(&whole).unwrap();
+    // all that it made is gone, or under these names
+    let mut left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    left.sort();
+    assert_eq!(left, ["a.db", "b.db", "sub"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+    Ok(())
+}
+
 #[test]
 fn files_and_flags() -> Result<()> {
     let dir = std::env::temp_dir().join(format!("ox-sqlite-level2-{}", std::process::id()));

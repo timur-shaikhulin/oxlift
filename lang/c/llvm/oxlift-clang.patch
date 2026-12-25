@@ -12995,10 +12995,10 @@ index 0000000000..9905cd351a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..a8b2026b77
+index 0000000000..6b4ed86049
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,11674 @@
+@@ -0,0 +1,11714 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -15871,6 +15871,44 @@ index 0000000000..a8b2026b77
 +    }
 +}
 +
++/// The library's names of files as the system writes them, also inside
++/// (`PRAGMA database_list`, ox-sqlite issue 183), as SQLite's VFS for Windows
++/// has them: what its Unix VFSes make of a name (`/C:/dir/a.db`) is written as
++/// `C:\dir\a.db`, where that is the same file to the runtime.
++#[cfg(windows)]
++fn system_names(l: &mut capi::Library) {
++    let mut vfs = l1::vfs_find(l, Some(c"unix"));
++    let Some(of_unix) = vfs.and_then(|v| l.view(v).xFullPathname()) else { return };
++    // (a table to call the library's own by)
++    let own = l.table(capi::sqlite3_vfs::default());
++    l.view_mut(own).set_xFullPathname(Some(of_unix));
++    let ours = l.table(capi::sqlite3_vfs {
++        xFullPathname: Some(Arc::new(move |l: &mut capi::Library, vfs: Option<capi::Handle<capi::sqlite3_vfs>>, name: Option<&CStr>, full: &mut [u8]| {
++            let (Some(vfs), Some(name)) = (vfs, name) else { return l1::vfs::CANTOPEN };
++            // (`ATTACH` gives a name as the program wrote it)
++            let given = path_to_cstring(Path::new(&*name.to_string_lossy())).ok();
++            let whole = given.as_deref().filter(|n| file_path(&n.to_string_lossy()).as_bytes() != n.to_bytes());
++            let r = l.sqlite3_vfs_xFullPathname(own, vfs, whole.unwrap_or(name), full);
++            // (what follows a second root, `/C:/dir/\a.db`, the runtime knows by that)
++            let made = CStr::from_bytes_until_nul(full).ok().and_then(|n| n.to_str().ok());
++            if let Some(path) = made.filter(|n| n.get(1..).is_some_and(|n| !n.contains("/\\"))).map(file_path) {
++                full[..path.len()].copy_from_slice(path.as_bytes());
++                full[path.len()] = 0;
++            }
++            r
++        })),
++        ..Default::default()
++    });
++    let f = l.view(ours).xFullPathname();
++    vfs = l1::vfs_find(l, None);
++    while let Some(v) = vfs {
++        if l.view(v).xFullPathname() == Some(of_unix) {
++            l.view_mut(v).set_xFullPathname(f);
++        }
++        vfs = l.view(v).pNext();
++    }
++}
++
 +/// A path as the library's C string.
 +fn path_to_cstring(p: &Path) -> Result<CString> {
 +    #[cfg(windows)]
@@ -15975,6 +16013,8 @@ index 0000000000..a8b2026b77
 +        // First in a library of its own: the full path the library gives
 +        // the file says which instance the connection belongs to (D46).
 +        let mut lib = new_library()?;
++        #[cfg(windows)]
++        system_names(&mut lib);
 +        let first = open_in(&mut lib, path, given, flags.bits(), vfs)?;
 +        let file = l1::db_filename(&mut lib, first, l1::MAIN_DB)
 +            .map(|f| lib.filename_text(f).to_bytes().to_vec())
