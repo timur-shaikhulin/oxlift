@@ -151,8 +151,9 @@ Each runs with `cargo run --example NAME` in the crate's folder.
     for: it is needed to repair the database, so do not delete it. The third is
     for a link to an empty folder, `app.db-ox-jrn0`, which a kill can leave. If
     there is a folder after that, open the database with this crate. ("Permission
-    denied": `chmod u+x app.db-journal` first. The other program is "unable to
-    open database file": `chmod u+rw app.db-journal`, if that is a file.) If this crate says "disk I/O
+    denied": `chmod u+x app.db-journal` first. "Unable to open database file",
+    from this crate too: `chmod u+rw app.db-journal`, if that is a file, as the
+    user who owns it.) If this crate says "disk I/O
     error" and the folder has several files, crashed states of the database were
     mixed by copying: move the database and its folder away together, then put
     the copy you want in their place, with its own folder.

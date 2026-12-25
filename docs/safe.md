@@ -226,8 +226,12 @@ things under one name are kept apart or are an error too. The gate
   nobody can roll it back, nor make another one in its place, which the rename
   would destroy. If the exchange is undone, since a program was seen, the
   journal is renamed over the link, so it is there at every moment. A process
-  that is killed in between leaves a journal without permissions, which the
-  next one of this library's that may write the database gives back.
+  that is killed in between leaves a journal without permissions. The next one of
+  this library's that may write the database gives them back, if it is the same
+  user's: only a file's owner, and root, can. Until then all are refused: another
+  user's process "unable to open database file", one that only reads "database is
+  locked". If the system refuses to undo the exchange, the journal stays in the
+  folder, and the link to that at its name.
   That holds for all but programs of root's, which open any file, and
   journals of another user's, whose permissions only that user can change. What
   is left there are the two system calls from the last look to the rename: the
