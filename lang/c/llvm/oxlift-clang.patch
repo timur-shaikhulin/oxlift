@@ -12993,10 +12993,10 @@ index 0000000000..9905cd351a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..6dd9125d33
+index 0000000000..e02e20f332
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,11312 @@
+@@ -0,0 +1,11322 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -14984,8 +14984,13 @@ index 0000000000..6dd9125d33
 +    /// has let its files go.
 +    #[inline]
 +    fn borrow_mut(&self) -> LibraryGuard<'_> {
++        self.borrow_by(thread_token())
++    }
++
++    /// `borrow_mut` by a thread whose token is known.
++    #[inline]
++    fn borrow_by(&self, me: u64) -> LibraryGuard<'_> {
 +        use std::sync::atomic::Ordering;
-+        let me = thread_token();
 +        let free = if self.0.overdue.load(Ordering::Relaxed) { None } else { self.0.try_lib() };
 +        let g = free.unwrap_or_else(|| {
 +            if self.in_call() {
@@ -16037,19 +16042,19 @@ index 0000000000..6dd9125d33
 +    /// lock can go on (oxlift D46). An answer the library gives without
 +    /// asking to wait (a deadlock it sees) is returned as it is.
 +    fn retrying(&self, call: impl FnMut(&mut LibraryGuard<'_>) -> i32) -> i32 {
-+        self.retrying_from(Turn::default(), false, call)
++        self.retrying_from(thread_token(), Turn::default(), false, call)
 +    }
 +
 +    /// `retrying` after the waits of `turn`. `unlock`: the call is one (a
 +    /// prepare, a step) that rusqlite's `unlock_notify` waits in.
 +    #[cfg_attr(not(feature = "unlock_notify"), expect(unused_variables))]
-+    fn retrying_from(&self, turn: Turn, unlock: bool, mut call: impl FnMut(&mut LibraryGuard<'_>) -> i32) -> i32 {
++    fn retrying_from(&self, me: u64, turn: Turn, unlock: bool, mut call: impl FnMut(&mut LibraryGuard<'_>) -> i32) -> i32 {
 +        let Turn { waits: (mut count, mut start), refused } = turn;
 +        let mut again = false;
 +        let mut waiting: Option<Waiting> = None;
 +        loop {
 +            self.tries.set((count, start));
-+            let r = self.attempt(again, &mut call);
++            let r = self.attempt(me, again, &mut call);
 +            // a shared cache's table another connection holds:
 +            // waited for as rusqlite's `unlock_notify` waits, the instance
 +            // released; a statement halted by it starts again on the retry
@@ -16126,7 +16131,7 @@ index 0000000000..6dd9125d33
 +    /// wait, but stops the statement once it has its lock (a COMMIT of our
 +    /// own, for which it is held, is not stopped). `done` is set when the
 +    /// statement is done, and it is such a COMMIT that waits.
-+    fn retrying_start(&self, stmt: l1::Stmt, done: &Cell<bool>, mut call: impl FnMut(&mut LibraryGuard<'_>) -> i32) -> i32 {
++    fn retrying_start(&self, me: u64, stmt: l1::Stmt, done: &Cell<bool>, mut call: impl FnMut(&mut LibraryGuard<'_>) -> i32) -> i32 {
 +        let (mut again, mut stopping) = (false, false);
 +        // (what `waits` is told: from the start for a trace, else from the
 +        // first wait)
@@ -16142,7 +16147,7 @@ index 0000000000..6dd9125d33
 +            l1::set_errmsg(&mut l, self.db, l1::BUSY, message.as_deref());
 +            return l1::BUSY;
 +        };
-+        let r = self.retrying_from(turn, true, |l| {
++        let r = self.retrying_from(me, turn, true, |l| {
 +            if again && l1::data_count(l, stmt) > 0 {
 +                // (a checkpoint, at the row that says it was busy: its end
 +                // is one that waits)
@@ -16183,9 +16188,9 @@ index 0000000000..6dd9125d33
 +
 +    /// Makes `call` in the instance once (`again`: after a wait); whether
 +    /// it would wait for a lock is recorded.
-+    fn attempt(&self, again: bool, call: impl FnOnce(&mut LibraryGuard<'_>) -> i32) -> i32 {
++    fn attempt(&self, me: u64, again: bool, call: impl FnOnce(&mut LibraryGuard<'_>) -> i32) -> i32 {
 +        self.busy_wanted.store(false, std::sync::atomic::Ordering::Relaxed);
-+        let mut l = self.lib.borrow_mut();
++        let mut l = self.lib.borrow_by(me);
 +        // (the library asks a handler that has said no again only in a step or
 +        // a prepare, or if it is set anew: ox-sqlite issue 165)
 +        if (self.busy_set.take() || again) && !self.lent_to_callback {
@@ -16829,7 +16834,7 @@ index 0000000000..6dd9125d33
 +        let mut busy_use = BusyUse::Plain;
 +        let r = self.asking_collations(|| {
 +            let mut error = None;
-+            let r = self.retrying_from(Turn::default(), true, |l| {
++            let r = self.retrying_from(thread_token(), Turn::default(), true, |l| {
 +                error = None;
 +                if let Some(s) = stmt.take() {
 +                    l1::finalize(l, s);
@@ -17557,6 +17562,8 @@ index 0000000000..6dd9125d33
 +    at_row: Cell<bool>,
 +    /// its last step gave a row
 +    given: Cell<bool>,
++    /// this thread's token: a statement does not leave its thread
++    me: u64,
 +    finalized: bool,
 +    /// its SQL, when it came from the statement cache (and goes back)
 +    cache_key: Option<Arc<str>>,
@@ -17667,6 +17674,7 @@ index 0000000000..6dd9125d33
 +            meta: kept.meta,
 +            at_row: Cell::new(false),
 +            given: Cell::new(false),
++            me: thread_token(),
 +            finalized: false,
 +            cache_key: None,
 +            #[cfg(feature = "array")]
@@ -17916,8 +17924,8 @@ index 0000000000..6dd9125d33
 +    fn step_waiting(&self) -> i32 {
 +        let done = Cell::new(false);
 +        match self.busy_use {
-+            BusyUse::Plain => self.conn.retrying_start(self.stmt, &done, |l| self.step_in(l)),
-+            BusyUse::Timeout => self.conn.retrying_start(self.stmt, &done, |l| {
++            BusyUse::Plain => self.conn.retrying_start(self.me, self.stmt, &done, |l| self.step_in(l)),
++            BusyUse::Timeout => self.conn.retrying_start(self.me, self.stmt, &done, |l| {
 +                let first = l1::stmt_busy(l, self.stmt) == 0;
 +                let r = self.step_in(l);
 +                if !first || r != l1::ROW {
@@ -17935,7 +17943,7 @@ index 0000000000..6dd9125d33
 +                    })
 +                })
 +            }),
-+            BusyUse::TimeoutTable => self.conn.retrying_start(self.stmt, &done, |l| {
++            BusyUse::TimeoutTable => self.conn.retrying_start(self.me, self.stmt, &done, |l| {
 +                // (it runs once, as it may call functions (ox-sqlite issue
 +                // 117). If it has to wait for a lock it calls none yet, and
 +                // does not read the timeout; at a row it has its locks)
@@ -17948,7 +17956,7 @@ index 0000000000..6dd9125d33
 +                // a checkpoint that had to wait is not an error: its row's
 +                // first column says so
 +                let mut busy_row = false;
-+                let r = self.conn.retrying_start(self.stmt, &done, |l| {
++                let r = self.conn.retrying_start(self.me, self.stmt, &done, |l| {
 +                    let first = l1::stmt_busy(l, self.stmt) == 0;
 +                    self.given.set(!first);
 +                    self.conn.waits.checkpoint(self.stmt);
@@ -17982,7 +17990,7 @@ index 0000000000..6dd9125d33
 +            return self.go_on(false);
 +        }
 +        conn.writes_begun.set(conn.writes_begun.get() + 1);
-+        let end = conn.retrying_start(self.stmt, &done, |l| {
++        let end = conn.retrying_start(self.me, self.stmt, &done, |l| {
 +            if own.is_none() {
 +                // (before a transaction of our own holds it)
 +                conn.interrupt.give(l, conn.db);
@@ -18044,7 +18052,7 @@ index 0000000000..6dd9125d33
 +        let mut error = None;
 +        let mut own = None;
 +        let done = Cell::new(false);
-+        let end = conn.retrying_start(self.stmt, &done, |l| {
++        let end = conn.retrying_start(self.me, self.stmt, &done, |l| {
 +            if !done.get() {
 +                let begun = conn.writes_begun.get();
 +                let may_wait = match self.going_on.take() {
@@ -18127,7 +18135,7 @@ index 0000000000..6dd9125d33
 +            values.fill_with(RowValue::default);
 +            return self.step();
 +        }
-+        let r = self.conn.retrying_start(self.stmt, &Cell::new(false), |l| {
++        let r = self.conn.retrying_start(self.me, self.stmt, &Cell::new(false), |l| {
 +            let r = self.step_in(l);
 +            if r == l1::ROW {
 +                for (i, v) in values.iter_mut().enumerate() {
@@ -18149,7 +18157,7 @@ index 0000000000..6dd9125d33
 +    fn reset(&self) -> Result<()> {
 +        self.at_row.set(false);
 +        self.given.set(false);
-+        let mut l = self.conn.lib.borrow_mut();
++        let mut l = self.conn.lib.borrow_by(self.me);
 +        let r = if self.going_on.get().is_some() {
 +            drop(l);
 +            let r = self.go_on(true);
@@ -18668,7 +18676,7 @@ index 0000000000..6dd9125d33
 +        asked.set(true);
 +        // (the library stays at this row while it is borrowed)
 +        let (v, t) = value.get_or_init(|| {
-+            let mut l = self.stmt.conn.lib.borrow_mut();
++            let mut l = self.stmt.conn.lib.borrow_by(self.stmt.me);
 +            self.stmt.value_in(&mut l, idx as i32, Vec::new(), usize::MAX).unwrap_or((Value::Null, 0))
 +        });
 +        value_ref_of(v, *t)
@@ -20915,6 +20923,8 @@ index 0000000000..6dd9125d33
 +        /// whether its end may have to wait, and the writes the connection
 +        /// had begun when that was asked (as `Statement::going_on`)
 +        end_waits: Option<(u64, bool)>,
++        /// this thread's token (as `Statement::me`)
++        me: u64,
 +    }
 +
 +    /// A blob of this many zeros (a parameter).
@@ -20942,7 +20952,7 @@ index 0000000000..6dd9125d33
 +                if r != l1::OK && self.busy_wanted.load(std::sync::atomic::Ordering::Relaxed) { l1::BUSY } else { r }
 +            });
 +            self.decode(r)?;
-+            Ok(Blob { conn: self, blob, write: !read_only, pos: 0, commit: None, end_waits: None })
++            Ok(Blob { conn: self, blob, write: !read_only, pos: 0, commit: None, end_waits: None, me: thread_token() })
 +        }
 +    }
 +
@@ -20965,7 +20975,7 @@ index 0000000000..6dd9125d33
 +        /// Its size in bytes.
 +        #[must_use]
 +        pub fn size(&self) -> i32 {
-+            let mut l = self.conn.lib.borrow_mut();
++            let mut l = self.conn.lib.borrow_by(self.me);
 +            l1::blob_bytes(&mut l, self.h())
 +        }
 +
@@ -20993,7 +21003,7 @@ index 0000000000..6dd9125d33
 +                l1::blob_close(l, b)
 +            });
 +            if let Some(commit) = self.commit.take() {
-+                l1::finalize(&mut self.conn.lib.borrow_mut(), commit);
++                l1::finalize(&mut self.conn.lib.borrow_by(self.me), commit);
 +            }
 +            done
 +        }
@@ -21006,7 +21016,7 @@ index 0000000000..6dd9125d33
 +            let conn = self.conn;
 +            let mut own = None;
 +            let (r, mut done) = {
-+                let mut l = conn.lib.borrow_mut();
++                let mut l = conn.lib.borrow_by(self.me);
 +                let l = &mut *l;
 +                let begun = conn.writes_begun.get();
 +                let may_wait = self.write
@@ -21043,7 +21053,7 @@ index 0000000000..6dd9125d33
 +                        done = Err(conn.error(r));
 +                    }
 +                }
-+                conn.end_own(&mut conn.lib.borrow_mut(), &mut own);
++                conn.end_own(&mut conn.lib.borrow_by(self.me), &mut own);
 +            }
 +            conn.interrupt.hold(false);
 +            done
@@ -21052,7 +21062,7 @@ index 0000000000..6dd9125d33
 +        /// Writes `buf` at `write_start` (all of it, or an error).
 +        pub fn write_at(&mut self, buf: &[u8], write_start: usize) -> Result<()> {
 +            let r = {
-+                let mut l = self.conn.lib.borrow_mut();
++                let mut l = self.conn.lib.borrow_by(self.me);
 +                let len = l1::blob_bytes(&mut l, self.h()) as usize;
 +                if buf.len().saturating_add(write_start) > len {
 +                    return Err(Error::BlobSizeError);
@@ -21070,7 +21080,7 @@ index 0000000000..6dd9125d33
 +        /// Reads into `buf` from `read_start`: how many bytes.
 +        pub fn read_at(&self, buf: &mut [u8], read_start: usize) -> Result<usize> {
 +            let (r, n) = {
-+                let mut l = self.conn.lib.borrow_mut();
++                let mut l = self.conn.lib.borrow_by(self.me);
 +                let len = l1::blob_bytes(&mut l, self.h()) as usize;
 +                let n = len.saturating_sub(read_start).min(buf.len());
 +                if n == 0 {
@@ -21108,7 +21118,7 @@ index 0000000000..6dd9125d33
 +            // (a position past the end, which a reopen can leave: the library
 +            // says what is wrong)
 +            let (r, n) = {
-+                let mut l = self.conn.lib.borrow_mut();
++                let mut l = self.conn.lib.borrow_by(self.me);
 +                let left = l1::blob_bytes(&mut l, self.h()) - self.pos;
 +                let n = buf.len().min(usize::try_from(left).unwrap_or(1));
 +                if n == 0 {
@@ -21127,7 +21137,7 @@ index 0000000000..6dd9125d33
 +            // (a position past the end, which a reopen can leave: the library
 +            // says what is wrong)
 +            let (r, n) = {
-+                let mut l = self.conn.lib.borrow_mut();
++                let mut l = self.conn.lib.borrow_by(self.me);
 +                let left = l1::blob_bytes(&mut l, self.h()) - self.pos;
 +                let n = buf.len().min(usize::try_from(left).unwrap_or(1));
 +                if n == 0 {
@@ -21723,7 +21733,7 @@ index 0000000000..6dd9125d33
 +                (s.pages, s.done) = (pages, done + num_pages);
 +                return l1::OK;
 +            }
-+            let r = self.to.attempt(again, |l| {
++            let r = self.to.attempt(thread_token(), again, |l| {
 +                if let Some(bytes) = bytes {
 +                    s.close_image(l);
 +                    match open_image(l, self.to.db, &self.to_name, bytes) {
