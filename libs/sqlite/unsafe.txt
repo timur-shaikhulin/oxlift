@@ -18,6 +18,20 @@ fallible-streaming-iterator 0.1.9 crate 0
 ox-rusqlite own crate 0
 ox-sqlite own crate 0
 
+[x86_64-unknown-linux-musl]
+bitflags 2.13.2 crate 0
+fallible-iterator 0.3.0 crate 0
+fallible-streaming-iterator 0.1.9 crate 0
+ox-rusqlite own crate 0
+ox-sqlite own crate 0
+
+[aarch64-unknown-linux-musl]
+bitflags 2.13.2 crate 0
+fallible-iterator 0.3.0 crate 0
+fallible-streaming-iterator 0.1.9 crate 0
+ox-rusqlite own crate 0
+ox-sqlite own crate 0
+
 [aarch64-apple-darwin]
 bitflags 2.13.2 crate 0
 fallible-iterator 0.3.0 crate 0

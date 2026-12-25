@@ -137,8 +137,9 @@ Each runs with `cargo run --example NAME` in the crate's folder.
   two while it is in use, where SQLite holds one.
   - If your program is killed, or ends with a connection open (one in a
     `static`, or by `std::process::exit`), the folder stays, until this crate
-    opens the file and closes it again. To use the file with another program
-    first, when no program has it open, in its folder:
+    opens the file and closes it again: close the connections before the end. To
+    use the file with another program first, when no program has it open, in its
+    folder:
 
     ```sh
     rmdir app.db-journal
@@ -156,20 +157,45 @@ Each runs with `cargo run --example NAME` in the crate's folder.
     user who owns it.) If this crate says "disk I/O
     error" and the folder has several files, crashed states of the database were
     mixed by copying: move the database and its folder away together, then put
-    the copy you want in their place, with its own folder.
+    the copy you want in their place, with its own folder. If the folder has one
+    file, the database is an older state than that journal's. Where you have put
+    a backup there after a crash, move the folder away. Where it is the crashed
+    database itself (the power went with `synchronous=OFF`), it needs the
+    journal: the second line above.
   - Copy, rename or restore a database after a crash together with its
     `app.db-journal`, as SQLite asks for (`cp -r`: it may be a folder). A program
     that copies the files beside a database in use one by one, or asks that they
     be regular files, meets the folder: use `byte_range_locks` there. Do not
     remove the folder while the database is open: this crate makes it again
     before it writes, but another program may come in between.
+  - To put a backup that has no journal in the place of a database, delete the
+    database and its `app.db-journal` first, with `rm -r` (`remove_dir_all`), or
+    move both away: `rm -f` and `remove_file` do not delete a folder. After a
+    crash the journal of the old database is in it. This crate says "disk I/O
+    error" and changes nothing if it sees that the journal is of a later state
+    than the file: a backup was put in its place, or the database was copied
+    while it was in use. As in SQLite, it is not always noticed that the two do
+    not belong together: not after a crash in the first transaction of a new
+    file, nor with every copy that was made in use, nor, with musl, where a new
+    file has the number of the old one and as many changes or more.
   - It does not work in a folder your program may not write to: there another
-    program is only refused if it has the file locked first. Nor against a
-    program that opens a file without pages with `journal_mode=MEMORY` or `OFF`.
+    program is only refused if it has the file locked first. Nor does it stop a
+    program that writes to a file without pages with `journal_mode=MEMORY` or
+    `OFF`: a transaction that had begun here fails after that, and nothing is
+    lost. Begin it again (after "database is locked", roll it back first; after
+    "disk I/O error", if the program came during the commit, it is gone already).
+    One of the two commits is lost, without an error, only if the program comes
+    right between this crate's last look and its first write to the file; or
+    during the commit, and yours is killed before it has looked; or in
+    `locking_mode=EXCLUSIVE`, after a large first transaction was rolled back.
   - A connection opened read-only, or with `vfs=unix`, has the folder only while
-    it reads or writes. The lock is on the whole file, and a connection that
+    it reads or writes, and pays for it at each transaction, more than a short
+    read costs: put many short reads into one `BEGIN` ... `COMMIT`, or use
+    `byte_range_locks`. The lock is on the whole file, and a connection that
     can write takes it for itself even to read: processes with this crate read
-    a file at the same time only if they opened it read-only.
+    a file at the same time only if they opened it read-only. It may wait as long
+    as reads of other processes overlap, where SQLite lets it go first: try again
+    after "database is locked", or use `byte_range_locks`.
 - **Windows: the whole file is locked**, unless the feature `byte_range_locks`
   is on, and Windows then lets no other program read a byte of it. A connection
   that can write takes the file for itself even to read; processes with this
@@ -223,6 +249,12 @@ Each runs with `cargo run --example NAME` in the crate's folder.
   or fails with "database is locked" at once, without waiting for the busy
   timeout, if the lock belongs to a connection of the same process to the same
   file.
+- **Callbacks that can run again.** While a call waits for a lock, the progress
+  handler can be called for each try, the authorizer too for `VACUUM`, a pragma
+  that needs a lock (`journal_mode`, `wal_checkpoint`, `user_version`) and a
+  changeset's `apply`, and a trace for the statements of an `apply`. Functions,
+  collations, the update and commit hooks and a virtual table's `sync` are not
+  called again.
 - **An aggregate's state is `'static`.** `Aggregate<A, T>` needs an `A`
   that borrows nothing (rusqlite's may), as safe Rust cannot keep another
   between the calls for two rows.
@@ -260,7 +292,8 @@ asks for it, but `modern-full` and `bundled-full` turn it on.
 
 ## Building
 
-- `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
+- `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, the same two
+  with `musl` (Alpine, static programs; the crates' own tests run there),
   `aarch64-apple-darwin`, `x86_64-pc-windows-msvc` (all CI-verified), and
   `aarch64-pc-windows-msvc` (enabled in the target guard), as the engine.
 - Requires Rust @RUST_MIN@ or newer (`rust-version = "@RUST_MIN@"`).
@@ -271,6 +304,10 @@ asks for it, but `modern-full` and `bundled-full` turn it on.
 - In a debug build, an expression nested a few hundred levels deep needs
   more stack than a thread's usual 2 MB: give the thread more, or build
   the engine with `opt-level = 1` (`[profile.dev.package.ox-sqlite]`).
+- In a release build too, a `LIKE` or `GLOB` pattern with more than about 8,000
+  `%` or `*` overflows a stack of 2 MB, which ends the program (SQLite's C: with
+  about twice as many). If others give your program its patterns, lower the
+  limit: `set_limit(Limit::SQLITE_LIMIT_LIKE_PATTERN_LENGTH, 5000)`.
 - Its dependencies: ox-sqlite, at the exact version it was generated with,
   two small iterator crates (`fallible-iterator`,
   `fallible-streaming-iterator`) and `bitflags`, as rusqlite has them, plus

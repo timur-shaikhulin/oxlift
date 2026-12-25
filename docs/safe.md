@@ -211,12 +211,32 @@ things under one name are kept apart or are an error too. The gate
   journal mode, nor remove (`posix::foreign`). First the folder is there, then
   `/proc/locks` is asked for any lock; C locks first, then looks for the journal: one of the
   two sees the other. (The system gives that list in pieces, and it may change
-  between two: it is read until it is the same twice, or eight times.) The library's own journal is a file in the folder, and its
+  between two: it is read until it is the same twice, or eight times, and cut at
+  other places each time, so that the same change does not hide the same lock twice.) The library's own journal is a file in the folder, and its
   name says which file's it is (its number and when it was made, the folder's,
   and the database's count of changes), so a database, its copy and the backup
-  that takes its place are told apart after a crash. Every process that relies on
+  that takes its place are told apart after a crash. A file with the same number
+  whose count is lower than the journal's is an older state: the database was
+  copied over, or the system does not say when files were made (musl never does)
+  and a new one has the number of the one removed. That is an error, and nothing
+  is changed (`Name::is_later`); so it is if `synchronous` was off and the power
+  went, where the journal may be the file's own. Not told is a journal made for a
+  file without pages: a connection whose first commit had failed counts on from
+  that, so no count is impossible. Every process that relies on
   the folder has a shared `flock` on it, and the last removes it; who begins to
-  write sees that it is still there. A journal that C
+  write sees that it is still there. (A database without pages does not keep C
+  out in the journal modes `MEMORY` and `OFF`. So each lock to write looks for
+  C's locks then, and after that whether there are pages: who had read that
+  there are none is refused, SQLITE_BUSY, until its transaction has ended. The
+  same is looked at each time its journal has been synced, which takes
+  milliseconds after the last lock: that sync fails then, before SQLite writes the
+  database, and the journal, by which the pages would be rolled back to none, is
+  emptied. The journal's folder is synced before that look, not when SQLite asks
+  for it, since SQLite does not ask whether that failed. What is left is C coming
+  between that look and the first page written, a kill between C's commit and the
+  look, which leaves a journal that says there were no pages, and
+  `locking_mode=EXCLUSIVE`, where a transaction after one that was rolled back
+  asks for no lock.) A journal that C
   left is taken into such a folder in one step, by a link that is renamed over
   the journal (`app.db-journal` leads to the folder `app.db-ox-jrn0` then); what
   has `-ox-` in its name so and nothing leads to was left by a crash in that step,

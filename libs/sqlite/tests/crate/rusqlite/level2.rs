@@ -191,6 +191,106 @@ fn blob_read_at_every_offset() -> Result<()> {
     Ok(())
 }
 
+/// Files have the names the system gives them, whatever way they were given
+/// (ox-sqlite issue 183), and are the same ones by them.
+#[cfg(windows)]
+#[test]
+fn a_file_has_the_name_windows_gives_it() -> Result<()> {
+    let dir = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("ox-names-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    let dir = dir.to_str().unwrap().strip_prefix(r"\\?\").unwrap().to_owned();
+    let list = |c: &Connection| -> Result<Vec<String>> {
+        c.prepare("PRAGMA database_list")?.query_map([], |r| r.get(2))?.collect()
+    };
+    let [a, b] = ["a.db", "b.db"].map(|n| format!(r"{dir}\{n}"));
+    let slashes = b.replace('\\', "/");
+    for (first, second) in [
+        (a.clone(), b.clone()),
+        (a.replace('\\', "/"), slashes.clone()),
+        (format!(r"{dir}\sub\..\a.db"), format!("file:/{slashes}?cache=private")),
+        (format!(r"\\?\{a}"), format!(r"{dir}\sub\..\b.db")),
+    ] {
+        let db = Connection::open(&first)?;
+        db.execute("ATTACH ?1 AS b", [&second])?;
+        assert_eq!((db.path(), list(&db)?), (Some(&*a), vec![a.clone(), b.clone()]), "{first} {second}");
+        // a commit in both, by journals or by logs, that another one sees
+        let mode = if first == a { "DELETE" } else { "WAL" };
+        db.execute_batch(&format!("PRAGMA main.journal_mode={mode}; PRAGMA b.journal_mode={mode}"))?;
+        db.execute_batch(
+            "BEGIN; CREATE TABLE IF NOT EXISTS main.t(a); CREATE TABLE IF NOT EXISTS b.u(a);
+             INSERT INTO t VALUES (1); INSERT INTO u VALUES (1); COMMIT",
+        )?;
+        let other = Connection::open(&b)?;
+        let count = |c: &Connection| c.query_row("SELECT count(*) FROM u", [], |r| r.get::<_, i64>(0));
+        assert_eq!(count(&other)?, count(&db)?);
+        assert_eq!(std::path::Path::new(&format!("{a}-wal")).exists(), mode == "WAL");
+    }
+    // by a relative name
+    let here = std::env::current_dir().unwrap();
+    let name = format!("ox-names-{}.db", std::process::id());
+    let db = Connection::open(&name)?;
+    let whole = here.join(&name).to_str().unwrap().to_owned();
+    assert_eq!((db.path(), list(&db)?), (Some(&*whole), vec![whole.clone()]));
+    db.execute_batch("CREATE TABLE t(a)")?;
+    drop(db);
+    std::fs::remove_file(&whole).unwrap();
+    // all that it made is gone, or under these names
+    let mut left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    left.sort();
+    assert_eq!(left, ["a.db", "b.db", "sub"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+    Ok(())
+}
+
+/// On Windows nobody removes or renames a database that is open, as with
+/// SQLite's own code for it (ox-sqlite issue 184). What SQLite itself removes
+/// while it is open goes all the same: journals, logs, temporary files.
+#[cfg(windows)]
+#[test]
+fn windows_keeps_a_database_that_is_open() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("ox-open-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let [a, b, away] = ["a.db", "b.db", "away.db"].map(|n| dir.join(n));
+    for mode in ["DELETE", "TRUNCATE", "PERSIST", "WAL"] {
+        let db = Connection::open(&a)?;
+        db.execute("ATTACH ?1 AS b", [b.to_str().unwrap()])?;
+        db.execute_batch(&format!("PRAGMA main.journal_mode={mode}; PRAGMA b.journal_mode={mode}; PRAGMA temp_store=FILE; PRAGMA cache_size=5"))?;
+        let other = Connection::open(&a)?;
+        // both files in one commit, a table larger than the cache, a sort, a rollback
+        db.execute_batch(
+            "BEGIN; CREATE TABLE main.t(a); CREATE TABLE b.t(a);
+             WITH n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<300) INSERT INTO main.t SELECT randomblob(900) FROM n;
+             INSERT INTO b.t SELECT a FROM main.t; COMMIT;
+             CREATE TEMP TABLE s AS SELECT a FROM main.t ORDER BY a; DROP TABLE s;
+             BEGIN; DELETE FROM main.t; DELETE FROM b.t; ROLLBACK; VACUUM",
+        )?;
+        for file in [&a, &b] {
+            // (ERROR_SHARING_VIOLATION)
+            assert_eq!(std::fs::remove_file(file).unwrap_err().raw_os_error(), Some(32), "{mode}");
+            assert_eq!(std::fs::rename(file, &away).unwrap_err().raw_os_error(), Some(32), "{mode}");
+        }
+        db.execute_batch("INSERT INTO main.t VALUES (1); INSERT INTO b.t VALUES (1)")?;
+        assert_eq!(other.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0))?, 301);
+        if mode == "PERSIST" {
+            db.execute_batch("PRAGMA main.journal_mode=DELETE; PRAGMA b.journal_mode=DELETE")?;
+        }
+        drop((db, other));
+        let mut left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        // (a journal of the mode TRUNCATE stays, empty)
+        left.retain(|n| !(mode == "TRUNCATE" && n.ends_with("-journal")));
+        assert_eq!(left, ["a.db", "b.db"], "{mode}");
+        std::fs::rename(&a, &away).unwrap();
+        for e in std::fs::read_dir(&dir).unwrap() {
+            std::fs::remove_file(e.unwrap().path()).unwrap();
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    Ok(())
+}
+
 #[test]
 fn files_and_flags() -> Result<()> {
     let dir = std::env::temp_dir().join(format!("ox-sqlite-level2-{}", std::process::id()));
@@ -305,6 +405,68 @@ fn scalar_aggregate_and_window_functions() -> Result<()> {
     assert_eq!(sums, vec![1, 3, 5]);
     db.remove_function("twice", 1)?;
     assert!(db.prepare("SELECT twice(1)").is_err());
+    Ok(())
+}
+
+/// `finalize` is not called for a partition whose frames are all empty, as in
+/// rusqlite, and is for one with rows and for an aggregate over none
+/// (ox-sqlite issue 259).
+#[test]
+fn a_window_without_rows_is_not_finalized() -> Result<()> {
+    use ::ox_rusqlite::functions::{Aggregate, Context, FunctionFlags, WindowAggregate};
+    use std::sync::{Arc, Mutex};
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<String>>>);
+    impl Log {
+        fn say(&self, s: String) {
+            self.0.lock().unwrap().push(s);
+        }
+    }
+    impl Aggregate<i64, Option<i64>> for Log {
+        fn init(&self, _: &mut Context<'_>) -> Result<i64> {
+            Ok(0)
+        }
+        fn step(&self, ctx: &mut Context<'_>, acc: &mut i64) -> Result<()> {
+            *acc += ctx.get::<i64>(0)?;
+            self.say(format!("step {acc}"));
+            Ok(())
+        }
+        fn finalize(&self, _: &mut Context<'_>, acc: Option<i64>) -> Result<Option<i64>> {
+            self.say(format!("end {acc:?}"));
+            Ok(acc)
+        }
+    }
+    impl WindowAggregate<i64, Option<i64>> for Log {
+        fn value(&self, acc: Option<&mut i64>) -> Result<Option<i64>> {
+            self.say(format!("value {acc:?}"));
+            Ok(acc.copied())
+        }
+        fn inverse(&self, ctx: &mut Context<'_>, acc: &mut i64) -> Result<()> {
+            *acc -= ctx.get::<i64>(0)?;
+            self.say(format!("back {acc}"));
+            Ok(())
+        }
+    }
+    let db = conn();
+    let log = Log::default();
+    db.create_window_function("w", 1, FunctionFlags::default(), log.clone())?;
+    db.execute_batch("CREATE TABLE t(p, i, x); INSERT INTO t VALUES (1, 1, 10), (2, 1, 20), (2, 2, 30)")?;
+    for (sql, gives, calls) in [
+        ("SELECT w(x) OVER (ORDER BY i ROWS BETWEEN 3 FOLLOWING AND 4 FOLLOWING) FROM t WHERE p = 2",
+         vec![None, None], "value None, value None"),
+        ("SELECT w(x) FILTER (WHERE x > 100) OVER (ORDER BY i) FROM t WHERE p = 2",
+         vec![None, None], "value None, value None"),
+        ("SELECT w(x) OVER (PARTITION BY p ORDER BY i ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING) FROM t ORDER BY p, i",
+         vec![None, None, Some(20)], "value None, value None, step 20, value Some(20), end Some(20)"),
+        ("SELECT w(x) OVER (ORDER BY i ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM t WHERE p = 2",
+         vec![Some(20), Some(30)], "step 20, value Some(20), back 0, step 30, value Some(30), end Some(30)"),
+        ("SELECT w(x) FROM t WHERE 0", vec![None], "end None"),
+        ("SELECT w(x) FROM t GROUP BY p ORDER BY p", vec![Some(10), Some(50)], "step 10, end Some(10), step 20, step 50, end Some(50)"),
+    ] {
+        log.0.lock().unwrap().clear();
+        let got: Vec<Option<i64>> = db.prepare(sql)?.query_map([], |r| r.get(0))?.collect::<Result<_>>()?;
+        assert_eq!((got, log.0.lock().unwrap().join(", ")), (gives, calls.to_owned()), "{sql}");
+    }
     Ok(())
 }
 

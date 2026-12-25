@@ -34,4 +34,5 @@ a whole run in it leaves `lit` out (`OXLIFT_SKIP_GATES`).
 the image, on Linux ARM64, macOS ARM64 and Windows x86-64: `crate`,
 `msrv`, `rusqlite-api`, `safe-ext` and `slt` (in two shards). It takes
 `crates/` as they are, and fetches the datasets `platform/data.lock` names
-and checks their sums.
+and checks their sums. `musl` runs the crates' own tests on Linux x86-64
+and ARM64 as static programs, with musl instead of glibc.

@@ -781,8 +781,8 @@ def cargo(e, out, name, src, rs, c_objs, a, l2):
                 "// Translated for x86_64-unknown-linux-gnu (LP64 little-endian guest ABI);\n"
                 "// `crt` maps guest constants and syscalls to the tested 64-bit little-endian hosts below.\n"
                 "#[cfg(not(any(\n"
-                '    all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"),\n'
-                '    all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"),\n'
+                '    all(target_arch = "x86_64", target_os = "linux", any(target_env = "gnu", target_env = "musl")),\n'
+                '    all(target_arch = "aarch64", target_os = "linux", any(target_env = "gnu", target_env = "musl")),\n'
                 '    all(target_arch = "aarch64", target_os = "macos"),\n'
                 '    all(target_arch = "x86_64", target_os = "windows"),\n'
                 '    all(target_arch = "aarch64", target_os = "windows"),\n'

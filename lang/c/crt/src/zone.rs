@@ -290,6 +290,59 @@ impl Half {
     }
 }
 
+/// The system's zone as Windows' registry has it, from what `reg query` says of
+/// `TimeZoneInformation`: lines of a value's name, its type and what it is.
+#[cfg(any(windows, test))]
+pub struct Registry(pub String);
+
+#[cfg(any(windows, test))]
+impl Registry {
+    pub fn value(&self, name: &str) -> Option<&str> {
+        self.0.lines().find_map(|l| {
+            let rest = l.trim_start().strip_prefix(name)?;
+            let (_, value) = rest.strip_prefix(char::is_whitespace)?.trim_start().split_once(char::is_whitespace)?;
+            Some(value.trim()).filter(|v| !v.is_empty())
+        })
+    }
+    fn number(&self, name: &str) -> Option<i32> {
+        u32::from_str_radix(self.value(name)?.strip_prefix("0x")?, 16).ok().map(|n| n as i32)
+    }
+    /// Whether the clock is to be changed for summer time, in a zone that has
+    /// a name. (Without one Windows says no here, also where it is changed.)
+    pub fn summer(&self) -> bool {
+        self.number("DynamicDaylightTimeDisabled").unwrap_or(0) == 0
+    }
+    /// When a half of the year starts, as TZ has it (`M3.5.0/2:0:0`): eight
+    /// numbers of 16 bits, the year (0: each), the month, which one of the
+    /// weekdays in it, the time of the day (4), the weekday. `None`: no date.
+    fn date(&self, name: &str) -> Option<String> {
+        let hex = self.value(name).filter(|v| v.len() == 32 && v.is_ascii())?;
+        let byte = |i: usize| u16::from_str_radix(&hex[i..i + 2], 16).ok();
+        let mut n = [0; 8];
+        for (i, n) in n.iter_mut().enumerate() {
+            *n = byte(4 * i)? | byte(4 * i + 2)? << 8;
+        }
+        let [year, month, week, hour, minute, second, _, day] = n;
+        (year == 0 && month != 0).then(|| format!("M{month}.{week}.{day}/{hour}:{minute}:{second}"))
+    }
+    /// The zone by its offsets and dates (`None`: it says none). The offsets
+    /// are minutes to the west, as TZ counts them. Summer time that is switched
+    /// off has no dates.
+    pub fn zone(&self) -> Option<Zone> {
+        let half = |name: &str| {
+            let west = self.number("Bias")?.checked_add(self.number(name).unwrap_or(0))?;
+            let (h, m) = (west.unsigned_abs() / 60, west.unsigned_abs() % 60);
+            let [east, west] = if west > 0 { ['-', '+'] } else { ['+', '-'] };
+            Some(format!("<{east}{h:02}{m:02}>{west}{h}:{m}"))
+        };
+        let mut rule = half("StandardBias")?;
+        if let (Some(start), Some(end)) = (self.date("DaylightStart"), self.date("StandardStart")) {
+            rule = format!("{rule}{},{start},{end}", half("DaylightBias")?);
+        }
+        Some(Zone::rule(rule.as_bytes(), || None))
+    }
+}
+
 /// The zone file for a name Windows has for a zone.
 #[cfg(windows)]
 pub fn of_windows(name: &str) -> Option<&'static str> {

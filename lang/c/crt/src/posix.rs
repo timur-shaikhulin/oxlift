@@ -209,6 +209,9 @@ pub struct State {
     /// synced (`fsync`)
     #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
     changed: Vec<std::path::PathBuf>,
+    /// the folder that was synced before SQLite asks for it (`journal_synced`)
+    #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+    synced: Option<std::path::PathBuf>,
     /// journals in a guard that another build left, by their names for SQLite
     #[cfg(all(target_os = "linux", feature = "byte_range_locks"))]
     journals: Vec<(Vec<u8>, std::path::PathBuf)>,
@@ -276,7 +279,7 @@ pub(super) mod foreign {
     use super::{abi, bytes_to_os_string};
     use std::ffi::OsStr;
     use std::fs::{File, Metadata};
-    use std::io::{ErrorKind, Result};
+    use std::io::{ErrorKind, Read, Result};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{FileExt, MetadataExt};
     use std::path::{Path, PathBuf};
@@ -298,11 +301,20 @@ pub(super) mod foreign {
     /// or the last, for other reasons. But the list is another one then. So it is
     /// read until it is the same twice in a row; and if it never is, as others
     /// lock files all the time, what any reading has counts.
-    pub fn read_whole<F: std::io::Read>(open: impl Fn() -> Result<F>) -> Result<Vec<u8>> {
+    ///
+    /// The lock that went may be back, and go again at the same moment of the next
+    /// reading: with the same cuts that is the same list, twice without the one
+    /// that is held. So no two readings have the same cuts: the first piece is of
+    /// another length in each (`FIRST`), and there is room for the rest, as
+    /// `read_to_end` cuts by the room it finds.
+    pub fn read_whole<F: Read>(open: impl Fn() -> Result<F>) -> Result<Vec<u8>> {
         let (mut all, mut last) = (Vec::new(), 0..0);
         for i in 0..READINGS {
             let begins = all.len();
-            open()?.read_to_end(&mut all)?;
+            all.reserve(ROOM);
+            let mut f = open()?;
+            f.by_ref().take(FIRST * (READINGS - i) as u64).read_to_end(&mut all)?;
+            f.read_to_end(&mut all)?;
             if i > 0 && all[last] == all[begins..] {
                 all.truncate(begins);
                 break;
@@ -313,10 +325,17 @@ pub(super) mod foreign {
     }
     /// How often it is read at most. Measured, with lists of 4 to 25 kB and up to
     /// 60 programs that did nothing but lock files, on a busy machine: 1 to 15 of
-    /// 100 readings were without a lock that was held, never one that was the same
-    /// as the last, and in a row as many as chance has it, at most 3 of 20 000. So
-    /// all eight are in one of some millions of looks at the very worst.
+    /// 100 readings were without a lock that was held, and in a row as many as
+    /// chance has it, at most 3 of 20 000. So all eight are in one of some millions
+    /// of looks at the very worst. (That was with cuts left to `read_to_end`. None
+    /// was then the same as the last; but it could have been.)
     const READINGS: usize = 8;
+    /// More than two lines, so that the cuts are at others, and all eight times
+    /// less than the smallest page, after which they would be the same again. (The
+    /// longest first: a lock and those who wait for it are not cut, and where that
+    /// is the first, shorter pieces than it would end with it alike.)
+    const FIRST: u64 = 400;
+    const ROOM: usize = 32 << 10;
 
     /// What one of the next says, or the errno with which it could not look: no
     /// descriptor is left, say. Then nobody goes on as if there were no lock;
@@ -462,6 +481,12 @@ pub(super) mod foreign {
             let made = md.created().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
             Id(md.ino(), made.map_or(0, |d| d.as_nanos() as u64))
         }
+
+        /// Whether it may be the same file: where one side does not know when it
+        /// was made (musl never does), as far as the number says.
+        fn may_be(&self, is: &Id) -> bool {
+            self.0 == is.0 && (self.1 == is.1 || self.1 == 0 || is.1 == 0)
+        }
     }
 
     /// The name of a journal in the folder: whose it is.
@@ -505,7 +530,20 @@ pub(super) mod foreign {
         /// has as many changes as the one the journal was made for (one more
         /// in the middle of the transaction): then it is a copy of that.
         pub fn came_along(&self, is: &Name) -> bool {
-            self.folder != is.folder || self.fits(is)
+            !self.folder.may_be(&is.folder) || self.fits(is)
+        }
+
+        /// Whether the file has fewer changes than when the journal was made for
+        /// it: it is another state of the database, a backup that was copied over
+        /// it, or that got the number of the one that was removed; or the journal
+        /// came along with a later state, or was copied after the file in the middle
+        /// of the work. Rolled back into that, the journal would damage it. (No
+        /// transaction takes a change back but by its journal, whose count that is;
+        /// so not the journal's own database nor a copy of both, unless
+        /// `synchronous` was off and the system crashed. The count goes round. Not
+        /// told of a journal made for a file without pages.)
+        pub fn is_later(&self, is: &Name) -> bool {
+            self.count.zip(is.count).is_some_and(|(was, now)| (now.wrapping_sub(was) as i32) < 0)
         }
 
         fn fits(&self, is: &Name) -> bool {
@@ -584,7 +622,8 @@ pub(super) mod foreign {
     }
 
     /// Finds the journals of `db`. An error: there are some of which nothing
-    /// says which is the database's now.
+    /// says which is the database's now, or the one there is belongs to a later
+    /// state of it.
     fn look(at: &Path, db: &File, folder: &File) -> Result<Found> {
         enter(folder)?;
         let is = Name::new(db, folder)?;
@@ -597,12 +636,12 @@ pub(super) mod foreign {
             let Some(e) = e.to_str() else { continue };
             let p = at.join(e);
             let Some(name) = Name::parse(e) else { continue };
-            let own = name.db == is.db;
+            let own = name.db.may_be(&is.db);
             // (in the folder nobody is at work with it any more)
             unbar(&p, db);
             match is_hot(&p) {
                 _ if !own && !named => {}
-                true if own || name.came_along(&is) => hot.push((name.fits(&is), own, p)),
+                true if own || name.came_along(&is) => hot.push((name.fits(&is), own, name.is_later(&is), p)),
                 false if own => cold = Some(p),
                 _ => found.others.push(p),
             }
@@ -610,7 +649,7 @@ pub(super) mod foreign {
         // (one is it, whatever its count says: that may be an old one)
         if hot.len() > 1 {
             let fits: Vec<_> = hot.iter().map(|(fits, ..)| *fits).collect();
-            let one = |f: &dyn Fn(&(bool, bool, PathBuf)) -> bool| hot.iter().filter(|h| f(h)).count() == 1;
+            let one = |f: &dyn Fn(&(bool, bool, bool, PathBuf)) -> bool| hot.iter().filter(|h| f(h)).count() == 1;
             let of = if one(&|h| h.0) {
                 fits
             } else if one(&|h| h.1) && !fits.contains(&true) {
@@ -620,10 +659,13 @@ pub(super) mod foreign {
             };
             let mut is_it = of.into_iter();
             let (its, past): (Vec<_>, Vec<_>) = hot.into_iter().partition(|_| is_it.next() == Some(true));
-            found.past = past.into_iter().map(|h| h.2).collect();
+            found.past = past.into_iter().map(|h| h.3).collect();
             hot = its;
         }
-        found.its = hot.pop().map(|h| h.2).or(cold);
+        if hot.iter().any(|h| h.2) {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        found.its = hot.pop().map(|h| h.3).or(cold);
         Ok(found)
     }
 
@@ -1344,39 +1386,59 @@ pub(super) mod foreign {
             assert!(was.came_along(&name(3, 2, Some(7))) && was.came_along(&name(3, 2, Some(8))));
             assert!(!was.came_along(&name(3, 2, Some(6))) && !was.came_along(&name(3, 2, Some(9))) && !was.came_along(&name(3, 2, None)));
             assert!(!name(1, 2, None).came_along(&name(3, 2, Some(1))));
+            // (a time that one side does not know, or neither)
+            for (a, b, may) in [(5, 5, true), (5, 0, true), (0, 5, true), (0, 0, true), (5, 6, false)] {
+                assert_eq!(Id(1, a).may_be(&Id(1, b)), may);
+                assert!(!Id(1, a).may_be(&Id(2, b)));
+                let is = |db, count| Name { db: Id(db, 5), folder: Id(2, b), count };
+                assert_eq!(Name { db: Id(1, 5), folder: Id(2, a), count: Some(7) }.came_along(&is(3, Some(90))), !may);
+            }
+            // (fewer changes than the journal has seen; the count goes round)
+            for (was, now, later) in [(Some(5), Some(5), false), (Some(5), Some(6), false), (Some(5), Some(9), false), (Some(u32::MAX), Some(0), false),
+                (Some(5), Some(4), true), (Some(5), Some(1), true), (Some(0), Some(u32::MAX), true), (None, None, false), (None, Some(3), false), (Some(5), None, false)]
+            {
+                assert_eq!(name(1, 2, was).is_later(&name(1, 2, now)), later, "{was:?} {now:?}");
+            }
         }
 
         /// The list of locks as the system gives it: whole records from the one on
         /// whose turn it is, as the list is then, a page of them, or one that is
         /// larger (a lock and those who wait for it). `moves`: what happens to the
-        /// list before each page.
-        struct Pages<'a, M: FnMut(&mut Vec<String>)> {
+        /// list before each page, and which record is the first of that.
+        struct Pages<'a, M: FnMut(&mut Vec<String>, usize)> {
             list: &'a std::cell::RefCell<(Vec<String>, M, u32)>,
             page: usize,
             next: usize,
             rest: Vec<u8>,
         }
-        impl<M: FnMut(&mut Vec<String>)> std::io::Read for Pages<'_, M> {
+        impl<M: FnMut(&mut Vec<String>, usize)> std::io::Read for Pages<'_, M> {
             fn read(&mut self, to: &mut [u8]) -> Result<usize> {
-                if self.rest.is_empty() {
+                // (what is left of the last page first, then a new one, but no more
+                // records than fill the request)
+                let mut left = to.len().min(self.rest.len());
+                to[..left].copy_from_slice(&self.rest[..left]);
+                self.rest.drain(..left);
+                if left < to.len() {
                     let (list, moves, n) = &mut *self.list.borrow_mut();
-                    moves(list);
+                    moves(list, self.next);
                     *n += 1;
                     for l in list.iter().skip(self.next) {
-                        if !self.rest.is_empty() && self.rest.len() + l.len() > self.page {
+                        let has = self.rest.len();
+                        if has > 0 && (has + l.len() > self.page || has >= to.len() - left) {
                             break;
                         }
                         self.rest.extend_from_slice(l.as_bytes());
                         self.next += 1;
                     }
+                    let n = (to.len() - left).min(self.rest.len());
+                    to[left..left + n].copy_from_slice(&self.rest[..n]);
+                    self.rest.drain(..n);
+                    left += n;
                 }
-                let n = to.len().min(self.rest.len());
-                to[..n].copy_from_slice(&self.rest[..n]);
-                self.rest.drain(..n);
-                Ok(n)
+                Ok(left)
             }
         }
-        fn reads(list: Vec<String>, page: usize, moves: impl FnMut(&mut Vec<String>)) -> (String, u32) {
+        fn reads(list: Vec<String>, page: usize, moves: impl FnMut(&mut Vec<String>, usize)) -> (String, u32) {
             let list = std::cell::RefCell::new((list, moves, 0));
             let all = read_whole(|| Ok(Pages { list: &list, page, next: 0, rest: Vec::new() })).unwrap();
             (String::from_utf8(all).unwrap(), list.into_inner().2)
@@ -1400,12 +1462,12 @@ pub(super) mod foreign {
                         list.insert(at, ours.clone());
                         let len: usize = list.iter().map(String::len).sum();
                         let what = format!("page {page}, {} before, at {at}, {behind} behind", before.len());
-                        let (all, n) = reads(list.clone(), page, |_| {});
-                        assert!(all == list.concat() && n as usize <= 2 * (2 + len / 2000), "{what}: {n} pages");
+                        let (all, n) = reads(list.clone(), page, |_, _| {});
+                        assert!(all == list.concat() && n as usize <= 2 * (4 + len / 2000), "{what}: {n} pages");
                         // one that goes, or some, before the second page, the third ...
                         for (gone, when) in [1, 2, 30].into_iter().flat_map(|g| [1, 2, 3].map(|w| (g, w))) {
                             let mut n = 0;
-                            let (all, _) = reads(list.clone(), page, |l| {
+                            let (all, _) = reads(list.clone(), page, |l, _| {
                                 if n == when {
                                     l.drain(..gone.min(l.iter().position(|l| *l == ours).unwrap()));
                                 }
@@ -1421,7 +1483,7 @@ pub(super) mod foreign {
             for _ in 0..3000 {
                 let mut list = others(75);
                 list.push(ours.clone());
-                let (all, n) = reads(list, 4096, |l| {
+                let (all, n) = reads(list, 4096, |l, _| {
                     x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
                     if x >> 63 == 0 && l.len() < 90 { l.insert(0, line(9000)) } else if l.len() > 60 { drop(l.remove(0)) }
                 });
@@ -1429,6 +1491,34 @@ pub(super) mod foreign {
                 assert!(all.contains(&ours));
             }
             assert!(most <= 8 * READINGS as u32, "{most}");
+        }
+
+        /// The worst that others can do: a lock before the held one goes just before
+        /// the page that would begin with that, and is back for the next reading.
+        /// Two readings with the same cuts are the same then, and both without it.
+        #[test]
+        fn a_lock_at_the_same_cut_twice_is_seen() {
+            let line = |i: usize| format!("1: FLOCK  ADVISORY  WRITE {} 08:01:{} 0 EOF\n", 100_000 + i, 26_000_000 + i);
+            let lists = (20..400).step_by(9).map(|n| (4096, n, 0)).chain([(4096, 1000, 0), (16384, 300, 0), (16384, 700, 0), (65536, 1500, 0), (4096, 200, 20), (4096, 201, 35)]);
+            let mut cuts = 0;
+            for (page, many, wait) in lists {
+                // (the second is in the way of others, and it is the first that goes)
+                let mut list: Vec<_> = (0..many).map(line).collect();
+                (0..wait).for_each(|i| list[1] += &line(5000 + i).replace(": ", ": -> "));
+                for held in 1..many {
+                    let (all, _) = reads(list.clone(), page, |l, first| {
+                        if first == 0 {
+                            l.clone_from(&list);
+                        } else if first == held && l.len() == many {
+                            l.remove(0);
+                            cuts += 1;
+                        }
+                    });
+                    assert!(all.contains(&list[held]), "page {page}, {many} locks, at {held}");
+                }
+            }
+            // (it was missed that often in one reading)
+            assert!(cuts > 200, "{cuts}");
         }
 
         #[test]
@@ -1678,6 +1768,39 @@ pub(super) mod foreign {
                 assert_eq!(stamp(&open(&a)), None);
                 set(at(seconds - 3));
                 assert_eq!(stamp(&open(&a)), Some(at(seconds - 3)));
+            }
+
+            /// The database was copied over by an older state of it, or that has
+            /// the number of the one removed: its journal is not rolled back, nor
+            /// is the database used without it, and nothing is changed. Its own
+            /// state is, also by who does not know when the files were made.
+            #[test]
+            fn a_journal_of_a_later_state() {
+                let d = dir("later");
+                let (a, at) = (d.0.join("a"), d.0.join("a-journal"));
+                std::fs::create_dir(&at).unwrap();
+                let (db, folder) = (Id::of(&std::fs::metadata(&a).unwrap()), Id::of(&std::fs::metadata(&at).unwrap()));
+                for (db, folder) in [(db, folder), (Id(db.0, 0), Id(folder.0, 0)), (db, Id(folder.0, 0))] {
+                    let journal = at.join(Name { db, folder, count: Some(7) }.to_string());
+                    std::fs::write(&journal, HOT).unwrap();
+                    for (now, refused) in [(7, false), (8, false), (6, true), (1, true)] {
+                        database_of(&a, now);
+                        let was = std::fs::read(&a).unwrap();
+                        for alone in [false, true] {
+                            match take(&a, alone) {
+                                Err(e) => assert!(refused && e == abi::EIO, "{now}"),
+                                Ok(g) => {
+                                    let g = g.unwrap();
+                                    assert!(!refused && g.journal.as_ref() == Some(&journal), "{now}");
+                                    g.give_back(&open(&a));
+                                }
+                            }
+                            assert_eq!((std::fs::read(&a).unwrap(), std::fs::read(&journal).unwrap()), (was.clone(), HOT.to_vec()));
+                        }
+                        assert_eq!(by_name(at.clone()), if refused { at.clone() } else { journal.clone() });
+                    }
+                    std::fs::remove_file(&journal).unwrap();
+                }
             }
 
             /// A folder that cannot go (a file of somebody else's is in it) is
@@ -2300,7 +2423,10 @@ pub(super) mod foreign {
                 }
                 assert_eq!(make_way(&at), Some(at.join(&name)));
                 std::fs::remove_file(at.join(&name)).unwrap();
-                assert_eq!(make_way(&at), Some(at.clone()));
+                // (it was given back by closing it: a process that another test
+                // starts just then has a copy for a moment)
+                let again = || make_way(&at).or_else(|| Some(std::thread::sleep(std::time::Duration::from_millis(1))).and(None));
+                assert_eq!((0..5000).find_map(|_| again()), Some(at.clone()));
                 assert!(!at.is_symlink() && !at.exists() && !at_folder.exists());
             }
             // an older version's
@@ -3143,27 +3269,27 @@ pub(super) mod shared {
 
         /// Other programs than this library's are kept from the database as
         /// long as this process has a lock on it: the instance `owner` just got
-        /// one, to write (`first`: its first one to write) or not, its first at all
-        /// or not (`begins`). An error: it
-        /// is to give that back. Where the guard is there, only who begins to
-        /// write looks whether it still is, and there are three cases more
-        /// (`guard`).
+        /// one, to write or not, its first at all or not (`begins`), and had one to
+        /// write or not (`wrote`). An error: it is to give that back. Where the
+        /// guard is there, only who begins to write looks whether it still is, and
+        /// there are a few cases more (`guard`).
         #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
         #[inline]
-        fn keep_out(&mut self, owner: u64, begins: bool, write: bool, first: bool) -> Result<(), i32> {
+        fn keep_out(&mut self, owner: u64, begins: bool, wrote: bool, write: bool) -> Result<(), i32> {
             if write && self.outdated.contains(&owner) {
                 return Err(abi::EAGAIN);
             }
             let alone = self.writable && self.mode == super::LockMode::Exclusive;
             match &self.guard {
-                Some(g) if (g.settled || !alone) && !g.linked && (self.begun || !write) && !first => Ok(()),
-                _ => self.guard(begins, write, first, alone),
+                Some(g) if (g.settled || !alone) && !g.linked && (self.begun || !write && !begins) && write == wrote => Ok(()),
+                _ => self.guard(owner, begins, wrote, write, alone),
             }
         }
         #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
         #[cold]
-        fn guard(&mut self, begins: bool, write: bool, first: bool, alone: bool) -> Result<(), i32> {
+        fn guard(&mut self, owner: u64, begins: bool, wrote: bool, write: bool, alone: bool) -> Result<(), i32> {
             use super::foreign;
+            let first = write && !wrote;
             // (one that is a link is made anew for the next transaction: a
             // program that finds a database without pages removes it. Not sooner:
             // SQLite may have the journal open that it has just rolled back, and
@@ -3186,15 +3312,58 @@ pub(super) mod shared {
                         self.guard = None;
                         return Err(abi::EAGAIN);
                     }
-                    // (while there are no pages one that comes is not kept out
-                    // in every journal mode)
-                    if !self.begun {
-                        self.begun = self.os.metadata().is_ok_and(|md| md.len() > 0);
+                    let linked = g.linked;
+                    if wrote && !write {
+                        self.begun = self.has_pages();
+                    } else if !self.begun {
+                        return self.guard_without_pages(owner, begins, write);
                     }
-                    if write && (!self.begun || g.linked) && foreign::locks_of(self.id, true)? { Err(abi::EAGAIN) } else { Ok(()) }
+                    if write && linked && foreign::locks_of(self.id, true)? { Err(abi::EAGAIN) } else { Ok(()) }
                 }
                 None => self.guard_anew(alone),
             }
+        }
+
+        #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+        fn has_pages(&self) -> bool {
+            self.os.metadata().is_ok_and(|md| md.len() > 0)
+        }
+
+        /// `guard`, while the database had no pages when that was last looked at:
+        /// a program that comes then is not kept out in every journal mode. One
+        /// that has a lock is seen; one that has written and is gone, by the pages
+        /// (so they are looked at last): an instance that had a lock meanwhile has
+        /// read that there are none, and would write its own over them. (None of
+        /// this process's wrote them: that takes a lock nobody has another beside,
+        /// and who gives it back looks at the pages.)
+        #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+        #[cold]
+        fn guard_without_pages(&mut self, owner: u64, begins: bool, write: bool) -> Result<(), i32> {
+            let came = write && super::foreign::locks_of(self.id, true)?;
+            self.begun = self.has_pages();
+            if self.begun {
+                self.outdated = self.locks.iter().map(|r| r.owner).filter(|o| !begins || *o != owner).collect();
+            }
+            if came || self.begun && !begins { Err(abi::EAGAIN) } else { Ok(()) }
+        }
+
+        /// Whether the instance `owner` writes to a database that has no pages.
+        #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+        fn begins_pages(&self, owner: u64) -> bool {
+            self.guard.is_some() && !self.begun && self.writing(owner, 0, i64::MAX)
+        }
+
+        /// The instance `owner` has its journal on the disk, which took a while,
+        /// and is about to write to the database. If that had no pages a program
+        /// may have come since the lock (`guard_without_pages`). An error then: no
+        /// wait helps, as SQLite has gone too far.
+        #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+        fn may_begin(&mut self, owner: u64) -> Result<(), i32> {
+            if !self.begins_pages(owner) {
+                return Ok(());
+            }
+            let came = super::foreign::locks_of(self.id, true)?;
+            if came || self.has_pages() { Err(abi::EIO) } else { Ok(()) }
         }
 
         /// Puts the guard there, and looks for programs that began before: also
@@ -3223,6 +3392,10 @@ pub(super) mod shared {
             if self.met {
                 self.let_in();
                 return Err(known.err().unwrap_or(abi::EAGAIN));
+            }
+            // (one may have written them and gone since)
+            if !self.begun {
+                self.begun = self.has_pages();
             }
             Ok(())
         }
@@ -3993,7 +4166,7 @@ pub(super) mod shared {
                     return Ok(());
                 }
                 let write = ty == abi::F_WRLCK;
-                st.keep_out(self.owner, begins, write, write && !wrote).inspect_err(|_| {
+                st.keep_out(self.owner, begins, wrote, write).inspect_err(|_| {
                     st.set(self.owner, start, end, had.0, had.1);
                     st.lent = true;
                     st.settle(start, end, true);
@@ -4063,10 +4236,31 @@ pub(super) mod shared {
             false
         }
 
-        /// Whether the log is as the index says (`is_logs`).
+        /// Whether the log is as the index says (`is_logs`). (Zeros: nobody has
+        /// read the log yet.)
         #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
         pub fn is_of_log(&self, read: impl Fn(u64) -> Option<[u8; 8]>) -> bool {
-            locked(&self.file.state).index.parts.first().is_none_or(|p| is_logs(&p[..HEAD], read))
+            locked(&self.file.state).index.parts.first().is_none_or(|p| p[..HEAD].iter().all(|b| *b == 0) || is_logs(&p[..HEAD], read))
+        }
+
+        #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+        pub fn begins_pages(&self) -> bool {
+            !self.is_copy() && locked(&self.file.state).begins_pages(self.owner)
+        }
+
+        /// `State::may_begin`.
+        #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+        pub fn may_begin(&self) -> Result<(), i32> {
+            if self.is_copy() { Ok(()) } else { locked(&self.file.state).may_begin(self.owner) }
+        }
+
+        /// The instance has written to the file: the pages of a database are its
+        /// own.
+        #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+        pub fn has_written(&self) {
+            if !self.is_index() {
+                locked(&self.file.state).begun = true;
+            }
         }
 
         /// Where the library's journal of the database is, whose name for
@@ -5116,6 +5310,10 @@ mod plat {
         let r = if off < 0 { Err(abi::EINVAL) } else { with_file(m, fd, |f| f.write_at(&v, off as u64)) };
         if let Ok(k) = r {
             sync_maps(m, fd, off, &v[..k]);
+            #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+            if let Some((u, _)) = in_use(&m.posix, fd) {
+                u.has_written();
+            }
         }
         ret_n(m, r)
     }
@@ -5192,22 +5390,50 @@ mod plat {
 
     pub fn fsync(m: &mut M, fd: i32) -> i32 {
         #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
-        if !m.posix.changed.is_empty()
+        if (!m.posix.changed.is_empty() || m.posix.synced.is_some())
             && let Some(dir) = m.posix.names.iter().find(|(f, _)| *f == fd).map(|(_, n)| os_path_buf(n))
             && with_file(m, fd, |f| f.metadata()).is_ok_and(|md| md.is_dir())
         {
-            let r = sync_folder(m, fd, &dir);
+            let early = m.posix.synced.take().is_some_and(|d| d == dir);
+            let r = if early && m.posix.changed.is_empty() { Ok(()) } else { lock_file(m, fd).and_then(|f| sync_folder(m, &f, &dir)) };
             return ret0(m, r);
         }
-        let r = with_file(m, fd, |f| f.sync_all());
+        let r = with_file(m, fd, |f| f.sync_all()).and_then(|()| journal_synced(m, fd));
         ret0(m, r)
+    }
+
+    /// The file was synced. If it is the library's journal, the database is
+    /// written next: not if another program has come (`shared::Use::may_begin`).
+    /// The journal says then that the database had no pages, and is emptied: it is
+    /// needed for nothing, and never to take the other program's away.
+    ///
+    /// SQLite syncs a new journal's folder after it, does not ask whether that
+    /// failed, and writes the database next. So that is done before the look.
+    fn journal_synced(m: &mut Core, fd: i32) -> Result<(), i32> {
+        #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+        if let Some((_, name)) = m.posix.names.iter().find(|(f, _)| *f == fd)
+            && let Some(db) = name.strip_suffix(foreign::JOURNAL.as_bytes())
+            && let Some(u) = used_by_name(m, db).filter(|u| u.begins_pages()).cloned()
+        {
+            if !m.posix.changed.is_empty()
+                && let Some(dir) = os_path_buf(name).parent().map(|d| d.to_owned())
+                && File::open(&dir).is_ok_and(|f| sync_folder(m, &f, &dir).is_ok())
+            {
+                m.posix.synced = Some(dir);
+            }
+            return u.may_begin().inspect_err(|_| {
+                let _ = with_file(m, fd, |f| f.set_len(0));
+            });
+        }
+        let _ = (m, fd);
+        Ok(())
     }
 
     /// SQLite syncs the folder its journal is in, for the names in it. The
     /// journal is in a folder in that one (`foreign`): so that is synced, and
     /// the other one only if something changed there too.
     #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
-    fn sync_folder(m: &mut Core, fd: i32, dir: &std::path::Path) -> Result<(), i32> {
+    fn sync_folder(m: &mut Core, f: &File, dir: &std::path::Path) -> Result<(), i32> {
         let is_guard = |d: &std::path::Path| d.as_os_str().as_encoded_bytes().ends_with(foreign::JOURNAL.as_bytes());
         let mut only = false;
         for d in m.posix.changed.iter().filter(|d| is_guard(d)) {
@@ -5219,7 +5445,7 @@ mod plat {
             }
         }
         if !only || m.posix.changed.iter().any(|d| d == dir) {
-            with_file(m, fd, |f| f.sync_all())?;
+            f.sync_all().map_err(|e| errno_of(&e))?;
             uses(&m.posix).for_each(|u| u.is_lasting(dir));
         }
         m.posix.changed.retain(|d| d != dir && !is_guard(d));
@@ -5227,7 +5453,7 @@ mod plat {
     }
 
     pub fn fdatasync(m: &mut M, fd: i32) -> i32 {
-        let r = with_file(m, fd, |f| f.sync_data());
+        let r = with_file(m, fd, |f| f.sync_data()).and_then(|()| journal_synced(m, fd));
         ret0(m, r)
     }
 
@@ -5531,6 +5757,18 @@ mod plat {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     const FILE_SHARE_ALL: u32 = 1 | 2 | 4; // FILE_SHARE_READ | WRITE | DELETE
+    const FILE_SHARE_DELETE: u32 = 4;
+
+    /// How a file is opened: a database so that nobody deletes or renames it
+    /// meanwhile, as SQLite does on Windows (ox-sqlite issue 184). Its Unix code,
+    /// which this is, deletes files that are open: those it makes itself, a
+    /// temporary one or a super-journal, and by their names those by a database.
+    fn share_of(p: &Path, made: bool) -> u32 {
+        let name = p.file_name().unwrap_or_default().to_string_lossy();
+        let is_super = name.rsplit_once("-mj").is_some_and(|(_, n)| n.len() == 9);
+        let goes = made || is_super || ["-journal", "-wal", "-shm"].iter().any(|end| name.ends_with(end));
+        if goes { FILE_SHARE_ALL } else { FILE_SHARE_ALL & !FILE_SHARE_DELETE }
+    }
 
     fn canonical_key(p: &Path) -> String {
         let norm = if let Ok(c) = std::fs::canonicalize(p) {
@@ -5969,6 +6207,7 @@ mod plat {
         let is_excl = (flags & abi::O_CREAT) != 0 && (flags & abi::O_EXCL) != 0;
         let is_creat = (flags & abi::O_CREAT) != 0;
         let is_trunc = (flags & abi::O_TRUNC) != 0;
+        let share = share_of(&host, is_excl);
 
         // The shared handle is writable where it can be, also for a read-only
         // logical fd (which refuses writes itself): a later read-write one
@@ -5976,13 +6215,13 @@ mod plat {
         let both = if want_write || is_creat || is_trunc {
             None
         } else {
-            std::fs::OpenOptions::new().read(true).write(true).share_mode(FILE_SHARE_ALL).open(&host).ok()
+            std::fs::OpenOptions::new().read(true).write(true).share_mode(share).open(&host).ok()
         };
         let handle_writable = want_write || both.is_some();
         let mut o = std::fs::OpenOptions::new();
         // Always open with read permission when writing so shared handles can serve
         // later read-only logical fds on the same file inside this Core.
-        o.read(want_read || want_write).write(want_write).share_mode(FILE_SHARE_ALL);
+        o.read(want_read || want_write).write(want_write).share_mode(share);
         if is_excl {
             o.create_new(true);
         } else if is_creat {
@@ -6871,24 +7110,35 @@ fn windows_zone(_: &[u8]) -> Option<zone::File> {
     None
 }
 /// The system's own zone. Windows says it only to who calls it, which std does
-/// not; its program `tzutil` does, and is asked once for the process.
+/// not; its program `tzutil` does, and is asked once for the process. Where
+/// that says no name, or one that is not known here, the registry has the zone
+/// too, with the dates of its summer time (ox-sqlite issue 185).
 #[cfg(windows)]
 fn system_zone(_: &Core) -> Option<zone::Zone> {
-    use std::os::windows::process::CommandExt;
-    static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    let name = NAME.get_or_init(|| {
+    fn said(program: &str, args: &[&str]) -> Option<String> {
+        use std::os::windows::process::CommandExt;
         // (by its path: a program of that name may be in the directory)
         let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let mut tzutil = std::process::Command::new(PathBuf::from(root).join(r"System32\tzutil.exe"));
-        let out = tzutil.arg("/g").creation_flags(CREATE_NO_WINDOW).stdin(std::process::Stdio::null()).output().ok()?;
+        let mut run = std::process::Command::new(PathBuf::from(root).join("System32").join(program));
+        let out = run.args(args).creation_flags(CREATE_NO_WINDOW).stdin(std::process::Stdio::null()).output().ok()?;
         out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
-    });
-    let name = name.as_deref()?;
+    }
     // (the user may have turned summer time off)
-    let standard = name.strip_suffix("_dstoff");
-    let file = windows_zone(zone::of_windows(standard.unwrap_or(name))?.as_bytes())?;
-    Some(if standard.is_some() { file.without_summer() } else { zone::Zone::File(file) })
+    fn named(name: &str, summer: bool) -> Option<zone::Zone> {
+        let file = windows_zone(zone::of_windows(name)?.as_bytes())?;
+        Some(if summer { zone::Zone::File(file) } else { file.without_summer() })
+    }
+    static ZONE: std::sync::OnceLock<Option<zone::Zone>> = std::sync::OnceLock::new();
+    let zone = ZONE.get_or_init(|| {
+        let name = said("tzutil.exe", &["/g"]);
+        let standard = |name: &str| named(name.strip_suffix("_dstoff")?, false);
+        name.and_then(|n| standard(&n).or_else(|| named(&n, true))).or_else(|| {
+            let of = zone::Registry(said("reg.exe", &["query", r"HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation"])?);
+            of.value("TimeZoneKeyName").and_then(|n| named(n, of.summer())).or_else(|| of.zone())
+        })
+    });
+    zone.clone()
 }
 #[cfg(not(windows))]
 fn system_zone(m: &Core) -> Option<zone::Zone> {

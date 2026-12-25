@@ -1,9 +1,11 @@
 //! What SQL makes of the errors of a virtual table's methods: conflict
 //! clauses where the table supports them, and a column's error.
+//! Also the text of a plan.
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
 use std::ffi::CStr;
+use std::sync::{Arc, Mutex};
 
 use ::ox_rusqlite::types::ValueRef;
 use ::ox_rusqlite::vtab::{
@@ -143,5 +145,130 @@ fn cursors_end_each_for_itself() -> Result<()> {
         assert_eq!(c.query_row("SELECT a FROM v", [], |r| r.get::<_, i64>(0))?, 1);
     }
     assert!(rows.next()?.is_none());
+    Ok(())
+}
+
+/// A table without rows, whose `best_index` gives its plan a text by `Plan::0`
+/// and whose `filter` notes what it gets.
+struct Planned(Plan);
+#[derive(Clone)]
+struct Plan(fn(&mut IndexInfo), Arc<Mutex<Vec<Option<String>>>>);
+struct Noted(Plan);
+
+impl VTab for Planned {
+    type Aux = Plan;
+    type Cursor = Noted;
+    fn connect(_: &mut VTabConnection<'_>, aux: Option<&Plan>, _: &[u8], _: &[u8], _: &[u8], _: &[&[u8]]) -> Result<(Cow<'static, CStr>, Planned)> {
+        Ok((c"CREATE TABLE x(a)".into(), Planned(aux.expect("the plan").clone())))
+    }
+    fn best_index(&self, info: &mut IndexInfo) -> Result<bool> {
+        (self.0.0)(info);
+        Ok(true)
+    }
+    fn open(&mut self) -> Result<Noted> {
+        Ok(Noted(self.0.clone()))
+    }
+}
+impl CreateVTab for Planned {
+    const KIND: VTabKind = VTabKind::Default;
+}
+impl VTabCursor for Noted {
+    fn filter(&mut self, _: i32, idx_str: Option<&str>, _: &Filters<'_>) -> Result<()> {
+        self.0.1.lock().unwrap().push(idx_str.map(str::to_owned));
+        Ok(())
+    }
+    fn next(&mut self) -> Result<()> {
+        Ok(())
+    }
+    fn eof(&self) -> bool {
+        true
+    }
+    fn column(&self, _: &mut Context<'_>, _: i32) -> Result<()> {
+        Ok(())
+    }
+    fn rowid(&self) -> Result<i64> {
+        Ok(0)
+    }
+}
+
+/// The plan's text as `filter` gets it, as in rusqlite 0.43: an empty one is a
+/// text, a NUL becomes a sign. What is not UTF-8 is not lost (rusqlite gives
+/// it as a `str` that is not valid).
+#[test]
+fn the_text_of_a_plan() -> Result<()> {
+    let texts: [(fn(&mut IndexInfo), Option<&str>); 6] = [
+        (|_| {}, None),
+        (|i| i.set_idx_str("plain"), Some("plain")),
+        (|i| i.set_idx_str(""), Some("")),
+        (|i| i.set_idx_str("a\0b"), Some("a␀b")),
+        (|i| i.set_idx_cstr(c""), Some("")),
+        (|i| i.set_idx_cstr(c"x\xffy"), Some("x\u{fffd}y")),
+    ];
+    for (set, expected) in texts {
+        let noted = Arc::new(Mutex::new(Vec::new()));
+        let c = Connection::open_in_memory()?;
+        c.create_module(c"planned", const { &Module::<Planned>::read_only_module() }, Some(Plan(set, noted.clone())))?;
+        c.execute_batch("CREATE VIRTUAL TABLE v USING planned; SELECT a FROM v")?;
+        assert_eq!(*noted.lock().unwrap(), [expected.map(str::to_owned)]);
+    }
+    Ok(())
+}
+
+/// A table whose method of this name fails with this text.
+struct Fails(&'static str, &'static str);
+impl Fails {
+    fn at(&self, method: &str) -> Result<()> {
+        if self.0 == method { Err(Error::ModuleError(self.1.to_owned())) } else { Ok(()) }
+    }
+}
+impl VTab for Fails {
+    type Aux = (&'static str, &'static str);
+    type Cursor = Fails;
+    fn connect(_: &mut VTabConnection<'_>, aux: Option<&Self::Aux>, _: &[u8], _: &[u8], _: &[u8], _: &[&[u8]]) -> Result<(Cow<'static, CStr>, Fails)> {
+        let &(method, text) = aux.expect("the method and the text");
+        let t = Fails(method, text);
+        t.at("connect")?;
+        Ok((c"CREATE TABLE x(a)".into(), t))
+    }
+    fn best_index(&self, _: &mut IndexInfo) -> Result<bool> {
+        self.at("best_index").map(|()| true)
+    }
+    fn open(&mut self) -> Result<Fails> {
+        self.at("open").map(|()| Fails(self.0, self.1))
+    }
+}
+impl CreateVTab for Fails {
+    const KIND: VTabKind = VTabKind::Default;
+}
+impl VTabCursor for Fails {
+    fn filter(&mut self, _: i32, _: Option<&str>, _: &Filters<'_>) -> Result<()> {
+        self.at("filter")
+    }
+    fn next(&mut self) -> Result<()> {
+        self.at("next")
+    }
+    fn eof(&self) -> bool {
+        false
+    }
+    fn column(&self, _: &mut Context<'_>, _: i32) -> Result<()> {
+        self.at("column")
+    }
+    fn rowid(&self) -> Result<i64> {
+        Ok(1)
+    }
+}
+
+/// The text of a method's error, as in rusqlite 0.43: an empty one stays
+/// empty, a NUL becomes a sign (but a column's text with one is dropped).
+#[test]
+fn the_text_of_an_error() -> Result<()> {
+    for method in ["connect", "best_index", "open", "filter", "next", "column"] {
+        for (text, expected) in [("plain", "plain"), ("", ""), ("a\0b", if method == "column" { "SQL logic error" } else { "a␀b" })] {
+            let c = Connection::open_in_memory()?;
+            c.create_module(c"fails", const { &Module::<Fails>::read_only_module() }, Some((method, text)))?;
+            let e = c.execute_batch("CREATE VIRTUAL TABLE v USING fails; SELECT sum(a) FROM v").unwrap_err();
+            assert_eq!(code(&e), (1, expected), "{method} {text:?}");
+        }
+    }
     Ok(())
 }

@@ -2092,6 +2092,7 @@ mod tests {
         posix::close(a.mem, a.core, a2);
         assert_eq!(lock(&mut b, b1, libc::F_RDLCK), 0);
         assert_eq!(lock(&mut b, b1, libc::F_UNLCK), 0);
+        posix::close(b.mem, b.core, b1);
         drop(b);
         std::fs::remove_file(&path).unwrap();
     }
@@ -2775,6 +2776,45 @@ mod tests {
         if r == 0 { Ok(ty) } else { Err(m.ld::<i32>(m.errno())) }
     }
 
+    /// A database without pages: a program in C that has committed while the
+    /// journal was brought to the disk keeps what it wrote, also when the journal
+    /// is rolled back later; the instance's own first pages are in nobody's way.
+    #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+    #[test]
+    fn the_first_pages_are_not_written_over_anothers() {
+        let _p = processes();
+        use libc::{F_RDLCK, F_SETLK, F_WRLCK, O_CREAT, O_RDWR};
+        let path = std::env::temp_dir().join(format!("crt-first-pages-{}", std::process::id()));
+        for (theirs, by) in [(false, posix::fsync as fn(&mut [u8], &mut Core, i32) -> i32), (true, posix::fsync), (true, posix::fdatasync)] {
+            std::fs::write(&path, "").unwrap();
+            let mut a = instance(&path, O_RDWR);
+            for (ty, at, n) in [(F_RDLCK, 2, 510), (F_WRLCK, 1, 1), (F_WRLCK, 2, 510)] {
+                assert_eq!(lock(&mut a, F_SETLK, ty, 0x4000_0000 + at, n), Ok(ty));
+            }
+            let (mem, core) = (&mut a.0, &mut a.1.core);
+            let name = core.new_cstr(mem, format!("{}-journal", path.display()).as_bytes());
+            let mode = core.malloc(mem, 8);
+            mem.st(mode, 0o600i32);
+            let journal = posix::open(mem, core, name, O_RDWR | O_CREAT, mode);
+            assert!(journal >= 0);
+            let page = core.malloc(mem, 512);
+            assert_eq!(posix::pwrite64(mem, core, journal, page, 512, 0), 512);
+            if theirs {
+                std::fs::write(&path, [7; 512]).unwrap();
+            }
+            assert_eq!(by(mem, core, journal), if theirs { -1 } else { 0 });
+            let own = std::fs::read_dir(format!("{}-journal", path.display())).unwrap().next().unwrap().unwrap();
+            assert_eq!(own.metadata().unwrap().len(), if theirs { 0 } else { 512 });
+            if !theirs {
+                assert_eq!(posix::pwrite64(mem, core, a.2, page, 512, 0), 512);
+                assert_eq!(by(mem, core, journal), 0);
+            }
+            drop(a);
+        }
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(format!("{}-journal", path.display()));
+    }
+
     #[test]
     fn a_librarys_instances_lock_a_file_as_processes() {
         let _p = processes();
@@ -2964,6 +3004,46 @@ mod tests {
             assert_eq!(lock(&mut i, F_SETLK, F_WRLCK, DB_RESERVED.0, DB_RESERVED.1), Ok(F_WRLCK));
             drop(i);
             assert_eq!(std::fs::read_dir(dir.join("two")).unwrap().count(), 1);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A process was killed and has left its log. The next one is about to make
+    /// the index from that, as somebody removes the guard's folder: it goes on.
+    /// Its index says nothing yet, so nothing is wrong with the log.
+    #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+    #[test]
+    fn a_log_that_nobody_has_read_yet_is_not_another_programs() {
+        let _p = processes();
+        use libc::{EAGAIN, F_RDLCK, F_SETLK, F_UNLCK, F_WRLCK, O_CREAT, O_RDWR};
+        const WRITER: i64 = 120;
+        let dir = std::env::temp_dir().join(format!("crt-log-left-{}", std::process::id()));
+        for read in [false, true] {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir(&dir).unwrap();
+            let (path, folder) = (dir.join("a"), dir.join("a-journal"));
+            std::fs::write(&path, [1; 512]).unwrap();
+            std::fs::write(dir.join("a-wal"), [2; 32 + 536]).unwrap();
+            let mut i = opened(&path, O_RDWR, false);
+            lock(&mut i, F_SETLK, F_RDLCK, DB_PENDING.0, DB_PENDING.1).unwrap();
+            lock(&mut i, F_SETLK, F_RDLCK, DB_SHARED.0, DB_SHARED.1).unwrap();
+            lock(&mut i, F_SETLK, F_UNLCK, DB_PENDING.0, DB_PENDING.1).unwrap();
+            let name = i.1.core.new_cstr(&mut i.0, &posix::from_host_path(&dir.join("a-wal")));
+            let va = i.1.core.malloc(&mut i.0, 8);
+            i.0.st(va, 0o600i32);
+            assert!(posix::open(&mut i.0, &mut i.1.core, name, O_RDWR | O_CREAT, va) >= 0);
+            let index = open_index(&mut i, &dir.join("a-shm"));
+            i.2 = index;
+            lock(&mut i, F_SETLK, F_RDLCK, 128, 1).unwrap();
+            let head = map(&mut i, 32768);
+            if read {
+                // (an index of another log than this one)
+                i.0.st(head.add(14), 512u16);
+                i.0.st(head.add(16), 1u32);
+            }
+            std::fs::remove_dir(&folder).unwrap();
+            assert_eq!(lock(&mut i, F_SETLK, F_WRLCK, WRITER, 1), if read { Err(EAGAIN) } else { Ok(F_WRLCK) });
+            assert!(folder.is_dir());
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3682,6 +3762,11 @@ mod tests {
             assert_eq!(map(&mut c, 32768).addr(), u64::MAX, "{case}");
             assert!(holds(&shm, &[7; 5000]));
         }
+        // (Windows neither renames nor removes a database that is open)
+        if cfg!(windows) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
         // a database moved, and a new one by its name: each its own index
         let mut old = indexed(&db, &shm);
         assert_eq!(lock(&mut old, F_SETLK, F_RDLCK, 128, 1), Ok(F_RDLCK));
@@ -3982,7 +4067,8 @@ mod tests {
             assert_eq!(posix::fstat(m.mem, m.core, i.2, st), 0);
             m.ld::<u64>(st.add(8))
         };
-        let (a, b, c) = (dir.join("a"), dir.join("b"), dir.join("c"));
+        // (journals: a database that is open cannot be renamed)
+        let [a, b, c] = ["a-journal", "b-journal", "c-journal"].map(|n| dir.join(n));
         std::fs::write(&a, b"a").unwrap();
         std::thread::sleep(std::time::Duration::from_millis(50));
         std::fs::write(&b, b"b").unwrap();
@@ -3993,6 +4079,35 @@ mod tests {
         assert_ne!(id(&mut opened(&c, libc::O_RDWR, false)), id(&mut open));
         drop(open);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A database that is open is neither deleted nor renamed, as with SQLite's
+    /// own code for Windows; the files its Unix code deletes while they are open
+    /// are (ox-sqlite issue 184).
+    #[cfg(windows)]
+    #[test]
+    fn an_open_database_stays() {
+        let dir = std::env::temp_dir().join(format!("crt-stays-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for flags in [libc::O_RDWR | libc::O_CREAT, libc::O_RDWR, libc::O_RDONLY] {
+            let db = dir.join("a.db");
+            let open = opened(&db, flags, false);
+            for r in [std::fs::remove_file(&db), std::fs::rename(&db, dir.join("b.db"))] {
+                // (ERROR_SHARING_VIOLATION)
+                assert_eq!(r.unwrap_err().raw_os_error(), Some(32));
+            }
+            assert!(db.exists());
+            drop(open);
+            std::fs::rename(&db, dir.join("b.db")).unwrap();
+            std::fs::rename(dir.join("b.db"), &db).unwrap();
+        }
+        for (name, flags) in [("a.db-journal", 0), ("a.db-wal", 0), ("a.db-shm", 0), ("a.db-mj0123AB9CD", 0), ("etilqs_1", libc::O_EXCL)] {
+            let open = opened(&dir.join(name), libc::O_RDWR | libc::O_CREAT | flags, false);
+            std::fs::remove_file(dir.join(name)).unwrap();
+            drop(open);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// What an instance closed has no handle left, whatever others open
@@ -4857,6 +4972,41 @@ mod tests {
         assert_eq!(local(m, 0), (19800, 0));
         set_env(m, "TZ", b"");
         assert_eq!(local(m, 0), (0, 0));
+    }
+
+    /// A zone of Windows that has no name here, by the registry's offsets and
+    /// dates (ox-sqlite issue 185).
+    #[test]
+    fn a_zone_without_a_name_is_as_the_registry_says() {
+        let said = |disabled: u8, start: &str| {
+            zone::Registry(format!(
+                "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\TimeZoneInformation\r\n\
+                 \x20   Bias    REG_DWORD    0xfffffd8a\r\n    StandardBias    REG_DWORD    0x0\r\n\
+                 \x20   StandardName    REG_SZ    Lord Howe Standard Time\r\n    DaylightBias    REG_DWORD    0xffffffe2\r\n\
+                 \x20   StandardStart    REG_BINARY    00000400010002000000000000000000\r\n\
+                 \x20   DaylightStart    REG_BINARY    {start}\r\n    TimeZoneKeyName    REG_SZ    \r\n\
+                 \x20   DynamicDaylightTimeDisabled    REG_DWORD    0x{disabled:x}\r\n"
+            ))
+        };
+        let offsets = |of: zone::Registry| {
+            assert_eq!((of.value("StandardName"), of.value("TimeZoneKeyName")), (Some("Lord Howe Standard Time"), None));
+            let z = of.zone().unwrap();
+            // January, July, and about 2026-04-04 15:00 UTC (02:00 there) and 2026-10-03 15:30
+            [1_768_435_200, 1_784_073_600, 1_775_314_799, 1_775_314_800, 1_791_041_399, 1_791_041_400].map(|t| z.at(t).offset)
+        };
+        let october = "00000a00010002000000000000000000";
+        // (1 is what Windows has for a zone without a name)
+        for disabled in [0, 1] {
+            assert_eq!(offsets(said(disabled, october)), [39600, 37800, 39600, 37800, 37800, 39600]);
+            assert_eq!(offsets(said(disabled, &"0".repeat(32))), [37800; 6]);
+        }
+        // to the west: New York's
+        let of = "Bias REG_DWORD 0x12c\nDaylightBias REG_DWORD 0xffffffc4\n\
+            StandardStart REG_BINARY 00000B00010002000000000000000000\nDaylightStart REG_BINARY 00000300020002000000000000000000";
+        let z = zone::Registry(of.to_owned()).zone().unwrap();
+        let at = |t: i64| (z.at(t).offset, std::str::from_utf8(z.at(t).name).unwrap().to_owned());
+        assert_eq!([at(1_768_435_200), at(1_784_073_600)], [(-18000, "-0500".into()), (-14400, "-0400".into())]);
+        assert!(zone::Registry("ERROR: no such key".to_owned()).zone().is_none());
     }
 
     #[cfg(windows)]

@@ -2244,8 +2244,8 @@ const IOERR_LOCK: i32 = 3850;
 /// Databases at names that others had before, all in WAL mode, with
 /// connections that are older than their files' names: each connection has
 /// its own database's rows, as in SQLite.
-// (Windows lets nobody copy a file that is locked whole)
-#[cfg(any(not(windows), feature = "byte_range_locks"))]
+// (Windows neither renames nor removes a database that is open)
+#[cfg(not(windows))]
 #[test]
 fn a_database_moved_and_a_new_one_by_its_name() -> Result<()> {
     let wal = |c: &Connection, x: &str| c.query_row(&format!("PRAGMA {x}.journal_mode=WAL"), [], |r| r.get::<_, String>(0));
@@ -2338,6 +2338,8 @@ fn a_database_moved_and_a_new_one_by_its_name() -> Result<()> {
 /// them, are removed and made anew, at random, while connections of every
 /// age write, read and check point: each reads what was committed to the
 /// database it has opened, whatever is at its name now.
+// (Windows neither renames nor removes a database that is open)
+#[cfg(not(windows))]
 #[test]
 fn names_at_random() -> Result<()> {
     let d = dir("names-random");
@@ -2619,6 +2621,179 @@ fn a_crashed_file_and_its_journal_go_together() -> Result<()> {
     Ok(())
 }
 
+/// Ends in the middle of a transaction that has written to the file.
+#[cfg(target_os = "linux")]
+#[test]
+fn child_crashes() {
+    let Some(path) = std::env::var_os("OX_SQLITE_CRASH") else { return };
+    let db = Connection::open(path).unwrap();
+    db.execute_batch(&format!("PRAGMA cache_size = 10; BEGIN; {}", filled(0))).unwrap();
+    std::process::exit(0);
+}
+
+/// A new table t with 300 rows, all with this v.
+#[cfg(target_os = "linux")]
+fn filled(v: i64) -> String {
+    format!(
+        "DROP TABLE IF EXISTS t; CREATE TABLE t(v, b);
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 300) INSERT INTO t SELECT {v}, zeroblob(900) FROM n;"
+    )
+}
+
+/// After a crash a backup takes the place of the database: by a new file, which
+/// most file systems give the number of the one removed, or by one that is
+/// written over. The journal that is left is not the backup's, and is never
+/// written into it; also where the system does not say when a file was made, as
+/// with musl (`unknown`: the journal's name says so). The database's own journal
+/// is rolled back all the same. (Not here: a crash in the first transaction of a
+/// new file. Nothing tells then, as in SQLite, that a backup is not that file.)
+#[cfg(target_os = "linux")]
+#[test]
+fn a_backup_in_the_place_of_a_crashed_file_stays_as_it_is() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let d = dir("crash-restored");
+    let own_way = !cfg!(feature = "byte_range_locks");
+    for (unknown, how) in [false, true].into_iter().flat_map(|u| ["own", "removed", "over"].map(|h| (u, h))) {
+        let what = format!("{how}, unknown {unknown}");
+        let (path, copy) = (d.join(format!("{unknown}-{how}.db")), d.join("copy.db"));
+        Connection::open(&path)?.execute_batch(&filled(1))?;
+        std::fs::copy(&path, &copy).unwrap();
+        Connection::open(&path)?.execute_batch(&filled(2))?;
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["child_crashes", "--exact", "--test-threads=1"]).env("OX_SQLITE_CRASH", &path);
+        assert!(child.output().unwrap().status.success());
+        let journal = beside(&path, "-journal");
+        assert!(journal.exists(), "{what}");
+        let ino = std::fs::metadata(&path).unwrap().ino();
+        if unknown && own_way {
+            // (number and time of the file, and of the folder, and the count)
+            let old = std::fs::read_dir(&journal).unwrap().next().unwrap().unwrap().path();
+            let name = old.file_name().unwrap().to_str().unwrap().to_owned();
+            let p: Vec<_> = name.split('-').collect();
+            std::fs::rename(&old, journal.join(format!("{}-0-{}-0-{}", p[0], p[2], p[4]))).unwrap();
+        }
+        let sum = || -> Result<(i64, String)> {
+            let db = Connection::open(&path)?;
+            Ok((db.query_row("SELECT sum(v) FROM t", [], |r| r.get(0))?, db.query_row("PRAGMA integrity_check", [], |r| r.get(0))?))
+        };
+        if how == "own" {
+            assert_eq!(sum()?, (600, "ok".to_owned()), "{what}");
+            assert!(!journal.exists(), "{what}");
+            continue;
+        }
+        if how == "removed" {
+            std::fs::remove_file(&path).unwrap();
+        }
+        // (with `byte_range_locks` it is a file, which goes, as SQLite's does)
+        let _ = std::fs::remove_file(&journal);
+        std::fs::copy(&copy, &path).unwrap();
+        let same = std::fs::metadata(&path).unwrap().ino() == ino;
+        // (it is seen to be another file's by the time that was made, and by the
+        // count of changes only that something is wrong: then it is refused)
+        let refused = own_way && same && (unknown || how == "over");
+        for _ in 0..2 {
+            match sum() {
+                Ok(got) => assert!(!refused && got == (300, "ok".to_owned()), "{what}: {got:?}"),
+                // (by a system that does not know the time either it is refused too)
+                Err(e) => {
+                    assert!(own_way && same && e.to_string() == "disk I/O error", "{what}: {e}");
+                    assert_eq!(std::fs::read_dir(&journal).unwrap().count(), 1, "{what}");
+                }
+            }
+            assert!(std::fs::read(&path).unwrap() == std::fs::read(&copy).unwrap(), "{what}");
+        }
+        // as the documents say: the folder is moved away
+        if refused {
+            std::fs::rename(&journal, beside(&path, "-old")).unwrap();
+            assert_eq!(sum()?, (300, "ok".to_owned()), "{what}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+/// What a crash has left is copied with `cp -r`: to another folder, renamed, or
+/// away and back, and that twice. The copy is repaired as the database would be.
+/// Not if its file is older than its journal: a backup copied over it, or the
+/// file copied a transaction before the journal. Rolled back that would be
+/// neither state, so it is refused and stays as it is. (`unknown`: as above.)
+#[cfg(target_os = "linux")]
+#[test]
+fn a_copy_of_a_crashed_file_is_repaired_if_the_two_belong_together() -> Result<()> {
+    let d = dir("crash-copied");
+    let own_way = !cfg!(feature = "byte_range_locks");
+    let cp = |from: &Path, to: &Path| {
+        assert!(std::process::Command::new("cp").arg("-r").args([from, to]).status().unwrap().success());
+    };
+    let gone = |p: &Path| {
+        let _ = std::fs::remove_file(p);
+        let j = beside(p, "-journal");
+        let _ = std::fs::remove_file(&j).or_else(|_| std::fs::remove_dir_all(&j));
+    };
+    let sum = |p: &Path| -> Result<(i64, String)> {
+        let db = Connection::open(p)?;
+        Ok((db.query_row("SELECT sum(v) FROM t", [], |r| r.get(0))?, db.query_row("PRAGMA integrity_check", [], |r| r.get(0))?))
+    };
+    let unknown_here = |p: &Path| std::fs::metadata(p).unwrap().created().is_err();
+    for unknown in [false, true] {
+        let (path, saved) = (d.join(format!("{unknown}.db")), d.join(format!("{unknown}-saved.db")));
+        let (older, before) = (d.join("older.db"), d.join("before.db"));
+        Connection::open(&path)?.execute_batch(&filled(1))?;
+        std::fs::copy(&path, &older).unwrap();
+        Connection::open(&path)?.execute_batch(&filled(2))?;
+        std::fs::copy(&path, &before).unwrap();
+        Connection::open(&path)?.execute_batch("UPDATE t SET v = 3")?;
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["child_crashes", "--exact", "--test-threads=1"]).env("OX_SQLITE_CRASH", &path);
+        assert!(child.output().unwrap().status.success());
+        let (journal, saved_journal) = (beside(&path, "-journal"), beside(&saved, "-journal"));
+        if unknown && own_way {
+            let old = std::fs::read_dir(&journal).unwrap().next().unwrap().unwrap().path();
+            let name = old.file_name().unwrap().to_str().unwrap().to_owned();
+            let p: Vec<_> = name.split('-').collect();
+            std::fs::rename(&old, journal.join(format!("{}-0-{}-0-{}", p[0], p[2], p[4]))).unwrap();
+        }
+        cp(&path, &saved);
+        cp(&journal, &saved_journal);
+        // (to a new name, and to its own)
+        for (to, way) in [&d.join("new.db"), &path].into_iter().flat_map(|to| ["new", "over"].map(|w| (to, w))) {
+            if way == "new" {
+                gone(to);
+            }
+            cp(&saved, to);
+            cp(&saved_journal, &beside(to, "-journal"));
+            assert_eq!(sum(to)?, (900, "ok".to_owned()), "{way} {to:?}");
+            assert!(!beside(to, "-journal").exists(), "{way} {to:?}");
+        }
+        // (C and `byte_range_locks` take any journal of that name)
+        for (file, v) in [(&older, 300), (&before, 600)].into_iter().filter(|_| own_way) {
+            let to = d.join("not.db");
+            gone(&to);
+            cp(file, &to);
+            cp(&saved_journal, &beside(&to, "-journal"));
+            for _ in 0..2 {
+                match sum(&to) {
+                    // (the new folder has the number of the crashed one's, and no
+                    // time says that it is another: the journal is a third file's)
+                    Ok(got) => assert!((unknown || unknown_here(&d)) && got == (v, "ok".to_owned()), "{file:?}: {got:?}"),
+                    Err(e) => {
+                        assert_eq!(e.to_string(), "disk I/O error", "{file:?}");
+                        assert_eq!(std::fs::read_dir(beside(&to, "-journal")).unwrap().count(), 1);
+                    }
+                }
+                assert!(std::fs::read(&to).unwrap() == std::fs::read(file).unwrap(), "{file:?}");
+            }
+        }
+        // a rename of both
+        std::fs::rename(&saved, d.join("other.db")).unwrap();
+        std::fs::rename(&saved_journal, d.join("other.db-journal")).unwrap();
+        assert_eq!(sum(&d.join("other.db"))?, (900, "ok".to_owned()));
+        gone(&d.join("other.db"));
+    }
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
 /// A program that tidies up removes empty folders, also the one that keeps
 /// other programs out: it is made again before anything is written, and who
 /// has read before that writes nothing.
@@ -2732,6 +2907,47 @@ fn a_transaction_after_a_rollback_has_a_journal() -> Result<()> {
         std::fs::remove_file(&copy).unwrap();
     }
     drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+/// A database without pages does not keep a program in C out in every journal
+/// mode. One that has come, committed and gone while a transaction here had read
+/// that there are no pages keeps what it wrote: the transaction is refused, and
+/// the next one finds it. (Its database is copied over the file: such a program
+/// leaves neither a lock nor a journal.)
+#[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+#[test]
+fn a_commit_to_a_file_without_pages_is_not_written_over() -> Result<()> {
+    let d = dir("no-pages");
+    let theirs = d.join("theirs.db");
+    Connection::open(&theirs)?.execute_batch("CREATE TABLE theirs(x); INSERT INTO theirs VALUES (1)")?;
+    let theirs = std::fs::read(theirs).unwrap();
+    for (i, begun) in ["SELECT * FROM sqlite_schema", "CREATE TABLE mine(x)"].into_iter().enumerate() {
+        for by in ["", "?vfs=unix"] {
+            let path = d.join(format!("{i}{}.db", by.len()));
+            let db = Connection::open(format!("file:{}{by}", path.display()))?;
+            db.busy_timeout(Duration::ZERO)?;
+            db.execute_batch(&format!("BEGIN; {begun}"))?;
+            std::fs::write(&path, &theirs).unwrap();
+            let ends = db.execute_batch("CREATE TABLE IF NOT EXISTS mine(x); COMMIT");
+            assert_eq!(code(ends) & 0xff, 5, "{begun} {by}");
+            db.execute_batch("ROLLBACK")?;
+            assert_eq!(db.query_row("SELECT x FROM theirs", [], |r| r.get::<_, i64>(0))?, 1);
+            // (its own first pages are nobody else's, also while it reads on)
+            db.execute_batch("CREATE TABLE mine(x); INSERT INTO mine VALUES (1)")?;
+            drop(db);
+            let db = Connection::open(&path)?;
+            assert_eq!(db.query_row("SELECT count(*) FROM theirs, mine", [], |r| r.get::<_, i64>(0))?, 1);
+        }
+    }
+    let db = Connection::open(d.join("own.db"))?;
+    db.execute_batch("BEGIN; CREATE TABLE t(x); INSERT INTO t VALUES (1), (2); COMMIT")?;
+    let mut s = db.prepare("SELECT x FROM t")?;
+    let mut rows = s.query([])?;
+    assert!(rows.next()?.is_some());
+    db.execute_batch("INSERT INTO t VALUES (3)")?;
+    drop(rows);
     let _ = std::fs::remove_dir_all(&d);
     Ok(())
 }

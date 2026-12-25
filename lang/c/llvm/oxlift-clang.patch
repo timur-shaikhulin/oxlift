@@ -12995,10 +12995,10 @@ index 0000000000..9905cd351a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..105aabf952
+index 0000000000..21ad06cc4c
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,11666 @@
+@@ -0,0 +1,11724 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -15871,6 +15871,44 @@ index 0000000000..105aabf952
 +    }
 +}
 +
++/// The library's names of files as the system writes them, also inside
++/// (`PRAGMA database_list`, ox-sqlite issue 183), as SQLite's VFS for Windows
++/// has them: what its Unix VFSes make of a name (`/C:/dir/a.db`) is written as
++/// `C:\dir\a.db`, where that is the same file to the runtime.
++#[cfg(windows)]
++fn system_names(l: &mut capi::Library) {
++    let mut vfs = l1::vfs_find(l, Some(c"unix"));
++    let Some(of_unix) = vfs.and_then(|v| l.view(v).xFullPathname()) else { return };
++    // (a table to call the library's own by)
++    let own = l.table(capi::sqlite3_vfs::default());
++    l.view_mut(own).set_xFullPathname(Some(of_unix));
++    let ours = l.table(capi::sqlite3_vfs {
++        xFullPathname: Some(Arc::new(move |l: &mut capi::Library, vfs: Option<capi::Handle<capi::sqlite3_vfs>>, name: Option<&CStr>, full: &mut [u8]| {
++            let (Some(vfs), Some(name)) = (vfs, name) else { return l1::vfs::CANTOPEN };
++            // (`ATTACH` gives a name as the program wrote it)
++            let given = path_to_cstring(Path::new(&*name.to_string_lossy())).ok();
++            let whole = given.as_deref().filter(|n| file_path(&n.to_string_lossy()).as_bytes() != n.to_bytes());
++            let r = l.sqlite3_vfs_xFullPathname(own, vfs, whole.unwrap_or(name), full);
++            // (what follows a second root, `/C:/dir/\a.db`, the runtime knows by that)
++            let made = CStr::from_bytes_until_nul(full).ok().and_then(|n| n.to_str().ok());
++            if let Some(path) = made.filter(|n| n.get(1..).is_some_and(|n| !n.contains("/\\"))).map(file_path) {
++                full[..path.len()].copy_from_slice(path.as_bytes());
++                full[path.len()] = 0;
++            }
++            r
++        })),
++        ..Default::default()
++    });
++    let f = l.view(ours).xFullPathname();
++    vfs = l1::vfs_find(l, None);
++    while let Some(v) = vfs {
++        if l.view(v).xFullPathname() == Some(of_unix) {
++            l.view_mut(v).set_xFullPathname(f);
++        }
++        vfs = l.view(v).pNext();
++    }
++}
++
 +/// A path as the library's C string.
 +fn path_to_cstring(p: &Path) -> Result<CString> {
 +    #[cfg(windows)]
@@ -15975,6 +16013,8 @@ index 0000000000..105aabf952
 +        // First in a library of its own: the full path the library gives
 +        // the file says which instance the connection belongs to (D46).
 +        let mut lib = new_library()?;
++        #[cfg(windows)]
++        system_names(&mut lib);
 +        let first = open_in(&mut lib, path, given, flags.bits(), vfs)?;
 +        let file = l1::db_filename(&mut lib, first, l1::MAIN_DB)
 +            .map(|f| lib.filename_text(f).to_bytes().to_vec())
@@ -17563,9 +17603,11 @@ index 0000000000..105aabf952
 +    /// its SQL, when it came from the statement cache (and goes back)
 +    cache_key: Option<Arc<str>>,
 +    /// the `array::Array` parameters bound, by index: held while
-+    /// they are bound, as rusqlite's pointer holds them
++    /// they are bound, as rusqlite's pointer holds them; each with the copy
++    /// the library has, which serves again while the `Rc` is held (nobody can
++    /// change its values then)
 +    #[cfg(feature = "array")]
-+    arrays: RefCell<Vec<(i32, Rc<Vec<Value>>)>>,
++    arrays: RefCell<Vec<(i32, Rc<Vec<Value>>, Arc<Vec<Value>>)>>,
 +}
 +
 +impl fmt::Debug for Statement<'_> {
@@ -18213,7 +18255,15 @@ index 0000000000..105aabf952
 +        // (an index the library's type cannot hold is out of range, as 0 is)
 +        let i = i32::try_from(ndx).unwrap_or(0);
 +        #[cfg(feature = "array")]
-+        self.arrays.borrow_mut().retain(|(j, _)| *j != i);
++        let copy = {
++            let mut arrays = self.arrays.borrow_mut();
++            let copy = match &value {
++                ToSqlOutput::Array(a) => arrays.iter().find(|(_, b, _)| Rc::ptr_eq(a, b)).map(|(_, _, c)| c.clone()),
++                _ => None,
++            };
++            arrays.retain(|(j, ..)| *j != i);
++            copy
++        };
 +        let r = {
 +            let mut l = self.conn.lib.borrow_mut();
 +            let v = match value {
@@ -18229,9 +18279,10 @@ index 0000000000..105aabf952
 +                }
 +                #[cfg(feature = "array")]
 +                ToSqlOutput::Array(ref a) => {
-+                    let r = l1::bind_pointer(&mut l, self.stmt, i, Some(Box::new(Arc::new(a.as_ref().clone()))), Some(vtab::array::ARRAY_TYPE));
++                    let copy = copy.unwrap_or_else(|| Arc::new(a.as_ref().clone()));
++                    let r = l1::bind_pointer(&mut l, self.stmt, i, Some(Box::new(copy.clone())), Some(vtab::array::ARRAY_TYPE));
 +                    drop(l);
-+                    self.arrays.borrow_mut().push((i, a.clone()));
++                    self.arrays.borrow_mut().push((i, a.clone(), copy));
 +                    return self.conn.decode(r);
 +                }
 +            };
@@ -18753,7 +18804,10 @@ index 0000000000..105aabf952
 +    } else if t == l1::FLOAT {
 +        Value::Real(l1::value_double(l, v))
 +    } else if t == l1::TEXT {
-+        let _ = l1::value_text(l, v);
++        // (made UTF-8 when it is not; `value_text` looks for the text's end)
++        if l.sqlite3_value_encoding(v) != capi::TextEncoding::SQLITE_UTF8 {
++            let _ = l1::value_text(l, v);
++        }
 +        Value::Blob(l1::value_blob(l, v).map(<[u8]>::to_vec).unwrap_or_default())
 +    } else if t == l1::BLOB {
 +        Value::Blob(l1::value_blob(l, v).map(<[u8]>::to_vec).unwrap_or_default())
@@ -19088,6 +19142,11 @@ index 0000000000..105aabf952
 +    }
 +
 +    fn acc_key(l: &mut Lib, ctx: l1::Ctx, make: bool, next: &mut u64) -> u64 {
++        // (to ask for memory makes it, and a group with memory is finalized: by a
++        // size of 0 only what a step has made is found)
++        if !make && l1::aggregate_context(l, ctx, 0).is_none() {
++            return 0;
++        }
 +        let Some(b) = l1::aggregate_context(l, ctx, 8) else { return 0 };
 +        let Some(k) = b.get(..8).map(|x| u64::from_le_bytes(x.try_into().unwrap())) else { return 0 };
 +        if k == 0 && make {
@@ -23126,10 +23185,7 @@ index 0000000000..105aabf952
 +    pub struct Filters<'a> {
 +        values: Values<'a>,
 +        lib: types::LentLib<'a>,
-+        args: Vec<l1::Val>,
-+        // the arguments that are an `array::Array`'s values
-+        #[cfg(feature = "array")]
-+        arrays: Vec<Option<Arc<Vec<Value>>>>,
++        args: &'a [l1::Val],
 +    }
 +
 +    impl<'a> std::ops::Deref for Filters<'a> {
@@ -23143,8 +23199,9 @@ index 0000000000..105aabf952
 +    impl<'a> Filters<'a> {
 +        /// Argument `idx`'s values, when it is an `array::Array`.
 +        #[cfg(feature = "array")]
-+        pub(crate) fn array(&self, idx: usize) -> Option<&Arc<Vec<Value>>> {
-+            self.arrays.get(idx).and_then(Option::as_ref)
++        pub(crate) fn array(&self, idx: usize) -> Option<Arc<Vec<Value>>> {
++            let mut l = self.lib.borrow_mut();
++            l1::value_pointer(&mut l, *self.args.get(idx)?, Some(array::ARRAY_TYPE)).and_then(|p| p.downcast_ref::<Arc<Vec<Value>>>()).cloned()
 +        }
 +
 +        /// The values of argument `idx`, the right side of an IN constraint
@@ -23533,12 +23590,14 @@ index 0000000000..105aabf952
 +            self.idx_num = idx_num;
 +        }
 +
-+        /// The plan's text (a copy in the library's memory).
++        /// The plan's text (a copy in the library's memory; a NUL in it
++        /// becomes `␀`, as in rusqlite).
 +        pub fn set_idx_str(&mut self, idx_str: &str) {
-+            self.idx_str = Some(CString::new(idx_str.replace('\0', "")).unwrap_or_default());
++            self.idx_str = Some(CString::new(idx_str.replace('\0', "␀")).unwrap_or_default());
 +        }
 +
-+        /// The plan's text (a copy in the library's memory).
++        /// The plan's text (a copy in the library's memory). `filter` gets it
++        /// as a `&str`: what is not UTF-8 in it becomes `U+FFFD`.
 +        pub fn set_idx_cstr(&mut self, idx_str: &'static CStr) {
 +            self.idx_str = Some(idx_str.to_owned());
 +        }
@@ -23800,6 +23859,12 @@ index 0000000000..105aabf952
 +        catch_unwind(AssertUnwindSafe(f)).unwrap_or(Err(Error::UnwindingPanic))
 +    }
 +
++    /// An error's text for the library: a NUL in it becomes `␀`, as in
++    /// rusqlite.
++    fn error_text(msg: &str) -> CString {
++        CString::new(msg.replace('\0', "␀")).unwrap_or_default()
++    }
++
 +    /// An error as the table's message, and its code.
 +    fn vtab_error(l: &mut Lib, vt: Option<Handle<capi::sqlite3_vtab>>, err: Error) -> i32 {
 +        let (code, msg) = match err {
@@ -23811,7 +23876,7 @@ index 0000000000..105aabf952
 +                l1::free(l, Some(prev.cast()));
 +                l.view_mut(vt).set_zErrMsg(None);
 +            }
-+            let b = CString::new(msg.replace('\0', "")).unwrap_or_default();
++            let b = error_text(&msg);
 +            let b = b.as_bytes_with_nul();
 +            if let Some(p) = l1::malloc64(l, b.len() as u64) {
 +                l.alloc_bytes(p, b.len()).copy_from_slice(b);
@@ -23875,7 +23940,7 @@ index 0000000000..105aabf952
 +                        Error::SqliteFailure(e, s) => (e.extended_code, s),
 +                        e => (l1::ERROR, Some(e.to_string())),
 +                    };
-+                    *err = msg.and_then(|m| CString::new(m).ok());
++                    *err = msg.map(|m| error_text(&m));
 +                    code
 +                }
 +            }
@@ -24030,12 +24095,7 @@ index 0000000000..105aabf952
 +                })),
 +                xFilter: Some(Arc::new(move |l: &mut Lib, cur: Option<Handle<capi::sqlite3_vtab_cursor>>, idx_num: i32, idx_str: Option<&CStr>, argv: &[l1::Val]| {
 +                    let Some(cur) = cur else { return l1::MISUSE };
-+                    #[cfg(feature = "array")]
-+                    let arrays = argv
-+                        .iter()
-+                        .map(|&v| l1::value_pointer(l, v, Some(array::ARRAY_TYPE)).and_then(|p| p.downcast_ref::<Arc<Vec<Value>>>()).cloned())
-+                        .collect();
-+                    let idx_str = idx_str.and_then(|s| s.to_str().ok()).map(str::to_owned);
++                    let idx_str = idx_str.map(CStr::to_string_lossy);
 +                    let mut g = st_filter.lock().unwrap_or_else(|e| e.into_inner());
 +                    let Some(c) = g.cursors.get_mut(&cur) else { return l1::MISUSE };
 +                    let r = {
@@ -24044,9 +24104,7 @@ index 0000000000..105aabf952
 +                        let f = Filters {
 +                            values: Values::new(&lib, argv),
 +                            lib: lib.clone(),
-+                            args: argv.to_vec(),
-+                            #[cfg(feature = "array")]
-+                            arrays,
++                            args: argv,
 +                        };
 +                        call(|| c.filter(idx_num, idx_str.as_deref(), &f))
 +                    };
@@ -24218,7 +24276,7 @@ index 0000000000..105aabf952
 +
 +        impl VTabCursor for ArrayTabCursor {
 +            fn filter(&mut self, idx_num: c_int, _idx_str: Option<&str>, args: &Filters<'_>) -> Result<()> {
-+                self.values = if idx_num > 0 { args.array(0).cloned() } else { None };
++                self.values = if idx_num > 0 { args.array(0) } else { None };
 +                self.row_id = 1;
 +                Ok(())
 +            }
