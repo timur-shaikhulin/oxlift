@@ -6871,24 +6871,35 @@ fn windows_zone(_: &[u8]) -> Option<zone::File> {
     None
 }
 /// The system's own zone. Windows says it only to who calls it, which std does
-/// not; its program `tzutil` does, and is asked once for the process.
+/// not; its program `tzutil` does, and is asked once for the process. Where
+/// that says no name, or one that is not known here, the registry has the zone
+/// too, with the dates of its summer time (ox-sqlite issue 185).
 #[cfg(windows)]
 fn system_zone(_: &Core) -> Option<zone::Zone> {
-    use std::os::windows::process::CommandExt;
-    static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    let name = NAME.get_or_init(|| {
+    fn said(program: &str, args: &[&str]) -> Option<String> {
+        use std::os::windows::process::CommandExt;
         // (by its path: a program of that name may be in the directory)
         let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let mut tzutil = std::process::Command::new(PathBuf::from(root).join(r"System32\tzutil.exe"));
-        let out = tzutil.arg("/g").creation_flags(CREATE_NO_WINDOW).stdin(std::process::Stdio::null()).output().ok()?;
+        let mut run = std::process::Command::new(PathBuf::from(root).join("System32").join(program));
+        let out = run.args(args).creation_flags(CREATE_NO_WINDOW).stdin(std::process::Stdio::null()).output().ok()?;
         out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
-    });
-    let name = name.as_deref()?;
+    }
     // (the user may have turned summer time off)
-    let standard = name.strip_suffix("_dstoff");
-    let file = windows_zone(zone::of_windows(standard.unwrap_or(name))?.as_bytes())?;
-    Some(if standard.is_some() { file.without_summer() } else { zone::Zone::File(file) })
+    fn named(name: &str, summer: bool) -> Option<zone::Zone> {
+        let file = windows_zone(zone::of_windows(name)?.as_bytes())?;
+        Some(if summer { zone::Zone::File(file) } else { file.without_summer() })
+    }
+    static ZONE: std::sync::OnceLock<Option<zone::Zone>> = std::sync::OnceLock::new();
+    let zone = ZONE.get_or_init(|| {
+        let name = said("tzutil.exe", &["/g"]);
+        let standard = |name: &str| named(name.strip_suffix("_dstoff")?, false);
+        name.and_then(|n| standard(&n).or_else(|| named(&n, true))).or_else(|| {
+            let of = zone::Registry(said("reg.exe", &["query", r"HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation"])?);
+            of.value("TimeZoneKeyName").and_then(|n| named(n, of.summer())).or_else(|| of.zone())
+        })
+    });
+    zone.clone()
 }
 #[cfg(not(windows))]
 fn system_zone(m: &Core) -> Option<zone::Zone> {

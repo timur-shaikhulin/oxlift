@@ -4859,6 +4859,41 @@ mod tests {
         assert_eq!(local(m, 0), (0, 0));
     }
 
+    /// A zone of Windows that has no name here, by the registry's offsets and
+    /// dates (ox-sqlite issue 185).
+    #[test]
+    fn a_zone_without_a_name_is_as_the_registry_says() {
+        let said = |disabled: u8, start: &str| {
+            zone::Registry(format!(
+                "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\TimeZoneInformation\r\n\
+                 \x20   Bias    REG_DWORD    0xfffffd8a\r\n    StandardBias    REG_DWORD    0x0\r\n\
+                 \x20   StandardName    REG_SZ    Lord Howe Standard Time\r\n    DaylightBias    REG_DWORD    0xffffffe2\r\n\
+                 \x20   StandardStart    REG_BINARY    00000400010002000000000000000000\r\n\
+                 \x20   DaylightStart    REG_BINARY    {start}\r\n    TimeZoneKeyName    REG_SZ    \r\n\
+                 \x20   DynamicDaylightTimeDisabled    REG_DWORD    0x{disabled:x}\r\n"
+            ))
+        };
+        let offsets = |of: zone::Registry| {
+            assert_eq!((of.value("StandardName"), of.value("TimeZoneKeyName")), (Some("Lord Howe Standard Time"), None));
+            let z = of.zone().unwrap();
+            // January, July, and about 2026-04-04 15:00 UTC (02:00 there) and 2026-10-03 15:30
+            [1_768_435_200, 1_784_073_600, 1_775_314_799, 1_775_314_800, 1_791_041_399, 1_791_041_400].map(|t| z.at(t).offset)
+        };
+        let october = "00000a00010002000000000000000000";
+        // (1 is what Windows has for a zone without a name)
+        for disabled in [0, 1] {
+            assert_eq!(offsets(said(disabled, october)), [39600, 37800, 39600, 37800, 37800, 39600]);
+            assert_eq!(offsets(said(disabled, &"0".repeat(32))), [37800; 6]);
+        }
+        // to the west: New York's
+        let of = "Bias REG_DWORD 0x12c\nDaylightBias REG_DWORD 0xffffffc4\n\
+            StandardStart REG_BINARY 00000B00010002000000000000000000\nDaylightStart REG_BINARY 00000300020002000000000000000000";
+        let z = zone::Registry(of.to_owned()).zone().unwrap();
+        let at = |t: i64| (z.at(t).offset, std::str::from_utf8(z.at(t).name).unwrap().to_owned());
+        assert_eq!([at(1_768_435_200), at(1_784_073_600)], [(-18000, "-0500".into()), (-14400, "-0400".into())]);
+        assert!(zone::Registry("ERROR: no such key".to_owned()).zone().is_none());
+    }
+
     #[cfg(windows)]
     #[test]
     fn localtime_resolves_bundled_iana_zones() {
