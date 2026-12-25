@@ -2423,7 +2423,10 @@ pub(super) mod foreign {
                 }
                 assert_eq!(make_way(&at), Some(at.join(&name)));
                 std::fs::remove_file(at.join(&name)).unwrap();
-                assert_eq!(make_way(&at), Some(at.clone()));
+                // (it was given back by closing it: a process that another test
+                // starts just then has a copy for a moment)
+                let again = || make_way(&at).or_else(|| Some(std::thread::sleep(std::time::Duration::from_millis(1))).and(None));
+                assert_eq!((0..5000).find_map(|_| again()), Some(at.clone()));
                 assert!(!at.is_symlink() && !at.exists() && !at_folder.exists());
             }
             // an older version's
