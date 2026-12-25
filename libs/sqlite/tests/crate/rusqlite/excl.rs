@@ -2664,3 +2664,28 @@ fn an_empty_folder_that_was_removed_comes_back() -> Result<()> {
     let _ = std::fs::remove_dir_all(&d);
     Ok(())
 }
+
+/// A large transaction that is rolled back leaves frames in the log, which are
+/// nobody's commit: when the folder is made again after that, writes go on.
+#[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+#[test]
+fn a_transaction_rolled_back_is_no_other_programs() -> Result<()> {
+    let d = dir("rolled-back");
+    let path = d.join("a.db");
+    let db = Connection::open(&path)?;
+    db.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))?;
+    db.execute_batch("PRAGMA cache_size = 5; CREATE TABLE t(x); INSERT INTO t VALUES (1)")?;
+    let size = || std::fs::metadata(beside(&path, "-wal")).unwrap().len();
+    for n in 1..4 {
+        let before = size();
+        db.execute_batch("BEGIN; WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300) INSERT INTO t SELECT zeroblob(3000) FROM n; ROLLBACK")?;
+        assert!(n > 1 || size() > before + 100_000);
+        std::fs::remove_dir(beside(&path, "-journal")).unwrap();
+        db.execute("INSERT INTO t VALUES (2)", [])?;
+        assert_eq!(count(&db)?, n + 1);
+    }
+    drop(db);
+    assert_eq!(count(&Connection::open(&path)?)?, 4);
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}

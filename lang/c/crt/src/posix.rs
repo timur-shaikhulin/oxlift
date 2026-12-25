@@ -2076,7 +2076,9 @@ pub(super) mod shared {
     }
 
     /// Whether a log is as the header `h` of its index says: the salts are the
-    /// same, and no frame follows the last one. `read`: eight bytes of it.
+    /// same, and no commit follows the last one. (Frames without one may: of a
+    /// transaction that was rolled back, or whose process ended. SQLite writes
+    /// over them.) `read`: eight bytes of it.
     #[cfg(target_os = "linux")]
     pub fn is_logs(h: &[u8], read: impl Fn(u64) -> Option<[u8; 8]>) -> bool {
         let page = h[14] as u64 | (h[15] as u64) << 8;
@@ -2084,7 +2086,10 @@ pub(super) mod shared {
         let last = u32_at(h, 16) as u64;
         let salts = |at| read(at).is_some_and(|b| b == h[32..40]);
         // (no log: it was copied into the database and cut)
-        (salts(16) || last == 0 && read(0).is_none()) && !salts(32 + last * frame + 8)
+        // (a frame: its page, 0 or, at a commit, the database's size, the salts)
+        let commits = |at| read(at).is_none_or(|b| b[4..] != [0; 4]);
+        (salts(16) || last == 0 && read(0).is_none())
+            && !(last..).map(|n| 32 + n * frame).take_while(|at| salts(at + 8)).any(commits)
     }
 
     /// Which frames an index of header `new` has that one of header `old`
@@ -2952,10 +2957,15 @@ pub(super) mod shared {
             let mut header = [0; super::HEAD];
             header[14..16].copy_from_slice(&(page as u16).to_le_bytes());
             header[32..40].copy_from_slice(&salts);
+            // (each frame one that commits)
             let log = |frames: usize, salts: [u8; 8]| {
                 let mut all = vec![0; 32 + frames * (page + 24)];
                 all[16..24].copy_from_slice(&salts);
-                (0..frames).for_each(|i| all[32 + i * (page + 24) + 8..][..8].copy_from_slice(&salts));
+                for i in 0..frames {
+                    let frame = &mut all[32 + i * (page + 24)..];
+                    frame[7] = 1;
+                    frame[8..16].copy_from_slice(&salts);
+                }
                 all
             };
             let mut is = |last: u32, log: &[u8]| {
@@ -2969,6 +2979,12 @@ pub(super) mod shared {
             let mut again = log(4, [9; 8]);
             again[..32 + 2 * (page + 24)].copy_from_slice(&log(2, salts));
             assert!(is(2, &again));
+            // (rolled back: no commit is among what follows; and one is, last)
+            let mut rolled_back = log(5, salts);
+            (2..5).for_each(|i| rolled_back[32 + i * (page + 24) + 7] = 0);
+            assert!(is(2, &rolled_back) && !is(1, &rolled_back));
+            rolled_back[32 + 4 * (page + 24) + 7] = 1;
+            assert!(!is(2, &rolled_back));
         }
     }
 
