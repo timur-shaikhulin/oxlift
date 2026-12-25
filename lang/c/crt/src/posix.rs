@@ -481,6 +481,12 @@ pub(super) mod foreign {
             let made = md.created().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
             Id(md.ino(), made.map_or(0, |d| d.as_nanos() as u64))
         }
+
+        /// Whether it may be the same file: where one side does not know when it
+        /// was made (musl never does), as far as the number says.
+        fn may_be(&self, is: &Id) -> bool {
+            self.0 == is.0 && (self.1 == is.1 || self.1 == 0 || is.1 == 0)
+        }
     }
 
     /// The name of a journal in the folder: whose it is.
@@ -524,7 +530,18 @@ pub(super) mod foreign {
         /// has as many changes as the one the journal was made for (one more
         /// in the middle of the transaction): then it is a copy of that.
         pub fn came_along(&self, is: &Name) -> bool {
-            self.folder != is.folder || self.fits(is)
+            !self.folder.may_be(&is.folder) || self.fits(is)
+        }
+
+        /// Whether the file has fewer changes than when the journal was made for
+        /// it: it is another state of the database, a backup that was copied over
+        /// it, or that got the number of the one that was removed. Rolled back
+        /// into that, the journal would damage it. (No transaction takes a change
+        /// back but by its journal, whose count that is; so not the journal's own
+        /// database, unless `synchronous` was off and the system crashed. The count
+        /// goes round. Not told of a journal made for a file without pages.)
+        pub fn is_later(&self, is: &Name) -> bool {
+            self.count.zip(is.count).is_some_and(|(was, now)| (now.wrapping_sub(was) as i32) < 0)
         }
 
         fn fits(&self, is: &Name) -> bool {
@@ -603,7 +620,8 @@ pub(super) mod foreign {
     }
 
     /// Finds the journals of `db`. An error: there are some of which nothing
-    /// says which is the database's now.
+    /// says which is the database's now, or the one there is belongs to a later
+    /// state of it.
     fn look(at: &Path, db: &File, folder: &File) -> Result<Found> {
         enter(folder)?;
         let is = Name::new(db, folder)?;
@@ -616,12 +634,12 @@ pub(super) mod foreign {
             let Some(e) = e.to_str() else { continue };
             let p = at.join(e);
             let Some(name) = Name::parse(e) else { continue };
-            let own = name.db == is.db;
+            let own = name.db.may_be(&is.db);
             // (in the folder nobody is at work with it any more)
             unbar(&p, db);
             match is_hot(&p) {
                 _ if !own && !named => {}
-                true if own || name.came_along(&is) => hot.push((name.fits(&is), own, p)),
+                true if own || name.came_along(&is) => hot.push((name.fits(&is), own, own && name.is_later(&is), p)),
                 false if own => cold = Some(p),
                 _ => found.others.push(p),
             }
@@ -629,7 +647,7 @@ pub(super) mod foreign {
         // (one is it, whatever its count says: that may be an old one)
         if hot.len() > 1 {
             let fits: Vec<_> = hot.iter().map(|(fits, ..)| *fits).collect();
-            let one = |f: &dyn Fn(&(bool, bool, PathBuf)) -> bool| hot.iter().filter(|h| f(h)).count() == 1;
+            let one = |f: &dyn Fn(&(bool, bool, bool, PathBuf)) -> bool| hot.iter().filter(|h| f(h)).count() == 1;
             let of = if one(&|h| h.0) {
                 fits
             } else if one(&|h| h.1) && !fits.contains(&true) {
@@ -639,10 +657,13 @@ pub(super) mod foreign {
             };
             let mut is_it = of.into_iter();
             let (its, past): (Vec<_>, Vec<_>) = hot.into_iter().partition(|_| is_it.next() == Some(true));
-            found.past = past.into_iter().map(|h| h.2).collect();
+            found.past = past.into_iter().map(|h| h.3).collect();
             hot = its;
         }
-        found.its = hot.pop().map(|h| h.2).or(cold);
+        if hot.iter().any(|h| h.2) {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        found.its = hot.pop().map(|h| h.3).or(cold);
         Ok(found)
     }
 
@@ -1363,6 +1384,19 @@ pub(super) mod foreign {
             assert!(was.came_along(&name(3, 2, Some(7))) && was.came_along(&name(3, 2, Some(8))));
             assert!(!was.came_along(&name(3, 2, Some(6))) && !was.came_along(&name(3, 2, Some(9))) && !was.came_along(&name(3, 2, None)));
             assert!(!name(1, 2, None).came_along(&name(3, 2, Some(1))));
+            // (a time that one side does not know, or neither)
+            for (a, b, may) in [(5, 5, true), (5, 0, true), (0, 5, true), (0, 0, true), (5, 6, false)] {
+                assert_eq!(Id(1, a).may_be(&Id(1, b)), may);
+                assert!(!Id(1, a).may_be(&Id(2, b)));
+                let is = |db, count| Name { db: Id(db, 5), folder: Id(2, b), count };
+                assert_eq!(Name { db: Id(1, 5), folder: Id(2, a), count: Some(7) }.came_along(&is(3, Some(90))), !may);
+            }
+            // (fewer changes than the journal has seen; the count goes round)
+            for (was, now, later) in [(Some(5), Some(5), false), (Some(5), Some(6), false), (Some(5), Some(9), false), (Some(u32::MAX), Some(0), false),
+                (Some(5), Some(4), true), (Some(5), Some(1), true), (Some(0), Some(u32::MAX), true), (None, None, false), (None, Some(3), false), (Some(5), None, false)]
+            {
+                assert_eq!(name(1, 2, was).is_later(&name(1, 2, now)), later, "{was:?} {now:?}");
+            }
         }
 
         /// The list of locks as the system gives it: whole records from the one on
@@ -1732,6 +1766,39 @@ pub(super) mod foreign {
                 assert_eq!(stamp(&open(&a)), None);
                 set(at(seconds - 3));
                 assert_eq!(stamp(&open(&a)), Some(at(seconds - 3)));
+            }
+
+            /// The database was copied over by an older state of it, or that has
+            /// the number of the one removed: its journal is not rolled back, nor
+            /// is the database used without it, and nothing is changed. Its own
+            /// state is, also by who does not know when the files were made.
+            #[test]
+            fn a_journal_of_a_later_state() {
+                let d = dir("later");
+                let (a, at) = (d.0.join("a"), d.0.join("a-journal"));
+                std::fs::create_dir(&at).unwrap();
+                let (db, folder) = (Id::of(&std::fs::metadata(&a).unwrap()), Id::of(&std::fs::metadata(&at).unwrap()));
+                for (db, folder) in [(db, folder), (Id(db.0, 0), Id(folder.0, 0)), (db, Id(folder.0, 0))] {
+                    let journal = at.join(Name { db, folder, count: Some(7) }.to_string());
+                    std::fs::write(&journal, HOT).unwrap();
+                    for (now, refused) in [(7, false), (8, false), (6, true), (1, true)] {
+                        database_of(&a, now);
+                        let was = std::fs::read(&a).unwrap();
+                        for alone in [false, true] {
+                            match take(&a, alone) {
+                                Err(e) => assert!(refused && e == abi::EIO, "{now}"),
+                                Ok(g) => {
+                                    let g = g.unwrap();
+                                    assert!(!refused && g.journal.as_ref() == Some(&journal), "{now}");
+                                    g.give_back(&open(&a));
+                                }
+                            }
+                            assert_eq!((std::fs::read(&a).unwrap(), std::fs::read(&journal).unwrap()), (was.clone(), HOT.to_vec()));
+                        }
+                        assert_eq!(by_name(at.clone()), if refused { at.clone() } else { journal.clone() });
+                    }
+                    std::fs::remove_file(&journal).unwrap();
+                }
             }
 
             /// A folder that cannot go (a file of somebody else's is in it) is

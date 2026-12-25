@@ -192,7 +192,10 @@ app.db-journal` first. "Unable to open database file", from this crate
 too: `chmod u+rw app.db-journal`, if that is a file, as the user who owns it.) If this crate says "disk I/O error" and the folder has
 several files, crashed states of the database were mixed by copying: move the
 database and its folder away together, then put the copy you want in their
-place, with its own folder.
+place, with its own folder. If the folder has one file, the database is an older
+state than that journal's. Where you have put a backup there after a crash, move
+the folder away. Where it is the crashed database itself (the power went with
+`synchronous=OFF`), it needs the journal: the second line above.
 
 Copy, rename or restore a database after a crash together with its
 `app.db-journal`, as SQLite asks for (`cp -r`: it may be a folder). A program that
@@ -202,12 +205,13 @@ not remove the folder while the database is open: this crate makes it again
 before it writes, but another program may come in between.
 
 To put a backup that has no journal in the place of a database, delete the
-database and its `app.db-journal` first, with `rm -r` (`remove_dir_all`): `rm -f`
-and `remove_file` do not delete a folder. After a crash the journal of the old
-database is in it. **With musl it is then written into the backup, which damages
-it**: there Rust does not tell when a file was made, and the new file can have
-the old one's number. With glibc this library sees that the journal is another
-file's, if the old file was deleted first.
+database and its `app.db-journal` first, with `rm -r` (`remove_dir_all`), or move
+both away: `rm -f` and `remove_file` do not delete a folder. After a crash the
+journal of the old database is in it. This library says SQLITE_IOERR and changes
+nothing if it sees that the journal is of a later state than the file. As in
+SQLite, it is not always noticed that the two do not belong together: not after a
+crash in the first transaction of a new file, nor, with musl, where a new file has
+the number of the old one and as many changes or more.
 
 The folder does not work where the program may not make one, in a folder it may
 not write to; there another program is only refused if it has the file locked

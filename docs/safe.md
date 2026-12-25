@@ -215,7 +215,14 @@ things under one name are kept apart or are an error too. The gate
   other places each time, so that the same change does not hide the same lock twice.) The library's own journal is a file in the folder, and its
   name says which file's it is (its number and when it was made, the folder's,
   and the database's count of changes), so a database, its copy and the backup
-  that takes its place are told apart after a crash. Every process that relies on
+  that takes its place are told apart after a crash. A file with the same number
+  whose count is lower than the journal's is an older state: the database was
+  copied over, or the system does not say when files were made (musl never does)
+  and a new one has the number of the one removed. That is an error, and nothing
+  is changed (`Name::is_later`); so it is if `synchronous` was off and the power
+  went, where the journal may be the file's own. Not told is a journal made for a
+  file without pages: a connection whose first commit had failed counts on from
+  that, so no count is impossible. Every process that relies on
   the folder has a shared `flock` on it, and the last removes it; who begins to
   write sees that it is still there. A process may end with a connection open,
   which nobody closes then: a value of its first thread, which glibc's `exit`
