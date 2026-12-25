@@ -135,8 +135,11 @@ Each runs with `cargo run --example NAME` in the crate's folder.
   only to read, when a connection asks for it is refused: "database is locked".
   The folder takes a file descriptor: a database with a rollback journal holds
   two while it is in use, where SQLite holds one.
-  - If your program is killed, or ends with a connection open (one in a
-    `static`, or by `std::process::exit`), the folder stays, until this crate
+  - If your program ends with a connection open (one in a `static`), the folder
+    goes too, as its first thread ends (where the C library is glibc, and unless
+    a transaction is under way). If it is killed, or another thread calls
+    `std::process::exit`, or the last process that reads the file may not write to
+    its folder, the folder stays, until this crate
     opens the file and closes it again. To use the file with another program
     first, when no program has it open, in its folder:
 

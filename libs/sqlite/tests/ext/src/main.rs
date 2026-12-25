@@ -492,6 +492,34 @@ fn cmd_c_beside(dir: &Path, c_shell: &Path) {
         assert_eq!(run_c_shell(c_shell, &db, "SELECT count(*) FROM t; PRAGMA integrity_check;"), "500\nok", "{by}");
         assert!(fs::symlink_metadata(&journal).is_err(), "{by}");
     }
+    // ended with a connection open, in the ordinary way: C has the file at once,
+    // but where a transaction was under way. (By its first thread, and where the
+    // C library drops that one's values.)
+    if !cfg!(all(target_os = "linux", not(target_env = "gnu"))) {
+        for (i, (mode, sql, ends)) in [
+            ("delete", "SELECT count(*) FROM t", true),
+            ("delete", "INSERT INTO t VALUES (2)", true),
+            ("wal", "INSERT INTO t VALUES (2)", true),
+            ("delete", "BEGIN; INSERT INTO t VALUES (2)", false),
+            ("wal", "BEGIN; SELECT count(*) FROM t", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let db = dir.join(format!("ended-{i}.db"));
+            run_c_shell(c_shell, &db, &format!("PRAGMA journal_mode={mode}; CREATE TABLE t(x); INSERT INTO t VALUES (1)"));
+            let ended = Command::new(env::current_exe().unwrap()).args(["ends-worker", "--db", db.to_str().unwrap(), "--sql", sql]).status();
+            assert!(ended.unwrap().success());
+            let rows = 1 + sql.starts_with("INSERT") as i64;
+            if ends || SEEN_BY_C {
+                assert_eq!(run_c_shell_err(c_shell, &db, "SELECT count(*) FROM t;"), "", "{mode}: {sql}");
+                assert_eq!(run_c_shell(c_shell, &db, "SELECT count(*) FROM t; PRAGMA integrity_check;"), format!("{rows}\nok"), "{mode}: {sql}");
+            } else {
+                assert!(run_c_shell_err(c_shell, &db, "SELECT count(*) FROM t;").contains(C_REFUSED), "{mode}: {sql}");
+            }
+            assert_eq!(text(&Connection::open(&db).unwrap(), "SELECT count(*) || '' FROM t").unwrap(), rows.to_string(), "{mode}: {sql}");
+        }
+    }
     println!("c_beside: WAL and rollback journal, {}", if SEEN_BY_C { "locks C sees" } else { "std's locks" });
 }
 
@@ -500,6 +528,13 @@ fn cmd_killed_worker(db: &Path) {
     c.execute_batch("PRAGMA cache_size=10; BEGIN; UPDATE t SET b = randomblob(900)").unwrap();
     println!("READY");
     thread::sleep(Duration::from_secs(60));
+}
+
+/// Ends with a connection that nobody closes.
+fn cmd_ends_worker(db: &Path, sql: &str) {
+    static KEPT: Mutex<Option<Connection>> = Mutex::new(None);
+    KEPT.lock().unwrap().insert(Connection::open(db).unwrap()).execute_batch(sql).unwrap();
+    process::exit(0);
 }
 
 fn cmd_c_interop(dir: &Path, c_shell: &Path) {
@@ -1113,6 +1148,7 @@ fn main() {
             arg_val(&args, "--round").parse().unwrap(),
         ),
         "killed-worker" => cmd_killed_worker(Path::new(arg_val(&args, "--db"))),
+        "ends-worker" => cmd_ends_worker(Path::new(arg_val(&args, "--db")), arg_val(&args, "--sql")),
         "c-beside" => cmd_c_beside(Path::new(arg_val(&args, "--dir")), Path::new(arg_val(&args, "--c-shell"))),
         "c-interop" => cmd_c_interop(Path::new(arg_val(&args, "--dir")), Path::new(arg_val(&args, "--c-shell"))),
         "dbfuzz-api" => {

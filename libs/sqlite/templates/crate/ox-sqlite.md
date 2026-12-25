@@ -164,8 +164,11 @@ on the whole file, and a connection that can write takes it for itself even to
 read: processes with this crate read a file at the same time only if they opened
 it read-only.
 
-If the program is killed, or ends with a file open (`std::process::exit`, a
-connection in a `static`), the folder stays, until this crate opens the file and
+If the program ends with a file open (a library in a `static`), the folder goes
+too, as its first thread ends (where the C library is glibc, and unless a
+transaction is under way). If it is killed, or another thread calls
+`std::process::exit`, or the last process that reads the file may not write to
+its folder, the folder stays, until this crate opens the file and
 closes it again. To use the file with another program first, when no program has
 it open, in its folder:
 

@@ -216,7 +216,11 @@ things under one name are kept apart or are an error too. The gate
   and the database's count of changes), so a database, its copy and the backup
   that takes its place are told apart after a crash. Every process that relies on
   the folder has a shared `flock` on it, and the last removes it; who begins to
-  write sees that it is still there. (A database without pages does not keep C
+  write sees that it is still there. A process may end with a connection open,
+  which nobody closes then: a value of its first thread, which glibc's `exit`
+  drops, removes the folders of the databases that are not in a transaction. If
+  the process lives on (its first thread can end alone), that is as if somebody
+  had removed them: they are made again. (A database without pages does not keep C
   out in the journal modes `MEMORY` and `OFF`. So each lock to write looks for
   C's locks then, and after that whether there are pages: who had read that
   there are none is refused, SQLITE_BUSY, until its transaction has ended. What
