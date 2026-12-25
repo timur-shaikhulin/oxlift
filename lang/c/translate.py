@@ -743,8 +743,9 @@ def cargo(e, out, name, src, rs, c_objs, a, l2):
             with open(os.path.join(crt_src, "src", src_name)) as f:
                 code = f.read()
             # (without the programs' module: each `#[cfg(feature = "host")]`
-            # and the item on the next line)
-            code = re.sub(r'^#\[cfg\(feature = "host"\)\]\n[^\n]*\n', "", code, flags=re.M)
+            # goes with what it is on: a line, or a block with its attributes)
+            code = re.sub(r'^( *)#\[cfg\(feature = "host"\)\]\n(?:\1#\[[^\n]*\]\n)*\1(?:[^\n]*;|[^\n]*\{\n(?:(?!\1\})[^\n]*\n)*\1\})\n',
+                          "", code, flags=re.M)
             if dst_name == "mod.rs":
                 # (crt's own root denies unsafe_code for host's sake; in the
                 # crate the root forbids it: no level of its own)

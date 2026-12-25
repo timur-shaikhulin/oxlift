@@ -89,14 +89,15 @@ fn child_large_statements() {
 }
 
 #[test]
-fn a_database_holds_three_descriptors() {
+fn a_database_holds_few_descriptors() {
     child("child_opens_until_there_is_no_descriptor", "ulimit -n 200 &&");
 }
-/// In WAL mode the database, its log and its index, one each, as SQLite;
+/// In WAL mode the database, its log and its index, one each, as SQLite, and
+/// on Linux the folder that keeps other programs out;
 /// where there is none left, SQLite's error. Those that are open go on, and
 /// one is opened again when another is closed.
 #[test]
-#[ignore = "run by a_database_holds_three_descriptors"]
+#[ignore = "run by a_database_holds_few_descriptors"]
 fn child_opens_until_there_is_no_descriptor() {
     let dir = Dir::new();
     let open = |i: usize| -> Result<Connection> {
@@ -108,15 +109,18 @@ fn child_opens_until_there_is_no_descriptor() {
     let descriptors = || std::fs::read_dir("/proc/self/fd").unwrap().count();
     let before = descriptors();
     let mut all = vec![open(0).unwrap()];
-    assert_eq!(descriptors(), before + 3);
+    let each = 3 + cfg!(not(feature = "byte_range_locks")) as usize;
+    assert_eq!(descriptors(), before + each);
     let e = loop {
         match open(all.len()) {
             Ok(db) => all.push(db),
             Err(e) => break e,
         }
     };
-    assert!(all.len() > 55, "{} databases", all.len());
-    assert_eq!(e.sqlite_error_code(), Some(ox_rusqlite::ErrorCode::CannotOpen), "{e}");
+    assert!(all.len() > 170 / each, "{} databases", all.len());
+    // (the folder's: SQLite asks for a lock then, and has only this for it)
+    let code = e.sqlite_error_code().unwrap();
+    assert!(code == ox_rusqlite::ErrorCode::CannotOpen || each == 4 && code == ox_rusqlite::ErrorCode::SystemIoFailure, "{e}");
     for db in &all {
         assert_eq!(db.execute("INSERT INTO t VALUES (2)", []).unwrap(), 1);
     }

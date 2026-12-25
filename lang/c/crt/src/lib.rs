@@ -2882,6 +2882,92 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// SQLite's locks on a database: PENDING, RESERVED and the range of those
+    /// who read.
+    #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+    const DB_PENDING: (i64, i64) = (0x4000_0000, 1);
+    #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+    const DB_RESERVED: (i64, i64) = (0x4000_0001, 1);
+    #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+    const DB_SHARED: (i64, i64) = (0x4000_0002, 510);
+
+    /// A program in C that reads has looked for the journal already, and may
+    /// write next: who comes now is refused, each time, and leaves no guard.
+    #[cfg(feature = "host")]
+    #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+    #[test]
+    fn a_program_that_reads_is_seen() {
+        let _p = processes();
+        use libc::{F_RDLCK, F_SETLK, F_UNLCK, F_WRLCK, O_RDONLY, O_RDWR};
+        let dir = std::env::temp_dir().join(format!("crt-c-reads-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let (path, folder) = (dir.join("a"), dir.join("a-journal"));
+        std::fs::write(&path, [1; 512]).unwrap();
+        let c = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let c_locks = |ty: i32| {
+            let fl = nix::libc::flock { l_type: ty as i16, l_whence: 0, l_start: DB_SHARED.0, l_len: DB_SHARED.1, l_pid: 0 };
+            nix::fcntl::fcntl(&c, nix::fcntl::FcntlArg::F_OFD_SETLK(&fl)).unwrap();
+        };
+        for (flags, kept) in [(O_RDONLY, true), (O_RDWR, false), (O_RDWR, true)] {
+            let mut i = opened(&path, flags, kept);
+            c_locks(nix::libc::F_RDLCK as i32);
+            for _ in 0..3 {
+                assert_eq!(lock(&mut i, F_SETLK, F_RDLCK, DB_PENDING.0, DB_PENDING.1), Err(libc::EAGAIN));
+                assert!(!folder.exists());
+            }
+            c_locks(nix::libc::F_UNLCK as i32);
+            assert_eq!(lock(&mut i, F_SETLK, F_RDLCK, DB_PENDING.0, DB_PENDING.1), Ok(F_RDLCK));
+            assert!(folder.is_dir());
+            assert_eq!(lock(&mut i, F_SETLK, F_RDLCK, DB_SHARED.0, DB_SHARED.1), Ok(F_RDLCK));
+            assert_eq!(lock(&mut i, F_SETLK, F_UNLCK, DB_PENDING.0, DB_PENDING.1), Ok(F_UNLCK));
+            if flags == O_RDWR {
+                assert_eq!(lock(&mut i, F_SETLK, F_WRLCK, DB_RESERVED.0, DB_RESERVED.1), Ok(F_WRLCK));
+            }
+            drop(i);
+            assert!(!folder.exists());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The guard's folder was removed while it was relied on: who has read
+    /// before may not write any more, the next transaction may; and a folder
+    /// that was renamed with the database is the same.
+    #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+    #[test]
+    fn a_guard_that_was_removed_is_made_again() {
+        let _p = processes();
+        use libc::{F_RDLCK, F_SETLK, F_UNLCK, F_WRLCK, O_RDWR};
+        let dir = std::env::temp_dir().join(format!("crt-guard-gone-{}", std::process::id()));
+        for kept in [false, true] {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("one")).unwrap();
+            let (path, folder) = (dir.join("one/a"), dir.join("one/a-journal"));
+            std::fs::write(&path, [1; 512]).unwrap();
+            let mut i = opened(&path, O_RDWR, kept);
+            let read = |i: &mut (Vec<u8>, Runtime, i32)| {
+                assert_eq!(lock(i, F_SETLK, F_RDLCK, DB_PENDING.0, DB_PENDING.1), Ok(F_RDLCK));
+                assert_eq!(lock(i, F_SETLK, F_RDLCK, DB_SHARED.0, DB_SHARED.1), Ok(F_RDLCK));
+                assert_eq!(lock(i, F_SETLK, F_UNLCK, DB_PENDING.0, DB_PENDING.1), Ok(F_UNLCK));
+            };
+            read(&mut i);
+            std::fs::remove_dir(&folder).unwrap();
+            for _ in 0..3 {
+                assert_eq!(lock(&mut i, F_SETLK, F_WRLCK, DB_RESERVED.0, DB_RESERVED.1), Err(libc::EAGAIN), "{kept}");
+                assert!(folder.is_dir());
+            }
+            assert_eq!(lock(&mut i, F_SETLK, F_UNLCK, 0, 0), Ok(F_UNLCK));
+            read(&mut i);
+            assert_eq!(lock(&mut i, F_SETLK, F_WRLCK, DB_RESERVED.0, DB_RESERVED.1), Ok(F_WRLCK));
+            assert_eq!(lock(&mut i, F_SETLK, F_UNLCK, DB_RESERVED.0, DB_RESERVED.1), Ok(F_UNLCK));
+            std::fs::rename(dir.join("one"), dir.join("two")).unwrap();
+            assert_eq!(lock(&mut i, F_SETLK, F_WRLCK, DB_RESERVED.0, DB_RESERVED.1), Ok(F_WRLCK));
+            drop(i);
+            assert_eq!(std::fs::read_dir(dir.join("two")).unwrap().count(), 1);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// fcntl(fd, F_SETLK, ty on [start, start + len)) in `m`: 0, or its errno.
     fn set_lock(m: &mut M, fd: i32, ty: i32, start: i64, len: i64) -> i32 {
         let va = m.block(8 + posix::FLOCK_SIZE, Kind::Heap);
@@ -3880,6 +3966,33 @@ mod tests {
         assert_eq!((first(&mut r), first(&mut w)), (Ok(0x0707_0707), Ok(0x0707_0707)));
         drop((r, w));
         let _ = (std::fs::remove_file(&path), std::fs::remove_file(&shm));
+    }
+
+    /// A file is the same one after it was renamed, though Windows may give it
+    /// the time at which the last file of that name was made.
+    #[cfg(windows)]
+    #[test]
+    fn a_renamed_file_is_the_same() {
+        let dir = std::env::temp_dir().join(format!("crt-renamed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = |i: &mut (Vec<u8>, Runtime, i32)| {
+            let m = &mut M { mem: &mut i.0, core: &mut i.1.core };
+            let st = m.malloc(posix::STAT_SIZE as u64);
+            assert_eq!(posix::fstat(m.mem, m.core, i.2, st), 0);
+            m.ld::<u64>(st.add(8))
+        };
+        let (a, b, c) = (dir.join("a"), dir.join("b"), dir.join("c"));
+        std::fs::write(&a, b"a").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::write(&b, b"b").unwrap();
+        let mut open = opened(&b, libc::O_RDWR, false);
+        std::fs::rename(&a, &c).unwrap();
+        std::fs::rename(&b, &a).unwrap();
+        assert_eq!(id(&mut opened(&a, libc::O_RDWR, false)), id(&mut open));
+        assert_ne!(id(&mut opened(&c, libc::O_RDWR, false)), id(&mut open));
+        drop(open);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// What an instance closed has no handle left, whatever others open
