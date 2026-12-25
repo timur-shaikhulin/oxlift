@@ -258,7 +258,10 @@ the original:
   constraint's text; with a trigger whose `RAISE(FAIL)` makes its message as it
   runs, or has the same one, a constraint that aborts waits for the reader
   first;
-- `VACUUM` and `PRAGMA journal_mode` are run again as they wait;
+- `VACUUM` and the pragmas that take a lock as they run (`journal_mode`,
+  `wal_checkpoint`, `user_version`) are run again as they wait, and the
+  authorizer is asked again each time. So is a changeset's `apply`, and a
+  trace is told again of the statements the library makes for it;
 - an `apply` whose commit waits too long leaves no transaction open (SQLite
   leaves one, with nothing in it);
 - the progress handler counts the steps of each try of a statement that waits.
