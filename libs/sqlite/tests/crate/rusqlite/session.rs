@@ -328,3 +328,45 @@ fn the_values_of_a_change() -> Result<()> {
     assert_eq!(other.query_row("SELECT group_concat(id || x) FROM t", [], |r| r.get::<_, String>(0))?, "1new");
     Ok(())
 }
+
+/// An iterator reads its changeset in pieces: changes across their ends,
+/// values larger than a piece, iterators side by side, and one left half way.
+#[test]
+fn a_changeset_is_read_in_pieces() -> Result<()> {
+    use ::ox_rusqlite::types::ValueRef;
+    let c = Connection::open_in_memory()?;
+    c.execute_batch(TABLES)?;
+    let mut s = Session::new(&c)?;
+    s.attach(None::<&str>)?;
+    let size = |i: i64| if i % 50 == 0 { 300_000 } else { (i * i % 3001) as usize };
+    for i in 1..=200 {
+        let table = if i % 2 == 0 { "t" } else { "u" };
+        c.execute(&format!("INSERT INTO {table} VALUES (?1, ?2)"), (i, vec![i as u8; size(i)]))?;
+    }
+    let all = s.changeset()?;
+    let mut half = all.iter()?;
+    for _ in 0..77 {
+        assert!(half.next()?.is_some());
+    }
+    let read = |cs: &Changeset| -> Result<Vec<i64>> {
+        let (mut ids, mut changes) = (Vec::new(), cs.iter()?);
+        while let Some(i) = changes.next()? {
+            let ValueRef::Integer(id) = i.new_value(0)? else { panic!("no id") };
+            assert_eq!(i.op()?.table_name(), if id % 2 == 0 { "t" } else { "u" });
+            assert!(i.new_value(1)? == ValueRef::Blob(&vec![id as u8; size(id)]), "row {id}");
+            ids.push(id);
+        }
+        assert!(changes.next()?.is_none(), "it stays at its end");
+        ids.sort_unstable();
+        Ok(ids)
+    };
+    assert_eq!(read(&all)?, (1..=200).collect::<Vec<_>>());
+    assert_eq!(read(&all.clone())?.len(), 200);
+    let mut n = 77;
+    while half.next()?.is_some() {
+        n += 1;
+    }
+    assert_eq!(n, 200);
+    assert_eq!(Session::new(&c)?.changeset()?.iter()?.next()?.map(|_| ()), None, "no change at all");
+    Ok(())
+}

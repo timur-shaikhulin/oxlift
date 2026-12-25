@@ -584,6 +584,33 @@ mod for_a_stranger {
         Ok(())
     }
 
+    /// Whether the end of a blob may have to wait is asked once, and again when
+    /// the connection has written something else, which ends with it.
+    #[test]
+    fn a_blob_ends_another_write() -> Result<()> {
+        for stay in [false, true] {
+            let (d, a, mut b) = two(&format!("blob-other-{stay}"))?;
+            drop(a);
+            b.execute_batch("CREATE TEMP TABLE v(x); INSERT INTO v VALUES (zeroblob(4)), (zeroblob(4))")?;
+            let (reader, asked) = ends(&mut b, stay)?;
+            let mut blob = b.blob_open("temp", "v", "x", 1, false)?;
+            blob.write_at(b"data", 0)?;
+            blob.reopen(2)?;
+            assert_eq!(b.execute("INSERT INTO t VALUES (3)", [])?, 1);
+            blob.reopen(1)?;
+            *reader.lock().unwrap() = read(stranger(&d));
+            let r = blob.close();
+            assert_eq!(r.is_ok(), !stay, "{r:?}");
+            assert_eq!(asked.try_iter().count(), 1);
+            drop(reader.lock().unwrap().take());
+            assert_eq!(count(&b)?, if stay { 2 } else { 3 });
+            assert_eq!(b.execute("INSERT INTO t VALUES (4)", [])?, 1);
+            drop(b);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+        Ok(())
+    }
+
     /// (ox-sqlite issue 137)
     #[test]
     fn a_cache_flush_waits() -> Result<()> {

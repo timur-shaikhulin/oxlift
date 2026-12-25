@@ -129,3 +129,36 @@ fn child_opens_until_there_is_no_descriptor() {
     let again = open(n).unwrap();
     assert_eq!(again.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
 }
+
+#[test]
+#[cfg(feature = "session")]
+fn a_changeset_is_not_copied_to_be_read() {
+    child("child_reads_a_changeset", "");
+}
+/// Three iterators of a changeset of 60 MB: each has a piece of it at a time
+/// (ox-sqlite issue 203).
+#[test]
+#[cfg(feature = "session")]
+#[ignore = "run by a_changeset_is_not_copied_to_be_read"]
+fn child_reads_a_changeset() {
+    use ox_rusqlite::fallible_streaming_iterator::FallibleStreamingIterator;
+    use ox_rusqlite::session::Session;
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE t(a INTEGER PRIMARY KEY, b)").unwrap();
+    let mut s = Session::new(&db).unwrap();
+    s.attach::<&str>(None).unwrap();
+    db.execute_batch("WITH n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 60000) INSERT INTO t SELECT i, zeroblob(1000) FROM n").unwrap();
+    let all = s.changeset().unwrap();
+    let before = resident();
+    let mut iterators: Vec<_> = (0..3).map(|_| all.iter().unwrap()).collect();
+    for i in &mut iterators {
+        let mut n = 0;
+        while i.next().unwrap().is_some() {
+            n += 1;
+        }
+        assert_eq!(n, 60_000);
+    }
+    let after = resident();
+    // (not a copy of it for each)
+    assert!(after < before + 40, "{before} MiB, then {after}");
+}

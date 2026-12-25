@@ -206,6 +206,101 @@ fn values_of_a_row_in_any_order() -> Result<()> {
     Ok(())
 }
 
+/// A row has nothing of the row before it, whatever was read of that.
+#[test]
+fn each_row_has_its_own_values() -> Result<()> {
+    let c = Connection::open_in_memory()?;
+    c.execute_batch("CREATE TABLE t(a, b, c); INSERT INTO t VALUES (1, 'one', x'01'), (2, 'two', NULL), ('three', 3, 3.5), (NULL, x'', 'four')")?;
+    let of = |v: ValueRef<'_>| format!("{v:?}");
+    let all: Vec<Vec<String>> = {
+        let mut s = c.prepare("SELECT * FROM t")?;
+        s.query_map([], |r| (0..3).map(|i| Ok(of(r.get_ref(i)?))).collect())?.collect::<Result<_>>()?
+    };
+    assert_eq!((all[3][0].as_str(), all[2][0] == all[0][0]), ("Null", false));
+    // (bit `i` of `read`: whether column `i % 3` is read of row `i / 3`)
+    let mut s = c.prepare("SELECT * FROM t")?;
+    for read in 0..1 << 12 {
+        let mut rows = s.query([])?;
+        let mut n = 0;
+        while let Some(r) = rows.next()? {
+            for i in (0..3).filter(|i| read >> (3 * n + i) & 1 != 0) {
+                assert_eq!(of(r.get_ref(i)?), all[n][i], "{read:b}: {n} {i}");
+            }
+            n += 1;
+        }
+        assert_eq!(n, 4);
+    }
+    Ok(())
+}
+
+/// So do long and short texts and blobs by turns, in each encoding.
+#[test]
+fn rows_of_long_and_short_values_have_their_own() -> Result<()> {
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        let c = Connection::open_in_memory()?;
+        c.pragma_update(None, "encoding", encoding)?;
+        c.execute_batch("CREATE TABLE t(n INTEGER PRIMARY KEY, s, b, z)")?;
+        let lengths = [5, 4096, 0, 4097, 3, 4095, 70_000, 1, 70_000, 4097, 4096, 2];
+        for (n, len) in lengths.into_iter().enumerate() {
+            let text: String = "aé€\0".chars().cycle().skip(n).take(len).collect();
+            c.execute("INSERT INTO t VALUES (?, ?, ?, ?)", (n, &text, vec![n as u8; len], len))?;
+        }
+        let mut s = c.prepare("SELECT n, s, b, zeroblob(z) FROM t ORDER BY n")?;
+        // (each row's columns in turn: all, none, or every second or third)
+        for every in 1..4 {
+            for from in 0..every {
+                let mut rows = s.query([])?;
+                let mut n = 0;
+                while let Some(r) = rows.next()? {
+                    let len = lengths[n];
+                    if n % every == from {
+                        let text: String = "aé€\0".chars().cycle().skip(n).take(len).collect();
+                        assert_eq!(r.get_ref(1)?, ValueRef::Text(text.as_bytes()), "{encoding} {every} {from} {n}");
+                        assert_eq!(r.get_ref(2)?, ValueRef::Blob(&vec![n as u8; len]));
+                        assert_eq!(r.get_ref(3)?, ValueRef::Blob(&vec![0; len]));
+                    }
+                    assert_eq!(r.get::<_, usize>(0)?, n);
+                    n += 1;
+                }
+                assert_eq!(n, lengths.len());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The first row after another connection has added a column has it too, and
+/// so has the one after a reset between two rows.
+#[test]
+fn rows_of_a_statement_prepared_again_have_the_new_columns() -> Result<()> {
+    let d = std::env::temp_dir().join(format!("ox-kept-columns-{}", std::process::id()));
+    let _ = std::fs::remove_file(&d);
+    let (a, b) = (Connection::open(&d)?, Connection::open(&d)?);
+    a.execute_batch("CREATE TABLE t(a); INSERT INTO t VALUES (1), (2), (3)")?;
+    let mut s = b.prepare("SELECT * FROM t")?;
+    for columns in 1..5 {
+        for upto in [1, 2, 9] {
+            let mut rows = s.query([])?;
+            let mut n = 0;
+            while let Some(r) = rows.next()? {
+                n += 1;
+                assert_eq!(r.get::<_, i64>(0)?, n);
+                assert_eq!(r.get::<_, i64>(columns - 1)?, if columns == 1 { n } else { columns as i64 });
+                assert!(r.get_ref(columns).is_err());
+                if n == upto {
+                    break;
+                }
+            }
+            assert_eq!(n, upto.min(3));
+        }
+        a.execute_batch(&format!("ALTER TABLE t ADD COLUMN c{columns} DEFAULT {}", columns + 1))?;
+    }
+    drop(s);
+    drop((a, b));
+    std::fs::remove_file(&d).unwrap();
+    Ok(())
+}
+
 #[test]
 fn values_of_a_row_after_other_statements() -> Result<()> {
     let db = table();
