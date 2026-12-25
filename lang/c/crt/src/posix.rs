@@ -1553,7 +1553,7 @@ pub(super) mod foreign {
         fn a_lock_among_many_is_found() {
             let d = dir("many-locks");
             let a = d.0.join("a");
-            let held: Vec<File> = (0..150)
+            let held: Vec<File> = (0..200)
                 .map(|i| {
                     let f = File::create(d.0.join(i.to_string())).unwrap();
                     f.lock().unwrap();

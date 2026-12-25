@@ -729,6 +729,8 @@ fn pieces_beside_a_writer() -> Result<()> {
         r.unwrap();
         assert!(writes.load(SeqCst) > before + 50);
     });
+    // (Windows deletes no file that is open)
+    drop(c);
     std::fs::remove_dir_all(&d).unwrap();
     Ok(())
 }

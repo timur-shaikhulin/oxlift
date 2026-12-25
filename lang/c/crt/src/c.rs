@@ -4,6 +4,7 @@
 //! call (named as in C). Behaviour follows glibc where a program can see it
 //! (stdout buffering, printf formats, strtol's edge cases).
 
+#[allow(unused_imports)]
 pub use super::posix::*;
 #[cfg(feature = "host")]
 pub use super::host::*;

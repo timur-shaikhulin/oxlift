@@ -3309,8 +3309,12 @@ mod tests {
         let all: Vec<_> = (0..300).map(|_| Runtime::for_library(&NONE, true).unwrap()).collect();
         assert!(all.iter().all(|(mem, _)| mem.len() == LEN_MAX));
         // (Linux refuses a `fork` for one mapping larger than the machine's
-        // memory, and makes one of those side by side)
-        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        // memory, and makes one of those side by side; as a new one of another
+        // test is until it has its hole)
+        let maps = {
+            let _one = one_at_a_time();
+            std::fs::read_to_string("/proc/self/maps").unwrap()
+        };
         let at = |s: &str| usize::from_str_radix(s, 16).unwrap();
         let sizes = maps.lines().filter_map(|l| l.split_whitespace().next()?.split_once('-')).map(|(from, to)| at(to) - at(from));
         assert!(sizes.max().unwrap() < 2 * LEN_MAX);
@@ -4944,6 +4948,9 @@ mod tests {
     /// null, not a write through null.
     #[test]
     fn a_library_has_room_in_one_call() {
+        // (another test's memories start small meanwhile)
+        let _one = Counted::new();
+        count_memory(false);
         let (mut mem, mut rt) = Runtime::for_library(&[], true).unwrap();
         if cfg!(all(target_os = "linux", target_pointer_width = "64")) {
             let p = rt.malloc(&mut mem, 200 << 20);
