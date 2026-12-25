@@ -24,7 +24,9 @@ on:
         description: "the platform checks' runners, as JSON: each a runner and what it runs, one after another (macOS: two runners, which GitHub is often short of)"
         type: string
         default: >-
-          [{"name": "Linux ARM64", "os": "ubuntu-24.04-arm", "checks": "crate"},
+          [{"name": "Linux x86-64", "os": "ubuntu-24.04", "checks": "musl"},
+          {"name": "Linux ARM64", "os": "ubuntu-24.04-arm", "checks": "musl"},
+          {"name": "Linux ARM64", "os": "ubuntu-24.04-arm", "checks": "crate"},
           {"name": "Linux ARM64", "os": "ubuntu-24.04-arm", "checks": "msrv"},
           {"name": "Linux ARM64", "os": "ubuntu-24.04-arm", "checks": "rusqlite-api"},
           {"name": "Linux ARM64", "os": "ubuntu-24.04-arm", "checks": "safe-ext"},
@@ -173,6 +175,7 @@ jobs:
             echo "::group::${args[*]} (Rust $v)"
             rustup toolchain install "$v" --profile minimal && rustup default "$v"
             [ "${args[0]}" = crate ] && { rustup target add i686-unknown-linux-gnu --toolchain "$v" || true; }
+            [ "${args[0]}" = musl ] && rustup target add "$(uname -m)-unknown-linux-musl" --toolchain "$v"
             if "$PY" platform/platform_gates.py "${args[@]}"; then echo "::endgroup::"; echo "PASS ${args[*]}"
             else echo "::endgroup::"; echo "::error::FAIL ${args[*]}"; bad=1; fi
           done

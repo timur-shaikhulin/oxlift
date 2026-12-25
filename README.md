@@ -303,7 +303,7 @@ The SQLite crates and every test:
 - C only. The translator host is Ubuntu 24.04 on x86-64, and the output
   relies on 64-bit little-endian guest ABI behaviour. The generated crates
   are CI-verified on Linux x86-64 (`x86_64-unknown-linux-gnu`), Linux ARM64
-  (`aarch64-unknown-linux-gnu`), macOS ARM64 (`aarch64-apple-darwin`), and
+  (`aarch64-unknown-linux-gnu`), both also with musl, macOS ARM64 (`aarch64-apple-darwin`), and
   Windows x86-64 (`x86_64-pc-windows-msvc`), with Windows ARM64
   (`aarch64-pc-windows-msvc`) also admitted by the target guard; 32-bit and
   big-endian targets are rejected at compile time.

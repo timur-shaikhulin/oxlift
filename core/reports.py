@@ -29,8 +29,10 @@ import tomllib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PLATFORMS = (("Linux x86-64", "x86_64-unknown-linux-gnu"), ("Linux ARM64", "aarch64-unknown-linux-gnu"),
+             ("Linux x86-64, musl", "x86_64-unknown-linux-musl"), ("Linux ARM64, musl", "aarch64-unknown-linux-musl"),
              ("macOS ARM64", "aarch64-apple-darwin"), ("Windows x86-64", "x86_64-pc-windows-msvc"))
 PLATFORM_CHECKS = ("crate", "msrv", "rusqlite-api", "safe-ext", "slt")
+MUSL_CHECKS = ("musl",)                # (the crates' tests)
 
 
 def toml(d):
@@ -116,7 +118,7 @@ def write(d, gates, bench, size, date):
     status["size"] = sizes
     # the platforms: where the platform checks run (the repository's CI
     # fails if one does not pass, so this list is what CI holds)
-    status["platforms"] = [{"name": n, "target": tgt, "checks": list(PLATFORM_CHECKS)} for n, tgt in PLATFORMS]
+    status["platforms"] = [{"name": n, "target": tgt, "checks": list(MUSL_CHECKS if tgt.endswith("musl") else PLATFORM_CHECKS)} for n, tgt in PLATFORMS]
     os.makedirs(os.path.join(d, "reports"), exist_ok=True)
     with open(os.path.join(d, "reports", "status.json"), "w") as f:
         json.dump(status, f, indent=1, sort_keys=True)
@@ -156,7 +158,7 @@ def page(s):
     o += ([f"- {k}: {v}" for k, v in sorted(s["size"].items())] if s["size"] else ["Not measured for this version."])
     o += ["", "## Platforms", "", "| Platform | Target | Checked in CI by |", "| --- | --- | --- |"]
     o += [f"| {p['name']} | `{p['target']}` | {', '.join(p['checks'])} |" for p in s["platforms"]]
-    o += ["", "Other 64-bit little-endian targets are not checked; 32-bit and big-endian targets are refused at compile time.",
+    o += ["", "`aarch64-pc-windows-msvc` is allowed and not checked; every other target is refused at compile time.",
           "", "## The gates", ""]
     if s["gates"]:
         o += ["| Gate | Verdict | Result |", "| --- | --- | --- |"]

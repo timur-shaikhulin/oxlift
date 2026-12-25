@@ -145,7 +145,7 @@ paths it reads (`inputs`) and, for a build, the folder its dependants read
 
 The gates run on Linux x86-64. The crates a pull request makes are also checked
 on Windows, macOS and Linux ARM64 (`core/platform_gates.py`: `crate`,
-`rusqlite-api`, `safe-ext`), so a change that only one of them refuses is
+`rusqlite-api`, `safe-ext`; `musl` on Linux), so a change that only one of them refuses is
 seen before the merge.
 
 `master` changes by pull request only, for everyone: the ruleset requires

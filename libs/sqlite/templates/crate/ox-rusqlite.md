@@ -260,7 +260,8 @@ asks for it, but `modern-full` and `bundled-full` turn it on.
 
 ## Building
 
-- `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
+- `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, the same two
+  with `musl` (Alpine, static programs; the crates' own tests run there),
   `aarch64-apple-darwin`, `x86_64-pc-windows-msvc` (all CI-verified), and
   `aarch64-pc-windows-msvc` (enabled in the target guard), as the engine.
 - Requires Rust @RUST_MIN@ or newer (`rust-version = "@RUST_MIN@"`).

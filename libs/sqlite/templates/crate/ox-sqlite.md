@@ -222,7 +222,8 @@ an FTS5 tokenizer and a page cache written in safe Rust.
 
 ## Building
 
-- `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
+- `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, the same two
+  with `musl` (Alpine, static programs; the crates' own tests run there),
   `aarch64-apple-darwin`, `x86_64-pc-windows-msvc` (all CI-verified), and
   `aarch64-pc-windows-msvc` (same Windows backend, enabled in the target
   guard). Other targets are refused at compile time with `compile_error!`.

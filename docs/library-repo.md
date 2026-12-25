@@ -99,8 +99,8 @@ own CI calls:
 2. it is translated with the `oxlift` image;
 3. `crates/` and `platform/` must be byte-identical to the translation;
 4. the gates run with the `gates` image, one group a runner;
-5. the platform checks run on Linux ARM64, macOS ARM64 and Windows x86-64
-   from `platform/`;
+5. the platform checks run on Linux ARM64, macOS ARM64 and Windows x86-64,
+   and `musl` on both Linux machines, from `platform/`;
 
 and the hand-written zone's checks. Where the CI is started by hand or by
 another workflow (the factory's and the release's pull requests: GitHub

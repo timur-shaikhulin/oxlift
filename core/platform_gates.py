@@ -8,6 +8,8 @@ Subcommands (run from the ox-sqlite repository root):
                                cargo package --list, cargo doc, OTHER_TARGET
   msrv                         verify rust-version = "1.93.0" and cargo test --release
   rusqlite-api                 run rusqlite's extracted test suite against ox-rusqlite
+  musl                         this machine's Linux with musl instead of glibc:
+                               the tests, then those of byte_range_locks
   safe-ext                     mp-wal-crash + C recovery, c-interop, dbfuzz-api, oom-ioerr
   slt --shard K --total N      run shard K/N of safe_slt_api (sqllogictest)
 """
@@ -17,6 +19,7 @@ import concurrent.futures
 import difflib
 import os
 import pathlib
+import platform
 import re
 import shutil
 import subprocess
@@ -359,6 +362,17 @@ def cmd_msrv(_args):
         print(f"pass {pkg}: MSRV {rv} tests", flush=True)
 
 
+def cmd_musl(_args):
+    """The crates' tests as static programs (Alpine's C library)."""
+    target = f"{platform.machine()}-unknown-linux-musl"
+    # (cargo test of a target the toolchain has no std for says so)
+    for pkg in ("ox-sqlite", "ox-rusqlite"):
+        d = CRATES_ROOT / pkg
+        run(["cargo", "test", "--release", "--no-fail-fast", "--target", target], cwd=d)
+        run(["cargo", "test", "--release", "--no-fail-fast", "--target", target, "--features", "byte_range_locks"], cwd=d)
+        print(f"pass {pkg}: tests on {target}", flush=True)
+
+
 def cmd_rusqlite_api(_args):
     archive = fetched("rusqlite")
     script = lib_path("suites", "rusqlite_api.py")
@@ -678,6 +692,7 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("crate")
     sub.add_parser("msrv")
+    sub.add_parser("musl")
     sub.add_parser("rusqlite-api")
     sub.add_parser("safe-ext")
     p_slt = sub.add_parser("slt")
@@ -687,6 +702,7 @@ def main():
     {
         "crate": cmd_crate,
         "msrv": cmd_msrv,
+        "musl": cmd_musl,
         "rusqlite-api": cmd_rusqlite_api,
         "safe-ext": cmd_safe_ext,
         "slt": cmd_slt,

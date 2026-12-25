@@ -169,7 +169,9 @@ jobs:
         p:
           - { name: Windows x86-64, os: windows-2025, checks: "crate" }
           - { name: Windows x86-64, os: windows-2025, checks: "rusqlite-api safe-ext" }
+          - { name: Linux x86-64, os: ubuntu-24.04, checks: "musl" }
           - { name: Linux ARM64, os: ubuntu-24.04-arm, checks: "crate" }
+          - { name: Linux ARM64, os: ubuntu-24.04-arm, checks: "musl" }
           - { name: Linux ARM64, os: ubuntu-24.04-arm, checks: "rusqlite-api safe-ext" }
           - { name: macOS ARM64, os: macos-15, checks: "crate rusqlite-api safe-ext" }
     steps:
@@ -186,6 +188,7 @@ jobs:
           v=$(sed -nE 's/^RUSTC_VERSION=([^ #]+).*/\1/p' platform/toolchain.lock)
           rustup toolchain install "$v" --profile minimal && rustup default "$v"
           rustup target add i686-unknown-linux-gnu --toolchain "$v" || true
+          [ "$CHECKS" = musl ] && rustup target add "$(uname -m)-unknown-linux-musl" --toolchain "$v"
           bad=0
           for c in $CHECKS; do
             echo "::group::$c"
