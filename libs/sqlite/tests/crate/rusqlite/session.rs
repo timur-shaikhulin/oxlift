@@ -370,3 +370,40 @@ fn a_changeset_is_read_in_pieces() -> Result<()> {
     assert_eq!(Session::new(&c)?.changeset()?.iter()?.next()?.map(|_| ()), None, "no change at all");
     Ok(())
 }
+
+/// A changeset about as large as the memory a connection starts with where
+/// memory counts (the first one has 256 MiB) is made and applied at the first
+/// try, also in a transaction.
+#[test]
+fn a_large_changeset_needs_no_second_try() -> Result<()> {
+    ox_sqlite::Library::count_memory(true);
+    let (d, a, b) = two("large")?;
+    let mut s = Session::new(&a)?;
+    s.attach(Some("t"))?;
+    for i in 0..3 {
+        a.execute("INSERT INTO t VALUES (?1, ?2)", (i, vec![7u8; 85_000_000]))?;
+    }
+    a.execute_batch("BEGIN; INSERT INTO t VALUES (3, 'last')")?;
+    let all = s.changeset()?;
+    assert!(!a.is_autocommit());
+    a.execute_batch("COMMIT")?;
+    let applied = |c: &Connection| {
+        let sums = c.query_row("SELECT count(*), sum(length(x)) FROM t", [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)));
+        assert_eq!(sums.unwrap(), (4, 255_000_004));
+    };
+    let c = Connection::open(d.join("c.db"))?;
+    c.execute_batch(TABLES)?;
+    c.apply(&all, None::<fn(&str) -> bool>, |_, _| ConflictAction::SQLITE_CHANGESET_ABORT)?;
+    applied(&c);
+    drop((all, b));
+    let c = Connection::open(d.join("d.db"))?;
+    c.execute_batch(TABLES)?;
+    let mut streamed = Vec::new();
+    s.changeset_strm(&mut streamed)?;
+    c.apply_strm(&mut &streamed[..], None::<fn(&str) -> bool>, |_, _| ConflictAction::SQLITE_CHANGESET_ABORT)?;
+    applied(&c);
+    drop(s);
+    drop((a, c));
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}

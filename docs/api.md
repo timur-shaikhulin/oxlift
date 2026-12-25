@@ -202,11 +202,56 @@ Control: `file_control`; an interrupt handle that is `Send` and
 `Sync` (a flag the connection's progress handler sees: the library stays
 the connection's alone).
 
-Waiting for a lock (D46): the library never waits itself, because the
-connections of a file share its instance and the one that holds the lock
-could not go on. Its busy handler only records that it would wait;
-`Connection::retrying` then waits with the instance free and makes the call
-again. Every call that can meet a lock goes through it: a step, a prepare,
+An instance for each connection: a call of one waits for no other
+connection's, and connections of one file exclude each other as those of
+processes do, by the locks crt gives instances. Only connections that the
+library itself lets share something share an instance (`shared_name`): those of
+one memory database, by its name, and those that open a file with a shared
+cache. So do all connections of a file where the system has no room for an
+instance each (`Library::room_for_more`: `ulimit -v`, `vm.overcommit_memory` 2):
+many small ones could do little, and none could grow. An instance has all the
+memory there is from the start; but on Windows, where memory counts as used when
+it is set aside, that of a file starts small (`Library::try_new_small`), also for
+a memory database that is attached to it; and beyond 32 of these the connections
+of a file share one. (`Library::count_memory`: for tests,
+elsewhere too.)
+
+An instance that one connection uses has no record of the thread that is in a
+call of it, which costs time at each call: a `Connection` is not `Sync` and the
+guard of the library not `Send`, so if the library is locked, the caller is the
+one who holds it. It never waits then; a connection dropped so is closed when
+the call ends, any other call panics. Where several use an instance (they share
+it, or an automatic extension keeps the connection it was lent) the thread is
+recorded (`Instance::several`).
+
+A call that is refused memory: the memory cannot grow during it, so it fails
+with SQLITE_NOMEM, and the next call has more. A statement that writes is left
+at that: it may have committed before (a write-ahead log's hook runs after the
+commit), and what it counted is not put back. A query need not fail:
+`Connection::retrying` makes a prepare, or the first step of a statement that
+only reads, again with four times as much, up to all, if nothing of the first
+time can be seen (`refused_memory`): it has given no row, called no function,
+collation or hook of the program's, and counted no row (a function of SQLite's
+own can write); a transaction that was open still is; and nobody is told of it,
+by a trace or through a handle from `capi`. A text of a UTF-16 database is
+converted when the program asks for it; refused memory for that, the library is
+asked again with more, and what the statement keeps of the refusal is taken back
+(`Library::row_converted`): its next step would end the transaction. For what is
+known to need much there is room made before (`Library::make_room`: a bound
+value, a blob of a row, a changeset to apply); a session's changeset is asked
+for again as a query is. A function cannot have more in its call: a value there
+is no room for is an error, never an empty one. A part of a log's index that the
+memory has no room for is an I/O error to SQLite (SQLITE_IOERR_SHMMAP); Level 1
+says SQLITE_NOMEM.
+
+Waiting for a lock: the library waits itself, in its busy handler, as SQLite
+does; an interrupt that comes meanwhile stops the statement once it has its
+lock. In a shared instance it never does, because the connection that holds the
+lock could not go on. Nor does it for a backup's destination, whose source is
+to be free meanwhile, and in the session module. Its busy handler only
+records that it would wait then;
+`Connection::retrying` waits with the instance free and makes the call
+again. The rest of this section is about these. Every call that can meet a lock goes through it: a step, a prepare,
 `blob_open`, `serialize`, both sides of a backup, `wal_checkpoint_v2`, a
 table's metadata, a changeset's `apply` (the caller's filter is asked once
 about a table). A session keeps the first error it is given, so the locks its
@@ -269,26 +314,23 @@ the original:
 
 The timeout is counted from the first wait.
 
-Turns: threads that call connections of one instance stand in a line. A
+Turns: threads that call connections of a shared instance stand in a line. A
 thread that calls without a pause may still take the instance before the
 first in line, for one millisecond (`TURN`), then not any more: to hand it
 over at each call would cost short calls more than they take (ox-sqlite issue
 138). Who waits to write a file that others read has its turn in SQLite, since
-its PENDING lock keeps new readers out. An instance that reads the file
-already takes no lock for one more reader, so it would not see another
-instance's writer: such writers are in a list (`WRITERS`), and a query that
-would begin to read their file waits first, as long as its connection waits
-for a lock, and then runs (issue 133). `VACUUM`, `BEGIN EXCLUSIVE` and a backup
-into a file lose that lock when their call ends to wait, so while they wait
-they are in the list too, for the connections of their own instance as well,
-and who has waited its time for them is told "database is locked" (issue 166).
+its PENDING lock keeps new readers out. A backup
+into a file, and in a shared instance `VACUUM` and `BEGIN EXCLUSIVE`, lose that
+lock when their call ends to wait: so while they wait they are in a list
+(`WRITERS`), a statement that would begin to read their file waits first, and
+who has waited its time for them is told "database is locked" (issue 166).
 The list is of the process: a backup into a file that readers of other
 processes keep open may not have its turn. Pragmas, a prepare, `blob_open`,
 `serialize` and a backup's source do not look at it, and a writer whose
 `COMMIT` was refused is not in it until it tries again (issue 172).
 
-A connection that is dropped or closed while its thread is in a call of the
-same instance (by a callback, or with a closure the library lets go of) is
+A connection that is dropped or closed while its thread is in a call of an
+instance it shares (by a callback, or with a closure the library lets go of) is
 closed when that call ends, and gives no error then (issue 135).
 
 The library copies the text it is given to prepare. So of a long script it is
@@ -332,8 +374,8 @@ read fails (SQLITE_READONLY, or SQLITE_CANTOPEN if a log was left there).
 What needs two
 connections in one instance (a shared cache, `unlock_notify`) is Level 1's
 (several connections on one `Library`), but for the main databases of
-Level 2's connections: those of one file (D46), or of one shared memory
-database, share an instance. A memory database is known by the name in its
+Level 2's connections: those of one shared memory database, or of one file
+opened with a shared cache, share an instance. A memory database is known by the name in its
 URI, decoded as the library does, where the name, the flags or the VFS could
 make it shared; whether it is, the library says. Not covered: a shared
 memory database attached to a connection of another instance is an empty one

@@ -23,6 +23,19 @@ fn two(name: &str) -> Result<(std::path::PathBuf, Connection, Connection)> {
     Ok((d, a, b))
 }
 
+type Two = fn(&str) -> Result<(std::path::PathBuf, Connection, Connection)>;
+
+/// `two`, of a memory database that they share, and so an instance of the
+/// library: a wait is made with that free then.
+fn two_sharing(name: &str) -> Result<(std::path::PathBuf, Connection, Connection)> {
+    let (d, ..) = two(name)?;
+    let open = || Connection::open(format!("file:/ox-sqlite-waits-{name}-{}?vfs=memdb", std::process::id()));
+    let (a, b) = (open()?, open()?);
+    a.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1), (2)")?;
+    b.busy_timeout(Duration::from_secs(20))?;
+    Ok((d, a, b))
+}
+
 /// `f` while `a` holds the lock `begin` takes, for a time.
 fn held<R>(a: &mut Connection, begin: &str, f: impl FnOnce() -> R) -> R {
     a.execute_batch(begin).unwrap();
@@ -124,6 +137,11 @@ fn a_statement_that_waits_is_traced_once() -> Result<()> {
 
 #[test]
 fn a_statement_that_waits_in_vain_is_traced_once() -> Result<()> {
+    a_statement_that_waits_in_vain_is_traced_once_by(two)?;
+    a_statement_that_waits_in_vain_is_traced_once_by(two_sharing)
+}
+
+fn a_statement_that_waits_in_vain_is_traced_once_by(two: Two) -> Result<()> {
     let (d, a, mut b) = two("vain")?;
     b.busy_timeout(WAIT)?;
     let events = events(&mut b)?;
@@ -150,6 +168,11 @@ fn a_statement_that_waits_in_vain_is_traced_once() -> Result<()> {
 
 #[test]
 fn a_statement_that_waits_runs_once() -> Result<()> {
+    a_statement_that_waits_runs_once_by(two)?;
+    a_statement_that_waits_runs_once_by(two_sharing)
+}
+
+fn a_statement_that_waits_runs_once_by(two: Two) -> Result<()> {
     let (d, mut a, b) = two("runs")?;
     {
         let mut s = b.prepare("INSERT INTO t VALUES (?)")?;
@@ -265,6 +288,11 @@ fn a_checkpoint_that_waits_gives_one_row() -> Result<()> {
 /// The authorizer is asked once about a statement whose preparing waits.
 #[test]
 fn a_statement_whose_preparing_waits_is_authorized_once() -> Result<()> {
+    a_statement_whose_preparing_waits_is_authorized_once_by(two)?;
+    a_statement_whose_preparing_waits_is_authorized_once_by(two_sharing)
+}
+
+fn a_statement_whose_preparing_waits_is_authorized_once_by(two: Two) -> Result<()> {
     use ::ox_rusqlite::hooks::{AuthContext, Authorization};
     let (d, mut a, mut b) = two("authorizer")?;
     let (ask, asked) = channel();
@@ -631,9 +659,23 @@ mod for_a_stranger {
     }
 }
 
+/// Also where the connections of a file share a library (`memory_limit.rs`), so
+/// that the readers have one lock.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_writer_has_its_turn_where_memory_is_limited() {
+    let out = std::process::Command::new("sh")
+        .args(["-c", "ulimit -v 7000000 && exec \"$0\" \"$@\""])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", "a_writer_with_the_file_attached_has_its_turn", "--test-threads=1"])
+        .env("OX_WAITS_SHARED", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+}
+
 #[test]
 fn a_writer_with_the_file_attached_has_its_turn() -> Result<()> {
-    // Its connection is in another library instance than the file's readers.
     // While it waits for one that reads, no other begins (ox-sqlite issue 133),
     // or there may be one at any time.
     use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
@@ -660,10 +702,14 @@ fn a_writer_with_the_file_attached_has_its_turn() -> Result<()> {
         while WRITER.load(SeqCst) < 3 {
             std::thread::yield_now();
         }
-        // one that does not wait any longer reads, and one that reads other
-        // files does not wait; nor do the ones that read already
+        // one that does not wait any longer is refused, as in SQLite (or reads by
+        // the lock of the library it shares), and one
+        // that reads other files does not wait; nor do the ones that read already
         b.busy_timeout(Duration::from_millis(20))?;
-        assert_eq!(count(&b, "t")?, 2);
+        match count(&b, "t") {
+            Ok(n) => assert!(n == 2 && std::env::var_os("OX_WAITS_SHARED").is_some()),
+            Err(e) => assert_eq!(e.sqlite_error_code(), Some(ErrorCode::DatabaseBusy)),
+        }
         b.busy_handler(Some(|_| waits(&READER)))?;
         assert_eq!((count(&b, "u")?, count(&a, "t")?, READER.load(SeqCst)), (0, 2, 0));
         let (read, has_read) = channel();
@@ -682,6 +728,41 @@ fn a_writer_with_the_file_attached_has_its_turn() -> Result<()> {
         Ok(())
     })?;
     drop(a);
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+/// In WAL mode a writer and those who read, with a while between their queries, in
+/// which there are commits: nobody is refused, and each query sees one state. (How
+/// seldom the writer waits for them hangs on the machine. What it hangs on besides,
+/// crt's tests see: a call begins with the log's index as it is.)
+#[test]
+fn a_writer_beside_readers_that_pause() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let (d, w, c) = two("pause")?;
+    w.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
+    c.execute_batch("PRAGMA synchronous = OFF")?;
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        for _ in 0..2 {
+            s.spawn(|| {
+                let r = Connection::open(d.join("w.db")).unwrap();
+                let mut q = r.prepare("SELECT max(x) - min(x) FROM t").unwrap();
+                while !stop.load(SeqCst) {
+                    assert_eq!(q.query_row([], |r| r.get::<_, i64>(0)).unwrap(), 1);
+                    let start = std::time::Instant::now();
+                    while start.elapsed() < Duration::from_micros(5) {
+                        std::hint::spin_loop();
+                    }
+                }
+            });
+        }
+        let r = (0..2000).try_for_each(|_| c.execute("UPDATE t SET x = x + 1", []).map(|_| ()));
+        stop.store(true, SeqCst);
+        r
+    })?;
+    assert_eq!(w.query_row("SELECT sum(x) FROM t", [], |r| r.get::<_, i64>(0))?, 4003);
+    drop((w, c));
     let _ = std::fs::remove_dir_all(&d);
     Ok(())
 }
@@ -750,6 +831,11 @@ fn a_write_of_the_old_schema_only_does_not_wait() -> Result<()> {
 /// 171).
 #[test]
 fn a_reader_dropped_during_the_write_is_not_waited_for() -> Result<()> {
+    a_reader_dropped_during_the_write_is_not_waited_for_by(two)?;
+    a_reader_dropped_during_the_write_is_not_waited_for_by(two_sharing)
+}
+
+fn a_reader_dropped_during_the_write_is_not_waited_for_by(two: Two) -> Result<()> {
     use ::ox_rusqlite::functions::FunctionFlags;
     use std::sync::{Arc, Mutex};
     for how in ["f", "hook", "returning", "handler"] {
@@ -794,6 +880,11 @@ fn a_reader_dropped_during_the_write_is_not_waited_for() -> Result<()> {
 /// runs once and waits at its end, with the others free to end theirs.
 #[test]
 fn a_reader_that_was_idle_at_the_last_write_is_waited_for() -> Result<()> {
+    a_reader_that_was_idle_at_the_last_write_is_waited_for_by(two)?;
+    a_reader_that_was_idle_at_the_last_write_is_waited_for_by(two_sharing)
+}
+
+fn a_reader_that_was_idle_at_the_last_write_is_waited_for_by(two: Two) -> Result<()> {
     use ::ox_rusqlite::functions::FunctionFlags;
     use std::sync::{Arc, atomic::{AtomicU32, Ordering::SeqCst}};
     let (d, mut a, b) = two("idle")?;
@@ -840,13 +931,13 @@ fn a_reader_that_was_idle_at_the_last_write_is_waited_for() -> Result<()> {
     Ok(())
 }
 
-/// So is one that reads by its raw handle, in a call of another connection's
-/// (ox-sqlite issue 189).
+/// So is one that reads by its raw handle, in a call of another connection that
+/// shares its instance (ox-sqlite issue 189).
 #[test]
 fn a_reader_by_a_raw_handle_is_waited_for() -> Result<()> {
     use ::ox_rusqlite::functions::FunctionFlags;
     use std::sync::{Arc, atomic::{AtomicU32, Ordering::SeqCst}};
-    let (d, a, b) = two("raw")?;
+    let (d, a, b) = two_sharing("raw")?;
     let runs = Arc::new(AtomicU32::new(0));
     let n = runs.clone();
     b.create_scalar_function("f", 0, FunctionFlags::default(), move |_| Ok(n.fetch_add(1, SeqCst)))?;

@@ -66,6 +66,31 @@ fn hold(n: usize) {
     }
 }
 
+/// Where there is no room for a library for each connection, those to one file
+/// share one: the last can do as much as the first.
+#[test]
+fn many_connections_to_a_file_under_a_limit() {
+    child("child_has_a_file_open_250_times", Some(900));
+    child("child_has_a_file_open_250_times", Some(3900));
+}
+#[test]
+#[ignore = "run by many_connections_to_a_file_under_a_limit"]
+fn child_has_a_file_open_250_times() -> Result<()> {
+    let p = std::env::temp_dir().join(format!("ox-memory-many-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&p);
+    let all: Vec<Connection> = (0..250).map(|i| Connection::open(&p).unwrap_or_else(|e| panic!("{i}: {e}"))).collect();
+    all[0].execute_batch("PRAGMA synchronous = OFF; CREATE TABLE t(x)")?;
+    for (i, c) in all.iter().enumerate() {
+        c.execute_batch("PRAGMA synchronous = OFF")?;
+        c.execute("INSERT INTO t VALUES (?1)", [i as i64]).unwrap_or_else(|e| panic!("{i}: {e}"));
+        let n = c.query_row("SELECT count(*), length(CAST(zeroblob(40000000) || 'x' AS BLOB)) FROM t", [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)));
+        assert_eq!(n.unwrap_or_else(|e| panic!("{i}: {e}")), (i as i64 + 1, 40_000_001));
+    }
+    drop(all);
+    let _ = std::fs::remove_file(p);
+    Ok(())
+}
+
 #[test]
 fn no_memory_for_a_connection_is_an_error() {
     child("child_opens_until_an_error", Some(64));
@@ -135,4 +160,69 @@ fn child_fills_pages_of_16_kib() {
     db.execute_batch("PRAGMA page_size=16384; CREATE TABLE t(x)").unwrap();
     let n = (0..400).take_while(|_| db.execute("INSERT INTO t VALUES (zeroblob(1000000))", []).is_ok()).count();
     assert!((150..400).contains(&n), "{n} MB");
+}
+
+/// A write as large as the memory allows: at each size about that (small pages, so
+/// that a log has a large index), it
+/// is there once or not at all, whatever is refused memory then: a page, a part
+/// of the log's index, or a checkpoint by the program's hook, after the commit.
+#[test]
+fn a_write_at_the_limit_is_done_once_or_not() {
+    child("child_writes_at_the_limit", Some(100));
+}
+#[test]
+#[ignore = "run by a_write_at_the_limit_is_done_once_or_not"]
+fn child_writes_at_the_limit() -> Result<()> {
+    use std::sync::{Arc, atomic::{AtomicU32, Ordering::SeqCst}};
+    let d = std::env::temp_dir().join(format!("ox-memory-at-limit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let calls = Arc::new(AtomicU32::new(0));
+    // (the rows of each table, what the write gave, how often the hook was called)
+    let write = |mode: &str, pages: i64, checkpoints: bool| -> Result<([i64; 3], Result<usize>, u32)> {
+        let p = d.join("w.db");
+        std::fs::create_dir_all(&d).unwrap();
+        let mut c = Connection::open(&p)?;
+        c.execute_batch(&format!(
+            "PRAGMA page_size = 1024; PRAGMA journal_mode = {mode}; PRAGMA synchronous = OFF; PRAGMA cache_size = -4000000;
+             CREATE TABLE t(b); CREATE TABLE l(x); CREATE TABLE q(a INTEGER PRIMARY KEY AUTOINCREMENT, x);
+             CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO l VALUES (1); INSERT INTO q(x) VALUES (1); END"
+        ))?;
+        let n = calls.clone();
+        c.wal_hook(Some(move |w: &mut ::ox_rusqlite::hooks::Wal<'_>, _| {
+            n.fetch_add(1, SeqCst);
+            if checkpoints { w.checkpoint() } else { Ok(()) }
+        }))?;
+        calls.store(0, SeqCst);
+        let r = c.execute("INSERT INTO t VALUES (zeroblob(?1))", [pages << 10]);
+        let called = calls.load(SeqCst);
+        drop(c);
+        // (another one, with memory to look)
+        let c = Connection::open(&p)?;
+        let rows = ["t", "l", "q"].map(|t| c.query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get(0)).unwrap());
+        drop(c);
+        std::fs::remove_dir_all(&d).unwrap();
+        Ok((rows, r, called))
+    };
+    // (in pages: the largest that fits and the smallest that does not)
+    let (mut fits, mut not) = (1i64 << 10, 64 << 10);
+    for (mode, checkpoints) in [("WAL", false), ("WAL", true), ("DELETE", false)] {
+        (fits, not) = (fits - 512, not + 512);
+        let check = |pages| -> Result<bool> {
+            let (rows, r, called) = write(mode, pages, checkpoints)?;
+            let what = format!("{mode}, checkpoints: {checkpoints}, {pages} pages: {rows:?} {r:?}, {called} calls");
+            assert!(called <= 1, "{what}");
+            // (the hook's error comes after the commit, as in SQLite)
+            assert!(rows == [1; 3] && (r.is_ok() || checkpoints && called == 1) || rows == [0; 3] && r.is_err(), "{what}");
+            assert!(r.as_ref().err().is_none_or(|e| e.sqlite_error_code() == Some(ErrorCode::OutOfMemory)), "{what}");
+            Ok(r.is_ok())
+        };
+        while not - fits > 1 {
+            let pages = (fits + not) / 2;
+            *(if check(pages)? { &mut fits } else { &mut not }) = pages;
+        }
+        for k in -2..14 {
+            check(fits + 4 * k)?;
+        }
+    }
+    Ok(())
 }

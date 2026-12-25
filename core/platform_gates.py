@@ -263,18 +263,20 @@ def cmd_crate(_args):
     for pkg in ("ox-sqlite", "ox-rusqlite"):
         check_no_c_no_unsafe_deps(pkg)
 
-    # 1. cargo test --release + examples
+    # 1. cargo test --release + examples; a warning in our crates is an error,
+    # also in what is only this platform's
+    deny = {**os.environ, "RUSTFLAGS": "-Dwarnings"}
     for pkg in ("ox-sqlite", "ox-rusqlite"):
         d = CRATES_ROOT / pkg
-        run(["cargo", "test", "--release", "--no-fail-fast"], cwd=d)
+        run(["cargo", "test", "--release", "--no-fail-fast"], cwd=d, env=deny)
         if os.name == "nt":
             # (its locks are others then, and a locked file can be copied, which
             # some of the tests do; for Linux the gate `crate` has it)
-            run(["cargo", "test", "--release", "--no-fail-fast", "--features", "byte_range_locks"], cwd=d)
+            run(["cargo", "test", "--release", "--no-fail-fast", "--features", "byte_range_locks"], cwd=d, env=deny)
         examples_dir = d / "examples"
         if examples_dir.is_dir():
             for ex in sorted(examples_dir.glob("*.rs")):
-                run(["cargo", "run", "--release", "--quiet", "--example", ex.stem], cwd=d)
+                run(["cargo", "run", "--release", "--quiet", "--example", ex.stem], cwd=d, env=deny)
         print(f"pass {pkg}: tests and examples", flush=True)
 
     # 2. ox-rusqlite feature matrix

@@ -14,7 +14,8 @@
 #    the package (src, tests) has the keyword, the dependencies are its
 #    allowed list (libs/LIB/lib.py SAFE_DEPS; none listed: the runtime's own)
 # 3. cargo test --release (LIB_CRATE: the runtime's + LIB_TESTS; LIB_CRATE2:
-#    LIB_TESTS2; both: README doctests); the examples run
+#    LIB_TESTS2; both: README doctests); the examples run; a warning of
+#    rustc's in one of the packages is an error
 # 4. cargo package --list --allow-dirty + licence + the notice (LIB_NOTICE)
 #    (LIB_CRATE: + the runtime's files)
 # 5. minimum Rust (RUST_MIN_VERSION) cargo test --release
@@ -223,6 +224,11 @@ PY
   fi
 done
 
+# The crates and their tests build without a warning, on the pinned Rust. (All
+# that builds in $out/target has the flag: another one builds it all anew. Cargo
+# gives it no say over the dependencies from crates.io.)
+export RUSTFLAGS="-Dwarnings"
+
 if [ -n "${CRATE_CHECK_ONLY:-}" ]; then
   for p in "${pkgs[@]}"; do
     if CARGO_TARGET_DIR=$out/target cargo check --tests --release $CARGO_OFFLINE --quiet --manifest-path "$out/$p/Cargo.toml" \
@@ -275,6 +281,8 @@ for p in "${pkgs[@]}"; do
     flunk "$p: examples (failed:$bad; see $check/$p.examples.log)"; tail -25 "$check/$p.examples.log"
   fi
 done
+
+unset RUSTFLAGS     # (another Rust may warn of more: that is no fault)
 
 # Stage clean package copies (only packaged crate files) for steps 4-7,
 # side by side as in the repository (LIB_CRATE2's path dependency).

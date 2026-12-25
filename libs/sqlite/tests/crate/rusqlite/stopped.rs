@@ -86,15 +86,16 @@ fn a_panic_in_the_middle_of_a_write() -> Result<()> {
             let p = catch_unwind(AssertUnwindSafe(|| c.execute_batch(&insert))).unwrap_err();
             assert_eq!(p.downcast_ref::<&str>(), Some(&"boom"));
 
-            // nothing more, on either connection of the instance
+            // nothing more on the connection
             stopped(c.execute("INSERT INTO t VALUES (-1, 'x')", []));
             stopped(c.execute_batch("COMMIT"));
             stopped(c.prepare("SELECT 1"));
             stopped(select.query_row([], |r| r.get::<_, i64>(0)));
             stopped(sum(&mut named));
             stopped(sum(&mut fresh));
-            stopped(count(&beside));
 
+            // the others of the file go on, after what a crash leaves
+            assert_eq!(count(&beside)?, COMMITTED, "{mode} {transaction}");
             // the file has every committed row and is free at once
             let new = Connection::open(path)?;
             assert_eq!(count(&new)?, COMMITTED, "{mode} {transaction}");

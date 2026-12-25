@@ -216,6 +216,24 @@ fn a_shared_cache_that_is_being_written_is_busy() -> Result<()> {
     Ok(())
 }
 
+/// An instance's memory starts smaller than what these need at once.
+#[test]
+fn what_is_large_is_copied() -> Result<()> {
+    let a = Connection::open_in_memory()?;
+    a.execute_batch("CREATE TABLE t(x)")?;
+    a.execute("INSERT INTO t VALUES (?1)", [vec![7u8; 200 << 20]])?;
+    let whole = |c: &Connection| c.query_row("SELECT length(x) FROM t", [], |r| r.get::<_, i64>(0));
+    let mut b = Connection::open_in_memory()?;
+    assert_eq!(Backup::new(&a, &mut b)?.step(-1)?, Done);
+    drop(a);
+    assert_eq!(whole(&b)?, 200 << 20);
+    let bytes = b.serialize("main")?.to_vec();
+    let mut c = Connection::open_in_memory()?;
+    c.deserialize_read_exact("main", &bytes[..], bytes.len(), false)?;
+    assert_eq!(whole(&c)?, 200 << 20);
+    Ok(())
+}
+
 /// Backups each way between two databases, both written meanwhile: every
 /// copy is one state of its source, and no one waits for ever.
 #[test]
@@ -653,6 +671,64 @@ fn a_file_onto_itself() -> Result<()> {
         to.execute_batch("INSERT INTO t VALUES (1)")?;
         assert_eq!(rows(&from), 3001);
     }
+    std::fs::remove_dir_all(&d).unwrap();
+    Ok(())
+}
+
+/// Another connection writes all the time as a copy is made in pieces: each copy
+/// is one state of the source, also of one that is in a `BEGIN` or beside a query
+/// of another database, where nothing keeps the source between two pieces; and the
+/// writer goes on.
+#[test]
+fn pieces_beside_a_writer() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
+    let d = dir("beside-writer");
+    let file = d.join("from.db");
+    let c = open(&file);
+    c.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()))?;
+    c.execute_batch(
+        "PRAGMA synchronous=off; CREATE TABLE t(k INTEGER PRIMARY KEY, g, b); CREATE TABLE u(x);
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<3000) INSERT INTO t SELECT i, 0, zeroblob(900) FROM n",
+    )?;
+    let (stop, writes) = (AtomicBool::new(false), AtomicU32::new(0));
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let w = open(&file);
+            w.execute_batch("PRAGMA synchronous=off").unwrap();
+            while !stop.load(SeqCst) {
+                // (it gets longer too)
+                w.execute_batch("BEGIN IMMEDIATE; UPDATE t SET g=g+1 WHERE k%300=7; INSERT INTO u VALUES (zeroblob(3000)); COMMIT").unwrap();
+                writes.fetch_add(1, SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        });
+        let copies = || -> Result<()> {
+            for (how, step) in ["", "BEGIN", "query"].into_iter().flat_map(|how| [(how, -1), (how, 300), (how, 500)]) {
+                for _ in 0..6 {
+                    let from = open(&file);
+                    from.execute_batch(if how == "BEGIN" { how } else { "" })?;
+                    let mut query = from.prepare("SELECT 1 UNION ALL SELECT 2")?;
+                    let mut rows = query.query([])?;
+                    if how == "query" {
+                        rows.next()?;
+                    }
+                    let mut to = Connection::open_in_memory()?;
+                    {
+                        let b = Backup::new(&from, &mut to)?;
+                        while b.step(step)? != Done {}
+                    }
+                    let state = to.query_row("SELECT count(*), count(DISTINCT g) FILTER (WHERE k%300=7), max(g) - (SELECT count(*) FROM u) FROM t", [], |r| Ok([r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?]))?;
+                    assert_eq!(state, [3000, 1, 0], "{how} {step}");
+                    assert_eq!(to.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))?, "ok", "{how} {step}");
+                }
+            }
+            Ok(())
+        };
+        let (before, r) = (writes.load(SeqCst), copies());
+        stop.store(true, SeqCst);
+        r.unwrap();
+        assert!(writes.load(SeqCst) > before + 50);
+    });
     std::fs::remove_dir_all(&d).unwrap();
     Ok(())
 }
