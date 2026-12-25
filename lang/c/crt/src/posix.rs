@@ -125,7 +125,8 @@ impl Open {
         self.handle().0
     }
     fn read_at(&self, buf: &mut [u8], at: u64) -> Result<usize, i32> {
-        // (held: nobody reads while `State::alone` has given the lock up)
+        // (held: nobody reads while `State::alone` has given the lock up, or
+        // `plat::known` asks which file it is)
         let file = self.file.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.lost.load(std::sync::atomic::Ordering::Acquire) {
             return Err(abi::EIO);
@@ -133,7 +134,13 @@ impl Open {
         std::os::windows::fs::FileExt::seek_read(&*file.0, buf, at).map_err(|e| errno_of(&e))
     }
     fn write_at(&self, buf: &[u8], at: u64) -> Result<usize, i32> {
-        std::os::windows::fs::FileExt::seek_write(&*self.file(), buf, at).map_err(|e| errno_of(&e))
+        // (held: nobody writes while `plat::known` asks which file it is)
+        let file = self.file.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::os::windows::fs::FileExt::seek_write(&*file.0, buf, at).map_err(|e| errno_of(&e))
+    }
+    fn set_len(&self, n: u64) -> Result<(), i32> {
+        let file = self.file.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        file.0.set_len(n).map_err(|e| errno_of(&e))
     }
 }
 
@@ -5905,71 +5912,89 @@ mod plat {
         f.metadata().ok()?.created().ok()
     }
 
-    /// The open file that `f`, by the name `p`, is another handle of. (Those
-    /// opened last first, as a journal is.) It was made at the same time, which
-    /// hardly any two were. When, is remembered of the open ones, since to ask
+    /// The open file that `f`, by the name `p`, is another handle of. (Those by
+    /// that name first, and of them those opened last, as a journal is.) It was
+    /// made at the same time, which hardly any two were. When, is remembered of the open ones, since to ask
     /// the system for each costs much where they are many (ox-sqlite issue 181).
     /// But Windows gives a file that gets a name which another had just before
     /// that one's time, and a share may say another one later. So where none is
     /// found the system is asked.
+    /// Meanwhile the process neither reads nor writes the file, since a write
+    /// that makes it longer sets the time that tells (`marked`): a connection
+    /// could not open the log that another one was adding to.
     fn known(open: &mut Numbers, f: &File, p: &Path) -> Option<Arc<Open>> {
         open.1.retain(|(_, o)| o.strong_count() > 0);
         let made = created(f);
         let all = || open.1.iter().rev().filter_map(|(_, o)| o.upgrade());
-        let likely = |o: &Arc<Open>| o.created == made || o.path == p;
-        let is = |o: &Arc<Open>| same(f, p, &o.file(), &o.path);
-        all().filter(likely).find(is).or_else(|| all().filter(|o| !likely(o) && created(&o.file()) == made).find(is))
+        let named = |o: &Arc<Open>| o.path == p;
+        let likely = |o: &Arc<Open>| o.created == made;
+        let is = |o: &Arc<Open>| {
+            let its = o.file.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+            same(f, p, &its.0, &o.path)
+        };
+        let mut found = all().filter(named).find(is);
+        found = found.or_else(|| all().filter(|o| !named(o) && likely(o)).find(is));
+        found.or_else(|| all().filter(|o| !named(o) && !likely(o) && created(&o.file()) == made).find(is))
     }
 
     /// Whether two handles are one file's. std does not say, and a path may be
     /// another file's by now. So a time of access is set through one, and
     /// looked for through the other; what it was is set again. Where nobody may
     /// set it the files cannot be written either: then what is known of both
-    /// has to do, and their names now.
+    /// has to do, and their names now. And where another process adds to the file
+    /// all the time, what does not change by that: taken for two, one database
+    /// would have two sets of locks.
     fn same(a: &File, p: &Path, b: &File, q: &Path) -> bool {
-        marked(a, b).unwrap_or_else(|| {
+        marked(a, b).unwrap_or_else(|busy| {
             let (Ok(x), Ok(y)) = (a.metadata(), b.metadata()) else { return false };
             let names = || Some(std::fs::canonicalize(p).ok()? == std::fs::canonicalize(q).ok()?);
-            let times = |md: &std::fs::Metadata| (md.len(), md.created().ok(), md.modified().ok());
-            times(&x) == times(&y) && names() == Some(true)
+            let times = |md: &std::fs::Metadata| (md.len(), md.modified().ok());
+            x.created().ok() == y.created().ok() && (busy || times(&x) == times(&y)) && names() == Some(true)
         })
     }
 
-    /// Whether a time of access set through one handle is the other's too
-    /// (None: it cannot be set).
-    fn marked(a: &File, b: &File) -> Option<bool> {
+    /// Whether a time of access set through one handle is the other's too. (It
+    /// cannot be set: Err(false); others set it all the time: Err(true).)
+    fn marked(a: &File, b: &File) -> Result<bool, bool> {
         let time = |f: &File| f.metadata().and_then(|md| md.accessed()).ok();
         let set = |f: &File, t| f.set_times(std::fs::FileTimes::new().set_accessed(t)).ok();
         let (f, other) = match time(a).and_then(|t| set(a, t)) {
             Some(()) => (a, b),
             None => (b, a),
         };
-        let was = time(f)?;
-        set(f, was)?;
+        let was = time(f).ok_or(false)?;
+        set(f, was).ok_or(false)?;
         // (a file system may keep no more than the day)
         const NEAR: Duration = Duration::from_secs(2 * 86400);
         let near = |t: SystemTime, u: SystemTime| t.duration_since(u).unwrap_or_else(|e| e.duration()) <= NEAR;
         // (that they are two is believed when it is said three times: another
         // process that sets back what it has changed may make it look so)
         let mut others = 0;
-        let mut answer = None;
-        for _ in 0..100 {
+        let mut answer = Err(true);
+        // (while a program adds to the file, one of about thirty goes well)
+        for _ in 0..1000 {
             let mut random = [0; 8];
             fill_urandom(&mut random);
             // (a time between 1980 and 2017)
             let t = UNIX_EPOCH + Duration::from_micros(315_619_200_000_000 + u64::from_le_bytes(random) % (1 << 50));
-            let before = time(other)?;
+            let Some(before) = time(other) else {
+                answer = Err(false);
+                break;
+            };
             if near(before, t) {
                 continue;
             }
-            set(f, t)?;
-            let (first, its, again) = (time(f)?, time(other)?, time(f)?);
+            let _ = set(f, t);
+            let (Some(first), Some(its), Some(again)) = (time(f), time(other), time(f)) else {
+                answer = Err(false);
+                break;
+            };
             // (else another process asks the same of the file just now, or
             // somebody reads it)
             if first == again && near(first, t) {
                 others += (its != first) as u32;
                 if its == first || others == 3 {
-                    answer = Some(its == first);
+                    answer = Ok(its == first);
                     break;
                 }
             }
@@ -5989,7 +6014,7 @@ mod plat {
             for _ in 0..3 {
                 s.spawn(|| {
                     let (a, b, c) = (look(&p).unwrap(), look(&p).unwrap(), look(&q).unwrap());
-                    let wrong = (0..100).filter(|_| marked(&a, &b) == Some(false) || marked(&a, &c) == Some(true));
+                    let wrong = (0..100).filter(|_| marked(&a, &b) == Ok(false) || marked(&a, &c) == Ok(true));
                     // (three asking all the time: some still go wrong, 1 of 170 did
                     // when it was believed at once)
                     assert!(wrong.count() <= 2);
@@ -6066,6 +6091,8 @@ mod plat {
         },
         same: |a, b| {
             let (WinPath::Host(p), WinPath::Host(q)) = (to_host_path(a), to_host_path(b)) else { return false };
+            // (one asks at a time)
+            let _open = open_files();
             p == q || matches!((look(&p), look(&q)), (Some(f), Some(g)) if same(&f, &p, &g, &q))
         },
     };
@@ -6520,7 +6547,7 @@ mod plat {
             return fail(m, abi::EINVAL);
         }
         let r = match entry(&m.posix, fd) {
-            Ok((open, true)) => open.file().set_len(n as u64).map_err(|e| errno_of(&e)),
+            Ok((open, true)) => open.set_len(n as u64),
             _ => Err(abi::EBADF),
         };
         ret0(m, r)

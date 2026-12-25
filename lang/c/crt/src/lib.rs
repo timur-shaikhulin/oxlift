@@ -5479,6 +5479,57 @@ mod tests {
         }
     }
 
+    /// Who opens a database's log finds that it is the one the others have open,
+    /// also while it gets longer, by this process or by another program (here:
+    /// by a handle of its own).
+    #[test]
+    fn a_log_that_grows_is_opened() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        let _p = processes();
+        let db = std::env::temp_dir().join(format!("crt-busy-log-{}", std::process::id()));
+        let wal = std::path::PathBuf::from(format!("{}-wal", db.display()));
+        let flags = libc::O_RDWR | libc::O_CREAT;
+        let open_log = || {
+            let mut i = opened(&db, flags, false);
+            let m = &mut M { mem: &mut i.0, core: &mut i.1.core };
+            let name = m.new_cstr(&posix::from_host_path(&wal));
+            let va = m.malloc(8);
+            m.st(va, 0o600i32);
+            i.2 = posix::open(m.mem, m.core, name, flags, va);
+            i
+        };
+        for own in [true, false] {
+            let (mut w, r) = (open_log(), open_log());
+            assert!(w.2 >= 0 && r.2 >= 0);
+            let stop = AtomicBool::new(false);
+            let opens = std::thread::scope(|s| {
+                s.spawn(|| {
+                    let mut f = std::fs::OpenOptions::new().write(true).open(&wal).unwrap();
+                    let m = &mut M { mem: &mut w.0, core: &mut w.1.core };
+                    let buf = m.malloc(4096);
+                    while !stop.load(Relaxed) {
+                        assert_eq!(posix::ftruncate(m.mem, m.core, w.2, 0), 0);
+                        for k in 0..2000 {
+                            if own {
+                                assert_eq!(posix::pwrite64(m.mem, m.core, w.2, buf, 4096, k * 4096), 4096);
+                            } else {
+                                use std::io::{Seek, Write};
+                                f.seek(std::io::SeekFrom::Start(k as u64 * 4096)).unwrap();
+                                f.write_all(&[0; 4096]).unwrap();
+                            }
+                        }
+                    }
+                });
+                let opens: Vec<_> = (0..60).map(|_| open_log().2 >= 0).collect();
+                stop.store(true, Relaxed);
+                opens
+            });
+            let refused = opens.iter().filter(|o| !**o).count();
+            assert_eq!(refused, 0, "{own}");
+        }
+        let _ = (std::fs::remove_file(&wal), std::fs::remove_file(&db));
+    }
+
     /// The system is asked about few of the logs that were left, however many
     /// there are (ox-sqlite issue 122).
     #[cfg(unix)]
