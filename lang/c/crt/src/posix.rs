@@ -276,40 +276,93 @@ pub(super) mod foreign {
     use super::{abi, bytes_to_os_string};
     use std::ffi::OsStr;
     use std::fs::{File, Metadata};
-    use std::io::{ErrorKind, Read, Result};
+    use std::io::{ErrorKind, Result};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{FileExt, MetadataExt};
     use std::path::{Path, PathBuf};
 
-    /// What /proc/locks says; nothing, where there is none. It is given in
-    /// pieces, and a lock is missing where another one goes between two of
-    /// them: then it is read more than once, and what any reading has counts.
-    /// An error: no descriptor is left, say.
+    /// What /proc/locks says; nothing, where there is none. An error: no
+    /// descriptor is left, say.
     fn proc_locks() -> Result<String> {
-        let (mut all, mut piece) = (Vec::new(), [0; 8192]);
-        for _ in 0..3 {
-            let mut f = match File::open("/proc/locks") {
-                Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied) => return Ok(String::new()),
-                f => f?,
-            };
-            let mut pieces = 0;
-            loop {
-                match f.read(&mut piece)? {
-                    0 => break,
-                    n => all.extend_from_slice(&piece[..n]),
-                }
-                pieces += 1;
-            }
-            if pieces < 2 {
-                break;
-            }
-        }
+        let f = match File::open("/proc/locks") {
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied) => return Ok(String::new()),
+            f => f?,
+        };
+        let all = read_whole(|piece, at| f.read_at(piece, at))?;
         Ok(String::from_utf8_lossy(&all).into_owned())
     }
 
+    /// The list of locks, which the system gives in pieces of a page (4096 bytes
+    /// or more), each as the list is then. If locks go that stood before the cut,
+    /// the next piece begins as many lines too late, and a lock that is held all
+    /// the time is in neither. So each piece begins well within the last one: if
+    /// lines of that are in it, all that follows them is (`joins`). Else more has
+    /// gone, and the list is read again; what any reading has counts. An error
+    /// (`WouldBlock`), if it never holds still: a lock may have been missed.
+    /// `read`: a piece from there on, as `pread`.
+    pub fn read_whole(mut read: impl FnMut(&mut [u8], u64) -> Result<usize>) -> Result<Vec<u8>> {
+        // (half a page, some 25 lines; and less than that was a cut one, but the
+        // end of the list)
+        const TWICE: usize = 2000;
+        const SHORT: usize = 3500;
+        let (mut all, mut piece) = (Vec::new(), [0; 8192]);
+        for i in 0..READINGS {
+            let mut n = read(&mut piece, 0)?;
+            all.extend_from_slice(&piece[..n]);
+            let (mut whole, mut end) = (true, n);
+            while n >= SHORT {
+                let at = end - TWICE;
+                n = read(&mut piece, at as u64)?;
+                // (it may begin within a line)
+                let line = piece[..n].iter().position(|b| *b == b'\n').map_or(n, |i| i + 1);
+                whole &= joins(&all[all.len().saturating_sub(TWICE)..], &piece[line..n]);
+                all.push(b'\n');
+                all.extend_from_slice(&piece[line..n]);
+                end = at + n;
+            }
+            if whole {
+                return Ok(all);
+            }
+            all.push(b'\n');
+            // (for a moment less is going on, maybe)
+            if i > 2 {
+                std::thread::yield_now();
+            }
+        }
+        Err(ErrorKind::WouldBlock.into())
+    }
+
+    /// Whether two lines at the end of one piece are in the next one, in their
+    /// turn: lines that are there once, without the numbers they have in the list.
+    /// (Two, as a lock may have gone and come back at another place meanwhile.)
+    fn joins(last: &[u8], next: &[u8]) -> bool {
+        fn lines(b: &[u8]) -> Vec<&[u8]> {
+            let locks = b.split_inclusive(|b| *b == b'\n').filter(|l| l.ends_with(b"\n"));
+            locks.filter_map(|l| l.windows(2).position(|w| w == b": ").map(|i| &l[i + 2..])).collect()
+        }
+        let (last, next) = (lines(last), lines(next));
+        let once = |all: &[&[u8]], l: &[u8]| {
+            let mut at = all.iter().enumerate().filter(|(_, m)| **m == l).map(|(i, _)| i);
+            at.next().filter(|_| at.next().is_none())
+        };
+        let mut before = None;
+        for l in last.iter().rev().filter(|l| once(&last, l).is_some()) {
+            match (once(&next, l), before) {
+                (Some(at), Some(b)) if at < b => return true,
+                (Some(at), _) => before = Some(at),
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// How often it is read at most.
+    const READINGS: usize = 20;
+
     /// What one of the next says, or the errno with which it could not look: no
     /// descriptor is left, say. Then nobody goes on as if there were no lock;
-    /// but it is no lock either, for which SQLite would wait.
+    /// but it is no lock either, for which SQLite would wait. (EAGAIN is: there
+    /// may be one, and it is known in a moment, `read_whole`.)
     type Known = std::result::Result<bool, i32>;
 
     /// Whether another program has a lock by `fcntl` on the file, one that
@@ -339,8 +392,12 @@ pub(super) mod foreign {
         Ok(all.lines().filter(ours).any(|l| !l.contains(&own)))
     }
 
-    /// The errno of `Known`: none that says that a lock was refused.
+    /// The errno of `Known`: none that says that a lock was refused, but where
+    /// one may have been missed.
     fn not_seen(e: std::io::Error) -> i32 {
+        if e.kind() == ErrorKind::WouldBlock {
+            return abi::EAGAIN;
+        }
         match abi::errno_from_io(&e) {
             abi::EMFILE => abi::EMFILE,
             abi::ENFILE => abi::ENFILE,
@@ -1297,6 +1354,67 @@ pub(super) mod foreign {
             assert!(!name(1, 2, None).came_along(&name(3, 2, Some(1))));
         }
 
+        /// The list of locks as the system gives it: a page at most, whole lines
+        /// from a place on, as the list is then. `moves`: what happens to it
+        /// before each piece.
+        fn reads(mut list: Vec<String>, page: usize, mut moves: impl FnMut(u32, &mut Vec<String>)) -> (Option<Vec<u8>>, u32) {
+            let mut n = 0;
+            let all = read_whole(|piece, at| {
+                assert!(n < 2000);
+                moves(n, &mut list);
+                n += 1;
+                let text: String = list.iter().enumerate().map(|(i, l)| format!("{}: {l}\n", i + 1)).collect();
+                let rest = text.as_bytes().get(at as usize..).unwrap_or_default();
+                let cut = rest.len().min(page).min(piece.len());
+                // (it ends with a line, but at the end of the caller's room)
+                let cut = if cut < rest.len() && cut < piece.len() { rest[..cut].iter().rposition(|b| *b == b'\n').map_or(cut, |i| i + 1) } else { cut };
+                piece[..cut].copy_from_slice(&rest[..cut]);
+                Ok(cut)
+            });
+            (all.ok(), n)
+        }
+
+        /// A lock that is held all the time is seen, wherever the cut is and
+        /// whichever others go meanwhile.
+        #[test]
+        fn a_lock_at_the_cut_is_seen() {
+            let line = |i: usize| format!("FLOCK  ADVISORY  WRITE {} 08:01:{} 0 EOF", 100_000 + i, 26_000_000 + i);
+            // (the lines, without their numbers)
+            let has = |all: &[u8], locks: std::ops::Range<usize>, what: &str| {
+                let all = String::from_utf8_lossy(all);
+                let all: std::collections::HashSet<_> = all.lines().filter_map(|l| Some(l.split_once(": ")?.1)).collect();
+                let missed: Vec<_> = locks.filter(|i| !all.contains(&*line(*i))).collect();
+                assert!(missed.is_empty(), "{what}: {missed:?}");
+            };
+            for (page, many) in [(4096, 40), (4096, 90), (4096, 300), (16384, 700), (65536, 1500)] {
+                let list = || (0..many).map(line).collect::<Vec<_>>();
+                let (all, n) = reads(list(), page, |_, _| {});
+                let all = all.unwrap();
+                has(&all, 0..many, "at rest");
+                assert!(if many == 40 { n == 1 } else { n as usize <= 2 + many * 60 / 2000 }, "{n} pieces of {many} locks");
+                // the first go, some or more, before the second piece, the third ...
+                for (gone, when) in [1, 2, 7, 30].into_iter().flat_map(|g| [1, 2, 3].map(|w| (g, w))) {
+                    let (all, n) = reads(list(), page, |n, l| if n == when { drop(l.drain(..gone)) });
+                    has(&all.unwrap(), gone..many, &format!("page {page}, {many} locks, {gone} go before piece {when}, {n} pieces"));
+                }
+                // the list is shorter than a page then
+                let (all, _) = reads(list(), page, |n, l| if n == 1 { l.truncate(many - 1); drop(l.drain(1..many - 20)) });
+                has(&all.unwrap(), many - 20..many - 1, "much goes");
+                // it never holds still: some come and go before each piece; and
+                // more than two pieces have in common, which may not be known
+                for some in [15, 35] {
+                    let (all, n) = reads(list(), page, |n, l| {
+                        if n % 2 == 0 { drop(l.splice(..0, (0..some).map(|i| line(9000 + i)))) } else { drop(l.drain(..some)) }
+                    });
+                    assert!(all.is_some() || some == 35);
+                    all.iter().for_each(|all| has(all, 0..many, &format!("page {page}, never still, {n} pieces")));
+                }
+            }
+            // (locks that are the same say nothing)
+            let same = |n: usize| (0..n).map(|i| format!("{i}: {}\n", line(1))).collect::<String>();
+            assert!(!joins(same(20).as_bytes(), same(20).as_bytes()) && !joins(b"", b""));
+        }
+
         /// /proc/locks is read to its end: it gives a page of the system's at a
         /// time.
         #[test]
@@ -1310,7 +1428,7 @@ pub(super) mod foreign {
                     f
                 })
                 .collect();
-            assert!(proc_locks().unwrap().len() > 3 * 4096 && locks(&open(&a), true) == Ok(false));
+            assert!(proc_locks().unwrap().len() > 2 * 4096 && locks(&open(&a), true) == Ok(false));
             let c = c_locks(&a, nix::libc::F_RDLCK);
             assert_eq!((locks(&open(&a), true), locks(&open(&a), false)), (Ok(true), Ok(false)));
             drop((c, held));

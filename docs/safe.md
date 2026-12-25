@@ -210,7 +210,9 @@ things under one name are kept apart or are an error too. The gate
   folder, which C takes for a journal left by a crash and cannot read, in every
   journal mode, nor remove (`posix::foreign`). First the folder is there, then
   `/proc/locks` is asked for any lock; C locks first, then looks for the journal: one of the
-  two sees the other. The library's own journal is a file in the folder, and its
+  two sees the other. (The system gives that list in pieces, and it may change
+  between two: they are read so that each overlaps the last, and again where they
+  do not join. If they never do, the database is busy.) The library's own journal is a file in the folder, and its
   name says which file's it is (its number and when it was made, the folder's,
   and the database's count of changes), so a database, its copy and the backup
   that takes its place are told apart after a crash. Every process that relies on
