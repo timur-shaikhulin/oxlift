@@ -182,7 +182,9 @@ Each runs with `cargo run --example NAME` in the crate's folder.
   - A connection opened read-only, or with `vfs=unix`, has the folder only while
     it reads or writes. The lock is on the whole file, and a connection that
     can write takes it for itself even to read: processes with this crate read
-    a file at the same time only if they opened it read-only.
+    a file at the same time only if they opened it read-only. It may wait as long
+    as reads of other processes overlap, where SQLite lets it go first: try again
+    after "database is locked", or use `byte_range_locks`.
 - **Windows: the whole file is locked**, unless the feature `byte_range_locks`
   is on, and Windows then lets no other program read a byte of it. A connection
   that can write takes the file for itself even to read; processes with this
