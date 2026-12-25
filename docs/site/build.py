@@ -87,7 +87,7 @@ def build(status):
                     + bar(" x", "ox-sqlite", s["rust_seconds"], f', {s["ratio"]}×') + "</div>")
 
     ratios = sorted({words(s["ratio"]) for s in status["speed"]})
-    plats = [p["name"] for p in status["platforms"]]
+    plats = [re.sub(r", (\w+)$", r" (\1)", p["name"]) for p in status["platforms"]]
     major = ".".join(status["crates"]["version"].split(".")[:2])
     d = date.fromisoformat(status["measured"]["date"])
     src = f'version = "{major}"' if ON_CRATES_IO else f'git = "{GIT}"'

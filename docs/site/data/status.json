@@ -11,8 +11,12 @@
    "result": "pass: the friendliness report is the committed one (0 to do, 78 not applicable)",
    "verdict": "pass"
   },
+  "confidential": {
+   "result": "pass: nothing marked confidential",
+   "verdict": "pass"
+  },
   "crate": {
-   "result": "16 passed, 0 failed",
+   "result": "18 passed, 0 failed",
    "verdict": "pass"
   },
   "crate_translate": {
@@ -20,7 +24,7 @@
    "verdict": "pass"
   },
   "crt": {
-   "result": "test result: ok. 36 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s",
+   "result": "test result: ok. 90 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.51s",
    "verdict": "pass"
   },
   "det": {
@@ -35,16 +39,24 @@
    "result": "OK",
    "verdict": "pass"
   },
+  "no_unsafe": {
+   "result": "pass: no `unsafe` but what the list says",
+   "verdict": "pass"
+  },
+  "refusals": {
+   "result": "54 passed, 0 failed",
+   "verdict": "pass"
+  },
   "rusqlite_api": {
    "result": "pass: rusqlite's tests are the committed ones (312 pass, 0 fail, 55 n/a)",
    "verdict": "pass"
   },
   "safe": {
-   "result": "13 passed, 0 failed",
+   "result": "18 passed, 0 failed",
    "verdict": "pass"
   },
   "safe_ext": {
-   "result": "6 passed, 0 failed",
+   "result": "7 passed, 0 failed",
    "verdict": "pass"
   },
   "safe_fuzz": {
@@ -124,16 +136,16 @@
    "verdict": "pass"
   },
   "tinyhash_crate": {
-   "result": "7 passed, 0 failed",
+   "result": "8 passed, 0 failed",
    "verdict": "pass"
   }
  },
  "images": {
-  "gates": "ghcr.io/timur-shaikhulin/oxlift-gates@sha256:973d7a52e223aa145886172fd30215bc3ebd6906140a7f06f99de876693960fe",
-  "oxlift": "ghcr.io/timur-shaikhulin/oxlift@sha256:dd8528f0fc75e7b9146e7e54e7904bccef3786672ebeed54c049e31054d3560b"
+  "gates": "ghcr.io/timur-shaikhulin/oxlift-gates@sha256:1fc4fe3b6db51fe18c58b00aca0f56581ff884c0fe556ac85d955dbb64ca7e0d",
+  "oxlift": "ghcr.io/timur-shaikhulin/oxlift@sha256:6bec70601f85ae8b6f1699c3c1006ab241cc01c92adc3ad0c0a55505e4a0a679"
  },
  "measured": {
-  "date": "2026-12-22",
+  "date": "2026-12-25",
   "machine": "Intel(R) Xeon(R) 6975P-C, 4 CPUs, Linux 7.0.0-1018-aws"
  },
  "platforms": [
@@ -161,6 +173,20 @@
   },
   {
    "checks": [
+    "musl"
+   ],
+   "name": "Linux x86-64, musl",
+   "target": "x86_64-unknown-linux-musl"
+  },
+  {
+   "checks": [
+    "musl"
+   ],
+   "name": "Linux ARM64, musl",
+   "target": "aarch64-unknown-linux-musl"
+  },
+  {
+   "checks": [
     "crate",
     "msrv",
     "rusqlite-api",
@@ -183,8 +209,8 @@
   }
  ],
  "size": {
-  "ox-rusqlite": "package 0.1 MB (unpacked 0.5 MB; crates.io limit 10 MB); cold release build 45 s on 4 cores, peak 2.2 GB in one process",
-  "ox-sqlite": "package 3.0 MB (unpacked 26.3 MB; crates.io limit 10 MB); cold release build 42 s on 4 cores, peak 2.1 GB in one process"
+  "ox-rusqlite": "package 0.2 MB (unpacked 1.1 MB; crates.io limit 10 MB); cold release build 49 s on 4 cores, peak 2.2 GB in one process",
+  "ox-sqlite": "package 3.1 MB (unpacked 26.7 MB; crates.io limit 10 MB); cold release build 45 s on 4 cores, peak 2.2 GB in one process"
  },
  "source": {
   "name": "sqlite",
@@ -192,16 +218,16 @@
  },
  "speed": [
   {
-   "c_seconds": 2.787,
-   "ratio": 1.48,
+   "c_seconds": 2.837,
+   "ratio": 1.44,
    "runs": 3,
-   "rust_seconds": 4.128,
+   "rust_seconds": 4.073,
    "suite": "speedtest1 --size 100 --memdb"
   },
   {
-   "c_seconds": 1.733,
-   "ratio": 1.39,
-   "rust_seconds": 2.412,
+   "c_seconds": 1.731,
+   "ratio": 1.41,
+   "rust_seconds": 2.445,
    "suite": "an application (insert, index, lookup, aggregate, json, update, fts, integrity)"
   }
  ]

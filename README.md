@@ -182,8 +182,11 @@ checked rule files.
 function by function (the same names, arguments and return codes), with
 Rust types. Pointers become checked handles, buffers become slices,
 callbacks become closures. All 358 functions that apply are covered, and
-each is called by a test. Its runtime and its calls to the operating
-system (`std`; on Windows also `file-guard` and `jiff`) are safe too.
+each is called by a test. Its runtime is safe too, and the operating
+system is reached through `std` alone; its one dependency, on Windows,
+is `jiff-tzdb` (the time zones' data), which has no `unsafe` either. An
+optional feature, `byte_range_locks`, brings SQLite's own file locks and
+with them crates that have `unsafe`.
 
 **ox-rusqlite** has the API of [rusqlite](https://github.com/rusqlite/rusqlite)
 over ox-sqlite, so that a program written for rusqlite switches by one
@@ -196,6 +199,9 @@ The crates are kept in a repository of their own,
 there, `oxlift.toml`, names the SQLite release and the version of oxlift;
 its CI translates again and fails if the crates differ from the
 translation by one byte ([docs/library-repo.md](docs/library-repo.md)).
+What the crates do less than SQLite's C, or differently (speed, files
+shared with other programs, memory, platforms), is listed there:
+[docs/limitations.md](https://github.com/timur-shaikhulin/ox-sqlite/blob/main/docs/limitations.md).
 
 ```rust
 use ox_rusqlite::{params, Connection, Result};
@@ -313,6 +319,8 @@ The SQLite crates and every test:
   in `lang/c/tests/` are known to translate. Other C code may use something the translator refuses: `setjmp`,
   inline assembly other than `rdtsc`, vector types, some atomics, `long double`
   (`lang/c/refusals.py` has a case of each kind).
+- The limits of the SQLite crates are in their repository:
+  [docs/limitations.md](https://github.com/timur-shaikhulin/ox-sqlite/blob/main/docs/limitations.md).
 
 ## Repository layout
 
@@ -321,10 +329,10 @@ The SQLite crates and every test:
 | `oxlift` | the command |
 | `core/` | the shared part: settings, the gates, a library's crates and its repository's parts, setup |
 | `lang/c/` | the C module: the driver, the runtime `crt` (checked memory and the C library in safe Rust), the core rules, the C tests, the LLVM branch's patch |
-| `libs/sqlite/` | SQLite: its data (versions, options, rules), its suites and their tests, the templates of its crates and repository |
+| `libs/sqlite/` | SQLite: its data (versions, options, rules), its suites and their tests, the templates of its crates' READMEs |
 | `libs/tinyhash/` | a second, tiny library: its data, its C and its test |
 | `examples/` | small C programs beside their Rust, and a guide to reading it |
-| `docs/` | how it works, the rules of the work, the measurements |
+| `docs/` | how it works, how it is developed and measured, and the website (`docs/site`) |
 | `NOTICE`, `CITATION.cff`, `CONTRIBUTING.md` | who made this, how to cite it, how to contribute |
 
 ## Documentation

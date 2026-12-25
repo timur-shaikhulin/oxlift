@@ -24,8 +24,9 @@ Each group of `CI_GROUPS` (`libs/sqlite/gates.py`) has a runner of its own
 prints them and checks that they name every gate of the library once (a
 group's builds run again in each group that needs them); `./oxlift test
 --group NAME` runs one. The gates that test the translator itself
-(`TRANSLATOR_GATES` in core/gates.py: `lit`, `det`, `examples`) are in no
-group: they belong to oxlift's own gates. The image has no `llvm-lit`, so
+(`TRANSLATOR_GATES` in core/gates.py: `lit`, `det`, `examples`,
+`refusals`, `confidential`) are in no group: they belong to oxlift's own
+gates. The image has no `llvm-lit`, so
 a whole run in it leaves `lit` out (`OXLIFT_SKIP_GATES`).
 
 ## The other platforms
