@@ -5522,6 +5522,12 @@ mod tests {
             }
             let refused: Vec<_> = (0..2000).filter_map(|n| Some(open_log()).filter(|(i, _)| i.2 < 0).map(|(_, e)| (n, e))).collect();
             stop.store(true, Relaxed);
+            #[cfg(windows)]
+            {
+                let t = posix::traces();
+                println!("TRACES {}", t.len());
+                t.iter().take(12).for_each(|t| println!("TRACE {t}"));
+            }
             assert!(refused.is_empty(), "{} {:?}", refused.len(), &refused[..refused.len().min(5)]);
         });
         drop(users);
@@ -5566,6 +5572,12 @@ mod tests {
             }
             let refused: Vec<_> = (0..300).filter_map(|n| Some(open_log()).filter(|(i, _)| i.2 < 0).map(|(_, e)| (n, e))).collect();
             stop.store(true, Relaxed);
+            #[cfg(windows)]
+            {
+                let t = posix::traces();
+                println!("TRACES {}", t.len());
+                t.iter().take(12).for_each(|t| println!("TRACE {t}"));
+            }
             assert!(refused.is_empty(), "{} {:?}", refused.len(), &refused[..refused.len().min(5)]);
         });
         drop(users);

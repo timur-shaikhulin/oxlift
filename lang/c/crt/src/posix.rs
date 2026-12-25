@@ -3824,7 +3824,10 @@ pub(super) mod shared {
             // have the name of one by now: its log is none of `db`'s)
             let known = logs.iter().position(|l| l.uses > 0 && l.db == db);
             if let Some(l) = known.map(|i| &logs[i]) {
-                if (names.id)(&log_of(name)) != Some(l.log) {
+                let id = (names.id)(&log_of(name));
+                if id != Some(l.log) {
+                    #[cfg(windows)]
+                    super::plat::trace(format!("REFUSED {id:?} {:?}", l.log));
                     return None;
                 }
             } else {
@@ -5941,12 +5944,17 @@ mod plat {
     fn same(a: &File, p: &Path, b: &File, q: &Path) -> bool {
         marked(a, b).unwrap_or_else(|| {
             let (Ok(x), Ok(y)) = (a.metadata(), b.metadata()) else { return false };
+            trace(format!("fallback {p:?} {q:?} {x:?} {y:?}"));
             let names = || Some(std::fs::canonicalize(p).ok()? == std::fs::canonicalize(q).ok()?);
             let times = |md: &std::fs::Metadata| (md.len(), md.created().ok(), md.modified().ok());
             times(&x) == times(&y) && names() == Some(true)
         })
     }
 
+    pub static TRACE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    pub fn trace(s: String) {
+        TRACE.lock().unwrap().push(s);
+    }
     /// Whether a time of access set through one handle is the other's too
     /// (None: it cannot be set).
     fn marked(a: &File, b: &File) -> Option<bool> {
@@ -5960,6 +5968,8 @@ mod plat {
         set(f, was)?;
         // (a file system may keep no more than the day)
         const NEAR: Duration = Duration::from_secs(2 * 86400);
+        let mut steps = Vec::new();
+        let ms = |t: SystemTime| t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_micros());
         let near = |t: SystemTime, u: SystemTime| t.duration_since(u).unwrap_or_else(|e| e.duration()) <= NEAR;
         // (that they are two is believed when it is said three times: another
         // process that sets back what it has changed may make it look so)
@@ -5976,6 +5986,7 @@ mod plat {
             }
             set(f, t)?;
             let (first, its, again) = (time(f)?, time(other)?, time(f)?);
+            steps.push(format!("set {} before {} first {} its {} again {}", ms(t), ms(before), ms(first), ms(its), ms(again)));
             // (else another process asks the same of the file just now, or
             // somebody reads it)
             if first == again && near(first, t) {
@@ -5986,7 +5997,10 @@ mod plat {
                 }
             }
         }
-        set(f, was);
+        let back = set(f, was);
+        if answer != Some(true) || steps.len() > 1 {
+            trace(format!("marked {answer:?} f_is_a {} after {} was {} back {back:?} now {:?} {:?}: {:?}", std::ptr::eq(f, a), steps.len(), ms(was), time(f).map(ms), time(other).map(ms), &steps[..steps.len().min(4)]));
+        }
         answer
     }
 
@@ -6016,7 +6030,7 @@ mod plat {
         const READ_ATTRIBUTES: u32 = 0x80;
         const WRITE_ATTRIBUTES: u32 = 0x100;
         let open = |access| std::fs::OpenOptions::new().access_mode(access).share_mode(FILE_SHARE_ALL).open(p).ok();
-        open(READ_ATTRIBUTES | WRITE_ATTRIBUTES).or_else(|| open(READ_ATTRIBUTES))
+        open(READ_ATTRIBUTES | WRITE_ATTRIBUTES).or_else(|| { trace(format!("look {p:?} {}", std::io::Error::last_os_error())); open(READ_ATTRIBUTES) })
     }
 
     /// The instances' open file at a path.
@@ -6845,6 +6859,11 @@ impl Core {
 
 fn file_id(m: &Core, fd: i32) -> Option<(u64, u64)> {
     plat::file_id(m, fd)
+}
+
+#[cfg(all(test, windows))]
+pub fn traces() -> Vec<String> {
+    std::mem::take(&mut plat::TRACE.lock().unwrap())
 }
 
 /// The file was somebody else's for a moment (`shared::State::alone`).
