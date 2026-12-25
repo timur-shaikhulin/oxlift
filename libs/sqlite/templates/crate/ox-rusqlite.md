@@ -163,6 +163,13 @@ Each runs with `cargo run --example NAME` in the crate's folder.
     be regular files, meets the folder: use `byte_range_locks` there. Do not
     remove the folder while the database is open: this crate makes it again
     before it writes, but another program may come in between.
+  - To put a backup that has no journal in the place of a database, delete the
+    database and its `app.db-journal` first, with `rm -r` (`remove_dir_all`):
+    `rm -f` and `remove_file` do not delete a folder. After a crash the journal
+    of the old database is in it. **With musl it is then written into the
+    backup, which damages it**: there Rust does not tell when a file was made,
+    and the new file can have the old one's number. With glibc this crate sees
+    that the journal is another file's, if the old file was deleted first.
   - It does not work in a folder your program may not write to: there another
     program is only refused if it has the file locked first. Nor against a
     program that opens a file without pages with `journal_mode=MEMORY` or `OFF`.
