@@ -3008,6 +3008,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A process was killed and has left its log. The next one is about to make
+    /// the index from that, as somebody removes the guard's folder: it goes on.
+    /// Its index says nothing yet, so nothing is wrong with the log.
+    #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+    #[test]
+    fn a_log_that_nobody_has_read_yet_is_not_another_programs() {
+        let _p = processes();
+        use libc::{EAGAIN, F_RDLCK, F_SETLK, F_UNLCK, F_WRLCK, O_CREAT, O_RDWR};
+        const WRITER: i64 = 120;
+        let dir = std::env::temp_dir().join(format!("crt-log-left-{}", std::process::id()));
+        for read in [false, true] {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir(&dir).unwrap();
+            let (path, folder) = (dir.join("a"), dir.join("a-journal"));
+            std::fs::write(&path, [1; 512]).unwrap();
+            std::fs::write(dir.join("a-wal"), [2; 32 + 536]).unwrap();
+            let mut i = opened(&path, O_RDWR, false);
+            lock(&mut i, F_SETLK, F_RDLCK, DB_PENDING.0, DB_PENDING.1).unwrap();
+            lock(&mut i, F_SETLK, F_RDLCK, DB_SHARED.0, DB_SHARED.1).unwrap();
+            lock(&mut i, F_SETLK, F_UNLCK, DB_PENDING.0, DB_PENDING.1).unwrap();
+            let name = i.1.core.new_cstr(&mut i.0, &posix::from_host_path(&dir.join("a-wal")));
+            let va = i.1.core.malloc(&mut i.0, 8);
+            i.0.st(va, 0o600i32);
+            assert!(posix::open(&mut i.0, &mut i.1.core, name, O_RDWR | O_CREAT, va) >= 0);
+            let index = open_index(&mut i, &dir.join("a-shm"));
+            i.2 = index;
+            lock(&mut i, F_SETLK, F_RDLCK, 128, 1).unwrap();
+            let head = map(&mut i, 32768);
+            if read {
+                // (an index of another log than this one)
+                i.0.st(head.add(14), 512u16);
+                i.0.st(head.add(16), 1u32);
+            }
+            std::fs::remove_dir(&folder).unwrap();
+            assert_eq!(lock(&mut i, F_SETLK, F_WRLCK, WRITER, 1), if read { Err(EAGAIN) } else { Ok(F_WRLCK) });
+            assert!(folder.is_dir());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// fcntl(fd, F_SETLK, ty on [start, start + len)) in `m`: 0, or its errno.
     fn set_lock(m: &mut M, fd: i32, ty: i32, start: i64, len: i64) -> i32 {
         let va = m.block(8 + posix::FLOCK_SIZE, Kind::Heap);

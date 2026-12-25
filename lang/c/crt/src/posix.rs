@@ -4181,10 +4181,11 @@ pub(super) mod shared {
             false
         }
 
-        /// Whether the log is as the index says (`is_logs`).
+        /// Whether the log is as the index says (`is_logs`). (Zeros: nobody has
+        /// read the log yet.)
         #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
         pub fn is_of_log(&self, read: impl Fn(u64) -> Option<[u8; 8]>) -> bool {
-            locked(&self.file.state).index.parts.first().is_none_or(|p| is_logs(&p[..HEAD], read))
+            locked(&self.file.state).index.parts.first().is_none_or(|p| p[..HEAD].iter().all(|b| *b == 0) || is_logs(&p[..HEAD], read))
         }
 
         #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
