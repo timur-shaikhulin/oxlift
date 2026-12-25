@@ -90,7 +90,11 @@ fn child_large_statements() {
 
 #[test]
 fn a_database_holds_few_descriptors() {
-    child("child_opens_until_there_is_no_descriptor", "ulimit -n 200 &&");
+    // (a database has four: each of them is the one there is no room for once,
+    // however many this process was given)
+    for n in 197..=200 {
+        child("child_opens_until_there_is_no_descriptor", &format!("ulimit -n {n} &&"));
+    }
 }
 /// In WAL mode the database, its log and its index, one each, as SQLite, and
 /// on Linux the folder that keeps other programs out;
