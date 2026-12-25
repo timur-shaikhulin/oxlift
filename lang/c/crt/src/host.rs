@@ -446,7 +446,15 @@ mod against_the_system {
             }
             let mut said = String::new();
             for _ in 0..2 {
-                let has = read(m);
+                // (a child gets another parent a moment before the system says
+                // that the last one has ended: it is refused until then)
+                let since = std::time::Instant::now();
+                let mut has = read(m);
+                while !has && since.elapsed().as_secs() < 5 {
+                    lock(m, abi::F_UNLCK, 0, 0);
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    has = read(m);
+                }
                 let other = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
                 #[cfg(not(feature = "byte_range_locks"))]
                 let free = other.try_lock().is_ok();
