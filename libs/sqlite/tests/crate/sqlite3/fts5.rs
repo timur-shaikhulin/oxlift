@@ -147,6 +147,46 @@ fn an_auxiliary_function_in_safe_rust() {
     assert_eq!(l.sqlite3_close(db), Ok(()));
 }
 
+/// The loops of SQLite's documentation over a phrase's hits: a call goes on
+/// from the column and offset of the one before (ox-sqlite issue 205).
+#[test]
+fn the_hits_of_a_phrase() {
+    let mut l = Library::new();
+    let db = open(&mut l);
+    let api = fts5_api_of(&mut l, db);
+    type Aux = Box<dyn Fn(&mut Library, Option<Handle<Fts5ExtensionApi>>, Option<Handle<Fts5Context>>, Option<Handle<sqlite3_context>>, &[Handle<sqlite3_value>]) + Send + Sync>;
+    let hits: Aux = Box::new(|l, x, f, ctx, _| {
+        let (x, f, it) = (x.unwrap(), f.unwrap(), l.alloc_record::<Fts5PhraseIter>().unwrap());
+        let mut got = vec![];
+        let (_, mut col, mut off) = l.Fts5ExtensionApi_xPhraseFirst(x, f, 0, it);
+        while col >= 0 {
+            got.push(format!("{col}.{off}"));
+            l.Fts5ExtensionApi_xPhraseNext(x, f, it, &mut col, &mut off);
+        }
+        l.sqlite3_result_text(ctx.unwrap(), Some(got.join(" ").as_bytes()));
+    });
+    let columns: Aux = Box::new(|l, x, f, ctx, _| {
+        let (x, f, it) = (x.unwrap(), f.unwrap(), l.alloc_record::<Fts5PhraseIter>().unwrap());
+        let mut got = vec![];
+        let (_, mut col) = l.Fts5ExtensionApi_xPhraseFirstColumn(x, f, 0, it);
+        while col >= 0 {
+            got.push(col.to_string());
+            l.Fts5ExtensionApi_xPhraseNextColumn(x, f, it, &mut col);
+        }
+        l.sqlite3_result_text(ctx.unwrap(), Some(got.join(" ").as_bytes()));
+    });
+    assert_eq!(l.fts5_api_xCreateFunction(api, api, c"hits", Some(hits)), OK);
+    assert_eq!(l.fts5_api_xCreateFunction(api, api, c"columns", Some(columns)), OK);
+    exec(&mut l, db, c"CREATE VIRTUAL TABLE d USING fts5(p, q, r, s); CREATE VIRTUAL TABLE e USING fts5(p, q, r, s, detail = column)");
+    for t in [c"INSERT INTO d VALUES ('no', 'x a b x c x', 'd x x', 'x')", c"INSERT INTO e SELECT * FROM d"] {
+        exec(&mut l, db, t);
+    }
+    assert_eq!(column(&mut l, db, "SELECT hits(d) FROM d WHERE d MATCH 'x'"), vec!["1.0 1.3 1.5 2.1 2.2 3.0"]);
+    assert_eq!(column(&mut l, db, "SELECT columns(d) FROM d WHERE d MATCH 'x'"), vec!["1 2 3"]);
+    assert_eq!(column(&mut l, db, "SELECT columns(e) FROM e WHERE e MATCH 'x'"), vec!["1 2 3"]);
+    assert_eq!(l.sqlite3_close(db), Ok(()));
+}
+
 #[test]
 fn a_builtin_tokenizer_called_from_rust() {
     let mut l = Library::new();

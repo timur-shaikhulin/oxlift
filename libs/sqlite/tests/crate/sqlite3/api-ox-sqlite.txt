@@ -1574,8 +1574,8 @@ method ox_sqlite::Library::Fts5ExtensionApi_xInstToken(self: &mut Self, tbl: Han
 method ox_sqlite::Library::Fts5ExtensionApi_xPhraseCount(self: &mut Self, tbl: Handle<Fts5ExtensionApi>, p0: Handle<Fts5Context>) -> i32
 method ox_sqlite::Library::Fts5ExtensionApi_xPhraseFirst(self: &mut Self, tbl: Handle<Fts5ExtensionApi>, p0: Handle<Fts5Context>, p1: i32, p2: Handle<Fts5PhraseIter>) -> (i32, i32, i32)
 method ox_sqlite::Library::Fts5ExtensionApi_xPhraseFirstColumn(self: &mut Self, tbl: Handle<Fts5ExtensionApi>, p0: Handle<Fts5Context>, p1: i32, p2: Handle<Fts5PhraseIter>) -> (i32, i32)
-method ox_sqlite::Library::Fts5ExtensionApi_xPhraseNext(self: &mut Self, tbl: Handle<Fts5ExtensionApi>, p0: Handle<Fts5Context>, p1: Handle<Fts5PhraseIter>) -> (i32, i32)
-method ox_sqlite::Library::Fts5ExtensionApi_xPhraseNextColumn(self: &mut Self, tbl: Handle<Fts5ExtensionApi>, p0: Handle<Fts5Context>, p1: Handle<Fts5PhraseIter>) -> i32
+method ox_sqlite::Library::Fts5ExtensionApi_xPhraseNext(self: &mut Self, tbl: Handle<Fts5ExtensionApi>, p0: Handle<Fts5Context>, p1: Handle<Fts5PhraseIter>, p2: &mut i32, p3: &mut i32)
+method ox_sqlite::Library::Fts5ExtensionApi_xPhraseNextColumn(self: &mut Self, tbl: Handle<Fts5ExtensionApi>, p0: Handle<Fts5Context>, p1: Handle<Fts5PhraseIter>, p2: &mut i32)
 method ox_sqlite::Library::Fts5ExtensionApi_xPhraseSize(self: &mut Self, tbl: Handle<Fts5ExtensionApi>, p0: Handle<Fts5Context>, p1: i32) -> i32
 method ox_sqlite::Library::Fts5ExtensionApi_xQueryPhrase(self: &mut Self, tbl: Handle<Fts5ExtensionApi>, p0: Handle<Fts5Context>, p1: i32, p3: Option<Box<dyn Fn + Send + Sync>>) -> i32
 method ox_sqlite::Library::Fts5ExtensionApi_xQueryPhrase_3(self: &mut Self, f: Handle<Func>, p0: Handle<Fts5ExtensionApi>, p1: Handle<Fts5Context>) -> i32

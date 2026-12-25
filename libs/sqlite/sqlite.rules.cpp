@@ -249,8 +249,8 @@ OXLIFT_LIBRARY(sqlite) {
        "xTokenize.4.0=userdata; xTokenize.4.2=bytes_in; xInstCount.1=out; xInst.2=out; xInst.3=out; "
        "xInst.4=out; xColumnText.2=op; xColumnText.3=out; xColumnSize.2=out; xQueryPhrase.2=userdata; "
        "xQueryPhrase.3.2=userdata; xSetAuxdata.1=userdata; xSetAuxdata.2=destructor; xPhraseFirst.3=out; "
-       "xPhraseFirst.4=out; xPhraseNext.2=out; xPhraseNext.3=out; xPhraseFirstColumn.3=out; "
-       "xPhraseNextColumn.2=out; xQueryToken.3=op; xQueryToken.4=out; xInstToken.3=op; xInstToken.4=out; "
+       "xPhraseFirst.4=out; xPhraseNext.2=inout; xPhraseNext.3=inout; xPhraseFirstColumn.3=out; "
+       "xPhraseNextColumn.2=inout; xQueryToken.3=op; xQueryToken.4=out; xInstToken.3=op; xInstToken.4=out; "
        "xColumnLocale.2=op; xColumnLocale.3=out; xTokenize_v2.1=bytes_in; xTokenize_v2.3=bytes_in; "
        "xTokenize_v2.5=userdata; xTokenize_v2.6.0=userdata; xTokenize_v2.6.2=bytes_in",
        "counts and positions it writes, text it is given, user data of the callbacks (the closures capture it)", fts5h);
