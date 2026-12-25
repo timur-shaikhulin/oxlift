@@ -2689,3 +2689,49 @@ fn a_transaction_rolled_back_is_no_other_programs() -> Result<()> {
     let _ = std::fs::remove_dir_all(&d);
     Ok(())
 }
+
+/// A program in C was killed in a transaction. A connection that rolls that back
+/// and writes in the same transaction has a journal that is there if it is
+/// killed too, in every journal mode.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_transaction_after_a_rollback_has_a_journal() -> Result<()> {
+    let d = dir("after-rollback");
+    let live = d.join("live.db");
+    let sum = |c: &Connection| c.query_row("SELECT sum(v) FROM t", [], |r| r.get::<_, i64>(0));
+    let update = |v: i32| format!("PRAGMA cache_size = 10; BEGIN IMMEDIATE; UPDATE t SET v = {v}, b = zeroblob(900 + {v})");
+    let db = Connection::open(&live)?;
+    db.execute_batch(
+        "CREATE TABLE t(v, b);
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 300) INSERT INTO t SELECT 1, zeroblob(900) FROM n",
+    )?;
+    for mode in ["DELETE", "TRUNCATE", "PERSIST"] {
+        let path = d.join(format!("{mode}.db"));
+        std::fs::copy(&live, &path).unwrap();
+        let c = Connection::open(uri(&path))?;
+        c.query_row(&format!("PRAGMA journal_mode = {mode}"), [], |_| Ok(()))?;
+        assert_eq!(sum(&c)?, 300);
+        // (the state in the middle of a transaction, the journal where C has it)
+        db.execute_batch(&update(2))?;
+        std::fs::write(&path, std::fs::read(&live).unwrap()).unwrap();
+        let journal = beside(&path, "-journal");
+        let _ = std::fs::remove_file(&journal);
+        std::fs::copy(journal_of(&live), &journal).unwrap();
+        db.execute_batch("ROLLBACK")?;
+        // (the time at which it was written is looked at)
+        std::thread::sleep(Duration::from_millis(50));
+
+        c.execute_batch(&update(3))?;
+        let copy = d.join("copy.db");
+        std::fs::copy(&path, &copy).unwrap();
+        std::fs::copy(journal_of(&path), beside(&copy, "-journal")).unwrap();
+        assert_eq!(sum(&Connection::open(&copy)?)?, 300, "{mode}");
+        c.execute_batch("COMMIT")?;
+        assert_eq!(sum(&c)?, 900, "{mode}");
+        drop(c);
+        std::fs::remove_file(&copy).unwrap();
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}

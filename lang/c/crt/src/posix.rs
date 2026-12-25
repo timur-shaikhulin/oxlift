@@ -1119,7 +1119,7 @@ pub(super) mod foreign {
             let _ = (std::fs::remove_file(&link), std::fs::remove_file(&own), std::fs::remove_dir(&folder));
         }
         let _ = sync_beside(at);
-        if before && is_it || after { Err(abi::EAGAIN) } else { Ok(done || ready.is_ok() && !is_it) }
+        if before && is_it || after { Err(abi::EAGAIN) } else { Ok(done || !is_it) }
     }
 
     /// The journal, `own` in the `folder`, takes the place of the link at `at`
@@ -2774,29 +2774,32 @@ pub(super) mod shared {
 
         /// Other programs than this library's are kept from the database as
         /// long as this process has a lock on it: the instance `owner` just got
-        /// one, to write (`first`: its first one to write) or not. An error: it
+        /// one, to write (`first`: its first one to write) or not, its first at all
+        /// or not (`begins`). An error: it
         /// is to give that back. Where the guard is there, only who begins to
         /// write looks whether it still is, and there are three cases more
         /// (`guard`).
         #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
         #[inline]
-        fn keep_out(&mut self, owner: u64, write: bool, first: bool) -> Result<(), i32> {
+        fn keep_out(&mut self, owner: u64, begins: bool, write: bool, first: bool) -> Result<(), i32> {
             if write && self.outdated.contains(&owner) {
                 return Err(abi::EAGAIN);
             }
             let alone = self.writable && self.mode == super::LockMode::Exclusive;
             match &self.guard {
                 Some(g) if (g.settled || !alone) && !g.linked && (self.begun || !write) && !first => Ok(()),
-                _ => self.guard(write, first, alone),
+                _ => self.guard(begins, write, first, alone),
             }
         }
         #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
         #[cold]
-        fn guard(&mut self, write: bool, first: bool, alone: bool) -> Result<(), i32> {
+        fn guard(&mut self, begins: bool, write: bool, first: bool, alone: bool) -> Result<(), i32> {
             use super::foreign;
             // (one that is a link is made anew for the next transaction: a
-            // program that finds a database without pages removes it)
-            if self.locks.len() == 1 && let Some(g) = self.guard.take_if(|g| g.linked && alone) {
+            // program that finds a database without pages removes it. Not sooner:
+            // SQLite may have the journal open that it has just rolled back, and
+            // write to it next (journal_mode=TRUNCATE), and it is removed here)
+            if begins && self.locks.len() == 1 && let Some(g) = self.guard.take_if(|g| g.linked && alone) {
                 g.give_back(&self.os);
             }
             if first && !self.is_guarded() {
@@ -3597,6 +3600,8 @@ pub(super) mod shared {
             let had = st.locks.iter().find(|r| r.owner == self.owner && r.start <= start && end <= r.end).map_or((abi::F_UNLCK, false), |r| (if r.write { abi::F_WRLCK } else { abi::F_RDLCK }, r.alone));
             #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
             let wrote = st.writing(self.owner, 0, i64::MAX);
+            #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+            let begins = !st.locks.iter().any(|r| r.owner == self.owner);
             let r = st.lock(self.owner, start, end, ty, keep, index);
             #[cfg(target_os = "linux")]
             let r = match r {
@@ -3618,7 +3623,7 @@ pub(super) mod shared {
                     return Ok(());
                 }
                 let write = ty == abi::F_WRLCK;
-                st.keep_out(self.owner, write, write && !wrote).inspect_err(|_| {
+                st.keep_out(self.owner, begins, write, write && !wrote).inspect_err(|_| {
                     st.set(self.owner, start, end, had.0, had.1);
                     st.lent = true;
                     st.settle(start, end, true);
