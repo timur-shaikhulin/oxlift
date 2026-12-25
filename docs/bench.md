@@ -29,6 +29,23 @@ quarter of a second and its times spread by 40%: compare by the long run.
 Where the rest goes (about 5.4 G checks run, four instructions each; the
 interpreter): [safe.md](safe.md), "Speed".
 
+## Huge pages
+
+Some programs are faster if their memory is in pages of 2 MB. That is the
+user's setting, on Linux with glibc 2.35 or newer:
+
+```sh
+GLIBC_TUNABLES=glibc.malloc.hugetlb=1 ./program
+```
+
+speedtest1 (`--size 100 --memdb`) then took 9.9% less time, and its C build
+5.4% less; the application above, on a file, took the same time as without
+(2026-12-22, runs in turns on this machine). So measure your own program. The
+setting holds for all memory the program takes from `malloc`, and it can use
+more of it. The kernel must allow it: with `always` in
+`/sys/kernel/mm/transparent_hugepage/enabled` the setting changes nothing, as
+large blocks have such pages already, and with `never` there are none.
+
 ## Method
 
 - **The programs** are the gates' own builds: speedtest1 translated with
