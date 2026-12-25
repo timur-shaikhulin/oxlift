@@ -10192,10 +10192,10 @@ index 0000000000..7cf3f62eb4
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/EmitLevel2.cpp b/clang/lib/CIR/Rust/EmitLevel2.cpp
 new file mode 100644
-index 0000000000..824732c3fb
+index 0000000000..ecf6a327ab
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/EmitLevel2.cpp
-@@ -0,0 +1,625 @@
+@@ -0,0 +1,626 @@
 +//===- EmitLevel2.cpp - Level 2: the crate root, rusqlite's shape ---------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -10436,6 +10436,7 @@ index 0000000000..824732c3fb
 +                       "VERSION_NUMBER",     "MEMORY_DB",      "MAIN_DB",         "TEMP_DB",         "BEGIN_DEFERRED",
 +                       "BEGIN_IMMEDIATE",    "BEGIN_EXCLUSIVE", "COMMIT",         "ROLLBACK",        "SAVEPOINT",
 +                       "RELEASE", "ROLLBACK_TO", "UTF8",  "ERROR",           "CONSTRAINT_FUNCTION", "CONSTRAINT",
++                       "CONSTRAINT_FOREIGNKEY",
 +                       "BUSY",    "BUSY_TIMEOUT_PRAGMA", "BUSY_TIMEOUT_GET",
 +                       "SHARED_CACHE", "SHARED_MEMORY_VFS", "CHECKPOINT_PRAGMA", "INTERRUPT", "EXPLAIN", "CHANGES_ROWS", "NOT_IN_TRANSACTION", "OPCODE", "HALTS", "HALT_CODE", "HALT_ACTION", "HALT_FROM", "STRING", "STRING_TO", "STRING_TEXT", "VIRTUAL_UPDATE", "VIRTUAL_UPDATE_ACTION", "TXN_READ", "TXN_WRITE", "DATA_VERSION_PRAGMA", "LOCK_EXCLUSIVE"};
 +
@@ -12992,7 +12993,7 @@ index 0000000000..9905cd351a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..5623ac2c6f
+index 0000000000..6dd9125d33
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
 @@ -0,0 +1,11312 @@
@@ -18097,8 +18098,8 @@ index 0000000000..5623ac2c6f
 +            let mut l = self.conn.lib.borrow_mut();
 +            error = Some(match error {
 +                // (the library keeps the message of a constraint that left
-+                // changes)
-+                Some(Error::SqliteFailure(_, said)) if end & 0xff == l1::BUSY => error_from_code(end, said),
++                // changes, if the commit does not break one of its own)
++                Some(Error::SqliteFailure(_, said)) if end != l1::CONSTRAINT_FOREIGNKEY => error_from_code(end, said),
 +                _ => error_of(&mut l, self.conn.db, end),
 +            });
 +            self.conn.end_own(&mut l, &mut own);
