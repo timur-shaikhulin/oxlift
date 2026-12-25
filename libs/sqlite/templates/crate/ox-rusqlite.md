@@ -24,7 +24,7 @@ is not on crates.io yet.
 
 **On Linux, a database your program is using cannot be opened by another
 SQLite program** (the `sqlite3` tool, Python) until your program closes it:
-it says "unable to open database file". Opened read-only, it is kept from them
+it says "disk I/O error". Opened read-only, it is kept from them
 only while your program reads. The crate has no `unsafe` code under
 it, so it locks files with what Rust's standard library has, which SQLite in C
 does not see; it keeps such programs out in another way ("Differences", below).
@@ -133,6 +133,8 @@ Each runs with `cargo run --example NAME` in the crate's folder.
   file" where they write to a file that has no pages yet). The crate's own
   journal is a file in that folder. A file that another program has locked, also
   only to read, when a connection asks for it is refused: "database is locked".
+  The folder takes a file descriptor: a database with a rollback journal holds
+  two while it is in use, where SQLite holds one.
   - If your program is killed, or ends with a connection open (one in a
     `static`, or by `std::process::exit`), the folder stays, until this crate
     opens the file and closes it again. To use the file with another program
@@ -149,7 +151,9 @@ Each runs with `cargo run --example NAME` in the crate's folder.
     for: it is needed to repair the database, so do not delete it. The third is
     for a link to an empty folder, `app.db-ox-jrn0`, which a kill can leave. If
     there is a folder after that, open the database with this crate. ("Permission
-    denied": `chmod u+x app.db-journal` first.) If this crate says "disk I/O
+    denied": `chmod u+x app.db-journal` first. "Unable to open database file",
+    from this crate too: `chmod u+rw app.db-journal`, if that is a file, as the
+    user who owns it.) If this crate says "disk I/O
     error" and the folder has several files, crashed states of the database were
     mixed by copying: move the database and its folder away together, then put
     the copy you want in their place, with its own folder.

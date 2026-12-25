@@ -90,7 +90,11 @@ fn child_large_statements() {
 
 #[test]
 fn a_database_holds_few_descriptors() {
-    child("child_opens_until_there_is_no_descriptor", "ulimit -n 200 &&");
+    // (a database has four: each of them is the one there is no room for once,
+    // however many this process was given)
+    for n in 197..=200 {
+        child("child_opens_until_there_is_no_descriptor", &format!("ulimit -n {n} &&"));
+    }
 }
 /// In WAL mode the database, its log and its index, one each, as SQLite, and
 /// on Linux the folder that keeps other programs out;
@@ -128,6 +132,47 @@ fn child_opens_until_there_is_no_descriptor() {
     all.truncate(n - 2);
     let again = open(n).unwrap();
     assert_eq!(again.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+}
+
+/// Whichever is the file for which there is no descriptor left: it is an error
+/// at once, not a lock that is waited for (ox-sqlite issue 255), and those that
+/// are open go on.
+#[test]
+fn without_a_descriptor_nothing_is_waited_for() {
+    for n in 60..64 {
+        child("child_is_told_at_once", &format!("ulimit -n {n} &&"));
+    }
+}
+#[test]
+#[ignore = "run by without_a_descriptor_nothing_is_waited_for"]
+fn child_is_told_at_once() {
+    use ox_rusqlite::ErrorCode::{CannotOpen, SystemIoFailure};
+    for mode in ["delete", "wal"] {
+        let dir = Dir::new();
+        let open = |i: usize| -> Result<Connection> {
+            let db = Connection::open(dir.0.join(format!("{i}.db")))?;
+            db.query_row(&format!("PRAGMA journal_mode = {mode}"), [], |_| Ok(()))?;
+            db.execute_batch("CREATE TABLE t(a); INSERT INTO t VALUES (1)")?;
+            Ok(db)
+        };
+        let mut all = Vec::new();
+        let (e, waited) = loop {
+            let start = std::time::Instant::now();
+            match open(all.len()) {
+                Ok(db) => all.push(db),
+                Err(e) => break (e, start.elapsed()),
+            }
+        };
+        assert!(all.len() > 5 && matches!(e.sqlite_error_code(), Some(CannotOpen | SystemIoFailure)), "{mode}, {}: {e}", all.len());
+        // (the busy timeout is five seconds)
+        assert!(waited.as_secs() < 4, "{mode}: {waited:?}");
+        // (a journal needs one too)
+        all.pop();
+        all.pop();
+        for db in &all {
+            assert_eq!(db.execute("INSERT INTO t VALUES (2)", []).unwrap(), 1, "{mode}");
+        }
+    }
 }
 
 #[test]
