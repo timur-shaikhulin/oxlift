@@ -2619,6 +2619,76 @@ fn a_crashed_file_and_its_journal_go_together() -> Result<()> {
     Ok(())
 }
 
+/// Ends in the middle of a transaction that has written to the file.
+#[cfg(target_os = "linux")]
+#[test]
+fn child_crashes() {
+    let Some(path) = std::env::var_os("OX_SQLITE_CRASH") else { return };
+    let db = Connection::open(path).unwrap();
+    db.execute_batch(&format!("PRAGMA cache_size = 10; BEGIN; {}", filled(0))).unwrap();
+    std::process::exit(0);
+}
+
+/// A new table t with 300 rows, all with this v.
+#[cfg(target_os = "linux")]
+fn filled(v: i64) -> String {
+    format!(
+        "DROP TABLE IF EXISTS t; CREATE TABLE t(v, b);
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 300) INSERT INTO t SELECT {v}, zeroblob(900) FROM n;"
+    )
+}
+
+/// After a crash a backup takes the place of the database: by a new file, which
+/// most file systems give the number of the one removed, or by one that is
+/// written over. The journal that is left is not the backup's, and is never
+/// written into it; also where the system does not say when a file was made, as
+/// with musl.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_backup_in_the_place_of_a_crashed_file_stays_as_it_is() -> Result<()> {
+    let d = dir("crash-restored");
+    for (new, removed) in [(false, true), (false, false), (true, true), (true, false)] {
+        let (path, copy) = (d.join(format!("{new}-{removed}.db")), d.join("copy.db"));
+        let first = Connection::open(&path)?;
+        first.execute_batch(&filled(1))?;
+        drop(first);
+        std::fs::copy(&path, &copy).unwrap();
+        if new {
+            std::fs::remove_file(&path).unwrap();
+        } else {
+            Connection::open(&path)?.execute_batch(&filled(2))?;
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["child_crashes", "--exact", "--test-threads=1"]).env("OX_SQLITE_CRASH", &path);
+        assert!(child.output().unwrap().status.success());
+        let journal = beside(&path, "-journal");
+        assert!(journal.exists());
+        if removed {
+            std::fs::remove_file(&path).unwrap();
+        }
+        // (with `byte_range_locks` it is a file, which goes, as SQLite's does)
+        let _ = std::fs::remove_file(&journal);
+        std::fs::copy(&copy, &path).unwrap();
+        let read = || -> Result<(i64, String)> {
+            let db = Connection::open(&path)?;
+            Ok((db.query_row("SELECT sum(v) FROM t", [], |r| r.get(0))?, db.query_row("PRAGMA integrity_check", [], |r| r.get(0))?))
+        };
+        // (it is seen to be another file's by the time that was made, and by the
+        // count of changes only that something is wrong: then it is refused)
+        match read() {
+            Ok(got) => assert_eq!(got, (300, "ok".to_owned()), "{new} {removed}"),
+            Err(e) => {
+                assert!(!cfg!(feature = "byte_range_locks"), "{new} {removed}: {e}");
+                assert_eq!(e.to_string(), "disk I/O error", "{new} {removed}");
+                assert!(journal.exists(), "{new} {removed}");
+            }
+        }
+        assert!(std::fs::read(&path).unwrap() == std::fs::read(&copy).unwrap());
+    }
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
 /// A program that tidies up removes empty folders, also the one that keeps
 /// other programs out: it is made again before anything is written, and who
 /// has read before that writes nothing.
