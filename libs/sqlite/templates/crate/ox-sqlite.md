@@ -167,15 +167,10 @@ read: processes with this crate read a file at the same time only if they opened
 it read-only. It may wait as long as reads of other processes overlap, where
 SQLite lets it go first: try again after SQLITE_BUSY, or use the feature.
 
-If the program ends with a file open (a library in a `static`), the folder goes
-too, as its first thread ends (where the C library is glibc, and unless a
-transaction is under way), but only if that thread has opened a database:
-with a pool or an async runtime often only others have. Close the files there
-before the end. If the program is killed, or another thread calls
-`std::process::exit`, or the last process that reads the file may not write to
-its folder, the folder stays too, until this crate opens the file and closes it
-again. To use the file with another program first, when no program has
-it open, in its folder:
+If the program is killed, or ends with a file open (`std::process::exit`, a
+connection in a `static`), the folder stays, until this crate opens the file and
+closes it again: close the files before the end. To use the file with another
+program first, when no program has it open, in its folder:
 
 ```sh
 rmdir app.db-journal

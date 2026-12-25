@@ -951,7 +951,7 @@ pub(super) mod foreign {
 
         /// Removes it, if this process is the last that relies on it. (Its lock
         /// is another one then, or none.)
-        pub fn removed(&self, db: &File) -> bool {
+        fn removed(&self, db: &File) -> bool {
             let Some(folder) = &self.folder else { return false };
             if folder.try_lock().is_err() {
                 return false;
@@ -3374,7 +3374,6 @@ pub(super) mod shared {
         #[cold]
         fn guard_anew(&mut self, alone: bool) -> Result<(), i32> {
             use super::foreign;
-            at_end();
             // (a program that writes would be in trouble by a guard that comes
             // and goes: where there was one, it is looked for first)
             if self.met && foreign::locks_of(self.id, true)? {
@@ -3876,73 +3875,6 @@ pub(super) mod shared {
     /// The files' shared states, each with the number of instances that use it.
     fn all() -> MutexGuard<'static, All> {
         locked(&tables().all)
-    }
-
-    /// A process may end with a connection open (one in a `static`, or by
-    /// `std::process::exit`): nobody closes that, and the guards would stay, for
-    /// the next one of this library's to remove. But the first thread's values are
-    /// dropped as the process ends, also by `exit` there, where the C library does
-    /// that (glibc). A guard that is gone is found to be (`State::is_guarded`), if
-    /// the process goes on all the same.
-    #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
-    struct End;
-
-    #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
-    thread_local! {
-        static END: End = const { End };
-    }
-
-    /// This thread drops the value as it ends.
-    #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
-    pub fn at_end() {
-        let _ = END.try_with(|_| ());
-    }
-
-    /// The first thread has ended.
-    #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
-    static ENDED: AtomicBool = AtomicBool::new(false);
-    #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
-    pub fn has_ended_first() -> bool {
-        ENDED.load(Ordering::Relaxed)
-    }
-
-    #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
-    impl Drop for End {
-        fn drop(&mut self) {
-            // (`123/task/123`)
-            let first = std::fs::read_link("/proc/thread-self").is_ok_and(|p| {
-                p.parent().and_then(|d| d.parent()).is_some_and(|d| d.as_os_str() == p.file_name().unwrap_or_default())
-            });
-            if first {
-                ENDED.store(true, Ordering::Relaxed);
-                give_guards_back();
-            }
-        }
-    }
-
-    /// Removes the guards of the databases that no instance is at work with.
-    /// (Other threads may be: nobody is waited for.)
-    #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
-    fn give_guards_back() {
-        let Ok(all) = tables().all.try_lock() else { return };
-        for (key, (f, _)) in all.iter() {
-            let (Key::File(id), Some(f)) = (key, f.upgrade()) else { continue };
-            let Ok(mut st) = f.state.try_lock() else { continue };
-            // In WAL mode an instance has a lock on the database as long as it has
-            // it open, and one on the index while it reads or writes. The guard is
-            // not forgotten: who writes next is to see that it was gone.
-            match all.get(&Key::Index(*id)).and_then(|(i, _)| i.upgrade()) {
-                None if st.locks.is_empty() => st.let_in(),
-                Some(i) if !st.locks.iter().any(|r| r.write) => {
-                    let idle = |i: &State| i.locks.iter().all(|r| (r.start, r.end) == MARK);
-                    if i.state.try_lock().is_ok_and(|i| idle(&i)) && let Some(g) = &st.guard {
-                        g.removed(&st.os);
-                        g.let_go();
-                    }
-                }
-                _ => {}
-            }
-        }
     }
 
     /// An instance's use of a file's locks and shared memory, from its first
@@ -4710,8 +4642,7 @@ fn record_lock(m: &mut M, fd: i32, cmd: i32, p: Ptr) -> Result<i32, i32> {
         let got = used.lock(start, end, ty, writable, keep, || plat::lock_file(m.core, fd));
         #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
         let got = got.and_then(|()| {
-            let asks = ty == abi::F_WRLCK || ty == abi::F_RDLCK && shared::has_ended_first();
-            if !asks || !used.is_index() || is_writer_kept_out(m.core, used, start, end) {
+            if ty != abi::F_WRLCK || !used.is_index() || is_writer_kept_out(m.core, used, start, end) {
                 return Ok(());
             }
             let _ = used.lock(start, end, abi::F_UNLCK, writable, keep, || Err(abi::EBADF));
@@ -4741,7 +4672,7 @@ fn record_lock(m: &mut M, fd: i32, cmd: i32, p: Ptr) -> Result<i32, i32> {
 fn is_writer_kept_out(m: &Core, index: &shared::Use, start: i64, end: i64) -> bool {
     let (adds, copies) = (start <= shared::WRITER && shared::WRITER < end, start <= shared::COPIER && shared::COPIER < end);
     let db = index.database();
-    let Some(u) = plat::uses(&m.posix).find(|u| !u.is_index() && u.is_of(db)).filter(|_| adds || copies || shared::has_ended_first()) else { return true };
+    let Some(u) = plat::uses(&m.posix).find(|u| !u.is_index() && u.is_of(db)).filter(|_| adds || copies) else { return true };
     u.is_guarded(|| {
         let (fd, _) = m.posix.logs.iter().find(|(_, l)| l.is_of(db))?;
         let (log, name) = (m.posix.files.get(fd)?, &m.posix.names.iter().find(|(f, _)| f == fd)?.1);
@@ -6847,9 +6778,6 @@ pub fn open64(mem: &mut [u8], m: &mut Core, p: Ptr, flags: i32, va: Ptr) -> i32 
         }
     };
     if fd >= 0 {
-        // (the first thread may open a database that only others use)
-        #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
-        shared::at_end();
         m.posix.names.push((fd, name));
     }
     if fd >= 0
