@@ -177,7 +177,11 @@ Each of the three does nothing where it does not fit. The first is for an empty
 folder. The second gives a journal in it the name that SQLite looks for: it is
 needed to repair the database, so do not delete it. The third is for a link to an
 empty folder, `app.db-ox-jrn0`, which a kill can leave. If there is a folder after
-that, open the database with this crate.
+that, open the database with this crate. ("Permission denied": `chmod u+x
+app.db-journal` first.) If this crate says "disk I/O error" and the folder has
+several files, crashed states of the database were mixed by copying: move the
+database and its folder away together, then put the copy you want in their
+place, with its own folder.
 
 Copy, rename or restore a database after a crash together with its
 `app.db-journal`, as SQLite asks for (`cp -r`: it may be a folder). A program that

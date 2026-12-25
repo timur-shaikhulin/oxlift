@@ -495,8 +495,34 @@ pub(super) mod foreign {
         }
     }
 
-    /// What a journal is called that is not to be rolled back, before its name.
-    const PAST: &str = "past-";
+    /// SQLite in C gives what it opened as the journal and finds empty the mode
+    /// of the database (`robust_open`). An empty folder's size is 0 on some file
+    /// systems, btrfs one of them, and without the right to search nobody can
+    /// use what is in it. So that is set again. An error: it cannot be, and what
+    /// is in the folder is not known.
+    fn enter(folder: &File) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = folder.metadata()?.mode();
+        if mode & 0o100 == 0 {
+            folder.set_permissions(std::fs::Permissions::from_mode(mode & 0o7777 | (mode & 0o444) >> 2))?;
+        }
+        Ok(())
+    }
+
+    /// Does `f` with the file `p`, the library's journal: where that is refused,
+    /// again, after `enter`. (Of any other file only once.)
+    pub fn entered<T>(p: &Path, mut f: impl FnMut() -> Result<T>) -> Result<T> {
+        let mut r = f();
+        for _ in 0..5 {
+            let denied = r.as_ref().is_err_and(|e| e.kind() == ErrorKind::PermissionDenied);
+            let guard = p.parent().filter(|d| denied && d.as_os_str().as_bytes().ends_with(JOURNAL.as_bytes()));
+            if guard.is_none_or(|d| File::open(d).and_then(|d| enter(&d)).is_err()) {
+                break;
+            }
+            r = f();
+        }
+        r
+    }
 
     /// The journals in the folder `at` leads to.
     #[derive(Default)]
@@ -514,6 +540,7 @@ pub(super) mod foreign {
     /// Finds the journals of `db`. An error: there are some of which nothing
     /// says which is the database's now.
     fn look(at: &Path, db: &File, folder: &File) -> Result<Found> {
+        enter(folder)?;
         let is = Name::new(db, folder)?;
         // (the database was renamed, and another one may have the name: what
         // is not `db`'s for certain may be that one's)
@@ -523,12 +550,12 @@ pub(super) mod foreign {
             let e = e?.file_name();
             let Some(e) = e.to_str() else { continue };
             let p = at.join(e);
-            let Some(name) = Name::parse(e.strip_prefix(PAST).unwrap_or(e)) else { continue };
+            let Some(name) = Name::parse(e) else { continue };
             let own = name.db == is.db;
-            match is_hot(&p) && !e.starts_with(PAST) {
+            match is_hot(&p) {
                 _ if !own && !named => {}
                 true if own || name.came_along(&is) => hot.push((name.fits(&is), own, p)),
-                false if own && !e.starts_with(PAST) => cold = Some(p),
+                false if own => cold = Some(p),
                 _ => found.others.push(p),
             }
         }
@@ -553,14 +580,12 @@ pub(super) mod foreign {
     }
 
     /// Removes the journals from the folder that nobody needs: for who has it
-    /// alone. The one that is left is to be rolled back. (The past ones first
-    /// say so, on the disk: they go when it is gone.)
+    /// alone. The one that is left is to be rolled back. (The past ones first,
+    /// and on the disk: only as long as it is there does it say that they are.)
     fn clear(at: &Path, db: &File, folder: &File) -> Result<Option<PathBuf>> {
         let found = look(at, db, folder)?;
         for p in &found.past {
-            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                std::fs::rename(p, at.join(format!("{PAST}{name}")))?;
-            }
+            std::fs::remove_file(p)?;
         }
         if !found.past.is_empty() {
             folder.sync_all()?;
@@ -748,6 +773,9 @@ pub(super) mod foreign {
         /// one that was kept from the last gets (journal_mode=PERSIST).
         pub fn journal(&mut self, db: &File, make: bool) -> PathBuf {
             let Some(folder) = &self.folder else { return with(&self.at, OLD_OWN) };
+            if make {
+                let _ = enter(folder);
+            }
             if make && let Ok(name) = Name::new(db, folder) {
                 let new = self.at.join(name.to_string());
                 match &self.journal {
@@ -1067,6 +1095,31 @@ pub(super) mod foreign {
             f
         }
         const HOT: &[u8] = b"\xd9\xd5\x05\xf9 a journal";
+
+        /// SQLite in C takes the right to search from an empty folder whose size
+        /// is 0, as on btrfs: the journal is made, found and removed all the same.
+        #[test]
+        fn a_folder_that_lost_its_mode_is_entered() {
+            use std::os::unix::fs::PermissionsExt;
+            let d = dir("mode");
+            let (a, at) = (d.0.join("a"), d.0.join("a-journal"));
+            let db = std::fs::OpenOptions::new().read(true).write(true).open(&a).unwrap();
+            let mut g = Guard::take(&db, &db.metadata().unwrap(), &at, true).unwrap().unwrap();
+            let as_c = || std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let j = g.journal(&db, true);
+            as_c();
+            entered(&j, || std::fs::write(&j, b"hot")).unwrap();
+            as_c();
+            assert_eq!(by_name(at.clone()), j);
+            as_c();
+            assert_eq!(g.look(&db, true), Ok(true));
+            assert_eq!(g.journal.as_ref(), Some(&j));
+            as_c();
+            entered(&j, || std::fs::remove_file(&j)).unwrap();
+            as_c();
+            g.give_back(&db);
+            assert!(!at.exists());
+        }
 
         #[test]
         fn names_of_journals_say_whose_they_are() {
@@ -3298,10 +3351,10 @@ pub(super) mod shared {
         }
 
         /// Whether other programs were kept from the database, in WAL mode, by
-        /// the guard. If it is gone: who adds to the log (`adds`) makes it anew,
-        /// and goes on if no program came since (`same`: the log is as it was).
+        /// the guard. If it is gone it is made anew, and the instance goes on if
+        /// no program came since (`same`: the log is as it was).
         #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
-        pub fn is_guarded(&self, adds: bool, same: impl FnOnce() -> Option<()>) -> bool {
+        pub fn is_guarded(&self, same: impl FnOnce() -> Option<()>) -> bool {
             let mut st = locked(&self.file.state);
             if self.is_copy() || st.outdated.contains(&self.owner) {
                 return self.is_copy();
@@ -3310,7 +3363,7 @@ pub(super) mod shared {
                 return true;
             }
             let alone = st.writable && st.mode == super::LockMode::Exclusive;
-            if adds && st.guard_anew(alone).is_ok() && same().is_some() {
+            if st.guard_anew(alone).is_ok() && same().is_some() {
                 return true;
             }
             st.outdated = st.locks.iter().map(|r| r.owner).collect();
@@ -3733,7 +3786,7 @@ fn is_writer_kept_out(m: &Core, index: &shared::Use, start: i64, end: i64) -> bo
     let (adds, copies) = (start <= shared::WRITER && shared::WRITER < end, start <= shared::COPIER && shared::COPIER < end);
     let db = index.database();
     let Some(u) = plat::uses(&m.posix).find(|u| !u.is_index() && u.is_of(db)).filter(|_| adds || copies) else { return true };
-    u.is_guarded(adds, || {
+    u.is_guarded(|| {
         let (fd, _) = m.posix.logs.iter().find(|(_, l)| l.is_of(db))?;
         let (log, name) = (m.posix.files.get(fd)?, &m.posix.names.iter().find(|(f, _)| f == fd)?.1);
         let same = (plat::NAMES.id)(name) == file_id(m, *fd);
@@ -4061,6 +4114,14 @@ mod plat {
         r.map_err(|e| errno_of(&e))
     }
 
+    /// Does `f` with a file of the library's (`foreign::entered`).
+    fn on<T>(p: &std::path::Path, mut f: impl FnMut(&std::path::Path) -> std::io::Result<T>) -> std::io::Result<T> {
+        #[cfg(target_os = "linux")]
+        return foreign::entered(p, || f(p));
+        #[cfg(not(target_os = "linux"))]
+        f(p)
+    }
+
     /// The path of a file of the library's: a journal is where the guard says
     /// (`foreign`; `make`: it may be made there).
     fn own_path(m: &Core, b: &[u8], make: bool) -> std::path::PathBuf {
@@ -4205,7 +4266,7 @@ mod plat {
         if flags & abi::O_CREAT != 0 || is_tmpfile {
             o.mode(mode);
         }
-        match o.open(&host_path) {
+        match on(&host_path, |p| o.open(p)) {
             Ok(f) => {
                 let fd = f.as_raw_fd();
                 m.posix.files.insert(fd, Arc::new(f));
@@ -4411,7 +4472,7 @@ mod plat {
     pub fn stat64(m: &mut M, p: Ptr, st: Ptr) -> i32 {
         use std::os::unix::fs::MetadataExt;
         let b = path(m, p);
-        let r = std::fs::metadata(own_path(m, &b, false));
+        let r = on(&own_path(m, &b, false), |p| std::fs::metadata(p));
         #[cfg(all(target_os = "linux", feature = "byte_range_locks"))]
         let r = match r {
             Ok(md) if md.is_dir() => make_way(m, &b),
@@ -4427,7 +4488,7 @@ mod plat {
 
     pub fn lstat64(m: &mut M, p: Ptr, st: Ptr) -> i32 {
         let b = path(m, p);
-        let r = std::fs::symlink_metadata(own_path(m, &b, false)).map_err(|e| errno_of(&e));
+        let r = on(&own_path(m, &b, false), |p| std::fs::symlink_metadata(p)).map_err(|e| errno_of(&e));
         put_stat(m, st, r, 0)
     }
 
@@ -4521,7 +4582,7 @@ mod plat {
     pub fn unlink(m: &mut M, p: Ptr) -> i32 {
         let b = path(m, p);
         let own = own_path(m, &b, false);
-        let r = std::fs::remove_file(&own);
+        let r = on(&own, |p| std::fs::remove_file(p));
         #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
         if r.is_ok() {
             journal_changes(m, &b, &own, false);
@@ -4557,7 +4618,7 @@ mod plat {
     /// differ in a set-user-id program only.)
     pub fn access(m: &mut M, p: Ptr, mode: i32) -> i32 {
         let b = path(m, p);
-        match may(&own_path(m, &b, false), mode) {
+        match on(&own_path(m, &b, false), |p| may(p, mode)) {
             Ok(()) => 0,
             Err(e) => fail(m, errno_of(&e)),
         }

@@ -179,6 +179,8 @@ double` values (clang is told to make none of the first kind:
 
   A process that is not the child's cannot take the locks a dead process has
   left in one: it is refused until that child has ended or opened the database.
+  In WAL mode a child that goes on with a connection which its parent has closed
+  may read an old state; what it writes is refused.
 * **The operating system** (D47; 2026-12-20): through
   `std`, with no `unsafe`, and on Windows `jiff-tzdb` (the zones' files), which
   has none either; the name of the system's time zone is asked for once, by
