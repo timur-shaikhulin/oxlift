@@ -3882,6 +3882,33 @@ mod tests {
         let _ = (std::fs::remove_file(&path), std::fs::remove_file(&shm));
     }
 
+    /// A file is the same one after it was renamed, though Windows may give it
+    /// the time at which the last file of that name was made.
+    #[cfg(windows)]
+    #[test]
+    fn a_renamed_file_is_the_same() {
+        let dir = std::env::temp_dir().join(format!("crt-renamed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = |i: &mut (Vec<u8>, Runtime, i32)| {
+            let m = &mut M { mem: &mut i.0, core: &mut i.1.core };
+            let st = m.malloc(posix::STAT_SIZE as u64);
+            assert_eq!(posix::fstat(m.mem, m.core, i.2, st), 0);
+            m.ld::<u64>(st.add(8))
+        };
+        let (a, b, c) = (dir.join("a"), dir.join("b"), dir.join("c"));
+        std::fs::write(&a, b"a").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::write(&b, b"b").unwrap();
+        let mut open = opened(&b, libc::O_RDWR, false);
+        std::fs::rename(&a, &c).unwrap();
+        std::fs::rename(&b, &a).unwrap();
+        assert_eq!(id(&mut opened(&a, libc::O_RDWR, false)), id(&mut open));
+        assert_ne!(id(&mut opened(&c, libc::O_RDWR, false)), id(&mut open));
+        drop(open);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// What an instance closed has no handle left, whatever others open
     /// meanwhile: Windows may keep a removed file's name until the last
     /// one is closed, and what is written by that name goes with it.

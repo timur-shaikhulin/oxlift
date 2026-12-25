@@ -4540,15 +4540,19 @@ mod plat {
     }
 
     /// The open file that `f`, by the name `p`, is another handle of. (Those
-    /// opened last first, as a journal is.) Of all the others the system is
-    /// asked nothing (ox-sqlite issue 181), but of those made at the same time,
-    /// which are hardly any, and of one by the same name: on a share a file may
-    /// say another time later.
+    /// opened last first, as a journal is.) It was made at the same time, which
+    /// hardly any two were. When, is remembered of the open ones, since to ask
+    /// the system for each costs much where they are many (ox-sqlite issue 181).
+    /// But Windows gives a file that gets a name which another had just before
+    /// that one's time, and a share may say another one later. So where none is
+    /// found the system is asked.
     fn known(open: &mut Numbers, f: &File, p: &Path) -> Option<Arc<Open>> {
         open.1.retain(|(_, o)| o.strong_count() > 0);
         let made = created(f);
-        let may_be = |o: &Arc<Open>| o.created == made || o.path == p;
-        open.1.iter().rev().filter_map(|(_, o)| o.upgrade()).filter(may_be).find(|o| same(f, p, &o.file(), &o.path))
+        let all = || open.1.iter().rev().filter_map(|(_, o)| o.upgrade());
+        let likely = |o: &Arc<Open>| o.created == made || o.path == p;
+        let is = |o: &Arc<Open>| same(f, p, &o.file(), &o.path);
+        all().filter(likely).find(is).or_else(|| all().filter(|o| !likely(o) && created(&o.file()) == made).find(is))
     }
 
     /// Whether two handles are one file's. std does not say, and a path may be
