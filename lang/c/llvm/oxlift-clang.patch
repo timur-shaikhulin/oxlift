@@ -26578,10 +26578,10 @@ index 0000000000..f3e54041dd
 +  )
 diff --git a/clang/tools/ir-rust/ir-rust.cpp b/clang/tools/ir-rust/ir-rust.cpp
 new file mode 100644
-index 0000000000..55d2a52594
+index 0000000000..84b520ba31
 --- /dev/null
 +++ b/clang/tools/ir-rust/ir-rust.cpp
-@@ -0,0 +1,3175 @@
+@@ -0,0 +1,3176 @@
 +//===- ir-rust.cpp - the optimized program to safe Rust over crt ----------===//
 +//
 +// oxlift (its docs/safe.md): the C program as
@@ -26643,6 +26643,7 @@ index 0000000000..55d2a52594
 +#include "llvm/BinaryFormat/Dwarf.h"
 +#include "llvm/Analysis/LoopInfo.h"
 +#include "llvm/IR/Dominators.h"
++#include "llvm/IR/IRBuilder.h"
 +#include "llvm/IR/InlineAsm.h"
 +#include "llvm/IR/InstIterator.h"
 +#include "llvm/IR/GetElementPtrTypeIterator.h"
