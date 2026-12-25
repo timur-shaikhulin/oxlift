@@ -265,12 +265,14 @@ fn a_read_only_connection_never_changes_the_file() -> Result<()> {
 }
 
 /// Where the journal of a database is now: on Linux, while the database is
-/// used, its name is a link that keeps other programs out, and the journal has
-/// another one.
+/// used, its name is a folder that keeps other programs out, and the journal is
+/// in that, if there is one.
 fn journal_of(db: &std::path::Path) -> std::path::PathBuf {
-    let named = |end: &str| std::path::PathBuf::from(format!("{}{end}", db.display()));
-    let link = std::fs::symlink_metadata(named("-journal")).is_ok_and(|md| md.is_symlink());
-    named(if link { "-journal-ox" } else { "-journal" })
+    let at = std::path::PathBuf::from(format!("{}-journal", db.display()));
+    match std::fs::read_dir(&at) {
+        Ok(mut all) => all.next().map_or(at.join("none"), |e| e.unwrap().path()),
+        Err(_) => at,
+    }
 }
 
 // (Windows lets nobody copy a file that is locked whole)
@@ -2485,6 +2487,134 @@ fn a_replaced_file_read_again_is_in_nobodys_way() -> Result<()> {
         drop(a);
         assert_eq!(count(&Connection::open(&path)?)?, 4, "{how}");
     }
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+/// Read by another process, by a connection that only reads: "ok N" or an error.
+#[cfg(target_os = "linux")]
+fn probe_reading(path: &Path) -> String {
+    probe(&PathBuf::from(uri(path).replace("vfs=unix", "vfs=unix-excl&mode=ro")))
+}
+
+/// When the last connection that can write is closed, those that only read let
+/// other processes read too (ox-sqlite issue 232), and one that writes comes
+/// back.
+#[cfg(target_os = "linux")]
+#[test]
+fn readers_share_the_file_when_the_writer_has_gone() -> Result<()> {
+    let d = dir("ro-again");
+    let path = d.join("a.db");
+    let rw = Connection::open(&path)?;
+    rw.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1), (2)")?;
+    let ro = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    assert_eq!(count(&ro)?, 2);
+    assert_eq!(probe_reading(&path), "err Some(DatabaseBusy)");
+    // (in the middle of a read SQLite closes the file when that ends)
+    ro.execute_batch("BEGIN")?;
+    assert_eq!(count(&ro)?, 2);
+    drop(rw);
+    ro.execute_batch("COMMIT")?;
+    assert_eq!(probe_reading(&path), "ok 2");
+    ro.execute_batch("BEGIN")?;
+    assert_eq!(count(&ro)?, 2);
+    assert_eq!(probe_reading(&path), "ok 2");
+    ro.execute_batch("COMMIT")?;
+    assert_eq!(probe(&path), "ok 2");
+    let rw = Connection::open(&path)?;
+    rw.execute("INSERT INTO t VALUES (3)", [])?;
+    assert_eq!(count(&ro)?, 3);
+    assert_eq!(probe_reading(&path), "err Some(DatabaseBusy)");
+    drop((rw, ro));
+    assert_eq!(probe_released(&path), "ok 3");
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+/// The names of the files in a folder.
+#[cfg(target_os = "linux")]
+fn names(d: &Path) -> Vec<String> {
+    let mut v: Vec<_> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    v.sort();
+    v
+}
+
+/// Files that get other names while they are open, and long names: nothing is
+/// left, and no transaction fails (ox-sqlite issues 228, 230, 233).
+#[cfg(target_os = "linux")]
+#[test]
+fn files_are_renamed_while_they_are_open() -> Result<()> {
+    let d = dir("renamed");
+    let (path, old) = (d.join("app.db"), d.join("app.1.db"));
+    for how in ["", "?vfs=unix"] {
+        let open = || Connection::open(format!("file:{}{how}", path.display()));
+        let first = open()?;
+        first.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (0)")?;
+        std::fs::rename(&path, &old).unwrap();
+        let new = open()?;
+        new.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1); BEGIN; INSERT INTO t VALUES (2)")?;
+        drop(first);
+        new.execute_batch("COMMIT")?;
+        assert_eq!(count(&new)?, 2);
+        drop(new);
+        assert_eq!(names(&d), ["app.1.db", "app.db"], "{how}");
+        assert_eq!((count(&Connection::open(&path)?)?, count(&Connection::open(&old)?)?), (2, 1));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(&old).unwrap();
+    }
+
+    let (one, two) = (d.join("one"), d.join("two"));
+    std::fs::create_dir(&one).unwrap();
+    let db = Connection::open(one.join("a.db"))?;
+    db.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1)")?;
+    std::fs::rename(&one, &two).unwrap();
+    drop(db);
+    assert_eq!(names(&two), ["a.db"]);
+
+    for n in [244, 245, 247] {
+        let db = Connection::open(two.join("n".repeat(n)))?;
+        db.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1)")?;
+    }
+    assert_eq!(names(&two).len(), 4);
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+/// What a crash in a transaction leaves is copied, and renamed (ox-sqlite issue
+/// 226): the journal is the database's all the same.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_crashed_file_and_its_journal_go_together() -> Result<()> {
+    let d = dir("crash-moved");
+    let live = d.join("live.db");
+    let db = Connection::open(&live)?;
+    db.execute_batch(
+        "PRAGMA cache_size = 10; CREATE TABLE t(v, b);
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 300) INSERT INTO t SELECT 1, zeroblob(900) FROM n;
+         BEGIN; UPDATE t SET v = 2, b = zeroblob(901)",
+    )?;
+    for renamed in [false, true] {
+        // (`cp -r`, in the middle of the transaction)
+        let (mut a, journal) = (d.join("a.db"), journal_of(&live));
+        std::fs::copy(&live, &a).unwrap();
+        let mut at = beside(&a, "-journal");
+        if journal.parent() == Some(&beside(&live, "-journal")) {
+            std::fs::create_dir(&at).unwrap();
+            at.push(journal.file_name().unwrap());
+        }
+        std::fs::copy(&journal, at).unwrap();
+        if renamed {
+            let b = d.join("b.db");
+            std::fs::rename(&a, &b).unwrap();
+            std::fs::rename(beside(&a, "-journal"), beside(&b, "-journal")).unwrap();
+            a = b;
+        }
+        assert_eq!(Connection::open(&a)?.query_row("SELECT sum(v) FROM t", [], |r| r.get::<_, i64>(0))?, 300);
+        assert!(!beside(&a, "-journal").exists());
+    }
+    db.execute_batch("COMMIT")?;
+    assert_eq!(db.query_row("SELECT sum(v) FROM t", [], |r| r.get::<_, i64>(0))?, 600);
+    drop(db);
     let _ = std::fs::remove_dir_all(&d);
     Ok(())
 }

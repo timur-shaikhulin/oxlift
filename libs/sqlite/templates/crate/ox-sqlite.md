@@ -144,20 +144,41 @@ written, even a read fails (`SQLITE_READONLY`, or `SQLITE_CANTOPEN` if a log
 was left there).
 
 On Linux, without the feature `byte_range_locks`, other SQLite programs are kept
-out by a link: while a library uses a database, the name of its journal
-(`app.db-journal`) is a symbolic link, at which they give up with "unable to
-open database file", and the library's own journal is `app.db-journal-ox`. A
-file that another program has locked when a library asks for it is refused
-(SQLITE_BUSY). For a file opened read-only or with the `unix` VFS the link is
-there only while it is read or written. If the program is killed, the link stays, until this crate opens
-the file and closes it again. To use the file with another program first: rename
-`app.db-journal-ox` to `app.db-journal` if it is there, else delete
-`app.db-journal`. Do not delete an `app.db-journal-ox`: it may be needed to
-repair the file, as any SQLite journal. The link does not work in a folder the
-program may not write to, nor against a program in another container that has the
-file open first. The lock is on the whole file, and a connection that can
-write takes it for itself even to read: processes with this crate read a file at
-the same time only if they opened it read-only.
+out by a folder: while a library uses a database, the name of its journal
+(`app.db-journal`) is a folder, which they take for a journal they cannot read:
+they give up with "disk I/O error" ("unable to open database file" where they
+write to a file that has no pages yet). The library's own journal is a file in
+that folder. A file that another program has locked when a library asks for it is
+refused (SQLITE_BUSY). For a file opened read-only or with the `unix` VFS the
+folder is there only while it is read or written. The lock is on the whole file,
+and a connection that can write takes it for itself even to read: processes with
+this crate read a file at the same time only if they opened it read-only.
+
+If the program is killed, or ends with a file open (`std::process::exit`, a
+connection in a `static`), the folder stays, until this crate opens the file and
+closes it again. To use the file with another program first, when no program has
+it open:
+
+```sh
+rmdir app.db-journal
+```
+
+If the folder is not empty, the file in it is a journal that is needed to repair
+the database: do not delete it, but give it the name that SQLite looks for.
+
+```sh
+mv app.db-journal app.db-folder && mv app.db-folder/* app.db-journal && rmdir app.db-folder
+```
+
+Copy, rename or restore a database after a crash together with its
+`app.db-journal`, as SQLite asks for (`cp -r`: it may be a folder). A program that
+copies the files beside a database in use one by one, or asks that they be
+regular files, meets the folder: the feature `byte_range_locks` does without.
+
+The folder does not work where the program may not make one, in a folder it may
+not write to; there another program is only refused if it has the file locked
+first. Nor is a program in another container seen that has the file open first,
+nor one that opens a file without pages with `journal_mode=MEMORY` or `OFF`.
 
 On Windows, without the feature, the whole file is locked too, and Windows then
 lets no other program read a byte of it: the `sqlite3` tool says "disk I/O

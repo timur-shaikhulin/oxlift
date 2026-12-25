@@ -202,12 +202,14 @@ fn errors_say_what_rusqlites_say() {
 }
 
 /// Where the journal of a database is now: on Linux, while the database is
-/// used, its name is a link that keeps other programs out, and the journal has
-/// another one.
+/// used, its name is a folder that keeps other programs out, and the journal is
+/// in that, if there is one.
 fn journal_of(db: &std::path::Path) -> std::path::PathBuf {
-    let named = |end: &str| std::path::PathBuf::from(format!("{}{end}", db.display()));
-    let link = std::fs::symlink_metadata(named("-journal")).is_ok_and(|md| md.is_symlink());
-    named(if link { "-journal-ox" } else { "-journal" })
+    let at = std::path::PathBuf::from(format!("{}-journal", db.display()));
+    match std::fs::read_dir(&at) {
+        Ok(mut all) => all.next().map_or(at.join("none"), |e| e.unwrap().path()),
+        Err(_) => at,
+    }
 }
 
 /// `restore` reads a file whose last transaction a crash cut off, as `open`

@@ -195,10 +195,20 @@ double` values (clang is told to make none of the first kind:
   lost there where it cannot be made exclusive). On
   Linux SQLite in C does not see such a lock, nor this one C's. So `/proc/locks`
   is asked for C's; and while a database is used, the name of its journal is a
-  symbolic link, which C takes for a journal left by a crash and refuses to
-  open, in every journal mode, while the library's own journal has another name
-  (`posix::foreign`); with the feature `byte_range_locks` the lock
-  is `nix`'s `F_OFD_*` there, for the range. On Windows `std`'s lock is
+  folder, which C takes for a journal left by a crash and cannot read, in every
+  journal mode, nor remove (`posix::foreign`). First the folder is there, then
+  `/proc/locks` is asked; C locks first, then looks for the journal: one of the
+  two sees the other. The library's own journal is a file in the folder, and its
+  name says which file's it is (its number and when it was made, the folder's,
+  and the database's count of changes), so a database, its copy and the backup
+  that takes its place are told apart after a crash. Every process that relies on
+  the folder has a shared `flock` on it, and the last removes it. A journal that C
+  left is taken into such a folder in one step, by a link that is renamed over
+  the journal (`app.db-journal` leads to the folder `app.db-ox-jrn0` then); what
+  has `-ox-` in its name so and nothing leads to was left by a crash in that step,
+  and nobody needs it. With the feature `byte_range_locks` the lock
+  is `nix`'s `F_OFD_*` there, for the range, and a folder that was left makes way.
+  On Windows `std`'s lock is
   `LockFileEx`, of the whole file too, and keeps every other handle from its
   bytes, the process's own ones too. So a process has one handle for a file
   (`posix::Open`), whichever instances use it; that two handles are one file's

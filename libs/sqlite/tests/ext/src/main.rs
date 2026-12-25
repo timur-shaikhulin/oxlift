@@ -296,8 +296,7 @@ const SEEN_BY_C: bool = cfg!(not(target_os = "linux")) || cfg!(feature = "byte_r
 /// guard in the place of the journal. On Windows it cannot read a byte of a file
 /// that is locked whole, and tries that before it asks for a lock.)
 const C_REFUSED: &str = match (SEEN_BY_C, WHOLE) {
-    (false, _) => "unable to open database file",
-    (_, true) => "disk I/O error",
+    (false, _) | (_, true) => "disk I/O error",
     _ => "database is locked",
 };
 /// Whether a lock is Windows' of the whole file.
@@ -382,7 +381,7 @@ fn cmd_c_beside(dir: &Path, c_shell: &Path) {
         assert_eq!(text(&ox, "SELECT count(*) || ' ' || sum(who = 'ox') FROM t").unwrap(), "63 61");
         let n = text(&ox, "SELECT count(*) || '' FROM t").unwrap();
         drop(ox);
-        for end in ["-wal", "-shm", "-journal", "-journal-ox"] {
+        for end in ["-wal", "-shm", "-journal"] {
             assert!(fs::symlink_metadata(beside(end)).is_err(), "{mode}: {end} was left");
         }
         assert_eq!(run_c_shell(c_shell, &db, "SELECT count(*) FROM t; PRAGMA integrity_check;"), format!("{n}\nok"));
@@ -454,18 +453,22 @@ fn cmd_c_beside(dir: &Path, c_shell: &Path) {
         child.kill().unwrap();
         child.wait().unwrap();
         let journal = dir.join(format!("killed-{by}.db-journal"));
-        let own = dir.join(format!("killed-{by}.db-journal-ox"));
+        let folder = dir.join(format!("killed-{by}.db-folder"));
         if !SEEN_BY_C {
             assert!(run_c_shell_err(c_shell, &db, "SELECT count(*) FROM t;").contains(C_REFUSED));
             if by == "hand" {
-                fs::rename(&own, &journal).unwrap();
+                // (as the README says)
+                fs::rename(&journal, &folder).unwrap();
+                let own = fs::read_dir(&folder).unwrap().next().unwrap().unwrap().path();
+                fs::rename(own, &journal).unwrap();
+                fs::remove_dir(&folder).unwrap();
             }
         }
         if by == "ox" {
             assert_eq!(text(&Connection::open(&db).unwrap(), "SELECT count(*) || '' FROM t").unwrap(), "500");
         }
         assert_eq!(run_c_shell(c_shell, &db, "SELECT count(*) FROM t; PRAGMA integrity_check;"), "500\nok", "{by}");
-        assert!(fs::symlink_metadata(&journal).is_err() && fs::symlink_metadata(&own).is_err(), "{by}");
+        assert!(fs::symlink_metadata(&journal).is_err(), "{by}");
     }
     println!("c_beside: WAL and rollback journal, {}", if SEEN_BY_C { "locks C sees" } else { "std's locks" });
 }

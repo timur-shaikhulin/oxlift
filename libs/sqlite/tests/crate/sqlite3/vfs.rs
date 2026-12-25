@@ -600,12 +600,14 @@ fn child_reader() {
 }
 
 /// Where the journal of a database is now: on Linux, while the database is
-/// used, its name is a link that keeps other programs out, and the journal has
-/// another one.
+/// used, its name is a folder that keeps other programs out, and the journal is
+/// in that, if there is one.
 fn journal_of(db: &std::path::Path) -> std::path::PathBuf {
-    let named = |end: &str| std::path::PathBuf::from(format!("{}{end}", db.display()));
-    let link = std::fs::symlink_metadata(named("-journal")).is_ok_and(|md| md.is_symlink());
-    named(if link { "-journal-ox" } else { "-journal" })
+    let at = std::path::PathBuf::from(format!("{}-journal", db.display()));
+    match std::fs::read_dir(&at) {
+        Ok(mut all) => all.next().map_or(at.join("none"), |e| e.unwrap().path()),
+        Err(_) => at,
+    }
 }
 
 // (Windows lets nobody copy a file that is locked whole)
@@ -629,7 +631,8 @@ fn a_crashed_transaction_is_not_read_beside_another_reader() {
     exec(&mut l, db, c"CREATE TABLE t(b, c); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000) INSERT INTO t SELECT '', randomblob(300) FROM n");
     // what a crash in the middle of a transaction leaves
     exec(&mut l, db, c"PRAGMA cache_size = 10; BEGIN; UPDATE t SET b = 'x'");
-    let crashed = (std::fs::read(&file).unwrap(), std::fs::read(journal_of(&file)).unwrap());
+    let journal = journal_of(&file);
+    let crashed = (std::fs::read(&file).unwrap(), std::fs::read(&journal).unwrap());
     exec(&mut l, db, c"ROLLBACK");
     assert!(!journal_of(&file).exists());
     assert_ne!(std::fs::read(&file).unwrap(), crashed.0);
@@ -646,7 +649,8 @@ fn a_crashed_transaction_is_not_read_beside_another_reader() {
     let mut said = BufReader::new(child.stdout.take().unwrap()).lines();
     assert!(said.any(|l| l.unwrap().contains("READING")));
     std::fs::OpenOptions::new().write(true).open(&file).unwrap().write_all(&crashed.0).unwrap();
-    std::fs::write(journal_of(&file), &crashed.1).unwrap();
+    // (the folder is there again, for the other reader)
+    std::fs::write(&journal, &crashed.1).unwrap();
 
     let sql = c"SELECT sum(length(b)) FROM t";
     let db = l.sqlite3_open_v2(&path, rw, Some("unix")).unwrap();
