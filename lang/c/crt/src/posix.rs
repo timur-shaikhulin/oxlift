@@ -959,8 +959,10 @@ pub(super) mod foreign {
         Some(at.into())
     }
 
+    #[cfg(feature = "host")]
     #[cfg(test)]
     mod tests {
+        // (they lock as C does, which std cannot: with nix, by `host`)
         use super::*;
 
         /// A folder of the test's own with a database `a` of a page whose count
