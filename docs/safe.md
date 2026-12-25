@@ -223,9 +223,12 @@ things under one name are kept apart or are an error too. The gate
   had removed them: they are made again. (A database without pages does not keep C
   out in the journal modes `MEMORY` and `OFF`. So each lock to write looks for
   C's locks then, and after that whether there are pages: who had read that
-  there are none is refused, SQLITE_BUSY, until its transaction has ended. What
-  is left is C coming between that look at the lock for the commit and the first
-  page written.) A journal that C
+  there are none is refused, SQLITE_BUSY, until its transaction has ended. The
+  same is looked at each time its journal has been synced, which takes
+  milliseconds after the last lock: that sync fails then, before SQLite writes the
+  database, and the journal, by which the pages would be rolled back to none, is
+  emptied. What is left is C coming between that look and the first page
+  written.) A journal that C
   left is taken into such a folder in one step, by a link that is renamed over
   the journal (`app.db-journal` leads to the folder `app.db-ox-jrn0` then); what
   has `-ox-` in its name so and nothing leads to was left by a crash in that step,

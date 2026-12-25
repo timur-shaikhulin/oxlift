@@ -176,9 +176,11 @@ Each runs with `cargo run --example NAME` in the crate's folder.
   - It does not work in a folder your program may not write to: there another
     program is only refused if it has the file locked first. Nor does it stop a
     program that writes to a file without pages with `journal_mode=MEMORY` or
-    `OFF`: a transaction that had begun here is refused after that ("database is
-    locked": roll it back and begin again), so nothing is lost, unless the
-    program comes in the moment in which this crate begins to write the file.
+    `OFF`: a transaction that had begun here fails after that ("database is
+    locked", or "disk I/O error" if the program came during the commit: roll it
+    back and begin again), so nothing is lost. Only a program that comes between
+    this crate's last look and its first write to the file, some microseconds
+    later, is not seen: one of the two commits is lost then.
   - A connection opened read-only, or with `vfs=unix`, has the folder only while
     it reads or writes. The lock is on the whole file, and a connection that
     can write takes it for itself even to read: processes with this crate read
