@@ -2092,6 +2092,7 @@ mod tests {
         posix::close(a.mem, a.core, a2);
         assert_eq!(lock(&mut b, b1, libc::F_RDLCK), 0);
         assert_eq!(lock(&mut b, b1, libc::F_UNLCK), 0);
+        posix::close(b.mem, b.core, b1);
         drop(b);
         std::fs::remove_file(&path).unwrap();
     }
@@ -3682,6 +3683,11 @@ mod tests {
             assert_eq!(map(&mut c, 32768).addr(), u64::MAX, "{case}");
             assert!(holds(&shm, &[7; 5000]));
         }
+        // (Windows neither renames nor removes a database that is open)
+        if cfg!(windows) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
         // a database moved, and a new one by its name: each its own index
         let mut old = indexed(&db, &shm);
         assert_eq!(lock(&mut old, F_SETLK, F_RDLCK, 128, 1), Ok(F_RDLCK));
@@ -3982,7 +3988,8 @@ mod tests {
             assert_eq!(posix::fstat(m.mem, m.core, i.2, st), 0);
             m.ld::<u64>(st.add(8))
         };
-        let (a, b, c) = (dir.join("a"), dir.join("b"), dir.join("c"));
+        // (journals: a database that is open cannot be renamed)
+        let [a, b, c] = ["a-journal", "b-journal", "c-journal"].map(|n| dir.join(n));
         std::fs::write(&a, b"a").unwrap();
         std::thread::sleep(std::time::Duration::from_millis(50));
         std::fs::write(&b, b"b").unwrap();
@@ -3993,6 +4000,35 @@ mod tests {
         assert_ne!(id(&mut opened(&c, libc::O_RDWR, false)), id(&mut open));
         drop(open);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A database that is open is neither deleted nor renamed, as with SQLite's
+    /// own code for Windows; the files its Unix code deletes while they are open
+    /// are (ox-sqlite issue 184).
+    #[cfg(windows)]
+    #[test]
+    fn an_open_database_stays() {
+        let dir = std::env::temp_dir().join(format!("crt-stays-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for flags in [libc::O_RDWR | libc::O_CREAT, libc::O_RDWR, libc::O_RDONLY] {
+            let db = dir.join("a.db");
+            let open = opened(&db, flags, false);
+            for r in [std::fs::remove_file(&db), std::fs::rename(&db, dir.join("b.db"))] {
+                // (ERROR_SHARING_VIOLATION)
+                assert_eq!(r.unwrap_err().raw_os_error(), Some(32));
+            }
+            assert!(db.exists());
+            drop(open);
+            std::fs::rename(&db, dir.join("b.db")).unwrap();
+            std::fs::rename(dir.join("b.db"), &db).unwrap();
+        }
+        for (name, flags) in [("a.db-journal", 0), ("a.db-wal", 0), ("a.db-shm", 0), ("a.db-mj0123AB9CD", 0), ("etilqs_1", libc::O_EXCL)] {
+            let open = opened(&dir.join(name), libc::O_RDWR | libc::O_CREAT | flags, false);
+            std::fs::remove_file(dir.join(name)).unwrap();
+            drop(open);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// What an instance closed has no handle left, whatever others open

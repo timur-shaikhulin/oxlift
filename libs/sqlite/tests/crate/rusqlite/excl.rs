@@ -2244,8 +2244,8 @@ const IOERR_LOCK: i32 = 3850;
 /// Databases at names that others had before, all in WAL mode, with
 /// connections that are older than their files' names: each connection has
 /// its own database's rows, as in SQLite.
-// (Windows lets nobody copy a file that is locked whole)
-#[cfg(any(not(windows), feature = "byte_range_locks"))]
+// (Windows neither renames nor removes a database that is open)
+#[cfg(not(windows))]
 #[test]
 fn a_database_moved_and_a_new_one_by_its_name() -> Result<()> {
     let wal = |c: &Connection, x: &str| c.query_row(&format!("PRAGMA {x}.journal_mode=WAL"), [], |r| r.get::<_, String>(0));
@@ -2338,6 +2338,8 @@ fn a_database_moved_and_a_new_one_by_its_name() -> Result<()> {
 /// them, are removed and made anew, at random, while connections of every
 /// age write, read and check point: each reads what was committed to the
 /// database it has opened, whatever is at its name now.
+// (Windows neither renames nor removes a database that is open)
+#[cfg(not(windows))]
 #[test]
 fn names_at_random() -> Result<()> {
     let d = dir("names-random");

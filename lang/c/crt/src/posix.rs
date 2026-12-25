@@ -5531,6 +5531,18 @@ mod plat {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     const FILE_SHARE_ALL: u32 = 1 | 2 | 4; // FILE_SHARE_READ | WRITE | DELETE
+    const FILE_SHARE_DELETE: u32 = 4;
+
+    /// How a file is opened: a database so that nobody deletes or renames it
+    /// meanwhile, as SQLite does on Windows (ox-sqlite issue 184). Its Unix code,
+    /// which this is, deletes files that are open: those it makes itself, a
+    /// temporary one or a super-journal, and by their names those by a database.
+    fn share_of(p: &Path, made: bool) -> u32 {
+        let name = p.file_name().unwrap_or_default().to_string_lossy();
+        let is_super = name.rsplit_once("-mj").is_some_and(|(_, n)| n.len() == 9);
+        let goes = made || is_super || ["-journal", "-wal", "-shm"].iter().any(|end| name.ends_with(end));
+        if goes { FILE_SHARE_ALL } else { FILE_SHARE_ALL & !FILE_SHARE_DELETE }
+    }
 
     fn canonical_key(p: &Path) -> String {
         let norm = if let Ok(c) = std::fs::canonicalize(p) {
@@ -5969,6 +5981,7 @@ mod plat {
         let is_excl = (flags & abi::O_CREAT) != 0 && (flags & abi::O_EXCL) != 0;
         let is_creat = (flags & abi::O_CREAT) != 0;
         let is_trunc = (flags & abi::O_TRUNC) != 0;
+        let share = share_of(&host, is_excl);
 
         // The shared handle is writable where it can be, also for a read-only
         // logical fd (which refuses writes itself): a later read-write one
@@ -5976,13 +5989,13 @@ mod plat {
         let both = if want_write || is_creat || is_trunc {
             None
         } else {
-            std::fs::OpenOptions::new().read(true).write(true).share_mode(FILE_SHARE_ALL).open(&host).ok()
+            std::fs::OpenOptions::new().read(true).write(true).share_mode(share).open(&host).ok()
         };
         let handle_writable = want_write || both.is_some();
         let mut o = std::fs::OpenOptions::new();
         // Always open with read permission when writing so shared handles can serve
         // later read-only logical fds on the same file inside this Core.
-        o.read(want_read || want_write).write(want_write).share_mode(FILE_SHARE_ALL);
+        o.read(want_read || want_write).write(want_write).share_mode(share);
         if is_excl {
             o.create_new(true);
         } else if is_creat {

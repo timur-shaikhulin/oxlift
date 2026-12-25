@@ -243,6 +243,54 @@ fn a_file_has_the_name_windows_gives_it() -> Result<()> {
     Ok(())
 }
 
+/// On Windows nobody removes or renames a database that is open, as with
+/// SQLite's own code for it (ox-sqlite issue 184). What SQLite itself removes
+/// while it is open goes all the same: journals, logs, temporary files.
+#[cfg(windows)]
+#[test]
+fn windows_keeps_a_database_that_is_open() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("ox-open-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let [a, b, away] = ["a.db", "b.db", "away.db"].map(|n| dir.join(n));
+    for mode in ["DELETE", "TRUNCATE", "PERSIST", "WAL"] {
+        let db = Connection::open(&a)?;
+        db.execute("ATTACH ?1 AS b", [b.to_str().unwrap()])?;
+        db.execute_batch(&format!("PRAGMA main.journal_mode={mode}; PRAGMA b.journal_mode={mode}; PRAGMA temp_store=FILE; PRAGMA cache_size=5"))?;
+        let other = Connection::open(&a)?;
+        // both files in one commit, a table larger than the cache, a sort, a rollback
+        db.execute_batch(
+            "BEGIN; CREATE TABLE main.t(a); CREATE TABLE b.t(a);
+             WITH n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<300) INSERT INTO main.t SELECT randomblob(900) FROM n;
+             INSERT INTO b.t SELECT a FROM main.t; COMMIT;
+             CREATE TEMP TABLE s AS SELECT a FROM main.t ORDER BY a; DROP TABLE s;
+             BEGIN; DELETE FROM main.t; DELETE FROM b.t; ROLLBACK; VACUUM",
+        )?;
+        for file in [&a, &b] {
+            // (ERROR_SHARING_VIOLATION)
+            assert_eq!(std::fs::remove_file(file).unwrap_err().raw_os_error(), Some(32), "{mode}");
+            assert_eq!(std::fs::rename(file, &away).unwrap_err().raw_os_error(), Some(32), "{mode}");
+        }
+        db.execute_batch("INSERT INTO main.t VALUES (1); INSERT INTO b.t VALUES (1)")?;
+        assert_eq!(other.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0))?, 301);
+        if mode == "PERSIST" {
+            db.execute_batch("PRAGMA main.journal_mode=DELETE; PRAGMA b.journal_mode=DELETE")?;
+        }
+        drop((db, other));
+        let mut left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        // (a journal of the mode TRUNCATE stays, empty)
+        left.retain(|n| !(mode == "TRUNCATE" && n.ends_with("-journal")));
+        assert_eq!(left, ["a.db", "b.db"], "{mode}");
+        std::fs::rename(&a, &away).unwrap();
+        for e in std::fs::read_dir(&dir).unwrap() {
+            std::fs::remove_file(e.unwrap().path()).unwrap();
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    Ok(())
+}
+
 #[test]
 fn files_and_flags() -> Result<()> {
     let dir = std::env::temp_dir().join(format!("ox-sqlite-level2-{}", std::process::id()));
