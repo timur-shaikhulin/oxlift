@@ -295,6 +295,10 @@ asks for it, but `modern-full` and `bundled-full` turn it on.
 - In a debug build, an expression nested a few hundred levels deep needs
   more stack than a thread's usual 2 MB: give the thread more, or build
   the engine with `opt-level = 1` (`[profile.dev.package.ox-sqlite]`).
+- In a release build too, a `LIKE` or `GLOB` pattern with more than about 8,000
+  `%` or `*` overflows a stack of 2 MB, which ends the program (SQLite's C: with
+  about twice as many). If others give your program its patterns, lower the
+  limit: `set_limit(Limit::SQLITE_LIMIT_LIKE_PATTERN_LENGTH, 5000)`.
 - Its dependencies: ox-sqlite, at the exact version it was generated with,
   two small iterator crates (`fallible-iterator`,
   `fallible-streaming-iterator`) and `bitflags`, as rusqlite has them, plus

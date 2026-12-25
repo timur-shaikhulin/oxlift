@@ -257,6 +257,11 @@ an FTS5 tokenizer and a page cache written in safe Rust.
 - In a debug build, an expression nested a few hundred levels deep needs
   more stack than a thread's usual 2 MB: give the thread more, or build
   the engine with `opt-level = 1` (`[profile.dev.package.ox-sqlite]`).
+- In a release build too, a `LIKE` or `GLOB` pattern with more than about 8,000
+  `%` or `*` overflows a stack of 2 MB, which ends the program (SQLite's C: with
+  about twice as many). If others give your program its patterns, lower the
+  limit with `sqlite3_limit` (SQLITE_LIMIT_LIKE_PATTERN_LENGTH), to 5,000 bytes
+  for example.
 - Self-contained: the safe runtime (`crt`) is folded inside `src/crt/` (with
   its Linux x86-64 guest ABI mapping in `src/crt/linux_abi.rs`). Only
   `jiff-tzdb` (local time) on Windows is required.
