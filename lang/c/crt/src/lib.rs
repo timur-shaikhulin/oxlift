@@ -5479,6 +5479,99 @@ mod tests {
         }
     }
 
+    /// Who opens a database's log finds that it is the one the others have open,
+    /// also while they write and read it.
+    #[test]
+    fn a_log_in_use_is_opened() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        let _p = processes();
+        let db = std::env::temp_dir().join(format!("crt-busy-log-{}", std::process::id()));
+        let wal = std::path::PathBuf::from(format!("{}-wal", db.display()));
+        let flags = libc::O_RDWR | libc::O_CREAT;
+        let open_log = || {
+            let mut i = opened(&db, flags, false);
+            let m = &mut M { mem: &mut i.0, core: &mut i.1.core };
+            let name = m.new_cstr(&posix::from_host_path(&wal));
+            let va = m.malloc(8);
+            m.st(va, 0o600i32);
+            i.2 = posix::open(m.mem, m.core, name, flags, va);
+            let e = m.ld::<i32>(m.errno());
+            (i, e)
+        };
+        let mut users: Vec<_> = (0..3).map(|_| open_log().0).collect();
+        assert!(users.iter().all(|u| u.2 >= 0));
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for (n, u) in users.iter_mut().enumerate() {
+                let stop = &stop;
+                s.spawn(move || {
+                    let m = &mut M { mem: &mut u.0, core: &mut u.1.core };
+                    let buf = m.malloc(4096);
+                    for k in 0.. {
+                        if stop.load(Relaxed) {
+                            break;
+                        }
+                        let at = k % 1000 * 4096;
+                        if n == 0 {
+                            assert_eq!(posix::pwrite64(m.mem, m.core, u.2, buf, 4096, at), 4096);
+                        } else {
+                            assert!(posix::pread64(m.mem, m.core, u.2, buf, 4096, at) >= 0);
+                        }
+                    }
+                });
+            }
+            let refused: Vec<_> = (0..2000).filter_map(|n| Some(open_log()).filter(|(i, _)| i.2 < 0).map(|(_, e)| (n, e))).collect();
+            stop.store(true, Relaxed);
+            assert!(refused.is_empty(), "{} {:?}", refused.len(), &refused[..refused.len().min(5)]);
+        });
+        drop(users);
+        let _ = (std::fs::remove_file(&wal), std::fs::remove_file(&db));
+    }
+
+    /// Who opens a database's log finds that it is the one the others have open,
+    /// also while they write and read it.
+    #[test]
+    fn probe_others() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        let _p = processes();
+        let db = std::env::temp_dir().join(format!("crt-busy-other-{}", std::process::id()));
+        let wal = std::path::PathBuf::from(format!("{}-wal", db.display()));
+        let flags = libc::O_RDWR | libc::O_CREAT;
+        let open_log = || {
+            let mut i = opened(&db, flags, false);
+            let m = &mut M { mem: &mut i.0, core: &mut i.1.core };
+            let name = m.new_cstr(&posix::from_host_path(&wal));
+            let va = m.malloc(8);
+            m.st(va, 0o600i32);
+            i.2 = posix::open(m.mem, m.core, name, flags, va);
+            let e = m.ld::<i32>(m.errno());
+            (i, e)
+        };
+        let mut users: Vec<_> = (0..3).map(|_| open_log().0).collect();
+        assert!(users.iter().all(|u| u.2 >= 0));
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for n in 0..3 {
+                let (stop, wal) = (&stop, &wal);
+                s.spawn(move || {
+                    use std::io::{Read, Seek, Write};
+                    let mut f = std::fs::OpenOptions::new().read(true).write(true).open(wal).unwrap();
+                    let mut b = [0u8; 4096];
+                    for k in 0u64.. {
+                        if stop.load(Relaxed) { break; }
+                        f.seek(std::io::SeekFrom::Start(k % 1000 * 4096)).unwrap();
+                        if n == 0 { f.write_all(&b).unwrap(); } else { let _ = f.read(&mut b).unwrap(); }
+                    }
+                });
+            }
+            let refused: Vec<_> = (0..300).filter_map(|n| Some(open_log()).filter(|(i, _)| i.2 < 0).map(|(_, e)| (n, e))).collect();
+            stop.store(true, Relaxed);
+            assert!(refused.is_empty(), "{} {:?}", refused.len(), &refused[..refused.len().min(5)]);
+        });
+        drop(users);
+        let _ = (std::fs::remove_file(&wal), std::fs::remove_file(&db));
+    }
+
     /// The system is asked about few of the logs that were left, however many
     /// there are (ox-sqlite issue 122).
     #[cfg(unix)]

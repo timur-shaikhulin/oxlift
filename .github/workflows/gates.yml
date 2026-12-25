@@ -1,212 +1,27 @@
-# The gates of oxlift for a pull request: its image is built (LLVM only when
-# the patch, a rule or a pin changed, through sccache), and every gate runs
-# in it, a group a machine (images/gates.sh). The crates it makes are then
-# checked on Windows, macOS and Linux ARM64 (images/crates.sh). The last job,
-# "Gates passed", is the one to wait for before a merge.
-#
-# When a gate fails, the run's artifact gates-GROUP has its logs and, where
-# a gate compares with a committed file, expected.diff: that file with this
-# translator, for `git apply`, if the change is meant.
+# A throwaway: two tests of the runtime on real Windows, before and after a change.
 name: gates
 on:
-  pull_request:
   workflow_dispatch:
 permissions:
   contents: read
-concurrency:
-  group: gates-${{ github.ref }}
-  cancel-in-progress: true
 jobs:
-  image:
-    name: The image
-    runs-on: ubuntu-24.04
-    timeout-minutes: 180
-    outputs:
-      code: ${{ steps.what.outputs.code }}
-      groups: ${{ steps.groups.outputs.groups }}
+  probe:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        code: [before, after]
+    defaults:
+      run:
+        shell: bash
+        working-directory: lang/c/crt
     steps:
       - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-      - name: What changed
-        id: what
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-        run: |
-          code=true
-          # (texts only: no gate reads them, but README.md, which shows an example)
-          if [ -n "$BASE" ] && ! git diff --name-only "$BASE"...HEAD | grep -qvE '^(docs/|CONTRIBUTING\.md$|CITATION\.cff$|VERSION$)'; then code=false; fi
-          echo "code=$code" >> "$GITHUB_OUTPUT"; echo "the gates run: $code"
-      - name: No more unsafe under the crates than before
-        # (libs/*/unsafe.txt, core/no_unsafe.py: the lists only get shorter)
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-        run: |
-          [ -n "$BASE" ] || exit 0
-          for f in $(git ls-tree -r --name-only "$BASE" -- libs | grep '/unsafe\.txt$'); do
-            [ -f "$f" ] || { echo "$f is gone"; exit 1; }
-            git show "$BASE:$f" > "$RUNNER_TEMP/before.txt"
-            echo "$f"; python3 core/no_unsafe.py shorter "$RUNNER_TEMP/before.txt" "$f"
-          done
-      - name: The groups
-        id: groups
-        run: echo "groups=$(./oxlift test --groups | python3 -c 'import json,sys; print(json.dumps(["oxlift"] + sys.stdin.read().split()))')" >> "$GITHUB_OUTPUT"
-      - name: Room for LLVM's build
-        if: steps.what.outputs.code == 'true'
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
-          df -h /
-      - name: The long stages' contexts
-        if: steps.what.outputs.code == 'true'
-        run: images/context.sh
-      - name: sccache's store, GitHub's cache
-        # (as images.yml: a build secret, in no layer and in no log)
-        if: steps.what.outputs.code == 'true'
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const e = process.env
-            if (e.ACTIONS_RUNTIME_TOKEN) core.setSecret(e.ACTIONS_RUNTIME_TOKEN)
-            require('fs').writeFileSync(e.RUNNER_TEMP + '/sccache.env', e.ACTIONS_RESULTS_URL && e.ACTIONS_RUNTIME_TOKEN ? [
-              'SCCACHE_GHA_ENABLED=on', 'ACTIONS_CACHE_SERVICE_V2=on',
-              'ACTIONS_RESULTS_URL=' + e.ACTIONS_RESULTS_URL, 'ACTIONS_RUNTIME_TOKEN=' + e.ACTIONS_RUNTIME_TOKEN, ''].join('\n') : '', { mode: 0o600 })
-      - uses: docker/setup-buildx-action@v3
-        if: steps.what.outputs.code == 'true'
-      - name: The gates' image
-        if: steps.what.outputs.code == 'true'
-        uses: docker/build-push-action@v6
-        env:
-          DOCKER_BUILD_RECORD_UPLOAD: false
-        with:
-          context: .
-          file: images/Dockerfile
-          target: gates
-          secret-files: sccache=${{ runner.temp }}/sccache.env
-          cache-from: type=registry,ref=ghcr.io/timur-shaikhulin/oxlift-build-cache:llvm
-          build-args: |
-            VERSION=0.0.0
-            REVISION=${{ github.sha }}
-          tags: oxlift-gates:here
-          outputs: type=docker,dest=${{ runner.temp }}/image.tar
-      - name: Packed for the other machines
-        if: steps.what.outputs.code == 'true'
-        run: zstd -T0 -3 --rm -q "$RUNNER_TEMP/image.tar" && ls -lh "$RUNNER_TEMP/image.tar.zst"
-      - uses: actions/upload-artifact@v4
-        if: steps.what.outputs.code == 'true'
-        with:
-          name: image
-          path: ${{ runner.temp }}/image.tar.zst
-          compression-level: 0
-          retention-days: 1
-
-  gates:
-    name: Gates, ${{ matrix.group }}
-    needs: image
-    if: needs.image.outputs.code == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        group: ${{ fromJSON(needs.image.outputs.groups) }}
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: image
-          path: ${{ runner.temp }}
-      - name: The image
-        run: zstd -dc "$RUNNER_TEMP/image.tar.zst" | docker load && rm "$RUNNER_TEMP/image.tar.zst" && df -h /
-      - name: Gates
-        run: |
-          mkdir -p out
-          docker run --rm --security-opt seccomp=unconfined -v "$PWD/out:/out" --entrypoint /opt/oxlift/src/images/gates.sh \
-            oxlift-gates:here ${{ matrix.group }} /out
-      - name: The logs, and the compared files as this translator makes them
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: gates-${{ matrix.group }}
-          path: out
-          if-no-files-found: ignore
-          retention-days: 7
-
-  crates:
-    name: The crates, for the other platforms
-    needs: image
-    if: needs.image.outputs.code == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: image
-          path: ${{ runner.temp }}
       - run: |
-          zstd -dc "$RUNNER_TEMP/image.tar.zst" | docker load && rm "$RUNNER_TEMP/image.tar.zst"
-          mkdir -p out
-          docker run --rm -v "$PWD/out:/out" --entrypoint /opt/oxlift/src/images/crates.sh oxlift-gates:here /out
-          sudo chown -R "$USER" out && tar -C out -czf crates.tar.gz .
-      - uses: actions/upload-artifact@v4
-        with:
-          name: crates
-          path: crates.tar.gz
-          compression-level: 0
-          retention-days: 1
-
-  platform:
-    # What library.yml runs in the library's repository, before the change is
-    # there (sqllogictest's shards and the minimum Rust are left to it). The
-    # first change that only this would have seen: ox-sqlite's pull request 68.
-    # (macOS on one runner: GitHub is often short of them; a job it had no
-    # machine for is started again by retry-gates.yml)
-    name: ${{ matrix.p.name }}, ${{ matrix.p.checks }}
-    needs: crates
-    runs-on: ${{ matrix.p.os }}
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        p:
-          - { name: Windows x86-64, os: windows-2025, checks: "crate" }
-          - { name: Windows x86-64, os: windows-2025, checks: "rusqlite-api safe-ext" }
-          - { name: Linux x86-64, os: ubuntu-24.04, checks: "musl" }
-          - { name: Linux ARM64, os: ubuntu-24.04-arm, checks: "crate" }
-          - { name: Linux ARM64, os: ubuntu-24.04-arm, checks: "musl" }
-          - { name: Linux ARM64, os: ubuntu-24.04-arm, checks: "rusqlite-api safe-ext" }
-          - { name: macOS ARM64, os: macos-15, checks: "crate rusqlite-api safe-ext" }
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: crates
-      - name: The checks
-        shell: bash
-        env:
-          CHECKS: ${{ matrix.p.checks }}
-        run: |
-          PY=python3; "$PY" -c 'import sys' > /dev/null 2>&1 || PY=python
-          mkdir lib && tar -C lib -xzf crates.tar.gz && cd lib
-          v=$(sed -nE 's/^RUSTC_VERSION=([^ #]+).*/\1/p' platform/toolchain.lock)
-          rustup toolchain install "$v" --profile minimal && rustup default "$v"
-          rustup target add i686-unknown-linux-gnu --toolchain "$v" || true
-          [ "$CHECKS" = musl ] && rustup target add "$(uname -m)-unknown-linux-musl" --toolchain "$v"
-          bad=0
-          for c in $CHECKS; do
-            echo "::group::$c"
-            if "$PY" platform/platform_gates.py "$c"; then echo "::endgroup::"; echo "PASS $c"
-            else echo "::endgroup::"; echo "::error::FAIL $c"; bad=1; fi
-          done
-          exit $bad
-
-  passed:
-    name: Gates passed
-    if: always()
-    needs: [image, gates, crates, platform]
-    runs-on: ubuntu-24.04
-    steps:
-      - run: |
-          [ "${{ needs.image.result }}" = success ] || { echo "the image: ${{ needs.image.result }}"; exit 1; }
-          [ "${{ needs.image.outputs.code }}" = false ] && { echo "texts only: no gate to run"; exit 0; }
-          [ "${{ needs.gates.result }}" = success ] || { echo "the gates: ${{ needs.gates.result }}"; exit 1; }
-          [ "${{ needs.crates.result }} ${{ needs.platform.result }}" = "success success" ] ||
-            { echo "the other platforms: ${{ needs.crates.result }}, ${{ needs.platform.result }}"; exit 1; }
-          echo "every gate passed"
+          [ "${{ matrix.code }}" = after ] || cp src/posix.old src/posix.rs
+          cargo test --release --no-default-features --no-run 2>&1 | tail -3
+          fsutil behavior query disablelastaccess || true
+          for t in a_log_in_use probe_others; do for n in 1 2 3 4 5; do
+            cargo test --release --no-default-features -- $t 2>&1 | grep -E "^test tests|panicked|^[0-9]+ \[|finished in" | head -4
+          done; done

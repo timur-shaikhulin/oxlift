@@ -125,7 +125,8 @@ impl Open {
         self.handle().0
     }
     fn read_at(&self, buf: &mut [u8], at: u64) -> Result<usize, i32> {
-        // (held: nobody reads while `State::alone` has given the lock up)
+        // (held: nobody reads while `State::alone` has given the lock up, or
+        // `plat::known` asks which file it is)
         let file = self.file.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.lost.load(std::sync::atomic::Ordering::Acquire) {
             return Err(abi::EIO);
@@ -133,7 +134,13 @@ impl Open {
         std::os::windows::fs::FileExt::seek_read(&*file.0, buf, at).map_err(|e| errno_of(&e))
     }
     fn write_at(&self, buf: &[u8], at: u64) -> Result<usize, i32> {
-        std::os::windows::fs::FileExt::seek_write(&*self.file(), buf, at).map_err(|e| errno_of(&e))
+        // (held: nobody writes while `plat::known` asks which file it is)
+        let file = self.file.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::os::windows::fs::FileExt::seek_write(&*file.0, buf, at).map_err(|e| errno_of(&e))
+    }
+    fn set_len(&self, n: u64) -> Result<(), i32> {
+        let file = self.file.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        file.0.set_len(n).map_err(|e| errno_of(&e))
     }
 }
 
@@ -5912,12 +5919,17 @@ mod plat {
     /// But Windows gives a file that gets a name which another had just before
     /// that one's time, and a share may say another one later. So where none is
     /// found the system is asked.
+    /// Meanwhile the process neither reads nor writes the file, which would set
+    /// the times that tell: a connection could not open the log that others use.
     fn known(open: &mut Numbers, f: &File, p: &Path) -> Option<Arc<Open>> {
         open.1.retain(|(_, o)| o.strong_count() > 0);
         let made = created(f);
         let all = || open.1.iter().rev().filter_map(|(_, o)| o.upgrade());
         let likely = |o: &Arc<Open>| o.created == made || o.path == p;
-        let is = |o: &Arc<Open>| same(f, p, &o.file(), &o.path);
+        let is = |o: &Arc<Open>| {
+            let its = o.file.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+            same(f, p, &its.0, &o.path)
+        };
         all().filter(likely).find(is).or_else(|| all().filter(|o| !likely(o) && created(&o.file()) == made).find(is))
     }
 
@@ -6520,7 +6532,7 @@ mod plat {
             return fail(m, abi::EINVAL);
         }
         let r = match entry(&m.posix, fd) {
-            Ok((open, true)) => open.file().set_len(n as u64).map_err(|e| errno_of(&e)),
+            Ok((open, true)) => open.set_len(n as u64),
             _ => Err(abi::EBADF),
         };
         ret0(m, r)
