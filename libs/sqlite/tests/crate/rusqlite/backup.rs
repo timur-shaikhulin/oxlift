@@ -441,3 +441,218 @@ fn a_backup_in_a_transaction_follows_the_changes_of_others() -> Result<()> {
     let _ = std::fs::remove_dir_all(&d);
     Ok(())
 }
+
+/// A database is copied in pieces: neither side ever needs memory for all of
+/// it (ox-sqlite: one of 2 GiB could not be copied).
+#[test]
+fn a_copy_needs_little_memory() -> Result<()> {
+    let d = dir("memory");
+    // (a limit for each side: they are two libraries here, one in rusqlite)
+    let little = |c: &Connection| c.query_row("PRAGMA hard_heap_limit=8000000", [], |r| r.get::<_, i64>(0)).unwrap();
+    let from = open(&d.join("from.db"));
+    from.execute_batch(
+        "PRAGMA synchronous=off; CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<20000) INSERT INTO t SELECT i, zeroblob(1200) FROM n",
+    )?;
+    assert_eq!(little(&from), 8_000_000);
+    for pages in [-1, 1000, 100_000] {
+        let mut to = open(&d.join("to.db"));
+        to.execute_batch("PRAGMA synchronous=off")?;
+        little(&to);
+        {
+            let b = Backup::new(&from, &mut to)?;
+            while b.step(pages)? != Done {}
+            assert_eq!(b.progress().remaining, 0);
+            assert!(b.progress().pagecount > 6000);
+        }
+        assert_eq!(rows(&to), 20_000);
+        drop(to);
+        std::fs::remove_file(d.join("to.db")).unwrap();
+    }
+    drop(from);
+    std::fs::remove_dir_all(&d).unwrap();
+    Ok(())
+}
+
+/// A copy of more than one piece, by steps of any size, while the source
+/// changes: it is the source as it is at the end.
+#[test]
+fn pieces_and_changes() -> Result<()> {
+    let d = dir("pieces");
+    for (size, step) in [(512, 700), (65536, 20)] {
+        for (i, (from, file)) in kinds(&d, &format!("from-{size}-{step}")).into_iter().enumerate() {
+            let own = file.is_none();
+            if own || i == 0 {
+                from.execute_batch(&format!("PRAGMA page_size={size}"))?;
+            }
+            from.execute_batch(
+                "CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<3000) INSERT INTO t SELECT i, zeroblob(1100) FROM n",
+            )?;
+            let other = file.map(|f| open(&f));
+            for changes in [0, 2] {
+                let mut to = Connection::open_in_memory()?;
+                {
+                    let b = Backup::new(&from, &mut to)?;
+                    let mut n = 0;
+                    while b.step(step)? != Done {
+                        n += 1;
+                        if n <= changes {
+                            other.as_ref().unwrap_or(&from).execute("UPDATE t SET b=b||?1 WHERE a%500=1", [n])?;
+                        }
+                    }
+                }
+                let sum = |c: &Connection| c.query_row("SELECT count(*)||' '||sum(length(b))||' '||max(b) FROM t", [], |r| r.get::<_, String>(0)).unwrap();
+                assert_eq!((rows(&to), sum(&to)), (rows(&from), sum(&from)), "{size} {step} {i} {changes}");
+            }
+        }
+    }
+    std::fs::remove_dir_all(&d).unwrap();
+    Ok(())
+}
+
+/// A source without pages still has a page size, which a destination in
+/// memory cannot change to: refused, and nothing is lost there.
+#[test]
+fn a_source_without_pages_has_a_page_size() -> Result<()> {
+    let from = Connection::open_in_memory()?;
+    from.execute_batch("PRAGMA page_size=1024")?;
+    let mut to = Connection::open_in_memory()?;
+    to.execute_batch("CREATE TABLE t(a); INSERT INTO t VALUES(1)")?;
+    let e = Backup::new(&from, &mut to)?.step(-1).unwrap_err();
+    assert_eq!(e.to_string(), "attempt to write a readonly database");
+    assert_eq!(rows(&to), 1);
+    // (of the same page size: it is emptied)
+    from.execute_batch("PRAGMA page_size=4096")?;
+    assert_eq!(Backup::new(&from, &mut to)?.step(-1)?, Done);
+    assert_eq!(to.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get::<_, i64>(0))?, 0);
+    Ok(())
+}
+
+/// More than 2 GiB are copied, and by a step of a few pages as well
+/// (ox-sqlite issue 249).
+#[test]
+fn more_than_two_gib() -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    const PAGE: u64 = 65536;
+    const PAGES: u32 = (1 << 15) + 2;
+    let last = u64::from(PAGES - 1) * PAGE;
+    let d = dir("large");
+    let (file, copy) = (d.join("from.db"), d.join("to.db"));
+    let c = open(&file);
+    c.execute_batch("PRAGMA page_size=65536; CREATE TABLE t(x); INSERT INTO t VALUES (1), (2)")?;
+    drop(c);
+    // (pages of nothing are added to the file: they are quicker to make so)
+    let mut f = std::fs::OpenOptions::new().read(true).write(true).open(&file).unwrap();
+    f.set_len(last + PAGE).unwrap();
+    f.seek(SeekFrom::Start(28)).unwrap();
+    f.write_all(&PAGES.to_be_bytes()).unwrap();
+    f.seek(SeekFrom::Start(last)).unwrap();
+    f.write_all(b"the last page").unwrap();
+    drop(f);
+    let from = open(&file);
+    let mut to = open(&copy);
+    to.execute_batch("PRAGMA synchronous=off; PRAGMA journal_mode=off")?;
+    {
+        let b = Backup::new(&from, &mut to)?;
+        assert_eq!(step(&b, 5), (More, PAGES as i32 - 5, PAGES as i32));
+        assert_eq!(step(&b, -1), (Done, 0, PAGES as i32));
+    }
+    assert_eq!(to.query_row("SELECT sum(x) FROM t", [], |r| r.get::<_, i64>(0))?, 3);
+    drop((from, to));
+    let mut f = std::fs::File::open(&copy).unwrap();
+    assert_eq!(f.metadata().unwrap().len(), last + PAGE);
+    f.seek(SeekFrom::Start(last)).unwrap();
+    let mut b = [0; 13];
+    f.read_exact(&mut b).unwrap();
+    assert_eq!(&b, b"the last page");
+    drop(f);
+    std::fs::remove_dir_all(&d).unwrap();
+    Ok(())
+}
+
+/// About 3 MiB, which are three pieces.
+const PIECES: &str = "CREATE TABLE t(x); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<3000) INSERT INTO t SELECT zeroblob(1000) FROM n";
+
+/// Another connection reads or writes the destination: a step says that it is
+/// busy and leaves it as it was, and the same backup goes on when it is free.
+#[test]
+fn a_destination_in_use_is_waited_for() -> Result<()> {
+    let d = dir("busy-to");
+    for (i, (from, _)) in kinds(&d, "from").into_iter().enumerate() {
+        from.execute_batch(PIECES)?;
+        for (n, held) in ["BEGIN; SELECT * FROM t", "BEGIN IMMEDIATE", "BEGIN EXCLUSIVE"].into_iter().enumerate() {
+            let file = d.join(format!("to-{i}-{n}.db"));
+            let mut to = open(&file);
+            to.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (7)")?;
+            let other = open(&file);
+            other.execute_batch(held)?;
+            {
+                let b = Backup::new(&from, &mut to)?;
+                assert_eq!(b.step(300)?, Busy, "{i} {n}");
+                assert_eq!(b.step(-1)?, Busy, "{i} {n}");
+                assert_eq!(other.query_row("SELECT x FROM t", [], |r| r.get::<_, i64>(0))?, 7);
+                other.execute_batch("COMMIT")?;
+                assert_eq!(b.step(300)?, More, "{i} {n}");
+                // (from the first page on it is the backup's alone)
+                assert!(other.query_row("SELECT x FROM t", [], |_| Ok(())).unwrap_err().to_string().contains("locked"));
+                assert_eq!(b.step(-1)?, Done, "{i} {n}");
+            }
+            assert_eq!((rows(&to), rows(&other)), (3000, 3000));
+        }
+    }
+    std::fs::remove_dir_all(&d).unwrap();
+    Ok(())
+}
+
+/// A source in a shared cache is copied in pieces too, and follows what the
+/// cache's other connection commits between the steps.
+#[test]
+fn a_shared_cache_in_pieces() -> Result<()> {
+    let d = dir("shared");
+    let file = format!("file:{}?cache=shared", d.join("s.db").display()).replace('\\', "/");
+    for name in ["file:ox-backup-pieces?mode=memory&cache=shared", &file] {
+        let open = || Connection::open_with_flags(name, OpenFlags::default());
+        let (a, b) = (open()?, open()?);
+        a.execute_batch(PIECES)?;
+        let mut to = Connection::open_in_memory()?;
+        {
+            let backup = Backup::new(&b, &mut to)?;
+            assert_eq!(backup.step(300)?, More);
+            a.execute_batch("INSERT INTO t VALUES (zeroblob(5000)); UPDATE t SET x='y' WHERE rowid=1")?;
+            assert_eq!(backup.step(300)?, More);
+            a.execute_batch("BEGIN; INSERT INTO t VALUES (1)")?;
+            assert_eq!(backup.step(-1)?, Busy);
+            a.execute_batch("COMMIT")?;
+            assert_eq!(backup.step(-1)?, Done);
+        }
+        assert_eq!(rows(&to), 3002);
+        assert_eq!(to.query_row("SELECT x FROM t WHERE rowid=1", [], |r| r.get::<_, String>(0))?, "y");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+/// Both connections have the same file open: busy with a rollback journal, with
+/// a write-ahead log it is written as it is.
+#[test]
+fn a_file_onto_itself() -> Result<()> {
+    let d = dir("itself");
+    for mode in ["delete", "wal"] {
+        let file = d.join(format!("{mode}.db"));
+        let from = open(&file);
+        from.query_row(&format!("PRAGMA journal_mode={mode}"), [], |_| Ok(()))?;
+        from.execute_batch(PIECES)?;
+        let mut to = open(&file);
+        for pages in [-1, 300] {
+            let b = Backup::new(&from, &mut to)?;
+            let steps = [b.step(pages)?, b.step(pages)?];
+            assert_eq!(steps, if mode == "delete" { [Busy; 2] } else if pages < 0 { [Done; 2] } else { [More; 2] });
+        }
+        assert_eq!((rows(&from), rows(&to)), (3000, 3000), "{mode}");
+        to.execute_batch("INSERT INTO t VALUES (1)")?;
+        assert_eq!(rows(&from), 3001);
+    }
+    std::fs::remove_dir_all(&d).unwrap();
+    Ok(())
+}

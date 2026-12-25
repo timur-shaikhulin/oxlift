@@ -511,9 +511,6 @@ impl impl Send for OrderBy
 impl impl Send for OrderByIter
 impl impl Send for OwnedData
 impl impl Send for ParamsFromIter<_>
-impl impl Send for PreUpdateCase
-impl impl Send for PreUpdateNewValueAccessor
-impl impl Send for PreUpdateOldValueAccessor
 impl impl Send for PrepFlags
 impl impl Send for Progress
 impl impl Send for SharedData
@@ -581,9 +578,6 @@ impl impl Sync for OrderBy
 impl impl Sync for OrderByIter
 impl impl Sync for OwnedData
 impl impl Sync for ParamsFromIter<_>
-impl impl Sync for PreUpdateCase
-impl impl Sync for PreUpdateNewValueAccessor
-impl impl Sync for PreUpdateOldValueAccessor
 impl impl Sync for PrepFlags
 impl impl Sync for Progress
 impl impl Sync for SqlFnArg

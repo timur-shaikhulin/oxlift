@@ -450,6 +450,7 @@ OXLIFT_LIBRARY(sqlite) {
                            "src/trace.rs, src/busy.rs, src/wal.rs): the C function its method calls";
   fact(Rule::ApiLevel2, {"sqlite3_create_function_v2"},
        "create_function; CONSTRAINT_FUNCTION=SQLITE_CONSTRAINT_FUNCTION; "
+       "CONSTRAINT_FOREIGNKEY=SQLITE_CONSTRAINT_FOREIGNKEY; "
        "fn.SQLITE_UTF8=SQLITE_UTF8; fn.SQLITE_UTF16LE=SQLITE_UTF16LE; fn.SQLITE_UTF16BE=SQLITE_UTF16BE; "
        "fn.SQLITE_UTF16=SQLITE_UTF16; fn.SQLITE_DETERMINISTIC=SQLITE_DETERMINISTIC; "
        "fn.SQLITE_DIRECTONLY=SQLITE_DIRECTONLY; fn.SQLITE_SUBTYPE=SQLITE_SUBTYPE; fn.SQLITE_INNOCUOUS=SQLITE_INNOCUOUS; "
@@ -639,6 +640,16 @@ OXLIFT_LIBRARY(sqlite) {
        "starts a backup; its results; what tells that its source has changed, and the source's size; how a copy with a "
        "write-ahead log is read without shared memory", "rusqlite 0.43 (src/backup.rs); "
        "https://sqlite.org/pragma.html#pragma_data_version; https://sqlite.org/wal.html#use_of_wal_without_shared_memory");
+  fact(Rule::ApiLevel2, {"sqlite3_vfs_find"},
+       "vfs_find; vfs.NOTFOUND=SQLITE_NOTFOUND; vfs.CANTOPEN=SQLITE_CANTOPEN; vfs.READ_ERROR=SQLITE_IOERR_READ; "
+       "vfs.SHORT_READ=SQLITE_IOERR_SHORT_READ",
+       "whether the file system of a backup's pieces is there; the results of its methods", "https://sqlite.org/c3ref/io_methods.html");
+  fact(Rule::ApiLevel2, {"sqlite3_vfs_register"},
+       "vfs_register; ANY_SCHEMA_PRAGMA=\"PRAGMA writable_schema=ON\"; PAGE_SIZE_PRAGMA=\"PRAGMA page_size\"",
+       "the pages between a backup's two connections, as a file; how a database whose schema is damaged is read; the "
+       "page size of a database without pages",
+       "https://sqlite.org/c3ref/vfs_find.html; https://sqlite.org/pragma.html#pragma_writable_schema; "
+       "https://sqlite.org/pragma.html#pragma_page_size");
   fact(Rule::ApiLevel2, {"sqlite3_backup_step"}, "backup_step", "copies pages", rusqliteObj);
   fact(Rule::ApiLevel2, {"sqlite3_backup_finish"}, "backup_finish", "ends it", rusqliteObj);
   fact(Rule::ApiLevel2, {"sqlite3_backup_remaining"}, "backup_remaining", "pages left", rusqliteObj);

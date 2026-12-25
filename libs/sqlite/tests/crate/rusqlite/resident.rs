@@ -207,3 +207,33 @@ fn child_reads_a_changeset() {
     // (not a copy of it for each)
     assert!(after < before + 40, "{before} MiB, then {after}");
 }
+
+#[test]
+fn a_temporary_file_without_a_descriptor() {
+    child("child_has_none_for_a_temporary_file", "ulimit -n 100 &&");
+}
+/// SQLite's error where a temporary file cannot be opened, not that no folder
+/// for it can be found.
+#[test]
+#[ignore = "run by a_temporary_file_without_a_descriptor"]
+fn child_has_none_for_a_temporary_file() {
+    let dir = Dir::new();
+    let db = Connection::open(dir.0.join("t.db")).unwrap();
+    db.query_row("PRAGMA journal_mode=wal", [], |_| Ok(())).unwrap();
+    db.execute_batch(
+        "PRAGMA temp_store=file; PRAGMA cache_size=10; CREATE TABLE t(a, b UNIQUE);
+         WITH n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 2000) INSERT INTO t SELECT i, printf('%0500d', i) FROM n",
+    )
+    .unwrap();
+    let mut full = Vec::new();
+    while let Ok(f) = std::fs::File::open("/dev/null") {
+        full.push(f);
+    }
+    // (the copy; what a statement has changed in a transaction)
+    for sql in ["VACUUM", "BEGIN; UPDATE t SET b = b || 'y'"] {
+        assert_eq!(db.execute_batch(sql).unwrap_err().to_string(), "unable to open database file", "{sql}");
+    }
+    drop(full);
+    db.execute_batch("ROLLBACK; UPDATE t SET b = b || 'y'; VACUUM").unwrap();
+    assert_eq!(db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)).unwrap(), "ok");
+}

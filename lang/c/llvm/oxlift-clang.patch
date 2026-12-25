@@ -10192,10 +10192,10 @@ index 0000000000..7cf3f62eb4
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/EmitLevel2.cpp b/clang/lib/CIR/Rust/EmitLevel2.cpp
 new file mode 100644
-index 0000000000..824732c3fb
+index 0000000000..5d54bea880
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/EmitLevel2.cpp
-@@ -0,0 +1,625 @@
+@@ -0,0 +1,628 @@
 +//===- EmitLevel2.cpp - Level 2: the crate root, rusqlite's shape ---------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -10363,6 +10363,8 @@ index 0000000000..824732c3fb
 +    {"column_origin_name", "", "Stmt, i32", "Option<&CStr>"},
 +    // virtual tables: Level 1's struct of closures
 +    {"create_module", "", "Db, &CStr, sqlite3_module", "i32"},
++    {"vfs_find", "", "Option<&CStr>", "Option<Handle<sqlite3_vfs>>"},
++    {"vfs_register", "", "Handle<sqlite3_vfs>, i32", "i32"},
 +    {"declare_vtab", "", "Db, &CStr", "i32"},
 +    {"vtab_config", "", "Db, i32, &mut [Arg<'_>]", "i32"},
 +    {"vtab_nochange", "", "Ctx", "i32"},
@@ -10436,8 +10438,9 @@ index 0000000000..824732c3fb
 +                       "VERSION_NUMBER",     "MEMORY_DB",      "MAIN_DB",         "TEMP_DB",         "BEGIN_DEFERRED",
 +                       "BEGIN_IMMEDIATE",    "BEGIN_EXCLUSIVE", "COMMIT",         "ROLLBACK",        "SAVEPOINT",
 +                       "RELEASE", "ROLLBACK_TO", "UTF8",  "ERROR",           "CONSTRAINT_FUNCTION", "CONSTRAINT",
++                       "CONSTRAINT_FOREIGNKEY",
 +                       "BUSY",    "BUSY_TIMEOUT_PRAGMA", "BUSY_TIMEOUT_GET",
-+                       "SHARED_CACHE", "SHARED_MEMORY_VFS", "CHECKPOINT_PRAGMA", "INTERRUPT", "EXPLAIN", "CHANGES_ROWS", "NOT_IN_TRANSACTION", "OPCODE", "HALTS", "HALT_CODE", "HALT_ACTION", "HALT_FROM", "STRING", "STRING_TO", "STRING_TEXT", "VIRTUAL_UPDATE", "VIRTUAL_UPDATE_ACTION", "TXN_READ", "TXN_WRITE", "DATA_VERSION_PRAGMA", "LOCK_EXCLUSIVE"};
++                       "SHARED_CACHE", "SHARED_MEMORY_VFS", "CHECKPOINT_PRAGMA", "INTERRUPT", "EXPLAIN", "CHANGES_ROWS", "NOT_IN_TRANSACTION", "OPCODE", "HALTS", "HALT_CODE", "HALT_ACTION", "HALT_FROM", "STRING", "STRING_TO", "STRING_TEXT", "VIRTUAL_UPDATE", "VIRTUAL_UPDATE_ACTION", "TXN_READ", "TXN_WRITE", "DATA_VERSION_PRAGMA", "LOCK_EXCLUSIVE", "ANY_SCHEMA_PRAGMA", "PAGE_SIZE_PRAGMA"};
 +
 +/// A comma list at depth 0 (types contain `<a, b>`).
 +std::vector<std::string> splitTypes(StringRef s) {
@@ -12992,10 +12995,10 @@ index 0000000000..9905cd351a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..5623ac2c6f
+index 0000000000..105aabf952
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,11312 @@
+@@ -0,0 +1,11666 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -18097,8 +18100,8 @@ index 0000000000..5623ac2c6f
 +            let mut l = self.conn.lib.borrow_mut();
 +            error = Some(match error {
 +                // (the library keeps the message of a constraint that left
-+                // changes)
-+                Some(Error::SqliteFailure(_, said)) if end & 0xff == l1::BUSY => error_from_code(end, said),
++                // changes, if the commit does not break one of its own)
++                Some(Error::SqliteFailure(_, said)) if end != l1::CONSTRAINT_FOREIGNKEY => error_from_code(end, said),
 +                _ => error_of(&mut l, self.conn.db, end),
 +            });
 +            self.conn.end_own(&mut l, &mut own);
@@ -19745,24 +19748,24 @@ index 0000000000..5623ac2c6f
 +
 +    /// What a change about to be made does (the preupdate hook).
 +    #[derive(Debug)]
-+    pub enum PreUpdateCase {
++    pub enum PreUpdateCase<'a> {
 +        /// A row inserted.
-+        Insert(PreUpdateNewValueAccessor),
++        Insert(PreUpdateNewValueAccessor<'a>),
 +        /// A row deleted.
-+        Delete(PreUpdateOldValueAccessor),
++        Delete(PreUpdateOldValueAccessor<'a>),
 +        /// A row updated.
 +        Update {
 +            /// The row's values before the update.
-+            old_value_accessor: PreUpdateOldValueAccessor,
++            old_value_accessor: PreUpdateOldValueAccessor<'a>,
 +            /// The row's values after it.
-+            new_value_accessor: PreUpdateNewValueAccessor,
++            new_value_accessor: PreUpdateNewValueAccessor<'a>,
 +        },
 +        /// Another code.
 +        Unknown,
 +    }
 +
-+    impl From<PreUpdateCase> for Action {
-+        fn from(puc: PreUpdateCase) -> Action {
++    impl From<PreUpdateCase<'_>> for Action {
++        fn from(puc: PreUpdateCase<'_>) -> Action {
 +            match puc {
 +                PreUpdateCase::Insert(_) => Action::SQLITE_INSERT,
 +                PreUpdateCase::Delete(_) => Action::SQLITE_DELETE,
@@ -19772,23 +19775,22 @@ index 0000000000..5623ac2c6f
 +        }
 +    }
 +
-+    /// The row a change replaces: its values (copied out when the hook is
-+    /// called).
++    /// The row a change replaces: each of its values is copied out when the
++    /// hook first asks for it.
 +    #[derive(Debug)]
-+    pub struct PreUpdateOldValueAccessor {
-+        values: Vec<Option<(Value, i32)>>,
-+        depth: i32,
++    pub struct PreUpdateOldValueAccessor<'a> {
++        row: ChangedRow<'a>,
 +        old_row_id: i64,
 +    }
 +
-+    impl PreUpdateOldValueAccessor {
++    impl PreUpdateOldValueAccessor<'_> {
 +        /// The number of columns.
 +        pub fn get_column_count(&self) -> i32 {
-+            self.values.len() as i32
++            self.row.count()
 +        }
 +        /// How deep in triggers the change is.
 +        pub fn get_query_depth(&self) -> i32 {
-+            self.depth
++            l1::preupdate_depth(&mut self.row.lib.borrow_mut(), self.row.db)
 +        }
 +        /// The row's rowid.
 +        pub fn get_old_row_id(&self) -> i64 {
@@ -19796,27 +19798,26 @@ index 0000000000..5623ac2c6f
 +        }
 +        /// Column `i`'s value.
 +        pub fn get_old_column_value(&self, i: i32) -> Result<ValueRef<'_>> {
-+            column_of(&self.values, i)
++            self.row.value(i)
 +        }
 +    }
 +
-+    /// The row a change makes: its values (copied out when the hook is
-+    /// called).
++    /// The row a change makes: each of its values is copied out when the
++    /// hook first asks for it.
 +    #[derive(Debug)]
-+    pub struct PreUpdateNewValueAccessor {
-+        values: Vec<Option<(Value, i32)>>,
-+        depth: i32,
++    pub struct PreUpdateNewValueAccessor<'a> {
++        row: ChangedRow<'a>,
 +        new_row_id: i64,
 +    }
 +
-+    impl PreUpdateNewValueAccessor {
++    impl PreUpdateNewValueAccessor<'_> {
 +        /// The number of columns.
 +        pub fn get_column_count(&self) -> i32 {
-+            self.values.len() as i32
++            self.row.count()
 +        }
 +        /// How deep in triggers the change is.
 +        pub fn get_query_depth(&self) -> i32 {
-+            self.depth
++            l1::preupdate_depth(&mut self.row.lib.borrow_mut(), self.row.db)
 +        }
 +        /// The row's rowid.
 +        pub fn get_new_row_id(&self) -> i64 {
@@ -19824,27 +19825,47 @@ index 0000000000..5623ac2c6f
 +        }
 +        /// Column `i`'s value.
 +        pub fn get_new_column_value(&self, i: i32) -> Result<ValueRef<'_>> {
-+            column_of(&self.values, i)
++            self.row.value(i)
 +        }
 +    }
 +
-+    fn column_of(values: &[Option<(Value, i32)>], i: i32) -> Result<ValueRef<'_>> {
-+        match usize::try_from(i).ok().and_then(|i| values.get(i)) {
-+            Some(Some((v, t))) => Ok(value_ref_of(v, *t)),
-+            _ => Err(error_from_code(l1::RANGE, None)),
++    /// The old or the new row of the change being made: each value, or the
++    /// code of the library's refusal, once it was asked for.
++    struct ChangedRow<'a> {
++        lib: super::types::LentLib<'a>,
++        db: l1::Db,
++        new: bool,
++        values: std::cell::OnceCell<Vec<std::cell::OnceCell<std::result::Result<(Value, i32), i32>>>>,
++    }
++
++    impl ChangedRow<'_> {
++        fn count(&self) -> i32 {
++            l1::preupdate_count(&mut self.lib.borrow_mut(), self.db)
++        }
++
++        fn copied(&self, i: i32) -> std::result::Result<(Value, i32), i32> {
++            let (l, mut v) = (&mut *self.lib.borrow_mut(), None);
++            let r = if self.new { l1::preupdate_new(l, self.db, i, &mut v) } else { l1::preupdate_old(l, self.db, i, &mut v) };
++            match v {
++                Some(v) if r == l1::OK => Ok(value_of(l, v)),
++                _ => Err(if r == l1::OK { l1::RANGE } else { r }),
++            }
++        }
++
++        fn value(&self, i: i32) -> Result<ValueRef<'_>> {
++            let values = self.values.get_or_init(|| (0..self.count()).map(|_| Default::default()).collect());
++            let r = match usize::try_from(i).ok().and_then(|k| values.get(k)) {
++                Some(c) => c.get_or_init(|| self.copied(i)).as_ref().map_err(|&r| r),
++                None => Err(self.copied(i).err().unwrap_or(l1::RANGE)),
++            };
++            r.map(|(v, t)| value_ref_of(v, *t)).map_err(|r| error_from_code(r, None))
 +        }
 +    }
 +
-+    /// The old or new values of the change being made.
-+    fn preupdate_values(l: &mut Lib, db: l1::Db, new: bool) -> Vec<Option<(Value, i32)>> {
-+        let n = l1::preupdate_count(l, db).max(0);
-+        (0..n)
-+            .map(|i| {
-+                let mut v = None;
-+                let r = if new { l1::preupdate_new(l, db, i, &mut v) } else { l1::preupdate_old(l, db, i, &mut v) };
-+                if r == l1::OK { v.map(|v| value_of(l, v)) } else { None }
-+            })
-+            .collect()
++    impl std::fmt::Debug for ChangedRow<'_> {
++        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++            f.debug_struct("ChangedRow").field("new", &self.new).finish_non_exhaustive()
++        }
 +    }
 +
 +    /// A write-ahead log, as a hook sees it.
@@ -19935,7 +19956,7 @@ index 0000000000..5623ac2c6f
 +        /// the row's values.
 +        pub fn preupdate_hook<F>(&mut self, hook: Option<F>) -> Result<()>
 +        where
-+            F: FnMut(Action, &str, &str, &PreUpdateCase) + Send + 'static,
++            F: FnMut(Action, &str, &str, &PreUpdateCase<'_>) + Send + 'static,
 +        {
 +            type P = Box<dyn Fn(&mut Lib, Option<l1::Db>, i32, Option<&CStr>, Option<&CStr>, i64, i64) + Send + Sync>;
 +            let interrupt = self.interrupt.clone();
@@ -19945,20 +19966,23 @@ index 0000000000..5623ac2c6f
 +                    move |l: &mut Lib, db: Option<l1::Db>, code: i32, dbn: Option<&CStr>, tbl: Option<&CStr>, old: i64, new: i64| {
 +                        let Some(db) = db else { return };
 +                        let action = Action::from(code);
-+                        let depth = l1::preupdate_depth(l, db);
-+                        let old_acc = |l: &mut Lib| PreUpdateOldValueAccessor { values: preupdate_values(l, db, false), depth, old_row_id: old };
-+                        let new_acc = |l: &mut Lib| PreUpdateNewValueAccessor { values: preupdate_values(l, db, true), depth, new_row_id: new };
-+                        let case = match action {
-+                            Action::SQLITE_INSERT => PreUpdateCase::Insert(new_acc(l)),
-+                            Action::SQLITE_DELETE => PreUpdateCase::Delete(old_acc(l)),
-+                            Action::SQLITE_UPDATE => PreUpdateCase::Update { old_value_accessor: old_acc(l), new_value_accessor: new_acc(l) },
-+                            Action::UNKNOWN => PreUpdateCase::Unknown,
-+                        };
 +                        let dbn = dbn.map(|s| s.to_string_lossy()).unwrap_or_default();
 +                        let tbl = tbl.map(|s| s.to_string_lossy()).unwrap_or_default();
 +                        let mut g = f.lock().unwrap_or_else(|e| e.into_inner());
 +                        l.set_begun(true);
-+                        let _ = catch_unwind(AssertUnwindSafe(|| g(action, &dbn, &tbl, &case)));
++                        {
++                            let lib = super::types::lend(l);
++                            let row = |new| ChangedRow { lib: lib.clone(), db, new, values: Default::default() };
++                            let old_acc = || PreUpdateOldValueAccessor { row: row(false), old_row_id: old };
++                            let new_acc = || PreUpdateNewValueAccessor { row: row(true), new_row_id: new };
++                            let case = match action {
++                                Action::SQLITE_INSERT => PreUpdateCase::Insert(new_acc()),
++                                Action::SQLITE_DELETE => PreUpdateCase::Delete(old_acc()),
++                                Action::SQLITE_UPDATE => PreUpdateCase::Update { old_value_accessor: old_acc(), new_value_accessor: new_acc() },
++                                Action::UNKNOWN => PreUpdateCase::Unknown,
++                            };
++                            let _ = catch_unwind(AssertUnwindSafe(|| g(action, &dbn, &tbl, &case)));
++                        }
 +                        interrupt.stops(l, db);
 +                    },
 +                ) as P
@@ -21321,17 +21345,19 @@ index 0000000000..5623ac2c6f
 +}
 +
 +/// Copying a database (rusqlite's `backup`). Two connections are two
-+/// instances (D31), and the library's backup needs both in one: a step
-+/// serializes the source and opens the bytes, the image, as a database of
-+/// its own in the destination's library, from which the library's backup
-+/// copies, page by page. Each step looks at the source first. When it has
-+/// changed, the pages already copied are copied again, from a new image
-+/// that the last step makes: until then the destination shows nothing of
-+/// the copy, so the steps between only count. The two instances are never
-+/// held at once; the source stays locked for reading while a step copies (but
-+/// in a transaction that has read nothing, which a step leaves so).
++/// instances (D31), and the library's backup needs both of its databases in
++/// one. So there are two backups of the library, with a file between them that
++/// is a piece of memory: one in the source's library writes pages to it, one
++/// in the destination's reads them, about a megabyte at a time, and the two
++/// instances are never held at once. Each step looks at the source first. When
++/// it has changed, the pages already copied are copied again, by the last step:
++/// until then the destination shows nothing of the copy, so the steps between
++/// only count. The source stays locked for reading while a step copies (but in
++/// a transaction that has read nothing, which a step leaves so).
 +pub mod backup {
 +    use super::*;
++    use std::collections::{BTreeMap, HashMap};
++    use std::sync::{Mutex, MutexGuard, PoisonError};
 +    use std::time::Duration;
 +
 +    /// What a step did.
@@ -21379,9 +21405,19 @@ index 0000000000..5623ac2c6f
 +
 +    /// Where a backup is.
 +    struct State {
-+        /// the source's image in the destination's library, and the
++        /// the library's backup from the source to a file that is `pieces`,
++        /// in the source's library
++        sink: Option<(l1::Db, l1::Backup)>,
++        /// that file read as a database in the destination's library, and the
 +        /// library's backup from it, which holds the destination's lock
 +        image: Option<(l1::Db, l1::Backup)>,
++        /// the pages between the two
++        pieces: Arc<Mutex<Pieces>>,
++        /// the source's page size
++        page_size: usize,
++        /// pages `sink` has copied, and pages `image` has
++        given: i32,
++        taken: i32,
 +        /// that backup has the destination's lock
 +        locked: bool,
 +        /// the source has changed since the image was made
@@ -21394,6 +21430,178 @@ index 0000000000..5623ac2c6f
 +        pages: i32,
 +        /// the result that ended it: every page is copied, or an error
 +        ended: Option<i32>,
++    }
++
++    /// Pages on their way from one library to the other: a file to both, which
++    /// the source's writes and the destination's reads, a piece at a time.
++    #[derive(Default)]
++    struct Pieces {
++        /// the source's first page, read with every piece
++        first: Vec<u8>,
++        /// where the piece begins, and the piece
++        base: u64,
++        piece: Vec<u8>,
++        /// what is at the locks' bytes (`LOCKS`), which the library's backup
++        /// to a database of larger pages reads once more at its end
++        at_locks: Vec<u8>,
++        /// how long the file is to the one that writes it, and to the one
++        /// that reads it
++        written: u64,
++        size: u64,
++    }
++
++    /// The bytes of a database file that locks are taken on, and as many after
++    /// them as the largest page has.
++    const LOCKS: std::ops::Range<u64> = 0x4000_0000..0x4001_0000;
++
++    /// How much is copied at a time, in bytes.
++    const PIECE: usize = 1 << 20;
++
++    impl Pieces {
++        fn write(&mut self, at: u64, bytes: &[u8]) {
++            fn put(to: &mut Vec<u8>, at: u64, bytes: &[u8]) {
++                let at = at as usize;
++                if to.len() < at + bytes.len() {
++                    to.resize(at + bytes.len(), 0);
++                }
++                to[at..at + bytes.len()].copy_from_slice(bytes);
++            }
++            self.written = self.written.max(at + bytes.len() as u64);
++            if LOCKS.contains(&at) {
++                put(&mut self.at_locks, at - LOCKS.start, bytes);
++            }
++            // (a page of an earlier piece that the source's own connection
++            // has changed: `State::stale` then)
++            if at >= self.base {
++                put(&mut self.piece, at - self.base, bytes);
++            }
++        }
++
++        /// Whether the bytes at `at` are here.
++        fn read(&self, at: u64, to: &mut [u8]) -> bool {
++            if at == 0 {
++                // (of any length, before the library knows the page size)
++                let n = self.first.len().min(to.len());
++                to[..n].copy_from_slice(&self.first[..n]);
++                to[n..].fill(0);
++                return true;
++            }
++            let part = |from: &[u8], base: u64, to: &mut [u8]| {
++                let Some(at) = at.checked_sub(base).map(|at| at as usize) else { return false };
++                let Some(part) = from.get(at..at.saturating_add(to.len())) else { return false };
++                to.copy_from_slice(part);
++                true
++            };
++            part(&self.piece, self.base, to) || part(&self.at_locks, LOCKS.start, to)
++        }
++    }
++
++    /// `Pieces` opened as a file: how long it is depends on the side.
++    struct File {
++        pieces: Arc<Mutex<Pieces>>,
++        size: fn(&Pieces) -> u64,
++    }
++
++    fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
++        m.lock().unwrap_or_else(PoisonError::into_inner)
++    }
++
++    /// The name of the VFS whose files are `Pieces`.
++    const PIECES_VFS: &CStr = c"ox-backup-pieces";
++
++    /// Opens `pieces` as a database in `l`.
++    fn open_pieces(l: &mut Lib, pieces: &Arc<Mutex<Pieces>>, size: fn(&Pieces) -> u64) -> Result<l1::Db> {
++        type File_ = Option<capi::Handle<capi::sqlite3_file>>;
++        type Vfs = Option<capi::Handle<capi::sqlite3_vfs>>;
++        // the files to be opened, by name
++        static TO_OPEN: Mutex<BTreeMap<u64, File>> = Mutex::new(BTreeMap::new());
++        static NAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++
++        if l1::vfs_find(l, Some(PIECES_VFS)).is_none() {
++            // (the library's own file for a journal: one that holds nothing)
++            let open: Arc<Mutex<HashMap<capi::Handle<capi::sqlite3_file>, File>>> = Arc::default();
++            let (closed, read, written, sized) = (open.clone(), open.clone(), open.clone(), open.clone());
++            let methods = l.table(capi::sqlite3_io_methods {
++                iVersion: 1,
++                xClose: Some(Arc::new(move |_: &mut capi::Library, f: File_| {
++                    f.and_then(|f| lock(&closed).remove(&f));
++                    l1::OK
++                })),
++                xRead: Some(Arc::new(move |_: &mut capi::Library, f: File_, to: &mut [u8], at: i64| {
++                    let files = lock(&read);
++                    let Some(file) = f.and_then(|f| files.get(&f)) else {
++                        to.fill(0);
++                        return l1::vfs::SHORT_READ;
++                    };
++                    if lock(&file.pieces).read(at as u64, to) { l1::OK } else { l1::vfs::READ_ERROR }
++                })),
++                xWrite: Some(Arc::new(move |_: &mut capi::Library, f: File_, bytes: &[u8], at: i64| {
++                    if let Some(file) = f.and_then(|f| lock(&written).get(&f).map(|f| f.pieces.clone())) {
++                        lock(&file).write(at as u64, bytes);
++                    }
++                    l1::OK
++                })),
++                xTruncate: Some(Arc::new(|_: &mut capi::Library, _: File_, _: i64| l1::OK)),
++                xSync: Some(Arc::new(|_: &mut capi::Library, _: File_, _: i32| l1::OK)),
++                xFileSize: Some(Arc::new(move |_: &mut capi::Library, f: File_, size: &mut i64| {
++                    let files = lock(&sized);
++                    *size = f.and_then(|f| files.get(&f)).map_or(0, |f| (f.size)(&lock(&f.pieces))) as i64;
++                    l1::OK
++                })),
++                xLock: Some(Arc::new(|_: &mut capi::Library, _: File_, _: i32| l1::OK)),
++                xUnlock: Some(Arc::new(|_: &mut capi::Library, _: File_, _: i32| l1::OK)),
++                xCheckReservedLock: Some(Arc::new(|_: &mut capi::Library, _: File_, held: &mut i32| {
++                    *held = 0;
++                    l1::OK
++                })),
++                xFileControl: Some(Arc::new(|_: &mut capi::Library, _: File_, _: i32, _: Option<capi::Handle<capi::Void>>| l1::vfs::NOTFOUND)),
++                xSectorSize: Some(Arc::new(|_: &mut capi::Library, _: File_| 512)),
++                xDeviceCharacteristics: Some(Arc::new(|_: &mut capi::Library, _: File_| 0)),
++                ..Default::default()
++            });
++            let vfs = l.table(capi::sqlite3_vfs {
++                iVersion: 1,
++                szOsFile: <capi::sqlite3_file as capi::Struct>::SIZE as i32,
++                mxPathname: 512,
++                zName: Some(PIECES_VFS.to_owned()),
++                xOpen: Some(Arc::new(move |l: &mut capi::Library, _: Vfs, name: Option<capi::Handle<capi::sqlite3_filename>>, f: File_, flags: i32, opened: &mut i32| {
++                    let Some(f) = f else { return l1::vfs::CANTOPEN };
++                    let name = name.and_then(|n| l.filename_text(n).to_str().ok()?.parse().ok());
++                    if let Some(file) = name.and_then(|n: u64| lock(&TO_OPEN).remove(&n)) {
++                        lock(&open).insert(f, file);
++                    }
++                    l.view_mut(f).set_pMethods(Some(methods));
++                    *opened = flags;
++                    l1::OK
++                })),
++                xDelete: Some(Arc::new(|_: &mut capi::Library, _: Vfs, _: Option<&CStr>, _: i32| l1::OK)),
++                xAccess: Some(Arc::new(|_: &mut capi::Library, _: Vfs, _: Option<&CStr>, _: i32, there: &mut i32| {
++                    *there = 0;
++                    l1::OK
++                })),
++                xFullPathname: Some(Arc::new(|_: &mut capi::Library, _: Vfs, name: Option<&CStr>, full: &mut [u8]| {
++                    let name = name.map_or(&[0][..], CStr::to_bytes_with_nul);
++                    let Some(full) = full.get_mut(..name.len()) else { return l1::vfs::CANTOPEN };
++                    full.copy_from_slice(name);
++                    l1::OK
++                })),
++                xRandomness: Some(Arc::new(|_: &mut capi::Library, _: Vfs, _: &mut [u8]| 0)),
++                xSleep: Some(Arc::new(|_: &mut capi::Library, _: Vfs, _: i32| 0)),
++                xCurrentTime: Some(Arc::new(|_: &mut capi::Library, _: Vfs, _: &mut f64| l1::OK)),
++                xGetLastError: Some(Arc::new(|_: &mut capi::Library, _: Vfs, _: &mut [u8]| 0)),
++                ..Default::default()
++            });
++            let r = l1::vfs_register(l, vfs, 0);
++            if r != l1::OK {
++                return Err(error_from_code(r, None));
++            }
++        }
++        let name = NAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++        lock(&TO_OPEN).insert(name, File { pieces: pieces.clone(), size });
++        let path = CString::new(name.to_string())?;
++        let db = open_in(l, &path, None, OpenFlags::default().bits(), Some(PIECES_VFS));
++        lock(&TO_OPEN).remove(&name);
++        db
 +    }
 +
 +    /// What tells a source that has changed.
@@ -21411,8 +21619,8 @@ index 0000000000..5623ac2c6f
 +        pages: i32,
 +        done: i32,
 +        stale: bool,
-+        /// its bytes, if the step has to copy from a new image
-+        bytes: Option<Vec<u8>>,
++        /// the step has to copy from a new image
++        anew: bool,
 +    }
 +
 +    /// The statement that keeps the source read, its instance free, until
@@ -21444,25 +21652,35 @@ index 0000000000..5623ac2c6f
 +        Err(r)
 +    }
 +
-+    /// Starts a backup to `to_name` of `to` from `bytes`, opened as a
-+    /// database of its own in the same library (none: an empty one).
-+    fn open_image(l: &mut Lib, to: l1::Db, to_name: &CStr, bytes: Vec<u8>) -> Result<(l1::Db, l1::Backup)> {
-+        let image = open_in(l, l1::MEMORY_DB, None, OpenFlags::default().bits(), None)?;
-+        let mut r = l1::OK;
-+        if !bytes.is_empty() {
-+            r = serialize::deserialize_into(l, image, MAIN_DB, bytes, false);
-+            if r == l1::OK {
-+                // (a database with a write-ahead log is read without shared
-+                // memory by a connection that locks it for itself)
-+                match row_of(l, image, l1::LOCK_EXCLUSIVE.as_bytes()) {
-+                    Ok(stmt) => {
-+                        l1::finalize(l, stmt);
-+                    }
-+                    Err(e) => r = e,
-+                }
++    /// Runs `sql`, in `db`.
++    fn run(l: &mut Lib, db: l1::Db, sql: &str) -> std::result::Result<(), i32> {
++        match row_of(l, db, sql.as_bytes()) {
++            Ok(stmt) => {
++                l1::finalize(l, stmt);
++                Ok(())
 +            }
++            Err(l1::DONE) => Ok(()),
++            Err(r) => Err(r),
 +        }
-+        let e = if r != l1::OK {
++    }
++
++    /// Starts a backup to `to_name` of `to` from `pieces`, opened as a
++    /// database of its own in the same library (none: an empty one, of this
++    /// page size).
++    fn open_image(l: &mut Lib, to: l1::Db, to_name: &CStr, pieces: Option<&Arc<Mutex<Pieces>>>, page_size: usize) -> Result<(l1::Db, l1::Backup)> {
++        let (image, r) = match pieces {
++            // (a database with a write-ahead log is read without shared
++            // memory by a connection that locks it for itself)
++            Some(pieces) => {
++                let image = open_pieces(l, pieces, |p| p.size)?;
++                (image, run(l, image, l1::LOCK_EXCLUSIVE))
++            }
++            None => {
++                let image = open_in(l, l1::MEMORY_DB, None, OpenFlags::default().bits(), None)?;
++                (image, run(l, image, &format!("{}={page_size}", l1::PAGE_SIZE_PRAGMA)))
++            }
++        };
++        let e = if let Err(r) = r {
 +            error_from_code(r, None)
 +        } else if let Some(b) = l1::backup_init(l, to, to_name, image, MAIN_DB) {
 +            return Ok((image, b));
@@ -21481,6 +21699,56 @@ index 0000000000..5623ac2c6f
 +                l1::close(l, image);
 +            }
 +            self.locked = false;
++            self.taken = 0;
++        }
++
++        /// The pages of a piece.
++        fn at_a_time(&self) -> i32 {
++            (PIECE / self.page_size.max(512)) as i32
++        }
++
++        fn close_sink(&mut self, l: &mut Lib) {
++            if let Some((beside, b)) = self.sink.take() {
++                l1::backup_finish(l, b);
++                l1::close(l, beside);
++            }
++            self.given = 0;
++        }
++
++        /// The next pages, `at_most` of them, up to page `upto`, when the
++        /// destination has taken those before.
++        fn give(&mut self, l: &mut Lib, upto: i32, at_most: i32) -> std::result::Result<(), i32> {
++            if self.taken < self.given || self.given >= upto {
++                return Ok(());
++            }
++            let Some((beside, b)) = self.sink else { return Err(l1::ERROR) };
++            let upto = self.given + at_most.min(upto - self.given);
++            {
++                let mut pieces = lock(&self.pieces);
++                pieces.base = self.given as u64 * self.page_size as u64;
++                pieces.piece.clear();
++            }
++            let mut given = self.given;
++            let r = loop {
++                let mut r = l1::backup_step(l, b, upto - given);
++                if r == l1::OK {
++                    // (what its cache has not written yet)
++                    r = l1::db_cacheflush(l, beside);
++                }
++                given = l1::backup_pagecount(l, b) - l1::backup_remaining(l, b);
++                // (it may have begun again, after a rollback: up to here once
++                // more, the same pages)
++                if r != l1::OK || given >= upto {
++                    break r;
++                }
++            };
++            if (r == l1::OK || r == l1::DONE) && given >= upto {
++                self.given = given;
++                return Ok(());
++            }
++            // (from a new image then)
++            self.version = None;
++            Err(if r == l1::OK || r == l1::DONE { l1::backup::BUSY } else { r })
 +        }
 +    }
 +
@@ -21493,12 +21761,12 @@ index 0000000000..5623ac2c6f
 +        /// The database `from_name` of `from` to the database `to_name` of `to`.
 +        pub fn new_with_names<'a, 'b, F: Name, T: Name>(from: &'a Connection, from_name: F, to: &'b mut Connection, to_name: T) -> Result<Backup<'a, 'b>> {
 +            let (from_name, to_name) = (from_name.as_cstr()?.into_owned(), to_name.as_cstr()?.into_owned());
-+            let state = State { image: None, locked: false, stale: false, version: None, done: 0, pages: 0, ended: None };
++            let state = State { sink: None, image: None, pieces: Arc::default(), page_size: 0, given: 0, taken: 0, locked: false, stale: false, version: None, done: 0, pages: 0, ended: None };
 +            let b = Backup { from, from_name, to, to_name, state: RefCell::new(state), probe: Cell::new(None), reader: Cell::new(None) };
 +            b.open_probe(&mut from.lib.borrow_mut())?;
 +            // (from an empty image, until the first step: it says whether
 +            // the destination can be one)
-+            let image = open_image(&mut b.to.lib.borrow_mut(), b.to.db, &b.to_name, Vec::new())?;
++            let image = open_image(&mut b.to.lib.borrow_mut(), b.to.db, &b.to_name, None, 0)?;
 +            b.state.borrow_mut().image = Some(image);
 +            Ok(b)
 +        }
@@ -21540,14 +21808,14 @@ index 0000000000..5623ac2c6f
 +        /// Looks at the source for a step of `num_pages`, and leaves it
 +        /// read by the statement given back, if any; or gives the library's
 +        /// result (it is locked, or being written).
-+        fn look(&self, l: &mut Lib, s: &State, num_pages: i32) -> std::result::Result<(Source, Option<l1::Stmt>), i32> {
++        fn look(&self, l: &mut Lib, s: &mut State, num_pages: i32, whole: bool) -> std::result::Result<(Source, Option<l1::Stmt>), i32> {
 +            // (inside a BEGIN, or beside other statements, the read a
 +            // statement begins does not end with it. The library's backup
 +            // ends its own there (ox-sqlite issue 136))
 +            let db = self.from.db;
 +            if l1::txn_state(l, db, Some(&self.from_name)) == 0 && (l1::get_autocommit(l, db) == 0 || running(l, db, |_, _| true) > 0) {
 +                let pages = self.count_pages(l)?;
-+                return Ok((self.look_reading(l, s, num_pages, pages, None)?, None));
++                return Ok((self.look_reading(l, s, num_pages, whole, pages, None)?, None));
 +            }
 +            // (reading until this statement is reset, once the
 +            // destination is locked: two backups each way cannot each lock
@@ -21573,7 +21841,7 @@ index 0000000000..5623ac2c6f
 +                    self.reader.set(reading);
 +                }
 +                let others = reading.map_or(0, |reading| l1::column_int64(l, reading, 0));
-+                self.look_reading(l, s, num_pages, pages, Some(others))
++                self.look_reading(l, s, num_pages, whole, pages, Some(others))
 +            });
 +            match (source, reading) {
 +                (Ok(source), Some(reading)) => Ok((source, Some(reading))),
@@ -21597,42 +21865,90 @@ index 0000000000..5623ac2c6f
 +            sql
 +        }
 +
-+        /// The source's bytes. The library reads the schema to serialize a
-+        /// database, and fails if that is damaged: then its own backup, which
-+        /// does not, copies the pages to a memory database beside, whose
-+        /// bytes can be had as they are. (`quietly`: that backup at once, as
-+        /// serializing reads by a statement too.)
-+        fn source_bytes(&self, l: &mut Lib, quietly: bool) -> std::result::Result<Vec<u8>, i32> {
-+            if !quietly && let Ok(bytes) = serialize::serialize_of(l, self.from.db, &self.from_name) {
-+                return Ok(bytes);
-+            }
++        /// The source's first page: the library's own backup of it to a memory
++        /// database beside, as it is there before that backup ends. (It is not
++        /// written to `Pieces` before the end, which changes it.)
++        fn first_page(&self, l: &mut Lib, page_size: usize) -> std::result::Result<Vec<u8>, i32> {
++            let copy = |l: &mut Lib, beside: l1::Db, pages: i32| {
++                let Some(b) = l1::backup_init(l, beside, MAIN_DB, self.from.db, &self.from_name) else { return Err(l1::errcode(l, beside)) };
++                match l1::backup_step(l, b, pages) {
++                    l1::OK | l1::DONE => Ok(b),
++                    r => {
++                        l1::backup_finish(l, b);
++                        Err(r)
++                    }
++                }
++            };
 +            let beside = open_in(l, l1::MEMORY_DB, None, OpenFlags::default().bits(), None).map_err(code_of)?;
-+            let mut r = serialize::deserialize_into(l, beside, MAIN_DB, Vec::new(), false);
-+            if r == l1::OK {
++            // (a transaction, or reading it would commit; and a schema that
++            // cannot be read, as most of it is not there)
++            let copied = run(l, beside, l1::BEGIN_DEFERRED).and_then(|()| run(l, beside, l1::ANY_SCHEMA_PRAGMA)).and_then(|()| copy(l, beside, 1));
++            let first = copied.map(|b| {
++                let first = serialize::serialize_of(l, beside, MAIN_DB);
++                l1::backup_finish(l, b);
++                first
++            });
++            l1::close(l, beside);
++            if let Ok(first) = first? {
++                return Ok(first);
++            }
++            // (of a schema format this library does not know: from a copy of
++            // all, in a memory database whose bytes can be had as they are)
++            let beside = open_in(l, l1::MEMORY_DB, None, OpenFlags::default().bits(), None).map_err(code_of)?;
++            let mut r = match serialize::deserialize_into(l, beside, MAIN_DB, Vec::new(), false) {
++                l1::OK => Ok(Vec::new()),
++                r => Err(r),
++            };
++            if r.is_ok() {
 +                // (else it takes 1 GiB at most)
 +                l1::file_control(l, beside, Some(MAIN_DB), l1::fcntl::SizeLimit, &mut i64::MAX.to_ne_bytes());
-+                r = match l1::backup_init(l, beside, MAIN_DB, self.from.db, &self.from_name) {
-+                    Some(b) => {
-+                        let r = l1::backup_step(l, b, -1);
-+                        l1::backup_finish(l, b);
-+                        r
-+                    }
-+                    None => l1::errcode(l, beside),
-+                };
++                r = copy(l, beside, -1).and_then(|b| {
++                    l1::backup_finish(l, b);
++                    let mut size = 0;
++                    let bytes = l1::serialize(l, beside, MAIN_DB, Some(&mut size), l1::ser::NOCOPY as u32).ok_or(l1::NOMEM)?;
++                    Ok(l.alloc_bytes(bytes, page_size.min(size as usize)).to_vec())
++                });
 +            }
-+            let mut size = 0;
-+            let bytes = if r == l1::DONE { l1::serialize(l, beside, MAIN_DB, Some(&mut size), l1::ser::NOCOPY as u32) } else { None };
-+            let bytes = bytes.map(|p| l.alloc_bytes(p, size as usize).to_vec());
 +            l1::close(l, beside);
-+            bytes.ok_or(if r == l1::DONE { l1::NOMEM } else { r })
++            r
++        }
++
++        /// The source's page size, as the backup beside it has it.
++        fn page_size(&self, l: &mut Lib) -> std::result::Result<usize, i32> {
++            let Some((beside, _)) = self.probe.get() else { return Err(l1::ERROR) };
++            let stmt = row_of(l, beside, l1::PAGE_SIZE_PRAGMA.as_bytes())?;
++            let size = l1::column_int64(l, stmt, 0);
++            l1::finalize(l, stmt);
++            Ok(size as usize)
++        }
++
++        /// Starts the copy of the source, of `pages` pages, from its first.
++        fn start(&self, l: &mut Lib, s: &mut State, pages: i32) -> std::result::Result<(), i32> {
++            s.close_sink(l);
++            s.page_size = self.page_size(l)?;
++            if pages == 0 {
++                return Ok(());
++            }
++            let first = self.first_page(l, s.page_size)?;
++            let size = pages as u64 * s.page_size as u64;
++            s.pieces = Arc::new(Mutex::new(Pieces { first, size, ..Default::default() }));
++            let beside = open_pieces(l, &s.pieces, |p| p.written).map_err(code_of)?;
++            match l1::backup_init(l, beside, MAIN_DB, self.from.db, &self.from_name) {
++                Some(b) => s.sink = Some((beside, b)),
++                None => {
++                    let r = l1::errcode(l, beside);
++                    l1::close(l, beside);
++                    return Err(r);
++                }
++            }
++            Ok(())
 +        }
 +
 +        /// `look`, the source, of `pages` pages and data version `others`,
-+        /// being read (`None`: by no statement).
-+        fn look_reading(&self, l: &mut Lib, s: &State, num_pages: i32, pages: i32, others: Option<i64>) -> std::result::Result<Source, i32> {
-+            let mut all = [0; 4];
-+            l1::file_control(l, self.from.db, Some(&self.from_name), l1::fcntl::DataVersion, &mut all);
-+            let version = Version { others, all };
++        /// being read (`None`: by no statement), and the first pages of the
++        /// step (all of them, if `whole`, from a new image).
++        fn look_reading(&self, l: &mut Lib, s: &mut State, num_pages: i32, whole: bool, pages: i32, others: Option<i64>) -> std::result::Result<Source, i32> {
++            let version = Version { others, all: self.any_version(l) };
 +
 +            let (mut done, mut stale) = (s.done, s.stale);
 +            let mut anew = false;
@@ -21646,17 +21962,28 @@ index 0000000000..5623ac2c6f
 +                stale = s.locked;
 +                anew = !s.locked;
 +            }
-+            if stale && (num_pages < 0 || done.saturating_add(num_pages) >= pages) {
++            if whole || stale && (num_pages < 0 || done.saturating_add(num_pages) >= pages) {
 +                anew = true;
 +            }
-+            let bytes = if !anew {
-+                None
-+            } else if pages == 0 {
-+                Some(Vec::new())
-+            } else {
-+                Some(self.source_bytes(l, others.is_none())?)
-+            };
-+            Ok(Source { version, pages, done, stale, bytes })
++            if anew && let Err(r) = self.start(l, s, pages) {
++                s.version = None;
++                return Err(r);
++            }
++            if anew || !stale {
++                let taken = if anew { std::mem::take(&mut s.taken) } else { s.taken };
++                let upto = if stale || num_pages < 0 { pages } else { s.taken.saturating_add(num_pages).min(pages) };
++                let r = s.give(l, upto, if whole { pages } else { s.at_a_time() });
++                s.taken = taken;
++                r?;
++            }
++            Ok(Source { version, pages, done, stale, anew })
++        }
++
++        /// What changes with every change of the source.
++        fn any_version(&self, l: &mut Lib) -> [u8; 4] {
++            let mut all = [0; 4];
++            l1::file_control(l, self.from.db, Some(&self.from_name), l1::fcntl::DataVersion, &mut all);
++            all
 +        }
 +
 +        /// How far it is.
@@ -21687,9 +22014,10 @@ index 0000000000..5623ac2c6f
 +        /// A step: the library's result.
 +        fn copy(&self, s: &mut State, num_pages: i32) -> i32 {
 +            let (mut start, mut count, mut waiting) = (None, 0, None);
++            let mut whole = false;
 +            loop {
 +                let mut found = None;
-+                let r = self.from.retrying(|l| match self.from.with_own(l, |l| self.look(l, s, num_pages)) {
++                let r = self.from.retrying(|l| match self.from.with_own(l, |l| self.look(l, s, num_pages, whole)) {
 +                    Ok(f) => {
 +                        found = Some(f);
 +                        l1::OK
@@ -21698,8 +22026,12 @@ index 0000000000..5623ac2c6f
 +                });
 +                let Some((source, reading)) = found else { return r };
 +                let reading = reading.map(|r| Reading(self.from, r));
-+                let r = self.copy_from(s, source, num_pages, count > 0);
++                let r = self.copy_from(s, source, num_pages, count > 0, reading.is_some());
 +                drop(reading);
++                let Some(r) = r else {
++                    whole = true;
++                    continue;
++                };
 +                // (the wait for the destination, with the source's lock
 +                // free too: a backup the other way can go on)
 +                if r != l1::backup::BUSY {
@@ -21713,35 +22045,59 @@ index 0000000000..5623ac2c6f
 +            }
 +        }
 +
-+        /// The destination's part of a step, `source` being read.
-+        fn copy_from(&self, s: &mut State, source: Source, num_pages: i32, again: bool) -> i32 {
-+            let Source { version, pages, done, stale, bytes } = source;
++        /// The destination's part of a step, and the rest of the source's, a
++        /// piece at a time, neither library held while the other works.
++        /// `None`: all was to be copied, but the source, which is not `kept`
++        /// from changing between two pieces, has changed.
++        fn copy_from(&self, s: &mut State, source: Source, num_pages: i32, again: bool, kept: bool) -> Option<i32> {
++            let Source { version, pages, done, stale, mut anew } = source;
 +            s.version = Some(version);
 +            s.stale = stale;
-+            if stale && bytes.is_none() {
++            if stale && !anew {
 +                (s.pages, s.done) = (pages, done + num_pages);
-+                return l1::OK;
++                return Some(l1::OK);
 +            }
-+            let r = self.to.attempt(again, |l| {
-+                if let Some(bytes) = bytes {
-+                    s.close_image(l);
-+                    match open_image(l, self.to.db, &self.to_name, bytes) {
-+                        Ok(image) => s.image = Some(image),
-+                        Err(e) => return code_of(e),
++            // (a new image in the place of a stale one: all of it)
++            let from = if anew { 0 } else { s.taken };
++            let upto = if stale || num_pages < 0 { pages } else { from.saturating_add(num_pages).min(pages) };
++            loop {
++                let r = self.to.attempt(again, |l| {
++                    if anew {
++                        s.close_image(l);
++                        match open_image(l, self.to.db, &self.to_name, (pages > 0).then_some(&s.pieces), s.page_size) {
++                            Ok(image) => s.image = Some(image),
++                            Err(e) => return code_of(e),
++                        }
 +                    }
++                    let Some((_, b)) = s.image else { return l1::ERROR };
++                    let r = l1::backup_step(l, b, upto.min(s.given) - s.taken);
++                    if r == l1::OK || r == l1::DONE {
++                        s.locked = true;
++                        s.pages = l1::backup_pagecount(l, b);
++                        s.taken = s.pages - l1::backup_remaining(l, b);
++                        s.done = if stale { done.max(s.taken) } else { s.taken };
++                    }
++                    r
++                });
++                anew = false;
++                s.stale = false;
++                if r != l1::OK || s.taken >= upto {
++                    return Some(r);
 +                }
-+                let Some((_, b)) = s.image else { return l1::ERROR };
-+                // (a new image in the place of a stale one: all of it)
-+                let r = l1::backup_step(l, b, if stale { -1 } else { num_pages });
-+                if r == l1::OK || r == l1::DONE {
-+                    s.locked = true;
-+                    s.pages = l1::backup_pagecount(l, b);
-+                    s.done = if stale { done.max(s.pages) } else { s.pages - l1::backup_remaining(l, b) };
++                let mut changed = false;
++                let r = self.from.with_own(&mut self.from.lib.borrow_mut(), |l| {
++                    if !kept {
++                        self.count_pages(l)?;
++                        changed = self.any_version(l) != version.all;
++                    }
++                    if changed { Ok(()) } else { s.give(l, upto, s.at_a_time()) }
++                });
++                if changed {
++                    return if upto == pages { None } else { Some(l1::OK) };
++                } else if let Err(r) = r {
++                    return Some(r);
 +                }
-+                r
-+            });
-+            s.stale = false;
-+            r
++            }
 +        }
 +
 +        /// Copies `pages_per_step` pages at a time, pausing between steps,
@@ -21765,6 +22121,7 @@ index 0000000000..5623ac2c6f
 +        fn drop(&mut self) {
 +            self.state.get_mut().close_image(&mut self.to.lib.borrow_mut());
 +            let l = &mut self.from.lib.borrow_mut();
++            self.state.get_mut().close_sink(l);
 +            if let Some(reader) = self.reader.take() {
 +                l1::finalize(l, reader);
 +            }
