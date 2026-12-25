@@ -12995,10 +12995,10 @@ index 0000000000..9905cd351a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..c988cd2e36
+index 0000000000..a07833b041
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,11716 @@
+@@ -0,0 +1,11719 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -18804,7 +18804,10 @@ index 0000000000..c988cd2e36
 +    } else if t == l1::FLOAT {
 +        Value::Real(l1::value_double(l, v))
 +    } else if t == l1::TEXT {
-+        let _ = l1::value_text(l, v);
++        // (made UTF-8 when it is not; `value_text` looks for the text's end)
++        if l.sqlite3_value_encoding(v) != capi::TextEncoding::SQLITE_UTF8 {
++            let _ = l1::value_text(l, v);
++        }
 +        Value::Blob(l1::value_blob(l, v).map(<[u8]>::to_vec).unwrap_or_default())
 +    } else if t == l1::BLOB {
 +        Value::Blob(l1::value_blob(l, v).map(<[u8]>::to_vec).unwrap_or_default())
