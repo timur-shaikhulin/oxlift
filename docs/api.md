@@ -162,16 +162,16 @@ the statement cache, pragmas, `Batch`, `TransactionState`, column
 metadata.
 
 Objects: blobs, serialized databases, backups and sessions.
-Two connections are two instances (D31), so a step of a backup
-serializes the source (one whose schema is damaged, which cannot be: a copy
-the library's own backup makes of it) and opens it in the destination's
-library, from which the library's own backup steps. Each step looks at the source first:
-it is busy when the library's own backup would be, and when it has changed
-the last step copies all of it again, from a new image (the destination
-shows nothing of a copy before its end). The two instances are never held
-at once. A changeset, its iterator and a changegroup use a library instance
-of their own; the iterator reads the changeset, which it shares, in pieces of
-64 KiB (`Library::changeset_from`).
+Two connections are two instances (D31), so a backup is two of the library's
+own, one in each: the source's writes pages to a file that is a megabyte of
+memory (a VFS of closures), the destination's reads them from it, piece by
+piece. Neither side holds more of the database than that. Each step looks at
+the source first: it is busy when the library's own backup would be, and when
+it has changed the last step copies all of it again (the destination shows
+nothing of a copy before its end). The two instances are never held at once.
+A changeset, its iterator and a changegroup use a library instance of their
+own; the iterator reads the changeset, which it shares, in pieces of 64 KiB
+(`Library::changeset_from`).
 
 Conversions: std's `NonZero*`, and other crates' types
 behind rusqlite's feature names (`chrono`, `time`, `jiff`, `url`, `uuid`,
