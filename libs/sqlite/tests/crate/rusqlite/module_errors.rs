@@ -125,3 +125,23 @@ fn the_error_of_a_column() -> Result<()> {
     assert_eq!(code(&at(5)), (7, "out of memory"));
     Ok(())
 }
+
+/// Cursors of one table that run at the same time end each for itself, also
+/// after one that was left before its end.
+#[test]
+fn cursors_end_each_for_itself() -> Result<()> {
+    let c = table(false)?;
+    let sums = |sql: &str| c.query_row(sql, [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)));
+    assert_eq!(sums("SELECT count(*), sum(x.a * y.a) FROM v x, v y")?, (25, 225));
+    assert_eq!(sums("SELECT count(*), sum(x.a) FROM v x WHERE EXISTS (SELECT 1 FROM v y WHERE y.a = x.a - 3)")?, (2, 9));
+
+    let mut half = c.prepare("SELECT a FROM v")?;
+    let mut rows = half.query([])?;
+    for expected in 1..=5 {
+        assert_eq!(rows.next()?.expect("a row").get::<_, i64>(0)?, expected);
+        assert_eq!(sums("SELECT count(*), sum(a) FROM v")?, (5, 15));
+        assert_eq!(c.query_row("SELECT a FROM v", [], |r| r.get::<_, i64>(0))?, 1);
+    }
+    assert!(rows.next()?.is_none());
+    Ok(())
+}

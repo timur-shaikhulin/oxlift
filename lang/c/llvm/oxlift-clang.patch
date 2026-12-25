@@ -12966,10 +12966,10 @@ index 0000000000..ed770db01a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..1492e0fe96
+index 0000000000..5623ac2c6f
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,11274 @@
+@@ -0,0 +1,11312 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -18779,11 +18779,33 @@ index 0000000000..1492e0fe96
 +    }
 +}
 +
++/// Hashes the keys the library makes itself, its handles and counts: one
++/// multiplication, as a row of a virtual table looks for its cursor in every
++/// call.
++#[derive(Default)]
++struct OwnKey(u64);
++
++impl std::hash::Hasher for OwnKey {
++    fn write(&mut self, bytes: &[u8]) {
++        for b in bytes {
++            self.write_u64(u64::from(*b));
++        }
++    }
++    fn write_u64(&mut self, n: u64) {
++        let x = u128::from(self.0 ^ n) * 0x9E37_79B9_7F4A_7C15_u128;
++        self.0 = (x as u64) ^ ((x >> 64) as u64);
++    }
++    fn finish(&self) -> u64 {
++        self.0
++    }
++}
++
++type OwnMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<OwnKey>>;
++
 +/// SQL functions written in Rust (rusqlite's `functions`).
 +pub mod functions {
 +    use super::*;
 +    use std::any::Any;
-+    use std::collections::HashMap;
 +    use std::ffi::{c_int, c_uint};
 +    use std::panic::{catch_unwind, AssertUnwindSafe, RefUnwindSafe, UnwindSafe};
 +    use std::sync::Mutex;
@@ -19032,7 +19054,7 @@ index 0000000000..1492e0fe96
 +    /// context holds (its first 8 bytes; 0: none yet).
 +    struct Accs<D, A> {
 +        aggr: D,
-+        accs: HashMap<u64, A>,
++        accs: OwnMap<u64, A>,
 +        next: u64,
 +    }
 +
@@ -19160,7 +19182,7 @@ index 0000000000..1492e0fe96
 +            T: SqlFnOutput,
 +        {
 +            let name = fn_name.as_cstr()?;
-+            let st = Arc::new(Mutex::new(Accs { aggr, accs: HashMap::new(), next: 1 }));
++            let st = Arc::new(Mutex::new(Accs { aggr, accs: OwnMap::default(), next: 1 }));
 +            let r = {
 +                let mut l = self.lib.borrow_mut();
 +                l1::create_function(&mut l, self.db, &name, n_arg, flags.bits(), None,
@@ -19177,7 +19199,7 @@ index 0000000000..1492e0fe96
 +            T: SqlFnOutput,
 +        {
 +            let name = fn_name.as_cstr()?;
-+            let st = Arc::new(Mutex::new(Accs { aggr, accs: HashMap::new(), next: 1 }));
++            let st = Arc::new(Mutex::new(Accs { aggr, accs: OwnMap::default(), next: 1 }));
 +            let (s1, s2) = (st.clone(), st.clone());
 +            let value = move |l: &mut Lib, ctx: Option<l1::Ctx>| {
 +                let Some(ctx) = ctx else { return };
@@ -22457,7 +22479,6 @@ index 0000000000..1492e0fe96
 +pub mod vtab {
 +    use super::*;
 +    use crate::capi::Handle;
-+    use std::collections::HashMap;
 +    use std::ffi::c_int;
 +    use std::marker::PhantomData;
 +    use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -23381,9 +23402,14 @@ index 0000000000..1492e0fe96
 +
 +    /// A module's tables and cursors, by their handles.
 +    struct State<T: VTab> {
-+        tables: HashMap<Handle<capi::sqlite3_vtab>, T>,
-+        cursors: HashMap<Handle<capi::sqlite3_vtab_cursor>, T::Cursor>,
++        tables: OwnMap<Handle<capi::sqlite3_vtab>, T>,
++        cursors: OwnMap<Handle<capi::sqlite3_vtab_cursor>, T::Cursor>,
 +        aux: Option<T::Aux>,
++    }
++
++    /// Whether a cursor is at its end: a panic in `eof` says so too.
++    fn at_end<C: VTabCursor>(c: &C) -> i32 {
++        catch_unwind(AssertUnwindSafe(|| c.eof())).map_or(1, i32::from)
 +    }
 +
 +    /// What a table's or cursor's method returns: a panic in it is an error.
@@ -23543,7 +23569,7 @@ index 0000000000..1492e0fe96
 +        /// Adds (or replaces) the module `module_name`.
 +        pub fn create_module<T: VTab, M: Name>(&self, module_name: M, module: &'static Module<T>, aux: Option<T::Aux>) -> Result<()> {
 +            let name = module_name.as_cstr()?;
-+            let st = Arc::new(Mutex::new(State::<T> { tables: HashMap::new(), cursors: HashMap::new(), aux }));
++            let st = Arc::new(Mutex::new(State::<T> { tables: OwnMap::default(), cursors: OwnMap::default(), aux }));
 +            let s = |st: &Arc<Mutex<State<T>>>| st.clone();
 +            let gone = |st: Arc<Mutex<State<T>>>, destroy: Option<fn(&T) -> Result<()>>| {
 +                move |l: &mut Lib, vt: Option<Handle<capi::sqlite3_vtab>>| -> i32 {
@@ -23567,6 +23593,10 @@ index 0000000000..1492e0fe96
 +            let st_open = s(&st);
 +            let (st_close, st_filter, st_next, st_eof, st_col, st_rowid) = (s(&st), s(&st), s(&st), s(&st), s(&st), s(&st));
 +            let (interrupt, db) = (self.interrupt.clone(), self.db);
++            // The library asks for the end after each step: `xNext` asks the
++            // cursor for it while it has it (0, 1; 2: not asked).
++            let end = Arc::new(std::sync::atomic::AtomicI32::new(2));
++            let end_eof = end.clone();
 +            let connect = constructor(s(&st), T::connect);
 +            let disconnect: TxBox = Arc::new(gone(s(&st), None));
 +            let [begin, mut sync, mut commit, mut rollback] = [0, 1, 2, 3].map(|i| module.tx.map(|tx| tx_method(s(&st), tx[i])));
@@ -23654,7 +23684,10 @@ index 0000000000..1492e0fe96
 +                        return l1::INTERRUPT;
 +                    }
 +                    match r {
-+                        Ok(()) => l1::OK,
++                        Ok(()) => {
++                            end.store(at_end(c), std::sync::atomic::Ordering::Relaxed);
++                            l1::OK
++                        }
 +                        Err(e) => {
 +                            let vt = l.view(cur).pVtab();
 +                            vtab_error(l, vt, e)
@@ -23663,8 +23696,13 @@ index 0000000000..1492e0fe96
 +                })),
 +                xEof: Some(Arc::new(move |_l: &mut Lib, cur: Option<Handle<capi::sqlite3_vtab_cursor>>| {
 +                    let Some(cur) = cur else { return 1 };
++                    let known = end_eof.load(std::sync::atomic::Ordering::Relaxed);
++                    if known != 2 {
++                        end_eof.store(2, std::sync::atomic::Ordering::Relaxed);
++                        return known;
++                    }
 +                    let g = st_eof.lock().unwrap_or_else(|e| e.into_inner());
-+                    g.cursors.get(&cur).map_or(1, |c| catch_unwind(AssertUnwindSafe(|| c.eof())).map_or(1, i32::from))
++                    g.cursors.get(&cur).map_or(1, at_end)
 +                })),
 +                xColumn: Some(Arc::new(move |l: &mut Lib, cur: Option<Handle<capi::sqlite3_vtab_cursor>>, ctx: Option<l1::Ctx>, i: i32| {
 +                    let (Some(cur), Some(ctx)) = (cur, ctx) else { return l1::MISUSE };

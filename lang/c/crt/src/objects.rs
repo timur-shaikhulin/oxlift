@@ -34,6 +34,9 @@ enum Slot {
         obj: Arc<dyn Any + Send + Sync>,
         active: usize,
         freed: bool,
+        /// `obj` again, for the next call: a count that threads share is
+        /// not touched for each
+        spare: Option<Arc<dyn Any + Send + Sync>>,
     },
 }
 
@@ -124,7 +127,7 @@ impl Runtime {
         let k = self.slot(p);
         let s = &mut self.objects.slots[k].1;
         assert!(matches!(s, Slot::Taken), "object {p:?} is not reserved");
-        *s = Slot::Shared { obj: v, active: 0, freed: false };
+        *s = Slot::Shared { obj: v, active: 0, freed: false, spare: None };
         p
     }
 
@@ -355,8 +358,8 @@ pub fn call_object_any<F: ?Sized + 'static, S: ?Sized + Send + Sync + 'static, R
     call_shared: impl FnOnce(&mut [u8], &mut Runtime, &S) -> R,
 ) -> R {
     let k = m.slot(f);
-    let arc = if let Slot::Shared { obj, freed: false, .. } = &m.objects.slots[k].1 {
-        Arc::clone(obj)
+    let arc = if let Slot::Shared { obj, freed: false, spare, .. } = &mut m.objects.slots[k].1 {
+        spare.take().unwrap_or_else(|| Arc::clone(obj))
     } else {
         return call_object::<F, R>(m, f, |m, c| call_mut(mem, m, c));
     };
@@ -372,8 +375,9 @@ pub fn call_object_any<F: ?Sized + 'static, S: ?Sized + Send + Sync + 'static, R
         let mut to_drop = None;
         {
             let o = &mut m.objects;
-            if let Slot::Shared { active, freed, .. } = &mut o.slots[k].1 {
+            if let Slot::Shared { active, freed, spare, .. } = &mut o.slots[k].1 {
                 *active = active.saturating_sub(1);
+                *spare = Some(arc);
                 if *active == 0 && *freed {
                     to_drop = Some(std::mem::replace(&mut o.slots[k].1, Slot::Free));
                     o.slots[k].0 = o.slots[k].0.wrapping_add(1);
@@ -383,7 +387,6 @@ pub fn call_object_any<F: ?Sized + 'static, S: ?Sized + Send + Sync + 'static, R
         }
         drop(to_drop);
     }
-    drop(arc);
     match r {
         Ok(v) => v,
         Err(e) => std::panic::resume_unwind(e),
@@ -487,7 +490,7 @@ mod tests {
             )
         }) as Box<SharedF>);
         let s = &mut m.objects.slots[slot.object_index().unwrap().0 as usize].1;
-        *s = Slot::Shared { obj: shared, active: 0, freed: false };
+        *s = Slot::Shared { obj: shared, active: 0, freed: false, spare: None };
         let res = call_object_any::<MutF, SharedF, _>(&mut [], m, slot, |_, _, _| unreachable!(), |_, m, c| c(m, 3));
         assert_eq!(res, 6);
         assert_eq!(calls.load(Ordering::SeqCst), 4);
@@ -517,7 +520,7 @@ mod tests {
             }
             call_object_any::<MutF, SharedF, _>(&mut [], m, s2, |_, _, _| unreachable!(), |_, m, c| c(m, depth - 1))
         }) as Box<SharedF>);
-        m.objects.slots[s2.object_index().unwrap().0 as usize].1 = Slot::Shared { obj: panic_fn, active: 0, freed: false };
+        m.objects.slots[s2.object_index().unwrap().0 as usize].1 = Slot::Shared { obj: panic_fn, active: 0, freed: false, spare: None };
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             call_object_any::<MutF, SharedF, _>(&mut [], m, s2, |_, _, _| unreachable!(), |_, m, c| c(m, 2))
         }));
@@ -547,7 +550,7 @@ mod tests {
             d_check.store(!d_flag.load(Ordering::SeqCst), Ordering::SeqCst);
             r + 10
         }) as Box<SharedF>);
-        m.objects.slots[s3.object_index().unwrap().0 as usize].1 = Slot::Shared { obj: f3, active: 0, freed: false };
+        m.objects.slots[s3.object_index().unwrap().0 as usize].1 = Slot::Shared { obj: f3, active: 0, freed: false, spare: None };
         let out = call_object_any::<MutF, SharedF, _>(&mut [], m, s3, |_, _, _| unreachable!(), |_, m, c| c(m, 0));
         assert_eq!(out, 22);
         assert!(d_still_alive_at_depth1.load(Ordering::SeqCst));
