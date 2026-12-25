@@ -89,6 +89,8 @@ pub struct Open {
     file: std::sync::RwLock<(std::sync::Arc<File>, bool)>,
     /// the name it was opened by
     path: PathBuf,
+    /// when it was made, as the system said then
+    created: Option<std::time::SystemTime>,
     /// how many descriptors can write
     writers: std::sync::atomic::AtomicUsize,
     /// somebody else may have written the file while it was locked here
@@ -3263,29 +3265,33 @@ mod plat {
         open_files().1.iter().find(|(n, _)| *n == number)?.1.upgrade()
     }
 
+    fn created(f: &File) -> Option<SystemTime> {
+        f.metadata().ok()?.created().ok()
+    }
+
     /// The open file that `f`, by the name `p`, is another handle of. (Those
-    /// opened last first, as a journal is.)
+    /// opened last first, as a journal is.) Of all the others the system is
+    /// asked nothing (ox-sqlite issue 181), but of those made at the same time,
+    /// which are hardly any, and of one by the same name: on a share a file may
+    /// say another time later.
     fn known(open: &mut Numbers, f: &File, p: &Path) -> Option<Arc<Open>> {
         open.1.retain(|(_, o)| o.strong_count() > 0);
-        open.1.iter().rev().filter_map(|(_, o)| o.upgrade()).find(|o| same(f, p, &o.file(), &o.path))
+        let made = created(f);
+        let may_be = |o: &Arc<Open>| o.created == made || o.path == p;
+        open.1.iter().rev().filter_map(|(_, o)| o.upgrade()).filter(may_be).find(|o| same(f, p, &o.file(), &o.path))
     }
 
     /// Whether two handles are one file's. std does not say, and a path may be
     /// another file's by now. So a time of access is set through one, and
-    /// looked for through the other; what it was is set again. That is done
-    /// only where the time the files were made is the same, which is so for
-    /// hardly any two (ox-sqlite issue 181), or their names are: on a share one
-    /// file may say another time later. Where nobody may set it the files cannot be written
-    /// either: then what is known of both has to do, and their names now.
+    /// looked for through the other; what it was is set again. Where nobody may
+    /// set it the files cannot be written either: then what is known of both
+    /// has to do, and their names now.
     fn same(a: &File, p: &Path, b: &File, q: &Path) -> bool {
-        let known = |f: &File| f.metadata().ok();
-        let (Some(x), Some(y)) = (known(a), known(b)) else { return false };
-        if x.created().ok() != y.created().ok() && p != q {
-            return false;
-        }
         marked(a, b).unwrap_or_else(|| {
+            let (Ok(x), Ok(y)) = (a.metadata(), b.metadata()) else { return false };
             let names = || Some(std::fs::canonicalize(p).ok()? == std::fs::canonicalize(q).ok()?);
-            x.len() == y.len() && x.modified().ok() == y.modified().ok() && names() == Some(true)
+            let times = |md: &std::fs::Metadata| (md.len(), md.created().ok(), md.modified().ok());
+            times(&x) == times(&y) && names() == Some(true)
         })
     }
 
@@ -3387,6 +3393,7 @@ mod plat {
         files.0 += 1;
         let o = Arc::new(Open {
             number: files.0,
+            created: created(&f),
             file: (Arc::new(f), writable).into(),
             path: p.to_path_buf(),
             writers: Default::default(),
