@@ -167,7 +167,9 @@ Each runs with `cargo run --example NAME` in the crate's folder.
     that copies the files beside a database in use one by one, or asks that they
     be regular files, meets the folder: use `byte_range_locks` there. Do not
     remove the folder while the database is open: this crate makes it again
-    before it writes, but another program may come in between.
+    before it writes, but another program may come in between. In WAL mode
+    `PRAGMA journal_mode` may say "database is locked" after that, until a
+    connection has written.
   - To put a backup that has no journal in the place of a database, delete the
     database and its `app.db-journal` first, with `rm -r` (`remove_dir_all`), or
     move both away: `rm -f` and `remove_file` do not delete a folder. After a
@@ -207,15 +209,41 @@ Each runs with `cargo run --example NAME` in the crate's folder.
   once, by starting Windows' own program `tzutil`. Where that is missing, local
   time is an error ("local time unavailable"); set `TZ` then, to a name such as
   `Europe/Berlin`.
-- **Connections take turns.** The connections of one database file share
-  one instance of SQLite, and each call holds it for the call: a pool and
-  threads work, one at a time. A function, hook or other callback of yours
-  runs in the middle of such a call, so it must not wait (for a lock, a
-  channel or a thread's end) for another thread that uses the same database
-  file: both would wait for ever. Other files and in-memory databases have
-  instances of their own. A file can be open in one connection and attached
-  to another: they wait for each other's locks, as in rusqlite. A shared
-  in-memory database cannot be attached to a connection of another one.
+- **Each connection has an instance of SQLite.** Threads with a connection each
+  work at the same time, and wait for each other's locks as in rusqlite. Only
+  connections that share a database in memory, by its name, or the cache of a
+  file (`cache=shared`) share an instance and take turns, one call at a time;
+  and all connections to one file where the process may not have much memory
+  set aside (`ulimit -v`, `vm.overcommit_memory` 2; Windows, beyond 32
+  connections). A function, hook or other callback of yours runs in the middle
+  of such a call, so there it must not use, nor wait for a thread that uses,
+  another connection that shares it.
+- **A shared in-memory database cannot be attached beside another main
+  database.** `file:m?mode=memory&cache=shared`, `file:/m?vfs=memdb` and
+  `file::memory:?cache=shared` live in one instance, that of the connection
+  which uses the name first. A connection with another main database, also one
+  to the same file, that attaches or opens it gets an error ("the shared
+  in-memory database "m" is in use ...", `SQLITE_CANTOPEN`), until the first
+  has detached or closed it. To share one beside a file, open it by its name in
+  each connection, and attach the file to that:
+  `Connection::open("file:m?mode=memory&cache=shared")?.execute("ATTACH
+  'app.db' AS app", [])`. (An `ATTACH` made through
+  `capi()` is not seen.)
+- **A connection's memory grows between its calls, not in one.** Each connection
+  has room for 4 GiB from the start, as address space, not as memory in use; less
+  on a machine with less than 8 GB, under a limit (`ulimit -v`), and on Windows,
+  where it counts as used: a connection to a file starts with 256 MiB there, the
+  more there are the less, down to 32 MiB. A statement that needs more at once
+  fails with "out of memory". As where SQLite has no memory, that can end the open
+  transaction, undone, also if the statement only reads: ask `is_autocommit()`
+  after it, or what you write next is on its own. Tried again it has more. A query
+  is run again by itself, before its first row only, and not if a transaction has
+  ended by it, if it has called a function of yours, or if it is traced.
+- **In WAL mode each connection has three files open**, where SQLite's in one
+  process have two and share the third: allow for that in `ulimit -n`.
+- **A writer that does not wait is refused more often** than by SQLite in C, in
+  WAL mode beside threads that read without a pause (some percent of its writes,
+  where C had half a percent). Keep a busy timeout (5 seconds, if you set none).
 - **No raw pointers.** Whatever needs one is not available:
   `Connection::handle()`, `ToSqlOutput::Pointer`, `Row::get_pointer`.
   Use SQLite's own API instead (`Connection::capi()`). A virtual table's
@@ -235,20 +263,18 @@ Each runs with `cargo run --example NAME` in the crate's folder.
   file that does not exist is an error, where rusqlite makes the file and
   empties the destination.
 - **What SQLite keeps for the whole process belongs to one instance.**
-  `PRAGMA temp_store_directory` holds for the connections of that database
-  file only. To set the directory of temporary files for all, set the
+  `PRAGMA temp_store_directory` holds for that connection only. To set the directory of temporary files for all, set the
   environment variable `SQLITE_TMPDIR` (on Windows `TMP`) before the first
   connection is opened. SQLite's error log (`trace::config_log` and
   `trace::log`) is not available.
 - **A changed `TZ` is seen.** The date functions' `localtime` and `utc` use
   the environment variable `TZ` as it is at the call. With SQLite's C on
   Linux, a change while the program runs has no effect.
-- **A statement that waits for a lock** is tried again after each wait, and a
-  progress handler is called for the steps of each try. One that has given a
-  row or called a function of yours is not started again: it waits where it is,
-  or fails with "database is locked" at once, without waiting for the busy
-  timeout, if the lock belongs to a connection of the same process to the same
-  file.
+- **A statement that waits for a lock of a connection it shares an instance
+  with** is tried again after each wait, and a progress handler is called for
+  the steps of each try. One that has given a row or called a function of yours
+  is not started again: it fails with "database is locked" at once, without
+  waiting for the busy timeout.
 - **Callbacks that can run again.** While a call waits for a lock, the progress
   handler can be called for each try, the authorizer too for `VACUUM`, a pragma
   that needs a lock (`journal_mode`, `wal_checkpoint`, `user_version`) and a

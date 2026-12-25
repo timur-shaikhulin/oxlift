@@ -1,5 +1,5 @@
 //! Connections across threads: each thread its own connection to one file
-//! (they take turns; WAL lets readers read while one writes).
+//! (they work at the same time; WAL lets readers read while one writes).
 use ox_rusqlite as rusqlite;
 
 use rusqlite::{Connection, Result};

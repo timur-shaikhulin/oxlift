@@ -1,7 +1,7 @@
-//! One process per database file (D40, D50) and one instance per
-//! file in a process (D46): another process is refused while a file is
-//! open here; the connections of one file share its instance and take
-//! turns; a memory database has an instance of its own; a read-only
+//! One process per database file (D40, D50) and one instance of the
+//! library per connection: another process is refused while a file is
+//! open here; connections that share a memory database or a cache share an
+//! instance and take turns; a read-only
 //! connection is SQLite's own, which cannot write the file and never gives
 //! up the process's hold on it.
 //! Safe code only.
@@ -267,6 +267,7 @@ fn a_read_only_connection_never_changes_the_file() -> Result<()> {
 /// Where the journal of a database is now: on Linux, while the database is
 /// used, its name is a folder that keeps other programs out, and the journal is
 /// in that, if there is one.
+#[cfg(any(not(windows), feature = "byte_range_locks"))]
 fn journal_of(db: &std::path::Path) -> std::path::PathBuf {
     let at = std::path::PathBuf::from(format!("{}-journal", db.display()));
     match std::fs::read_dir(&at) {
@@ -474,27 +475,35 @@ fn a_wal_file_in_use_is_read_by_who_cannot_write_its_index() -> Result<()> {
 }
 
 #[test]
-fn connections_of_a_file_share_its_instance() -> Result<()> {
+fn connections_that_share_nothing_have_an_instance_each() -> Result<()> {
     let d = dir("share");
     let path = d.join("share.db");
+    let shared = sharing(&path);
+    let memory = format!("file:/ox-excl-held-{}?vfs=memdb", std::process::id());
+    let both = |a: &Connection, b: &Connection| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ga = a.capi();
+            let _gb = b.capi();
+        }))
+        .is_ok()
+    };
     let a = Connection::open(&path)?;
-    let b = Connection::open(&path)?;
-    let m = Connection::open_in_memory()?;
-    // a memory database has an instance of its own: both held at once
-    {
-        let _ga = a.capi();
-        let _gm = m.capi();
-    }
-    // the same file's: holding one, the other is refused on this thread
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ga = a.capi();
-        let _gb = b.capi();
-    }));
-    assert!(r.is_err());
-    // and both still work
     a.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1)")?;
-    assert_eq!(b.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0))?, 1);
-    drop((a, b, m));
+    assert!(both(&a, &Connection::open_in_memory()?));
+    // the same file's: both held at once, but where they share a cache
+    // (holding one, the other is refused on this thread)
+    let b = Connection::open(&path)?;
+    assert!(both(&a, &b));
+    let (c, e) = (Connection::open(&shared)?, Connection::open(&shared)?);
+    assert!(both(&a, &c) && !both(&c, &e));
+    let (m, n) = (Connection::open(&memory)?, Connection::open(&memory)?);
+    assert!(!both(&m, &n));
+    // and all still work
+    m.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1)")?;
+    for x in [&a, &b, &c, &e, &m, &n] {
+        assert_eq!(count(x)?, 1);
+    }
+    drop((a, b, c, e, m, n));
     let _ = std::fs::remove_dir_all(&d);
     Ok(())
 }
@@ -548,24 +557,34 @@ fn a_pool_on_threads() -> Result<()> {
 }
 
 #[test]
-fn a_callback_using_another_connection_of_its_file_fails_and_does_not_hang() -> Result<()> {
+fn a_callback_uses_another_connection_and_does_not_hang() -> Result<()> {
     let d = dir("callback");
     let path = d.join("cb.db");
-    let a = Connection::open(&path)?;
-    a.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1)")?;
-    let b = std::sync::Mutex::new(Connection::open(&path)?);
-    a.create_scalar_function("other", 0, ::ox_rusqlite::functions::FunctionFlags::default(), move |_| {
-        let b = b.lock().unwrap();
-        b.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0))
-    })?;
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let r = a.query_row("SELECT other()", [], |r| r.get::<_, i64>(0));
-        tx.send(r.is_err()).unwrap();
-    });
-    assert!(rx.recv_timeout(Duration::from_secs(60)).expect("no answer: the callback waited for itself"));
+    // (one that shares its instance would wait for itself: it fails)
+    let shared = PathBuf::from(format!("file:/ox-excl-callback-{}?vfs=memdb", std::process::id()));
+    for (path, works) in [(path, true), (shared, false)] {
+        let a = Connection::open(&path)?;
+        a.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1)")?;
+        let b = std::sync::Mutex::new(Connection::open(&path)?);
+        a.create_scalar_function("other", 0, ::ox_rusqlite::functions::FunctionFlags::default(), move |_| {
+            let b = b.lock().unwrap();
+            b.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0))
+        })?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let r = a.query_row("SELECT other() FROM t", [], |r| r.get::<_, i64>(0));
+            tx.send(r.ok()).unwrap();
+        });
+        let r = rx.recv_timeout(Duration::from_secs(60)).expect("no answer: the callback waited for itself");
+        assert_eq!(r, works.then_some(1));
+    }
     let _ = std::fs::remove_dir_all(&d);
     Ok(())
+}
+
+/// What opens `path` with a shared cache.
+fn sharing(path: &Path) -> PathBuf {
+    uri(path).replace("vfs=unix", "cache=shared").into()
 }
 
 /// A WAL database with one row, and a connection to it that keeps a
@@ -580,13 +599,14 @@ fn wal_with_kept(path: &Path) -> Result<Connection> {
 
 #[test]
 fn a_closure_dropped_by_the_library_closes_the_connection_it_owns() -> Result<()> {
-    // The library drops it in the middle of a call of the same instance
-    // (ox-sqlite issue 135).
+    // The library drops it in the middle of a call, of the same instance where
+    // they share a cache (ox-sqlite issue 135).
     use ::ox_rusqlite::functions::FunctionFlags;
     let d = dir("owned");
-    for how in ["close", "drop", "replace", "remove"] {
-        let path = d.join(format!("{how}.db"));
-        let mut outer = Some(Connection::open(&path)?);
+    for (how, shared) in ["close", "drop", "replace", "remove"].into_iter().flat_map(|how| [(how, false), (how, true)]) {
+        let path = d.join(format!("{how}-{shared}.db"));
+        let wal_with_kept = |path: &Path| if shared { wal_with_kept(&sharing(path)) } else { wal_with_kept(path) };
+        let mut outer = Some(Connection::open(if shared { sharing(&path) } else { path.clone() })?);
         let a = outer.as_ref().unwrap();
         // (one that owns another in the same way)
         let (inner, innermost) = (wal_with_kept(&path)?, wal_with_kept(&path)?);
@@ -632,33 +652,36 @@ fn beside_exists(path: &Path, suffix: &str) -> bool {
 }
 
 #[test]
-fn a_connection_closed_in_a_callback_is_closed_after_the_call() -> Result<()> {
+fn a_connection_closed_in_a_callback_is_closed() -> Result<()> {
     use ::ox_rusqlite::functions::FunctionFlags;
     let d = dir("closed-in-callback");
-    let path = d.join("a.db");
-    let a = wal_with_kept(&path)?;
-    let given = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let g = given.clone();
-    a.create_scalar_function("f", 1, FunctionFlags::default(), move |ctx| {
-        let c: Connection = g.lock().unwrap().take().unwrap();
-        match ctx.get::<i64>(0)? {
-            0 => drop(c),
-            1 => c.close().map_err(|(_, e)| e)?,
-            // (an error, as every call here: the connection is dropped as
-            // the panic goes out)
-            _ => return count(&c),
+    for shared in [false, true] {
+        let path = d.join(format!("{shared}.db"));
+        let wal_with_kept = |path: &Path| if shared { wal_with_kept(&sharing(path)) } else { wal_with_kept(path) };
+        let a = wal_with_kept(&path)?;
+        let given = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let g = given.clone();
+        a.create_scalar_function("f", 1, FunctionFlags::default(), move |ctx| {
+            let c: Connection = g.lock().unwrap().take().unwrap();
+            match ctx.get::<i64>(0)? {
+                0 => drop(c),
+                1 => c.close().map_err(|(_, e)| e)?,
+                // (an error, as every call here where they share an instance: the
+                // connection is dropped as the panic goes out)
+                _ => return count(&c),
+            }
+            Ok(0)
+        })?;
+        for way in 0..3 {
+            *given.lock().unwrap() = Some(wal_with_kept(&path)?);
+            let r = a.query_row("SELECT f(?)", [way], |r| r.get::<_, i64>(0));
+            assert_eq!(r.is_ok(), way < 2 || !shared, "{way}: {r:?}");
+            assert_eq!(count(&a)?, 1);
         }
-        Ok(0)
-    })?;
-    for way in 0..3 {
-        *given.lock().unwrap() = Some(wal_with_kept(&path)?);
-        let r = a.query_row("SELECT f(?)", [way], |r| r.get::<_, i64>(0));
-        assert_eq!(r.is_ok(), way < 2, "{way}: {r:?}");
-        assert_eq!(count(&a)?, 1);
+        drop(a);
+        assert!(!beside_exists(&path, "-wal"));
+        assert_eq!(probe_released(&path), "ok 1");
     }
-    drop(a);
-    assert!(!beside_exists(&path, "-wal"));
-    assert_eq!(probe_released(&path), "ok 1");
     let _ = std::fs::remove_dir_all(&d);
     Ok(())
 }
@@ -666,10 +689,10 @@ fn a_connection_closed_in_a_callback_is_closed_after_the_call() -> Result<()> {
 #[test]
 fn a_waiting_thread_gets_its_turn() -> Result<()> {
     // Beside threads that call without a pause, a call waits for a few of
-    // theirs, not for hundreds (ox-sqlite issue 138). Counted, not timed.
+    // theirs, not for hundreds, where they share an instance (ox-sqlite issue
+    // 138). Counted, not timed.
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
-    let d = dir("turns");
-    let path = d.join("a.db");
+    let path = format!("file:/ox-excl-turns-{}?vfs=memdb", std::process::id());
     let c = Connection::open(&path)?;
     c.execute_batch("CREATE TABLE t(x)")?;
     let (calls, stop) = (AtomicU64::new(0), AtomicBool::new(false));
@@ -701,8 +724,6 @@ fn a_waiting_thread_gets_its_turn() -> Result<()> {
     });
     // (some 3 for each, in the middle)
     assert!(waited.iter().sum::<u64>() < 50 * 20, "{waited:?}");
-    drop(c);
-    let _ = std::fs::remove_dir_all(&d);
     Ok(())
 }
 
@@ -710,8 +731,8 @@ fn a_waiting_thread_gets_its_turn() -> Result<()> {
 fn a_waiting_connection_lets_the_holder_go_on() -> Result<()> {
     // One connection holds a write transaction across calls on one thread;
     // another of the same file writes on another thread with a busy
-    // timeout: it waits with the instance free, so the first commits and
-    // the second finishes then, not at its timeout (D46).
+    // timeout: the first commits and the second finishes then, not at its
+    // timeout.
     let d = dir("busy");
     let path = d.join("busy.db");
     let a = Connection::open(&path)?;
@@ -831,7 +852,7 @@ fn the_busy_timeout_pragma_is_the_connections_timeout() -> Result<()> {
 }
 
 #[test]
-fn a_timeout_set_by_sql_waits_with_the_instance_free() -> Result<()> {
+fn a_timeout_set_by_sql_waits_for_the_holder() -> Result<()> {
     let d = dir("pragma-wait");
     for (n, mode) in ["WAL", "DELETE"].into_iter().enumerate() {
         let path = d.join(format!("{mode}.db"));
@@ -1601,14 +1622,14 @@ fn nobody_has_the_file_as_its_log_is_closed() -> Result<()> {
     Ok(())
 }
 
-/// A connection that would keep the file reads it beside another one that
-/// shares it and beside another process: it writes nothing then, but reads on
-/// after its transaction, and leaves the others reading when it is closed.
+/// A connection that would keep the file is refused while another process reads
+/// it, also beside one of this process that shares it and reads on; then it has
+/// the file, and leaves the others reading when it is closed.
 /// (On Linux and Windows without `byte_range_locks` who can write has the file
 /// for itself.)
 #[cfg(any(not(any(target_os = "linux", windows)), feature = "byte_range_locks"))]
 #[test]
-fn a_transaction_ends_beside_other_readers() -> Result<()> {
+fn a_connection_that_would_keep_the_file_beside_other_readers() -> Result<()> {
     use std::io::{BufRead, Write};
     let d = dir("reads-on");
     let path = d.join("a.db");
@@ -1632,21 +1653,10 @@ fn a_transaction_ends_beside_other_readers() -> Result<()> {
     assert!(lines.any(|l| l.contains("READER reads")));
     let db = Connection::open(&path)?;
     db.busy_timeout(Duration::ZERO)?;
-    // (without `byte_range_locks` a lock is the whole file's, and to write needs
-    // all of it)
-    let writes = |r: Result<()>| assert!(r.is_ok() || !cfg!(all(target_os = "linux", feature = "byte_range_locks")) && code(r) & 0xff == 5);
-    for end in ["ROLLBACK", "COMMIT", "INSERT INTO t VALUES (1); COMMIT"] {
-        writes(db.execute_batch("BEGIN IMMEDIATE"));
-        let mut s = db.prepare("SELECT x FROM t")?;
-        let mut rows = s.query([])?;
-        let mut n = rows.next()?.is_some() as u32;
-        if !db.is_autocommit() && db.execute_batch(end).is_err() {
-            db.execute_batch("ROLLBACK")?;
-        }
-        while rows.next()?.is_some() {
-            n += 1;
-        }
-        assert_eq!(n, 3000, "{end}");
+    for sql in ["BEGIN IMMEDIATE", "SELECT x FROM t"] {
+        assert_eq!(code(db.execute_batch(sql)) & 0xff, 5, "{sql}");
+        assert!(db.is_autocommit());
+        assert_eq!(count(&shares)?, 3000);
     }
     child.stdin.take().unwrap().write_all(b"go\n").unwrap();
     assert!(child.wait().unwrap().success());
@@ -2835,6 +2845,139 @@ fn an_empty_folder_that_was_removed_comes_back() -> Result<()> {
         }
         drop(db);
         assert!(!folder.exists(), "{mode} {how}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+/// The folder that keeps other programs out is there as long as one of the
+/// process's connections needs it, in whatever order they go, one of them in a
+/// panic in the middle of a transaction; and gone with the last.
+#[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+#[test]
+fn the_folder_goes_with_the_last_connection() -> Result<()> {
+    let d = dir("last-goes");
+    for (n, mode) in ["DELETE", "WAL"].into_iter().flat_map(|m| (0..6).map(move |n| (n, m))) {
+        let path = d.join(format!("{mode}{n}.db"));
+        let folder = beside(&path, "-journal");
+        let first = Connection::open(&path)?;
+        first.pragma_update_and_check(None, "journal_mode", mode, |_| Ok(()))?;
+        first.execute_batch("CREATE TABLE t(x, b); INSERT INTO t VALUES (1, NULL)")?;
+        let ro = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let mut all = vec![Some(first), Some(Connection::open(&path)?), Some(ro)];
+        for c in all.iter().flatten() {
+            assert_eq!(count(c)?, 1);
+        }
+        let p = path.clone();
+        let r = std::thread::spawn(move || {
+            let c = Connection::open(&p).unwrap();
+            c.execute_batch("PRAGMA cache_size = 5; BEGIN IMMEDIATE").unwrap();
+            c.execute_batch("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 200) INSERT INTO t SELECT 2, zeroblob(900) FROM n").unwrap();
+            let _open = c;
+            std::panic::resume_unwind(Box::new(()));
+        })
+        .join();
+        assert!(r.is_err() && folder.is_dir());
+        assert_eq!(count(all[2].as_ref().unwrap())?, 1);
+        for (k, i) in [n % 3, (n + 1 + n / 3) % 3, (n + 2 - n / 3) % 3].into_iter().enumerate() {
+            assert!(folder.is_dir(), "{mode} {n} {k}");
+            assert_eq!(probe(&path), "err Some(DatabaseBusy)");
+            for c in all.iter().flatten().filter(|c| c.is_readonly("main") == Ok(false)) {
+                c.execute("INSERT INTO t VALUES (3, NULL)", [])?;
+                c.execute("DELETE FROM t WHERE x = 3", [])?;
+            }
+            for c in all.iter().flatten() {
+                assert_eq!(count(c)?, 1);
+            }
+            all[i] = None;
+            if all.iter().flatten().all(|c| c.is_readonly("main") == Ok(true)) {
+                break;
+            }
+        }
+        drop(all);
+        assert!(!folder.exists());
+        // (one that only reads leaves the log, for who writes next)
+        assert_eq!(probe_released(&path), "ok 1");
+        assert_eq!(names(&d), [format!("{mode}{n}.db")]);
+        std::fs::remove_file(&path).unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+/// Threads with a connection each, which write, read, copy the log and leave
+/// transactions, while a program that tidies up removes the folder all the
+/// time: nothing is lost, and nobody is refused for good.
+#[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+#[test]
+fn a_pool_whose_folder_is_removed() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::Relaxed};
+    let d = dir("pool-tidied");
+    for mode in ["WAL", "DELETE"] {
+        let path = d.join(format!("{mode}.db"));
+        let folder = beside(&path, "-journal");
+        let open = || -> Result<Connection> {
+            let c = Connection::open(&path)?;
+            c.busy_timeout(Duration::from_secs(20))?;
+            Ok(c)
+        };
+        let keeps = open()?;
+        keeps.pragma_update_and_check(None, "journal_mode", mode, |_| Ok(()))?;
+        keeps.execute_batch("CREATE TABLE t(x); CREATE TABLE n(v); INSERT INTO n VALUES (0)")?;
+        let (stop, told) = (AtomicBool::new(false), AtomicI64::new(0));
+        std::thread::scope(|s| {
+            let tidies = s.spawn(|| {
+                let mut removed = 0;
+                while !stop.load(Relaxed) {
+                    removed += std::fs::remove_dir(&folder).is_ok() as u32;
+                    // (who finds it gone tries again after a few ms)
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                removed
+            });
+            let all: Vec<_> = (0..4)
+                .map(|k| {
+                    let (open, told) = (&open, &told);
+                    s.spawn(move || -> Result<()> {
+                        let mut c = open()?;
+                        for i in 0..150 {
+                            // (a reader whose folder went may be refused to write on)
+                            let t = c.transaction_with_behavior(::ox_rusqlite::TransactionBehavior::Immediate);
+                            let r = t.and_then(|t| {
+                                t.execute("INSERT INTO t VALUES (?1)", [i])?;
+                                t.execute("UPDATE n SET v = v + 1", [])?;
+                                t.commit()
+                            });
+                            match r {
+                                Ok(()) => drop(told.fetch_add(1, Relaxed)),
+                                // (14: it went between the lock and the journal)
+                                e => assert!(matches!(code(e) & 0xff, 5 | 14)),
+                            }
+                            c.query_row("SELECT (SELECT count(*) FROM t) = (SELECT v FROM n)", [], |r| r.get::<_, bool>(0)).map(|same| assert!(same))?;
+                            if i % 20 == k {
+                                c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+                            }
+                            if i % 50 == 49 {
+                                c = open()?;
+                            }
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            let all: Vec<_> = all.into_iter().map(|t| t.join()).collect();
+            stop.store(true, Relaxed);
+            all.into_iter().for_each(|r| r.unwrap().unwrap());
+            assert!(tidies.join().unwrap() > 0);
+        });
+        assert!(told.load(Relaxed) > 300, "{mode} {told:?}");
+        assert_eq!(count(&keeps)?, told.load(Relaxed));
+        keeps.execute("INSERT INTO t VALUES (0)", [])?;
+        assert_eq!(count(&open()?)?, told.load(Relaxed) + 1);
+        drop(keeps);
+        assert!(!folder.exists());
+        std::fs::remove_file(&path).unwrap();
+        assert!(names(&d).is_empty());
     }
     let _ = std::fs::remove_dir_all(&d);
     Ok(())

@@ -1,7 +1,7 @@
 #!/bin/bash
 # Safe-mode external/stress test suite (safe_ext, SAFE-2D):
 # Covers 7 groups against ox-sqlite and SQLite translated:
-#   1. mp_wal_crash: 4 processes on one WAL file (one at a time, D40) + 4 threads on one (one instance, D46) + real SIGKILL crash recovery (with C sqlite3 parity)
+#   1. mp_wal_crash: 4 processes on one WAL file (one at a time, D40) + 4 threads on one (an instance each) + real SIGKILL crash recovery (with C sqlite3 parity)
 #   2. c_interop: two-way C<->ox-sqlite WAL handover (C refused while ox-sqlite holds the file) + PRAGMA mmap_size (as C's) + VACUUM shrink
 #      c_beside: C and ox-sqlite on one file at the same time, in WAL mode and with a rollback journal, by std's lock and with the feature byte_range_locks: whoever has it, the other is refused, and no row is lost
 #   3. dbfuzz: fuzzdata1..8.db & dbfuzz2-seed1.db through ox-sqlite public API + the translated dbfuzz/dbfuzz2 vs C

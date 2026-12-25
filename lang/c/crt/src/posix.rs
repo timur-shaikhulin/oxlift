@@ -125,7 +125,8 @@ impl Open {
         self.handle().0
     }
     fn read_at(&self, buf: &mut [u8], at: u64) -> Result<usize, i32> {
-        // (held: nobody reads while `State::alone` has given the lock up)
+        // (held: nobody reads while `State::alone` has given the lock up, or
+        // `plat::known` asks which file it is)
         let file = self.file.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.lost.load(std::sync::atomic::Ordering::Acquire) {
             return Err(abi::EIO);
@@ -133,7 +134,13 @@ impl Open {
         std::os::windows::fs::FileExt::seek_read(&*file.0, buf, at).map_err(|e| errno_of(&e))
     }
     fn write_at(&self, buf: &[u8], at: u64) -> Result<usize, i32> {
-        std::os::windows::fs::FileExt::seek_write(&*self.file(), buf, at).map_err(|e| errno_of(&e))
+        // (held: nobody writes while `plat::known` asks which file it is)
+        let file = self.file.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::os::windows::fs::FileExt::seek_write(&*file.0, buf, at).map_err(|e| errno_of(&e))
+    }
+    fn set_len(&self, n: u64) -> Result<(), i32> {
+        let file = self.file.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        file.0.set_len(n).map_err(|e| errno_of(&e))
     }
 }
 
@@ -192,8 +199,8 @@ pub struct State {
     kept_fds: Vec<i32>,
     /// the instance's copies of the indexes it shares
     indexes: Vec<IndexCopy>,
-    /// how many mutexes there are (`catches_up_by_calls`)
-    mutexes: usize,
+    /// the memory had no room for a part of one (`Core::index_refused`)
+    index_refused: bool,
     /// the open descriptor whose file the program asked about last (`fstat`)
     asked: Option<i32>,
     /// the descriptors opened since, each with that one (`index_of`)
@@ -1546,7 +1553,7 @@ pub(super) mod foreign {
         fn a_lock_among_many_is_found() {
             let d = dir("many-locks");
             let a = d.0.join("a");
-            let held: Vec<File> = (0..150)
+            let held: Vec<File> = (0..200)
                 .map(|i| {
                     let f = File::create(d.0.join(i.to_string())).unwrap();
                     f.lock().unwrap();
@@ -2558,6 +2565,10 @@ pub(super) mod shared {
         lost: bool,
         /// another database has the name of this one's (`Use::new`)
         displaced: bool,
+        /// `State::lapses` when it was made. (None: nobody has made it from the log
+        /// yet.)
+        #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+        as_of: Option<u64>,
     }
 
     fn u32_at(b: &[u8], at: usize) -> u32 {
@@ -2677,6 +2688,14 @@ pub(super) mod shared {
         /// more until they have given their locks back
         #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
         outdated: Vec<u64>,
+        /// how often that was found: an index from before says nothing of its
+        /// log any more, also to an instance that comes later (`Index::as_of`)
+        #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+        lapses: u64,
+        /// the guard was gone and is there again, but whether the log is as the
+        /// index says is not known yet: an instance was adding to it
+        #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+        unsure: bool,
         /// another program was found to use the database
         #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
         met: bool,
@@ -2923,9 +2942,13 @@ pub(super) mod shared {
             // alone locks that first. (SQLite's own Windows VFS has it for
             // each exclusive lock, its unix VFS not when it goes from
             // reading straight to that, as a log is closed; and for the mark
-            // of an index that is one of the bytes `own` has by then.)
+            // of an index that is one of the bytes `own` has by then.) One that
+            // this process has already will do, also a shared one of another
+            // instance, which would be in the way: nobody else can have the
+            // range for itself then, so what was given up is there to be had
+            // again.
             let _pending = match write && !reads.is_empty() && start >= 2 {
-                true if !self.guards.iter().any(|g| g.2 && g.0 <= start - 2 && start - 1 <= g.1) => {
+                true if !self.guards.iter().any(|g| g.0 <= start - 2 && start - 1 <= g.1) => {
                     Some(guard(&self.os, start - 2, start - 1, true)?)
                 }
                 _ => None,
@@ -3298,8 +3321,12 @@ pub(super) mod shared {
                 g.give_back(&self.os);
             }
             if first && !self.is_guarded() {
-                self.outdated = self.locks.iter().map(|r| r.owner).collect();
+                self.lapse();
                 let _ = self.guard_anew(alone);
+                return Err(abi::EAGAIN);
+            }
+            // (the last one that closes the database copies the log by this lock)
+            if first && self.unsure {
                 return Err(abi::EAGAIN);
             }
             match &mut self.guard {
@@ -3398,6 +3425,14 @@ pub(super) mod shared {
                 self.begun = self.has_pages();
             }
             Ok(())
+        }
+
+        /// Another program may have written while there was no guard.
+        #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+        fn lapse(&mut self) {
+            self.outdated = self.locks.iter().map(|r| r.owner).collect();
+            self.lapses += 1;
+            self.unsure = false;
         }
 
         /// Whether the guard is there, if there is to be one. (It is an empty
@@ -3958,6 +3993,10 @@ pub(super) mod shared {
                 #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
                 outdated: Vec::new(),
                 #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+                lapses: 0,
+                #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+                unsure: false,
+                #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
                 met: false,
                 #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
                 begun: false,
@@ -4218,22 +4257,53 @@ pub(super) mod shared {
 
         /// Whether other programs were kept from the database, in WAL mode, by
         /// the guard. If it is gone it is made anew, and the instance goes on if
-        /// no program came since (`same`: the log is as it was).
+        /// no program came since (`same`: the log is as it was). While another
+        /// instance is adding to the log (`written`) that cannot be told: this one
+        /// is refused, and the next one asks again.
         #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
-        pub fn is_guarded(&self, same: impl FnOnce() -> Option<()>) -> bool {
+        pub fn is_guarded(&self, written: impl FnOnce() -> bool, same: impl FnOnce() -> Option<()>) -> bool {
             let mut st = locked(&self.file.state);
             if self.is_copy() || st.outdated.contains(&self.owner) {
                 return self.is_copy();
             }
-            if st.is_guarded() {
-                return true;
+            if !st.is_guarded() {
+                let alone = st.writable && st.mode == super::LockMode::Exclusive;
+                if st.guard_anew(alone).is_err() {
+                    st.lapse();
+                    return false;
+                }
+                st.unsure = true;
             }
-            let alone = st.writable && st.mode == super::LockMode::Exclusive;
-            if st.guard_anew(alone).is_ok() && same().is_some() {
-                return true;
+            if st.unsure {
+                if written() {
+                    return false;
+                }
+                if same().is_none() {
+                    st.lapse();
+                    return false;
+                }
+                st.unsure = false;
             }
-            st.outdated = st.locks.iter().map(|r| r.owner).collect();
-            false
+            true
+        }
+
+        /// How often the guard of the database was gone, and another program may
+        /// have written.
+        #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+        pub fn lapses(&self) -> u64 {
+            locked(&self.file.state).lapses
+        }
+
+        /// Whether nothing was so since the index was made: `lapses`, now.
+        #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+        pub fn is_as_of(&self, lapses: u64) -> bool {
+            *locked(&self.file.state).index.as_of.get_or_insert(lapses) == lapses
+        }
+
+        /// Whether another instance is adding to the log of the index.
+        #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+        pub fn is_written(&self) -> bool {
+            locked(&self.file.state).locks.iter().any(|r| r.owner != self.owner && r.write && r.meets(WRITER, WRITER + 1))
         }
 
         /// Whether the log is as the index says (`is_logs`). (Zeros: nobody has
@@ -4477,6 +4547,8 @@ pub(super) mod shared {
             {
                 let mut st = locked(&self.file.state);
                 st.set(self.owner, 0, i64::MAX, abi::F_UNLCK, false);
+                #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+                st.outdated.retain(|o| *o != self.owner);
                 st.unkeep(self.owner);
                 let uses = all.get_mut(&self.key).map_or(0, |e| {
                     e.1 -= 1;
@@ -4529,6 +4601,8 @@ impl shared::Copied for Parts<'_> {
 }
 
 /// Brings the instance's copies up to what others made of the indexes.
+#[cold]
+#[inline(never)]
 pub(super) fn catch_up(mem: &mut [u8], m: &mut Core) {
     for c in m.posix.indexes.iter_mut().filter(|c| c.used.changed(&c.seen)) {
         c.used.catch_up(&mut Parts { mem, at: &c.parts }, &mut c.seen);
@@ -4552,13 +4626,19 @@ impl Drop for State {
 }
 
 impl State {
-    /// Whether the instance sees what others made of its indexes at the start
-    /// of each call (`Core::grown`). SQLite reads an index again after a memory
-    /// barrier, which only the mutex it takes there shows; and a program that
-    /// turned mutexes off has none (ox-sqlite issue 130). It is as if the call
-    /// had looked at the index at once.
-    pub(super) fn catches_up_by_calls(&self) -> bool {
-        self.mutexes == 0 && !self.indexes.is_empty()
+    /// Whether others have changed an index since the instance's copy was made.
+    /// It is brought up to date at the start of each call then (`Core::grown`),
+    /// as if the call had looked at the index at once.
+    /// Two things need it. SQLite reads an index again after a memory barrier,
+    /// which only the mutex it takes there shows, and a program that turned
+    /// mutexes off has none (ox-sqlite issue 130). And a reader compares the
+    /// header's two copies with a barrier between: with a copy of the index as
+    /// old as its last call, the first would be old and the second new after
+    /// each commit of another instance, and it would take the writer's lock to
+    /// read them again, so that a writer is refused though nobody writes.
+    #[inline]
+    pub(super) fn behind(&self) -> bool {
+        self.indexes.iter().any(|c| c.used.changed(&c.seen))
     }
 
     /// Lets go of every file, as the end of a process does (`Core::stopped`, and
@@ -4639,7 +4719,11 @@ fn record_lock(m: &mut M, fd: i32, cmd: i32, p: Ptr) -> Result<i32, i32> {
         }
         // (a file only read here is not kept from others who read it)
         let keep = writable && m.core.posix.kept_fds.contains(&fd);
-        let got = used.lock(start, end, ty, writable, keep, || plat::lock_file(m.core, fd));
+        #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+        let stale = ty == abi::F_WRLCK && !used.is_index() && !is_index_good(m.core, used);
+        #[cfg(not(all(target_os = "linux", not(feature = "byte_range_locks"))))]
+        let stale = false;
+        let got = if stale { Err(abi::EAGAIN) } else { used.lock(start, end, ty, writable, keep, || plat::lock_file(m.core, fd)) };
         #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
         let got = got.and_then(|()| {
             if ty != abi::F_WRLCK || !used.is_index() || is_writer_kept_out(m.core, used, start, end) {
@@ -4667,13 +4751,13 @@ fn record_lock(m: &mut M, fd: i32, cmd: i32, p: Ptr) -> Result<i32, i32> {
 /// (`foreign`), asked by who just got the lock `[start, end)` on its index: to
 /// add to the log, or to copy it into the database. A guard that is gone is made
 /// anew. If a program came meanwhile, and the log is not as the index says, or
-/// is another file, the instances that use it write no more.
+/// is another file, nobody writes by that index any more.
 #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
 fn is_writer_kept_out(m: &Core, index: &shared::Use, start: i64, end: i64) -> bool {
     let (adds, copies) = (start <= shared::WRITER && shared::WRITER < end, start <= shared::COPIER && shared::COPIER < end);
     let db = index.database();
     let Some(u) = plat::uses(&m.posix).find(|u| !u.is_index() && u.is_of(db)).filter(|_| adds || copies) else { return true };
-    u.is_guarded(|| {
+    let same = || {
         let (fd, _) = m.posix.logs.iter().find(|(_, l)| l.is_of(db))?;
         let (log, name) = (m.posix.files.get(fd)?, &m.posix.names.iter().find(|(f, _)| f == fd)?.1);
         let same = (plat::NAMES.id)(name) == file_id(m, *fd);
@@ -4682,7 +4766,17 @@ fn is_writer_kept_out(m: &Core, index: &shared::Use, start: i64, end: i64) -> bo
             std::os::unix::fs::FileExt::read_exact_at(&**log, &mut b, at).ok().map(|()| b)
         };
         (same && index.is_of_log(read)).then_some(())
-    })
+    };
+    u.is_guarded(|| index.is_written(), same) && index.is_as_of(u.lapses())
+}
+
+/// Whether the index the instance has of its database `db`, if it has one, is
+/// from after the guard was last gone: else who has the database for itself is
+/// not to copy the log by it, as SQLite does when the last connection is closed.
+#[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+fn is_index_good(m: &Core, db: &shared::Use) -> bool {
+    let index = plat::uses(&m.posix).find(|u| u.is_index() && u.is_of(db.database()));
+    index.is_none_or(|i| i.is_as_of(db.lapses()))
 }
 
 /// What the instance has of the database `db` by a `fork`, from a process that
@@ -5818,71 +5912,89 @@ mod plat {
         f.metadata().ok()?.created().ok()
     }
 
-    /// The open file that `f`, by the name `p`, is another handle of. (Those
-    /// opened last first, as a journal is.) It was made at the same time, which
-    /// hardly any two were. When, is remembered of the open ones, since to ask
+    /// The open file that `f`, by the name `p`, is another handle of. (Those by
+    /// that name first, and of them those opened last, as a journal is.) It was
+    /// made at the same time, which hardly any two were. When, is remembered of the open ones, since to ask
     /// the system for each costs much where they are many (ox-sqlite issue 181).
     /// But Windows gives a file that gets a name which another had just before
     /// that one's time, and a share may say another one later. So where none is
     /// found the system is asked.
+    /// Meanwhile the process neither reads nor writes the file, since a write
+    /// that makes it longer sets the time that tells (`marked`): a connection
+    /// could not open the log that another one was adding to.
     fn known(open: &mut Numbers, f: &File, p: &Path) -> Option<Arc<Open>> {
         open.1.retain(|(_, o)| o.strong_count() > 0);
         let made = created(f);
         let all = || open.1.iter().rev().filter_map(|(_, o)| o.upgrade());
-        let likely = |o: &Arc<Open>| o.created == made || o.path == p;
-        let is = |o: &Arc<Open>| same(f, p, &o.file(), &o.path);
-        all().filter(likely).find(is).or_else(|| all().filter(|o| !likely(o) && created(&o.file()) == made).find(is))
+        let named = |o: &Arc<Open>| o.path == p;
+        let likely = |o: &Arc<Open>| o.created == made;
+        let is = |o: &Arc<Open>| {
+            let its = o.file.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+            same(f, p, &its.0, &o.path)
+        };
+        let mut found = all().filter(named).find(is);
+        found = found.or_else(|| all().filter(|o| !named(o) && likely(o)).find(is));
+        found.or_else(|| all().filter(|o| !named(o) && !likely(o) && created(&o.file()) == made).find(is))
     }
 
     /// Whether two handles are one file's. std does not say, and a path may be
     /// another file's by now. So a time of access is set through one, and
     /// looked for through the other; what it was is set again. Where nobody may
     /// set it the files cannot be written either: then what is known of both
-    /// has to do, and their names now.
+    /// has to do, and their names now. And where another process adds to the file
+    /// all the time, what does not change by that: taken for two, one database
+    /// would have two sets of locks.
     fn same(a: &File, p: &Path, b: &File, q: &Path) -> bool {
-        marked(a, b).unwrap_or_else(|| {
+        marked(a, b).unwrap_or_else(|busy| {
             let (Ok(x), Ok(y)) = (a.metadata(), b.metadata()) else { return false };
             let names = || Some(std::fs::canonicalize(p).ok()? == std::fs::canonicalize(q).ok()?);
-            let times = |md: &std::fs::Metadata| (md.len(), md.created().ok(), md.modified().ok());
-            times(&x) == times(&y) && names() == Some(true)
+            let times = |md: &std::fs::Metadata| (md.len(), md.modified().ok());
+            x.created().ok() == y.created().ok() && (busy || times(&x) == times(&y)) && names() == Some(true)
         })
     }
 
-    /// Whether a time of access set through one handle is the other's too
-    /// (None: it cannot be set).
-    fn marked(a: &File, b: &File) -> Option<bool> {
+    /// Whether a time of access set through one handle is the other's too. (It
+    /// cannot be set: Err(false); others set it all the time: Err(true).)
+    fn marked(a: &File, b: &File) -> Result<bool, bool> {
         let time = |f: &File| f.metadata().and_then(|md| md.accessed()).ok();
         let set = |f: &File, t| f.set_times(std::fs::FileTimes::new().set_accessed(t)).ok();
         let (f, other) = match time(a).and_then(|t| set(a, t)) {
             Some(()) => (a, b),
             None => (b, a),
         };
-        let was = time(f)?;
-        set(f, was)?;
+        let was = time(f).ok_or(false)?;
+        set(f, was).ok_or(false)?;
         // (a file system may keep no more than the day)
         const NEAR: Duration = Duration::from_secs(2 * 86400);
         let near = |t: SystemTime, u: SystemTime| t.duration_since(u).unwrap_or_else(|e| e.duration()) <= NEAR;
         // (that they are two is believed when it is said three times: another
         // process that sets back what it has changed may make it look so)
         let mut others = 0;
-        let mut answer = None;
-        for _ in 0..100 {
+        let mut answer = Err(true);
+        // (while a program adds to the file, one of about thirty goes well)
+        for _ in 0..1000 {
             let mut random = [0; 8];
             fill_urandom(&mut random);
             // (a time between 1980 and 2017)
             let t = UNIX_EPOCH + Duration::from_micros(315_619_200_000_000 + u64::from_le_bytes(random) % (1 << 50));
-            let before = time(other)?;
+            let Some(before) = time(other) else {
+                answer = Err(false);
+                break;
+            };
             if near(before, t) {
                 continue;
             }
-            set(f, t)?;
-            let (first, its, again) = (time(f)?, time(other)?, time(f)?);
+            let _ = set(f, t);
+            let (Some(first), Some(its), Some(again)) = (time(f), time(other), time(f)) else {
+                answer = Err(false);
+                break;
+            };
             // (else another process asks the same of the file just now, or
             // somebody reads it)
             if first == again && near(first, t) {
                 others += (its != first) as u32;
                 if its == first || others == 3 {
-                    answer = Some(its == first);
+                    answer = Ok(its == first);
                     break;
                 }
             }
@@ -5902,7 +6014,7 @@ mod plat {
             for _ in 0..3 {
                 s.spawn(|| {
                     let (a, b, c) = (look(&p).unwrap(), look(&p).unwrap(), look(&q).unwrap());
-                    let wrong = (0..100).filter(|_| marked(&a, &b) == Some(false) || marked(&a, &c) == Some(true));
+                    let wrong = (0..100).filter(|_| marked(&a, &b) == Ok(false) || marked(&a, &c) == Ok(true));
                     // (three asking all the time: some still go wrong, 1 of 170 did
                     // when it was believed at once)
                     assert!(wrong.count() <= 2);
@@ -5979,6 +6091,8 @@ mod plat {
         },
         same: |a, b| {
             let (WinPath::Host(p), WinPath::Host(q)) = (to_host_path(a), to_host_path(b)) else { return false };
+            // (one asks at a time)
+            let _open = open_files();
             p == q || matches!((look(&p), look(&q)), (Some(f), Some(g)) if same(&f, &p, &g, &q))
         },
     };
@@ -6433,7 +6547,7 @@ mod plat {
             return fail(m, abi::EINVAL);
         }
         let r = match entry(&m.posix, fd) {
-            Ok((open, true)) => open.file().set_len(n as u64).map_err(|e| errno_of(&e)),
+            Ok((open, true)) => open.set_len(n as u64),
             _ => Err(abi::EBADF),
         };
         ret0(m, r)
@@ -6732,6 +6846,12 @@ impl Core {
     pub fn shares_files(&self) -> bool {
         plat::uses(&self.posix).any(|u| u.is_shared())
     }
+
+    /// Whether the memory had no room for a part of an index, since this was
+    /// asked last. SQLite calls that an I/O error, as it would be in C.
+    pub fn index_refused(&mut self) -> bool {
+        std::mem::take(&mut self.posix.index_refused)
+    }
 }
 
 // =========================================================================
@@ -6740,6 +6860,13 @@ impl Core {
 
 fn file_id(m: &Core, fd: i32) -> Option<(u64, u64)> {
     plat::file_id(m, fd)
+}
+
+/// The file was somebody else's for a moment (`shared::State::alone`).
+#[cfg(all(test, windows, not(feature = "byte_range_locks")))]
+pub fn lose(m: &Core, fd: i32) {
+    let (_, number) = file_id(m, fd).unwrap();
+    plat::by_number(number).unwrap().lost.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// The database whose log is the file by the database's `name` and `-wal`,
@@ -7276,18 +7403,16 @@ pub fn raise(mem: &mut [u8], m: &mut Core, sig: i32) -> i32 {
 
 // ---- threads: one thread
 
-pub fn pthread_mutex_init(_mem: &mut [u8], m: &mut Core, _mu: Ptr, _a: Ptr) -> i32 {
-    m.posix.mutexes += 1;
+pub fn pthread_mutex_init(_mem: &mut [u8], _m: &mut Core, _mu: Ptr, _a: Ptr) -> i32 {
     0
 }
-pub fn pthread_mutex_destroy(_mem: &mut [u8], m: &mut Core, _mu: Ptr) -> i32 {
-    m.posix.mutexes = m.posix.mutexes.saturating_sub(1);
+pub fn pthread_mutex_destroy(_mem: &mut [u8], _m: &mut Core, _mu: Ptr) -> i32 {
     0
 }
 /// (Taking a mutex shows what others did to shared memory, here other
 /// instances to shared maps.)
 pub fn pthread_mutex_lock(mem: &mut [u8], m: &mut Core, _mu: Ptr) -> i32 {
-    if !m.posix.indexes.is_empty() {
+    if m.posix.behind() {
         catch_up(mem, m);
     }
     0
@@ -7365,7 +7490,6 @@ pub fn mmap64(mem: &mut [u8], m: &mut Core, _a: Ptr, n: u64, prot: i32, flags: i
             m.set_errno(e);
             failed
         });
-        m.look_again();
         return at;
     }
     let Some(id) = file_id(m, fd) else {
@@ -7410,6 +7534,7 @@ fn map_index(m: &mut M, len: usize, prot: i32, fd: i32, off: i64) -> Result<Ptr,
     }
     let at = m.try_block(len, super::Kind::Map);
     if at.is_null() {
+        m.posix.index_refused = true;
         return Err(abi::ENOMEM);
     }
     let part = |k: usize| at.add((k * PART) as i64);

@@ -1,9 +1,7 @@
 //! A library instance moves between threads (D31): a
 //! `capi::Library` and a `Connection` (with the closures they hold) are
-//! `Send`; one thread at a time uses an instance. The connections of one
-//! database file share its instance and take turns (D46), on any thread;
-//! separate Level 1 instances exclude each other as processes do. Safe
-//! code only.
+//! `Send`; one thread at a time uses an instance. Instances exclude each
+//! other from a file as processes do. Safe code only.
 #![forbid(unsafe_code)]
 
 use ::ox_sqlite::*;

@@ -3,7 +3,6 @@ use ox_rusqlite as rusqlite;
 
 use rusqlite::{Connection, Result};
 
-#[derive(Debug)]
 struct Person {
     id: i64,
     name: String,
@@ -21,7 +20,7 @@ fn main() -> Result<()> {
         .query_map([], |row| Ok(Person { id: row.get(0)?, name: row.get(1)?, email: row.get(2)? }))?
         .collect::<Result<Vec<_>>>()?;
     for p in &people {
-        println!("{p:?}");
+        println!("{}: {}, {}", p.id, p.name, p.email.as_deref().unwrap_or("no address"));
     }
     Ok(())
 }

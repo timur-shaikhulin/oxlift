@@ -125,7 +125,7 @@ paths it reads (`inputs`) and, for a build, the folder its dependants read
 | `safe_slt` | sqllogictest: 622 files, optimizer on and off, 11,879,758 queries, as on the C build |
 | `safe_slt_api` | sqllogictest again, through ox-rusqlite's public API |
 | `safe_speed` | speedtest1 gives the C build's output (its times: `./oxlift bench`) |
-| `crate` | ox-sqlite and ox-rusqlite build with no C and no path dependency (but ox-rusqlite's on ox-sqlite), have no `unsafe` and only their allowed dependencies, refuse other targets, package, and pass their tests on the pinned and the minimum Rust |
+| `crate` | ox-sqlite and ox-rusqlite build with no C and no path dependency (but ox-rusqlite's on ox-sqlite), have no `unsafe` and only their allowed dependencies, refuse other targets, package, and pass their tests on the pinned and the minimum Rust; on the pinned one they build without a warning |
 | `safe_ext` | the crates with several processes and threads, a killed process, corrupt database files, out-of-memory and I/O faults, fuzzing, and each optional feature alone |
 | `rusqlite_api` | rusqlite's tests against ox-rusqlite give the results in `libs/sqlite/tests/crate/sqlite3/rusqlite-api.txt` |
 | `api` | the coverage of SQLite's C API and the pointer facts match the committed lists |

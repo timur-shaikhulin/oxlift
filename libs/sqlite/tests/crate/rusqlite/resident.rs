@@ -237,3 +237,40 @@ fn child_has_none_for_a_temporary_file() {
     db.execute_batch("ROLLBACK; UPDATE t SET b = b || 'y'; VACUUM").unwrap();
     assert_eq!(db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)).unwrap(), "ok");
 }
+
+#[test]
+fn a_whole_backup_takes_a_piece_at_a_time() {
+    child("child_backs_up_a_large_database", "");
+}
+/// In one step, with nobody writing: not all of the source in memory, also where
+/// no statement keeps it as it is (in a `BEGIN` that has read nothing).
+#[test]
+#[ignore = "run by a_whole_backup_takes_a_piece_at_a_time"]
+fn child_backs_up_a_large_database() {
+    use ox_rusqlite::backup::{Backup, StepResult};
+    // (the most that was resident since it was last asked, in MiB)
+    let most = || {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        std::fs::write("/proc/self/clear_refs", "5").unwrap();
+        status.split("VmHWM:").nth(1).unwrap().split_whitespace().next().unwrap().parse::<u64>().unwrap() >> 10
+    };
+    let dir = Dir::new();
+    let from = Connection::open(dir.0.join("from.db")).unwrap();
+    from.execute_batch(
+        "PRAGMA synchronous=OFF; CREATE TABLE t(a);
+         WITH n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 40000) INSERT INTO t SELECT zeroblob(4000) FROM n",
+    )
+    .unwrap();
+    for begin in ["", "BEGIN"] {
+        from.execute_batch(begin).unwrap();
+        let mut to = Connection::open(dir.0.join(format!("to{begin}.db"))).unwrap();
+        to.execute_batch("PRAGMA synchronous=OFF").unwrap();
+        most();
+        let before = most();
+        assert_eq!(Backup::new(&from, &mut to).unwrap().step(-1).unwrap(), StepResult::Done);
+        let after = most();
+        // (it is 160 MB)
+        assert!(after < before + 60, "{begin}: {before} MiB, then {after}");
+        assert_eq!(to.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).unwrap(), 40000);
+    }
+}

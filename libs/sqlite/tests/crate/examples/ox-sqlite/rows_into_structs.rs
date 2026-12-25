@@ -1,7 +1,6 @@
 //! Rows into structs.
 use ox_sqlite::*;
 
-#[derive(Debug)]
 struct Person {
     id: i64,
     name: String,
@@ -18,7 +17,9 @@ fn main() -> Result<()> {
         people.push(Person { id: lib.sqlite3_column_int64(stmt, 0), name });
     }
     lib.sqlite3_finalize(stmt)?;
-    println!("{people:?}");
+    for person in &people {
+        println!("{}: {}", person.id, person.name);
+    }
     lib.sqlite3_close(db)?;
     Ok(())
 }

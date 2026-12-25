@@ -20,6 +20,8 @@ pub mod linux_abi;
 pub mod posix;
 pub mod zone;
 pub mod objects;
+// (a library may use only some of them)
+#[allow(unused_imports)]
 pub use objects::{call_object, call_object_any, name_key, object_is};
 // (only the programs': the safe crate is made without it, and without these
 // two lines: lang/c/translate.py)
@@ -282,7 +284,7 @@ const LEN_MAX: usize = MEM_MAX - BASE as usize + SLACK;
 /// written with zeros, which can only be refused but is all resident.
 fn zeroed(n: usize, _one: &OneAtATime) -> Option<Vec<u8>> {
     if gives(n + SPARE) {
-        return Some(vec![0; n]);
+        return Some(if n >= FRESH && gives_back() { apart(n) } else { vec![0; n] });
     }
     let mut v = Vec::new();
     if n >= FRESH || v.try_reserve_exact(n).is_err() {
@@ -290,6 +292,33 @@ fn zeroed(n: usize, _one: &OneAtATime) -> Option<Vec<u8>> {
     }
     v.resize(n, 0);
     Some(v)
+}
+
+/// n zero bytes, n at least `FRESH`, with a hole in the addresses after them.
+/// Linux takes memories that lie side by side for one, and refuses a process a
+/// `fork` if one of its is larger than the machine's: six of 4 GiB on one with
+/// 24 GiB, though nothing of them is used.
+fn apart(n: usize) -> Vec<u8> {
+    // (a page may have 64 KiB)
+    let mut v = vec![0; n + (1 << 16)];
+    v.truncate(n);
+    v.shrink_to_fit();
+    v
+}
+
+/// Whether a block that gets smaller stays where it is and gives the rest back,
+/// as with the C library's allocator. (A program may have another one, which
+/// copies.) Tried once.
+fn gives_back() -> bool {
+    static GIVES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(any(target_os = "linux", target_os = "android"))
+        && *GIVES.get_or_init(|| {
+            let mut v = vec![0u8; FRESH + (1 << 16)];
+            let at = v.as_ptr();
+            v.truncate(FRESH);
+            v.shrink_to_fit();
+            v.as_ptr() == at
+        })
 }
 
 /// Held while an instance finds and takes its memory: what one thread found
@@ -1568,14 +1597,14 @@ impl Core {
     /// A memory of `size` bytes at least and its state (`Core::made`).
     pub fn new(globals: &[Global], size: usize) -> (Vec<u8>, Core) {
         let image = Image::new(globals);
-        Core::made(&image, image.ptrs.clone().into(), |least, _| zeroed(size.clamp(least, LEN_MAX), &one_at_a_time()).or_else(|| library_memory(least)))
+        Core::made(&image, image.ptrs.clone().into(), false, |least, _| zeroed(size.clamp(least, LEN_MAX), &one_at_a_time()).or_else(|| library_memory(least, false)))
             .unwrap_or_else(|| panic!("{NO_MEMORY}"))
     }
 
     /// The memory `memory` gives, which is told the least it can be, and its
     /// state, with the program's globals (`image`; global i of their table is
     /// `g(i)`), the stack after them and the heap after it.
-    fn made(image: &Image, globals: std::borrow::Cow<'static, [Ptr]>, memory: impl FnOnce(usize, &mut Core) -> Option<Vec<u8>>) -> Option<(Vec<u8>, Core)> {
+    fn made(image: &Image, globals: std::borrow::Cow<'static, [Ptr]>, small: bool, memory: impl FnOnce(usize, &mut Core) -> Option<Vec<u8>>) -> Option<(Vec<u8>, Core)> {
         let mut core = Core { id: NEXT_CORE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), globals, ..Core::empty() };
         core.sp = (G_BASE + image.bytes.len() as u32).next_multiple_of(4096);
         core.heap_base = (core.sp + STACK_FIRST).next_multiple_of(CHUNK);
@@ -1587,12 +1616,24 @@ impl Core {
         core.fresh = vec![(0, 0); BINS];
         let mut mem = memory((core.brk - BASE) as usize + HEAP_FIRST + SLACK, &mut core)?;
         core.set_grow_at(mem.len() / 2);
-        core._live = Some(Live::new());
+        core._live = Some(Live::new(small));
         mem.bytes_mut(Ptr::global(G_BASE), image.bytes.len()).copy_from_slice(&image.bytes);
         let mut m = M { mem: &mut mem, core: &mut core };
         m.core.errno = m.block(4, Kind::Global);
         c::init(m.mem, m.core);
         Some((mem, core))
+    }
+
+    /// After a call that began with a memory of `had` bytes and was refused some:
+    /// the memory grown for it to be made again, to four times that, if the
+    /// system has it; whether it is larger. (Not if the program refused itself:
+    /// a limit of its own.) Between calls, as `grown`.
+    pub fn more_memory(&mut self, mem: &mut Vec<u8>, had: usize) -> bool {
+        // (another call since may have grown it a little)
+        if (mem.len() > had || self.grow_at == 0) && !self.dead {
+            self.grow(mem, 4 * had);
+        }
+        mem.len() > had
     }
 
     /// The memory grown for the next call when more than half of it is
@@ -1604,6 +1645,9 @@ impl Core {
         if self.in_use() > self.look_at {
             self.resize(mem);
         }
+        if self.posix.behind() {
+            posix::catch_up(mem, self);
+        }
     }
 
     fn set_grow_at(&mut self, at: usize) {
@@ -1613,18 +1657,13 @@ impl Core {
 
     /// Whether the next calls have more to look at than how much is in use.
     fn look_again(&mut self) {
-        let more = self.giving_up.is_some() || self.posix.catches_up_by_calls();
-        self.look_at = if more { 0 } else { self.grow_at };
+        self.look_at = if self.giving_up.is_some() { 0 } else { self.grow_at };
     }
 
     #[cold]
     #[inline(never)]
     fn resize(&mut self, mem: &mut Vec<u8>) {
-        if self.posix.catches_up_by_calls() {
-            posix::catch_up(mem, self);
-        } else {
-            self.look_again();
-        }
+        self.look_again();
         if let Some(calls) = self.giving_up {
             let early = |t: std::time::Instant| t.saturating_duration_since(std::time::Instant::now()).as_secs() > 0;
             self.giving_up = if calls > 0 {
@@ -1643,7 +1682,17 @@ impl Core {
             self.set_grow_at(self.grow_at);
         }
         if self.in_use() > self.grow_at {
-            self.grow(mem);
+            self.grow(mem, 0);
+        }
+    }
+
+    /// The memory grown, where the system has it, so that the next call can
+    /// have `n` bytes at once and their like again: what is more than a call
+    /// may find. Between calls, as `grown`.
+    pub fn make_room(&mut self, mem: &mut Vec<u8>, n: usize) {
+        let least = self.in_use().saturating_add(n.saturating_mul(5) / 2);
+        if least > mem.len() - SLACK && !self.dead {
+            self.grow(mem, least.saturating_add(SLACK));
         }
     }
 
@@ -1699,28 +1748,61 @@ impl Core {
         self.owed = Some(self.owed.map_or(now, |t| t.max(now)) + 100 * (now - start));
     }
 
+    /// Twice as large, or `least` if that is more.
     #[cold]
     #[inline(never)]
-    fn grow(&mut self, mem: &mut Vec<u8>) {
+    fn grow(&mut self, mem: &mut Vec<u8>, least: usize) {
         let (used, len) = (self.in_use(), mem.len());
+        let want = (2 * len).max(least).min(2 * LEN_MAX);
         // (the old memory is there until the new one has its bytes)
         let one = one_at_a_time();
-        let r = room(2 * len + 2 * KEEP, 2 << 20);
+        let r = room(want + 2 * KEEP, 2 << 20);
         let most = if r > 2 * KEEP { r - KEEP } else if r >= 2 * SPARE { r / 2 } else { (r / 2).min(FRESH - 1) };
-        let to = (2 * len).max(if most >= 2 * FRESH { FRESH } else { 0 }).min(LEN_MAX).min(most);
-        if to > len + len / 8 {
-            if let Some(mut m) = zeroed(to, &one) {
-                m[..used].copy_from_slice(&mem[..used]);
-                *mem = m;
-                // (what is past the bytes in use was not copied: zero)
-                (self.clean, self.cleared) = (self.brk, u32::MAX);
-                self.touched = self.chunks.len() as u32;
-                self.set_grow_at(to / 2);
-                return;
-            }
+        let to = want.max(if most >= 2 * FRESH && !cfg!(windows) { FRESH } else { 0 }).min(LEN_MAX).min(most);
+        if to > len + len / 8
+            && let Some(m) = zeroed(to, &one)
+        {
+            return self.move_to(mem, m);
         }
         // not now: again when half of what is left is used
         self.set_grow_at(if len < LEN_MAX { used + (len - used) / 2 } else { usize::MAX });
+    }
+
+    /// The memory is `new` from now on, zeros and larger.
+    fn move_to(&mut self, mem: &mut Vec<u8>, mut new: Vec<u8>) {
+        let used = self.in_use();
+        new[..used].copy_from_slice(&mem[..used]);
+        *mem = new;
+        // (what is past the bytes in use was not copied: zero)
+        (self.clean, self.cleared) = (self.brk, u32::MAX);
+        self.touched = self.chunks.len() as u32;
+        self.set_grow_at(mem.len() / 2);
+    }
+
+    /// Whether the system has room for more instances with a memory like this
+    /// new one's, so that a program can have one for each of many connections. Not
+    /// where what they set aside counts and little is left (a limit on the
+    /// process, a system that promises no more than it has): the later ones would
+    /// have next to nothing then, and none could grow. Nor on Windows where there
+    /// are `MANY` already: it would be gigabytes.
+    pub fn room_for_more(&self, mem: &[u8]) -> bool {
+        if counted() {
+            let _one = one_at_a_time();
+            return live(true) <= MANY && gives(8 * mem.len().min(SMALL_MEMORY));
+        }
+        mem.len() >= FEW_MEMORY && limits().is_none_or(|left| left >= 2 * LEN_MAX as u64)
+    }
+
+    /// An instance that started small (`Runtime::for_library`) has the memory of
+    /// one that did not, if the system has it. Between calls, as `grown`.
+    pub fn start_large(&mut self, mem: &mut Vec<u8>) {
+        if !counted() || self._live.as_ref().is_none_or(|l| !l.0) {
+            return;
+        }
+        if let Some(m) = library_memory(self.in_use() + SLACK, false).filter(|m| m.len() > mem.len()) {
+            self._live = Some(Live::new(false));
+            self.move_to(mem, m);
+        }
     }
 
     /// A copy of the memory for a while (`Library::detach`): of its length,
@@ -1800,15 +1882,23 @@ impl Core {
     /// The end of a library's instance, whose memory is `mem`: it is left for the
     /// next one (`IDLE`), or freed.
     pub fn retire(&mut self, mut mem: Vec<u8>) {
-        let full = if cfg!(windows) { LIBRARY_MEMORY } else { LEN_MAX };
         let used = self.top.saturating_sub(BASE) as usize;
         // (an empty state, the memory being another's, says nothing of `mem`)
-        if self._live.is_none() || self.dead || used > IDLE_MAX || mem.len() < full {
+        if self._live.is_none() || self.dead || used > IDLE_MAX || mem.len() < small_memory(usize::MAX - 1) {
+            return;
+        }
+        // (where there is little, it is wanted elsewhere)
+        if !cfg!(windows) && !gives(2 * LEN_MAX) {
             return;
         }
         mem[..used].fill(0);
-        let before = IDLE.lock().unwrap_or_else(|e| e.into_inner()).replace((mem, self.top));
-        drop(before);   // (after the lock)
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        // (a small one can do less than a large one)
+        if idle.as_ref().is_none_or(|(m, _)| m.len() <= mem.len()) {
+            let before = idle.replace((mem, self.top));
+            drop(idle);   // (first the lock)
+            drop(before);
+        }
     }
     /// Whether the program stopped so: it is not to be called again.
     #[inline]
@@ -1828,19 +1918,57 @@ pub fn utf16_nul(s: &[u16]) -> Vec<u8> {
 /// until used. A program runs as one call, so its memory is not grown.
 const PROGRAM_MEMORY: usize = 1 << 31;
 
-/// How many memories there are (`library_memory` asks), each with a `Live`.
-static LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-struct Live;
+/// How many memories there are (`library_memory` asks), each with a `Live`:
+/// those that did not start small, and those that did.
+static LIVE: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
+struct Live(bool);
 impl Live {
-    fn new() -> Live {
-        LIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Live
+    fn new(small: bool) -> Live {
+        LIVE[small as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Live(small)
     }
+}
+/// How many there are that started small, or did not.
+fn live(small: bool) -> usize {
+    LIVE[small as usize].load(std::sync::atomic::Ordering::Relaxed)
 }
 impl Drop for Live {
     fn drop(&mut self) {
-        LIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        LIVE[self.0 as usize].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// Whether the system counts a memory as used when it is asked for, whether it
+/// is touched or not: Windows does. Elsewhere it costs addresses only, of
+/// which there are enough for thousands of whole memories, so an instance has
+/// all of it at once: what a call is refused, in a transaction, ends the
+/// transaction.
+fn counted() -> bool {
+    cfg!(windows) || COUNTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+static COUNTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// For tests: memories start small from now on, as on Windows, or as they do here.
+pub fn count_memory(on: bool) {
+    COUNTED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Where it counts, the memory of a library's instance that starts small, one of
+/// the many a program may have: enough for one large call.
+const SMALL_MEMORY: usize = 256 << 20;
+/// An instance that got less has not what others would need (`Core::room_for_more`).
+const FEW_MEMORY: usize = 128 << 20;
+/// The more there are the less, to this: enough for a sort, for a VACUUM, or to
+/// store a value of some MiB. (A statement that writes and needs more fails,
+/// `Core::more_memory`.)
+const SMALLEST_MEMORY: usize = 32 << 20;
+
+/// So many instances that start small a program has, some 1.4 GiB, before its
+/// connections share them (`Core::room_for_more`).
+const MANY: usize = 32;
+
+/// What an instance that starts small starts with, beside `live` others.
+fn small_memory(live: usize) -> usize {
+    (SMALL_MEMORY / (live + 1)).max(SMALLEST_MEMORY)
 }
 
 /// The least memory a library's instance starts with on Windows, if the
@@ -1894,12 +2022,14 @@ fn limits() -> Option<u64> {
     let read = |p: &str| std::fs::read_to_string(p).ok();
     // the number after a name at the start of a line
     let number = |text: &str, name: &str| -> Option<u64> { text.lines().find_map(|l| l.strip_prefix(name))?.split_whitespace().next()?.parse().ok() };
-    let (limits, used) = (read("/proc/self/limits")?, read("/proc/self/status")?);
+    let (limits, mut used) = (read("/proc/self/limits")?, None);
     let mut left = u64::MAX;
     for (limit, use_of) in [("Max address space", "VmSize:"), ("Max data size", "VmData:")] {
         // ("unlimited" is no number)
         if let Some(n) = number(&limits, limit) {
-            left = left.min(n.saturating_sub(number(&used, use_of)? << 10));
+            // (the longer text, which most processes do without)
+            let used = used.get_or_insert_with(|| read("/proc/self/status").unwrap_or_default());
+            left = left.min(n.saturating_sub(number(used, use_of)? << 10));
         }
     }
     if read("/proc/sys/vm/overcommit_memory").is_some_and(|v| v.trim() == "2") {
@@ -1912,24 +2042,27 @@ fn limits() -> Option<u64> {
 /// The memory a library's instance starts with. It cannot grow during a
 /// call, so it is all the 4 GiB an address can name, of zero pages the
 /// system gives when they are first touched: 64 MiB or 4 GiB cost the same
-/// until used. Where the system would refuse twice that (a limit on the
-/// process's address space, a small machine), it is a good third of what there
+/// until used. Where the system would refuse twice 4 GiB (a limit on the
+/// process's address space, a small machine), it is at most a good third of what there
 /// is beyond `KEEP` (where that is little, half of all while there is no
 /// other instance): enough for one large call, and there is still
 /// room for others and for the host program; the least it can be (`least`) when there is no
 /// more. `Core::grown` makes it larger between calls. On Windows, which sets
-/// memory aside when it is asked for, it starts smaller (`windows_memory`).
+/// memory aside when it is asked for, it starts smaller (`windows_memory`), and
+/// `small`, one of many, smaller yet (`small_memory`).
 /// None when the system has not even the least.
-fn library_memory(least: usize) -> Option<Vec<u8>> {
+fn library_memory(least: usize, small: bool) -> Option<Vec<u8>> {
     let one = one_at_a_time();
-    let n = if cfg!(windows) {
-        windows_memory(LIVE.load(std::sync::atomic::Ordering::Relaxed), room(64 * LIBRARY_MEMORY, LIBRARY_MEMORY))
+    let n = if small && counted() {
+        small_memory(live(true))
+    } else if cfg!(windows) {
+        windows_memory(live(false), room(64 * LIBRARY_MEMORY, LIBRARY_MEMORY))
     } else if gives(2 * LEN_MAX) {
         LEN_MAX
     } else {
         let r = room(2 * LEN_MAX, KEEP);
         let more = r.saturating_sub(KEEP);
-        if r < 1200 << 20 && LIVE.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        if r < 1200 << 20 && live(false) + live(true) == 0 {
             (r / 2).min(r.saturating_sub(SPARE + (1 << 20)))
         } else if more / 8 * 3 < FRESH && more >= FRESH {
             FRESH
@@ -1954,14 +2087,15 @@ static IDLE: std::sync::Mutex<Option<(Vec<u8>, u32)>> = std::sync::Mutex::new(No
 /// about 3.)
 const IDLE_MAX: usize = 4 << 20;
 
-/// An idle memory, else a new one.
-fn idle_or_new(least: usize, core: &mut Core) -> Option<Vec<u8>> {
-    let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner()).take();
+/// An idle memory, if a new one would not be larger, else that.
+fn idle_or_new(least: usize, small: bool, core: &mut Core) -> Option<Vec<u8>> {
+    let enough = if small && counted() { small_memory(live(true)) } else if cfg!(windows) { windows_memory(live(false), usize::MAX) } else { LEN_MAX };
+    let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(mem, _)| mem.len() >= enough);
     if let Some((mem, cleared)) = idle {
         core.cleared = cleared;
         return Some(mem);
     }
-    library_memory(least)
+    library_memory(least, small)
 }
 
 /// What a panic says where there is no memory for an instance and no result
@@ -1975,16 +2109,17 @@ impl Runtime {
     }
 
     /// A library instance's memory and state: `library_memory` to start
-    /// with, grown by its owner between calls (`Core::grown`).
-    pub fn for_library(globals: &'static [Global]) -> Option<(Vec<u8>, Self)> {
+    /// with, grown by its owner between calls (`Core::grown`). `small`: it may
+    /// be one of many.
+    pub fn for_library(globals: &'static [Global], small: bool) -> Option<(Vec<u8>, Self)> {
         static IMAGE: std::sync::OnceLock<Image> = std::sync::OnceLock::new();
         let image = IMAGE.get_or_init(|| Image::new(globals));
         // (a process has one library over this runtime, but for tests)
         let (mem, core) = if image.table == globals.as_ptr() as usize {
-            Core::made(image, image.ptrs[..].into(), idle_or_new)?
+            Core::made(image, image.ptrs[..].into(), small, |least, core| idle_or_new(least, small, core))?
         } else {
             let own = Image::new(globals);
-            Core::made(&own, own.ptrs.clone().into(), idle_or_new)?
+            Core::made(&own, own.ptrs.clone().into(), small, |least, core| idle_or_new(least, small, core))?
         };
         Some((mem, Runtime { core, hooks: Hooks::default(), objects: Default::default(), begun: false }))
     }
@@ -2742,7 +2877,7 @@ mod tests {
     }
 
     fn opened(path: &std::path::Path, flags: i32, kept: bool) -> (Vec<u8>, Runtime, i32) {
-        let (mut mem, mut state) = Runtime::for_library(&[]).unwrap();
+        let (mut mem, mut state) = Runtime::for_library(&[], true).unwrap();
         let name = state.core.new_cstr(&mut mem, &posix::from_host_path(path));
         let mut open = |state: &mut Runtime| {
             let va = state.core.malloc(&mut mem, 8);
@@ -3142,11 +3277,97 @@ mod tests {
         }
     }
 
+    /// Memories start small, as on Windows, while there is one of these. (Tests
+    /// beside it are content with such a memory too.)
+    struct Counted(#[expect(dead_code)] std::sync::MutexGuard<'static, ()>);
+    impl Counted {
+        fn new() -> Counted {
+            static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+            count_memory(true);
+            Counted(one)
+        }
+    }
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            count_memory(false);
+        }
+    }
+
+    /// Where the system does not count what is not touched, each of many
+    /// instances has a whole memory: one call can use much.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn each_of_many_has_a_whole_memory() {
+        static NONE: [Global; 0] = [];
+        // (a machine with little memory, or a limit, has no such one to give)
+        let _one = Counted::new();
+        count_memory(false);
+        if !gives(2 * LEN_MAX) {
+            return;
+        }
+        let all: Vec<_> = (0..300).map(|_| Runtime::for_library(&NONE, true).unwrap()).collect();
+        assert!(all.iter().all(|(mem, _)| mem.len() == LEN_MAX));
+        // (Linux refuses a `fork` for one mapping larger than the machine's
+        // memory, and makes one of those side by side; as a new one of another
+        // test is until it has its hole)
+        let maps = {
+            let _one = one_at_a_time();
+            std::fs::read_to_string("/proc/self/maps").unwrap()
+        };
+        let at = |s: &str| usize::from_str_radix(s, 16).unwrap();
+        let sizes = maps.lines().filter_map(|l| l.split_whitespace().next()?.split_once('-')).map(|(from, to)| at(to) - at(from));
+        assert!(sizes.max().unwrap() < 2 * LEN_MAX);
+        assert!(limits().is_some_and(|left| left < u64::MAX) || all.iter().all(|(mem, a)| a.room_for_more(mem)));
+    }
+
+    /// A library's instance starts small, and grows between its calls to what
+    /// the last one was refused.
+    #[test]
+    fn a_librarys_memory_starts_small_and_grows() {
+        static NONE: [Global; 0] = [];
+        let _small = Counted::new();
+        let (mut mem, mut a) = Runtime::for_library(&NONE, true).unwrap();
+        assert!(!a.malloc(&mut mem, 8 << 20).is_null());
+        let kept = a.new_bytes(&mut mem, b"kept");
+        let mut sizes = vec![mem.len()];
+        while a.malloc(&mut mem, 300 << 20).is_null() {
+            a.grown(&mut mem);
+            sizes.push(mem.len());
+            assert!(sizes.len() < 6 && sizes.is_sorted_by(|a, b| a < b), "{sizes:?}");
+        }
+        assert!(sizes.len() > 1);
+        assert_eq!(mem.bytes(kept, 4), b"kept");
+        // or at once to four times what was too little, but not for one that was
+        // refused nothing
+        let had = mem.len();
+        assert!(!a.more_memory(&mut mem, had));
+        assert!(a.malloc(&mut mem, had as u64).is_null());
+        assert!(a.more_memory(&mut mem, had) && mem.len() >= (4 * had).min(LEN_MAX));
+        // or to what is asked for
+        assert!(a.room_for_more(&mem));
+        let more: Vec<_> = (0..MANY).map(|_| Runtime::for_library(&NONE, true).unwrap()).collect();
+        assert!(!a.room_for_more(&mem));
+        drop(more);
+        a.make_room(&mut mem, 700 << 20);
+        assert!((0..2).all(|_| !a.malloc(&mut mem, 700 << 20).is_null()));
+        assert_eq!(mem.bytes(kept, 4), b"kept");
+        // one that turns out to be alone has at once what such a one starts with
+        let (mut mem, mut b) = Runtime::for_library(&NONE, true).unwrap();
+        let kept = b.new_bytes(&mut mem, b"kept");
+        b.start_large(&mut mem);
+        let (large, _state) = Runtime::for_library(&NONE, false).unwrap();
+        assert!(mem.len() >= LIBRARY_MEMORY && large.len() >= LIBRARY_MEMORY && (cfg!(windows) || mem.len() == large.len()));
+        assert_eq!(mem.bytes(kept, 4), b"kept");
+        assert!(cfg!(windows) || !b.malloc(&mut mem, 1 << 30).is_null());
+    }
+
     #[test]
     fn the_first_memory_on_windows() {
         let mib = |n: usize| n << 20;
         assert_eq!([0, 1, 7, 100].map(|live| windows_memory(live, mib(4096))), [512, 256, 64, 64].map(mib));
         assert_eq!([mib(2048), mib(800), 0].map(|left| windows_memory(0, left)), [256, 100, 64].map(mib));
+        assert_eq!([0, 1, 7, 100].map(small_memory), [256, 128, 32, 32].map(mib));
     }
 
     #[test]
@@ -3154,8 +3375,8 @@ mod tests {
         static NONE: [Global; 0] = [];
         // (tests beside this one may take the idle memory: until it is ours)
         for _ in 0..200 {
-            let (fresh, _state) = Runtime::for_library(&NONE).unwrap();
-            let (mut mem, mut a) = Runtime::for_library(&NONE).unwrap();
+            let (fresh, _state) = Runtime::for_library(&NONE, true).unwrap();
+            let (mut mem, mut a) = Runtime::for_library(&NONE, true).unwrap();
             let start = a.in_use();
             let p = a.new_bytes(&mut mem, &[0xaa; 100_000]);
             a.free(&mut mem, p);
@@ -3165,7 +3386,7 @@ mod tests {
             // what the C program's own fault may have written past its heap
             mem[used..used + 200_000].fill(0xcc);
             a.retire(mem);
-            let (mut mem, mut b) = Runtime::for_library(&NONE).unwrap();
+            let (mut mem, mut b) = Runtime::for_library(&NONE, true).unwrap();
             if mem.as_ptr() != at {
                 continue;
             }
@@ -3180,7 +3401,7 @@ mod tests {
             let at = mem.as_ptr();
             b.retire(mem);
             assert!(IDLE.lock().unwrap().as_ref().is_none_or(|m| m.0.as_ptr() != at));
-            let (mut mem, mut c) = Runtime::for_library(&NONE).unwrap();
+            let (mut mem, mut c) = Runtime::for_library(&NONE, true).unwrap();
             let p = c.malloc(&mut mem, IDLE_MAX as u64);
             c.free(&mut mem, p);
             let at = mem.as_ptr();
@@ -3328,6 +3549,218 @@ mod tests {
             }
             0
         }
+    }
+
+    /// An instance that has a database in WAL mode open, as SQLite has it: a
+    /// lock to read on the database, its log, and its index mapped.
+    #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+    struct InWal {
+        i: (Vec<u8>, Runtime, i32),
+        db: i32,
+        index: i32,
+        head: Ptr,
+    }
+
+    #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+    impl InWal {
+        const WRITER: i64 = 120;
+        const COPIER: i64 = 121;
+        const SALT: u32 = 0x0102_0304;
+
+        fn open(path: &std::path::Path) -> InWal {
+            use libc::{F_RDLCK, F_SETLK, F_UNLCK, O_CREAT, O_RDWR};
+            let beside = |end: &str| std::path::PathBuf::from(format!("{}{end}", path.display()));
+            let mut i = opened(path, O_RDWR, false);
+            let db = i.2;
+            lock(&mut i, F_SETLK, F_RDLCK, DB_PENDING.0, DB_PENDING.1).unwrap();
+            lock(&mut i, F_SETLK, F_RDLCK, DB_SHARED.0, DB_SHARED.1).unwrap();
+            lock(&mut i, F_SETLK, F_UNLCK, DB_PENDING.0, DB_PENDING.1).unwrap();
+            let name = i.1.core.new_cstr(&mut i.0, &posix::from_host_path(&beside("-wal")));
+            let va = i.1.core.malloc(&mut i.0, 8);
+            i.0.st(va, 0o600i32);
+            assert!(posix::open(&mut i.0, &mut i.1.core, name, O_RDWR | O_CREAT, va) >= 0);
+            let index = open_index(&mut i, &beside("-shm"));
+            lock(&mut i, F_SETLK, F_UNLCK, 9, 1).unwrap();
+            i.2 = index;
+            lock(&mut i, F_SETLK, F_RDLCK, 128, 1).unwrap();
+            let head = map(&mut i, 32768);
+            InWal { i, db, index, head }
+        }
+        /// A lock on a byte of the index.
+        fn lock(&mut self, ty: i32, byte: i64) -> Result<i32, i32> {
+            self.i.2 = self.index;
+            lock(&mut self.i, libc::F_SETLK, ty, byte, 1)
+        }
+        /// The database for itself, as who closes the last connection asks.
+        fn whole(&mut self) -> Result<i32, i32> {
+            self.i.2 = self.db;
+            lock(&mut self.i, libc::F_SETLK, libc::F_WRLCK, DB_SHARED.0, DB_SHARED.1)
+        }
+        /// The index says that the log has `last` frames.
+        fn commit(&mut self, last: u32) {
+            for at in [0, 48] {
+                let h = self.head.add(at);
+                self.i.0.st(h.add(14), 512u16);
+                self.i.0.st(h.add(16), last);
+                self.i.0.st(h.add(32), [InWal::SALT; 2].map(u64::from).iter().fold(0, |a, b| a << 32 | b));
+            }
+        }
+        /// The log gets its frames up to `last`, each one that commits, whoever
+        /// writes them.
+        fn frames(path: &std::path::Path, last: usize) {
+            let mut b = vec![0; 32 + last * 536];
+            let salts = [InWal::SALT.to_le_bytes(); 2].concat();
+            b[16..24].copy_from_slice(&salts);
+            for n in 0..last {
+                b[32 + n * 536 + 7] = 1;
+                b[32 + n * 536 + 8..][..8].copy_from_slice(&salts);
+            }
+            std::fs::write(format!("{}-wal", path.display()), b).unwrap();
+        }
+    }
+
+    /// The guard was gone, and another program has added to the log: nobody of
+    /// this process writes by the index it has, nor copies the log, also who
+    /// opens the database after that was found; until all have closed it.
+    #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+    #[test]
+    fn an_index_out_of_date_is_nobodys_to_write_by() {
+        let _p = processes();
+        use libc::{EAGAIN, F_UNLCK, F_WRLCK};
+        let dir = std::env::temp_dir().join(format!("crt-out-of-date-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let (path, folder) = (dir.join("a"), dir.join("a-journal"));
+        std::fs::write(&path, [1; 512]).unwrap();
+        let mut one = InWal::open(&path);
+        let mut two = InWal::open(&path);
+        one.lock(F_WRLCK, InWal::WRITER).unwrap();
+        InWal::frames(&path, 2);
+        one.commit(2);
+        one.lock(F_UNLCK, InWal::WRITER).unwrap();
+        // (as long as nobody came it is only made again)
+        std::fs::remove_dir(&folder).unwrap();
+        two.lock(F_WRLCK, InWal::COPIER).unwrap();
+        two.lock(F_UNLCK, InWal::COPIER).unwrap();
+        assert!(folder.is_dir());
+
+        std::fs::remove_dir(&folder).unwrap();
+        InWal::frames(&path, 3);
+        assert_eq!(one.lock(F_WRLCK, InWal::WRITER), Err(EAGAIN));
+        assert!(folder.is_dir());
+        let mut late = InWal::open(&path);
+        for i in [&mut two, &mut late] {
+            for byte in [InWal::WRITER, InWal::COPIER] {
+                assert_eq!(i.lock(F_WRLCK, byte), Err(EAGAIN), "{byte}");
+            }
+        }
+        drop((one, two));
+        // (it copies the log by the lock on the database alone)
+        assert_eq!(late.whole(), Err(EAGAIN));
+        drop(late);
+        assert!(!folder.exists());
+        let mut new = InWal::open(&path);
+        for byte in [InWal::WRITER, InWal::COPIER] {
+            new.lock(F_WRLCK, byte).unwrap();
+        }
+        new.whole().unwrap();
+        drop(new);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The guard is gone while one instance adds to the log: what it has added
+    /// is not another program's. Who would copy the log waits, and the log is
+    /// looked at when that one is done.
+    #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+    #[test]
+    fn a_guard_is_made_again_beside_one_that_writes() {
+        let _p = processes();
+        use libc::{EAGAIN, F_UNLCK, F_WRLCK};
+        let dir = std::env::temp_dir().join(format!("crt-beside-{}", std::process::id()));
+        for foreign in [false, true] {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir(&dir).unwrap();
+            let (path, folder) = (dir.join("a"), dir.join("a-journal"));
+            std::fs::write(&path, [1; 512]).unwrap();
+            let (mut one, mut two) = (InWal::open(&path), InWal::open(&path));
+            one.lock(F_WRLCK, InWal::WRITER).unwrap();
+            InWal::frames(&path, 1);
+            one.commit(1);
+            InWal::frames(&path, 4);
+            std::fs::remove_dir(&folder).unwrap();
+            for _ in 0..2 {
+                assert_eq!(two.lock(F_WRLCK, InWal::COPIER), Err(EAGAIN));
+                assert!(folder.is_dir());
+            }
+            one.commit(4);
+            one.lock(F_UNLCK, InWal::WRITER).unwrap();
+            if foreign {
+                InWal::frames(&path, 5);
+            }
+            let is = if foreign { Err(EAGAIN) } else { Ok(F_WRLCK) };
+            assert_eq!(two.lock(F_WRLCK, InWal::COPIER), is);
+            assert_eq!(one.lock(F_WRLCK, InWal::WRITER), is);
+            drop((one, two));
+            assert!(!folder.exists());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// While that is not looked at yet, who has the database last does not copy
+    /// the log either.
+    #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+    #[test]
+    fn a_log_nobody_has_looked_at_is_left() {
+        let _p = processes();
+        use libc::{EAGAIN, F_UNLCK, F_WRLCK};
+        let dir = std::env::temp_dir().join(format!("crt-not-looked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("a");
+        std::fs::write(&path, [1; 512]).unwrap();
+        let (mut one, mut two) = (InWal::open(&path), InWal::open(&path));
+        one.lock(F_WRLCK, InWal::WRITER).unwrap();
+        InWal::frames(&path, 1);
+        one.commit(1);
+        std::fs::remove_dir(dir.join("a-journal")).unwrap();
+        assert_eq!(two.lock(F_WRLCK, InWal::COPIER), Err(EAGAIN));
+        drop(one);
+        assert_eq!(two.whole(), Err(EAGAIN));
+        // (it is looked at)
+        two.lock(F_WRLCK, InWal::WRITER).unwrap();
+        two.lock(F_UNLCK, InWal::WRITER).unwrap();
+        two.whole().unwrap();
+        drop(two);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An instance that was refused to write, closes the file and opens it
+    /// again, is as any new one, also while another one has the file.
+    #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+    #[test]
+    fn who_opens_the_file_again_writes_again() {
+        let _p = processes();
+        use libc::{EAGAIN, F_RDLCK, F_SETLK, F_WRLCK, O_RDWR};
+        let dir = std::env::temp_dir().join(format!("crt-again-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("a");
+        std::fs::write(&path, [1; 512]).unwrap();
+        let (mut one, mut two) = (opened(&path, O_RDWR, false), opened(&path, O_RDWR, false));
+        for i in [&mut one, &mut two] {
+            lock(i, F_SETLK, F_RDLCK, DB_SHARED.0, DB_SHARED.1).unwrap();
+        }
+        std::fs::remove_dir(dir.join("a-journal")).unwrap();
+        assert_eq!(lock(&mut one, F_SETLK, F_WRLCK, DB_RESERVED.0, DB_RESERVED.1), Err(EAGAIN));
+        assert_eq!(posix::close(&mut one.0, &mut one.1.core, one.2), 0);
+        let name = one.1.core.new_cstr(&mut one.0, &posix::from_host_path(&path));
+        one.2 = posix::open(&mut one.0, &mut one.1.core, name, O_RDWR, Ptr::NULL);
+        lock(&mut one, F_SETLK, F_RDLCK, DB_SHARED.0, DB_SHARED.1).unwrap();
+        assert_eq!(lock(&mut one, F_SETLK, F_WRLCK, DB_RESERVED.0, DB_RESERVED.1), Ok(F_WRLCK));
+        assert_eq!(lock(&mut two, F_SETLK, F_WRLCK, DB_PENDING.0, DB_PENDING.1), Err(EAGAIN));
+        drop((one, two));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3490,6 +3923,127 @@ mod tests {
         assert_eq!(posix::close(a.mem, a.core, fd), 0);
         assert!(!cfg!(all(target_os = "linux", feature = "byte_range_locks")) || other(120, F_WRLCK) && other(128, F_WRLCK));
         let _ = (std::fs::remove_file(&path), std::fs::remove_file(&db));
+    }
+
+    /// What a commit changed is there at a reader's next call, with mutexes and
+    /// without, before it takes a lock: SQLite compares the header's two copies,
+    /// and would take a new second one for a commit that is being written.
+    #[test]
+    fn a_call_begins_with_the_index_as_it_is() {
+        use libc::{F_RDLCK, F_SETLK, F_UNLCK, F_WRLCK};
+        let db = std::env::temp_dir().join(format!("crt-calls-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("crt-calls-{}-shm", std::process::id()));
+        let mut all: Vec<_> = (0..2).map(|_| indexed(&db, &path)).collect();
+        for i in &mut all {
+            lock(i, F_SETLK, F_RDLCK, 128, 1).unwrap();
+            posix::pthread_mutex_init(&mut i.0, &mut i.1.core, Ptr::NULL, Ptr::NULL);
+        }
+        let mut logs: Vec<_> = all.iter_mut().map(|i| Log { i, parts: Vec::new() }).collect();
+        logs.iter_mut().for_each(Log::map);
+        let [w, r] = &mut logs[..] else { unreachable!() };
+        for n in 1..100 {
+            w.lock(F_WRLCK);
+            w.append(n, n);
+            w.commit(n, 7);
+            w.lock(F_UNLCK);
+            r.i.1.core.grown(&mut r.i.0);
+            assert_eq!((r.head(16), r.head(48 + 16)), (n, n));
+            assert_eq!(r.find(n), n);
+        }
+        drop(all);
+        let _ = (std::fs::remove_file(&path), std::fs::remove_file(&db));
+    }
+
+    /// The instances of a process, some of which only read, get and are refused
+    /// a file's locks as processes are by `fcntl`, however the system locks the
+    /// file for the process. Where that is Windows' lock of the whole file, which
+    /// cannot be exchanged, there are two rules more:
+    ///
+    /// * Who can write is refused every lock while the process has the file only
+    ///   to read: from when an instance that only reads got the first lock, with
+    ///   nobody open who can write, until all locks are given back. Not if the
+    ///   process has the index of the database's log for itself (WAL mode).
+    /// * Once the file was somebody else's for a moment, nobody gets a lock until
+    ///   all locks are given back (`posix::lose`).
+    #[test]
+    fn instances_exclude_each_other_however_the_file_is_locked() {
+        use libc::{EAGAIN, F_GETLK, F_RDLCK, F_SETLK, F_UNLCK, F_WRLCK, O_RDONLY, O_RDWR};
+        const WHOLE: bool = cfg!(all(windows, not(feature = "byte_range_locks")));
+        let _p = processes();
+        // SQLite's: PENDING, RESERVED, those that read
+        const PLACES: [(i64, i64); 3] = [(1 << 30, 1), ((1 << 30) + 1, 1), ((1 << 30) + 2, 510)];
+        const FLAGS: [i32; 4] = [O_RDWR, O_RDWR, O_RDWR, O_RDONLY];
+        let path = std::env::temp_dir().join(format!("crt-exclude-{}", std::process::id()));
+        let shm = path.with_extension("shm");
+        std::fs::write(&path, [0u8; 64]).unwrap();
+        for (kept, wal) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut x = 88172645463325252u64;
+            let mut rnd = |n: u64| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 20) % n
+            };
+            // (one that only reads, and has the index; it was there first)
+            let _reads = wal.then(|| {
+                let mut r = opened(&path, O_RDONLY, false);
+                r.2 = open_index(&mut r, &shm);
+                lock(&mut r, F_SETLK, F_RDLCK, 128, 1).unwrap();
+                lock(&mut r, F_SETLK, F_RDLCK, 124, 1).unwrap();
+                r
+            });
+            let mut all = [const { None }; 4];
+            let mut has = [[F_UNLCK; 3]; 4];
+            let (mut only_read, mut lost) = (false, false);
+            // (refused: by another's lock, as only read, as lost)
+            let mut refused = [0; 3];
+            for turn in 0..40_000 {
+                // they come, and go with all they had, those that write also at once
+                for o in 0..4 {
+                    if all[o].is_none() && rnd(100) == 0 {
+                        all[o] = Some(opened(&path, FLAGS[o], kept));
+                    }
+                }
+                let gone = if rnd(400) == 0 { 0..3 } else if rnd(200) == 0 { 3..4 } else { 0..0 };
+                for o in gone {
+                    (all[o], has[o]) = (None, [F_UNLCK; 3]);
+                }
+                let nobody = |has: &[[i32; 3]; 4]| has.iter().flatten().all(|t| *t == F_UNLCK);
+                lost &= !nobody(&has);
+                let writes = all[..3].iter().any(Option::is_some);
+                let (i, at) = (rnd(4) as usize, rnd(3) as usize);
+                let Some(one) = &mut all[i] else { continue };
+                #[cfg(all(windows, not(feature = "byte_range_locks")))]
+                if !kept && !wal && !nobody(&has) && rnd(300) == 0 {
+                    posix::lose(&one.1.core, one.2);
+                    lost = true;
+                }
+                let (start, len) = PLACES[at];
+                let ty = [F_UNLCK, F_RDLCK, F_WRLCK][rnd(if FLAGS[i] == O_RDONLY { 2 } else { 3 }) as usize];
+                let others = |ty| (0..4).any(|o| o != i && has[o][at] == ty);
+                let way = if others(F_WRLCK) { F_WRLCK } else if others(F_RDLCK) && ty == F_WRLCK { F_RDLCK } else { F_UNLCK };
+                if ty != F_UNLCK && rnd(4) == 0 {
+                    assert_eq!(lock(one, F_GETLK, ty, start, len), Ok(way), "{turn}");
+                    continue;
+                }
+                if nobody(&has) {
+                    only_read = WHOLE && !wal && !writes;
+                }
+                let why = [way != F_UNLCK, only_read && FLAGS[i] == O_RDWR, lost];
+                if ty != F_UNLCK && why.contains(&true) {
+                    assert_eq!(lock(one, F_SETLK, ty, start, len), Err(EAGAIN), "{turn} {why:?}");
+                    let first = why.iter().position(|w| *w).unwrap();
+                    refused[first] += 1;
+                } else {
+                    assert_eq!(lock(one, F_SETLK, ty, start, len), Ok(ty), "{turn}");
+                    has[i][at] = ty;
+                }
+            }
+            assert!(refused[0] > 1000, "{refused:?}");
+            assert_eq!(refused[1] > 50, WHOLE && !wal, "{refused:?}");
+            assert_eq!(refused[2] > 50, WHOLE && !wal && !kept, "{refused:?}");
+        }
+        let _ = (std::fs::remove_file(&path), std::fs::remove_file(&shm));
     }
 
     #[test]
@@ -4394,7 +4948,10 @@ mod tests {
     /// null, not a write through null.
     #[test]
     fn a_library_has_room_in_one_call() {
-        let (mut mem, mut rt) = Runtime::for_library(&[]).unwrap();
+        // (another test's memories start small meanwhile)
+        let _one = Counted::new();
+        count_memory(false);
+        let (mut mem, mut rt) = Runtime::for_library(&[], true).unwrap();
         if cfg!(all(target_os = "linux", target_pointer_width = "64")) {
             let p = rt.malloc(&mut mem, 200 << 20);
             assert!(!p.is_null());
@@ -4927,6 +5484,57 @@ mod tests {
         ] {
             assert_eq!((posix::asinh(m.mem, m.core, x), posix::asinh(m.mem, m.core, -x)), (r, -r), "{x}");
         }
+    }
+
+    /// Who opens a database's log finds that it is the one the others have open,
+    /// also while it gets longer, by this process or by another program (here:
+    /// by a handle of its own).
+    #[test]
+    fn a_log_that_grows_is_opened() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        let _p = processes();
+        let db = std::env::temp_dir().join(format!("crt-busy-log-{}", std::process::id()));
+        let wal = std::path::PathBuf::from(format!("{}-wal", db.display()));
+        let flags = libc::O_RDWR | libc::O_CREAT;
+        let open_log = || {
+            let mut i = opened(&db, flags, false);
+            let m = &mut M { mem: &mut i.0, core: &mut i.1.core };
+            let name = m.new_cstr(&posix::from_host_path(&wal));
+            let va = m.malloc(8);
+            m.st(va, 0o600i32);
+            i.2 = posix::open(m.mem, m.core, name, flags, va);
+            i
+        };
+        for own in [true, false] {
+            let (mut w, r) = (open_log(), open_log());
+            assert!(w.2 >= 0 && r.2 >= 0);
+            let stop = AtomicBool::new(false);
+            let opens = std::thread::scope(|s| {
+                s.spawn(|| {
+                    let mut f = std::fs::OpenOptions::new().write(true).open(&wal).unwrap();
+                    let m = &mut M { mem: &mut w.0, core: &mut w.1.core };
+                    let buf = m.malloc(4096);
+                    while !stop.load(Relaxed) {
+                        assert_eq!(posix::ftruncate(m.mem, m.core, w.2, 0), 0);
+                        for k in 0..2000 {
+                            if own {
+                                assert_eq!(posix::pwrite64(m.mem, m.core, w.2, buf, 4096, k * 4096), 4096);
+                            } else {
+                                use std::io::{Seek, Write};
+                                f.seek(std::io::SeekFrom::Start(k as u64 * 4096)).unwrap();
+                                f.write_all(&[0; 4096]).unwrap();
+                            }
+                        }
+                    }
+                });
+                let opens: Vec<_> = (0..60).map(|_| open_log().2 >= 0).collect();
+                stop.store(true, Relaxed);
+                opens
+            });
+            let refused = opens.iter().filter(|o| !**o).count();
+            assert_eq!(refused, 0, "{own}");
+        }
+        let _ = (std::fs::remove_file(&wal), std::fs::remove_file(&db));
     }
 
     /// The system is asked about few of the logs that were left, however many

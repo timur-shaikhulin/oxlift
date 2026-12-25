@@ -602,6 +602,7 @@ fn child_reader() {
 /// Where the journal of a database is now: on Linux, while the database is
 /// used, its name is a folder that keeps other programs out, and the journal is
 /// in that, if there is one.
+#[cfg(any(not(windows), feature = "byte_range_locks"))]
 fn journal_of(db: &std::path::Path) -> std::path::PathBuf {
     let at = std::path::PathBuf::from(format!("{}-journal", db.display()));
     match std::fs::read_dir(&at) {

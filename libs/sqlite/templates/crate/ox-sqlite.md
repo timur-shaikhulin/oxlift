@@ -141,7 +141,11 @@ it, before the other name.
 As in SQLite, a file in WAL mode has a `-shm` file beside it, also in the
 default way: where that cannot be made, in a directory that cannot be
 written, even a read fails (`SQLITE_READONLY`, or `SQLITE_CANTOPEN` if a log
-was left there).
+was left there). Each library has the file, its log and the `-shm` file open,
+three descriptors (SQLite's connections in one process share the third). In WAL
+mode a writer that does not wait is refused (SQLITE_BUSY) more often than by
+SQLite in C beside threads that read without a pause: some percent of its writes,
+where C had half a percent. Set a busy timeout.
 
 **Containers.** On Linux, do not share a database between containers, or between
 a container and its host, without the feature `byte_range_locks`: a program does
@@ -197,7 +201,9 @@ Copy, rename or restore a database after a crash together with its
 copies the files beside a database in use one by one, or asks that they be
 regular files, meets the folder: the feature `byte_range_locks` does without. Do
 not remove the folder while the database is open: this crate makes it again
-before it writes, but another program may come in between.
+before it writes, but another program may come in between. In WAL mode
+`PRAGMA journal_mode` may be refused (SQLITE_BUSY) after that, until a library
+has written.
 
 To put a backup that has no journal in the place of a database, delete the
 database and its `app.db-journal` first, with `rm -r` (`remove_dir_all`), or move

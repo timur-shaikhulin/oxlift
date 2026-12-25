@@ -1,7 +1,7 @@
 //! Safe-mode external/stress test suite (`safe_ext`, SAFE-2D):
 //! exercises several processes on one WAL file (one at a time: the safe
 //! engine keeps a database file to one process, D40, D50), threads
-//! on one WAL file (its connections share one instance, D46), real
+//! on one WAL file (an instance for each), real
 //! SIGKILL crash recovery, two-way C<->ox-sqlite WAL handover (C refused
 //! while ox-sqlite holds the file), PRAGMA mmap_size + VACUUM shrink,
 //! fuzzdata*/dbfuzz2 deserialized stress

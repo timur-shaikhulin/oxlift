@@ -82,18 +82,30 @@ things under one name are kept apart or are an error too. The gate
   a library instance's is made once too, all the 4 GiB an address can name
   (on Windows, which sets memory aside when it is asked for, the first one
   starts at 512 MiB and further ones at less, 64 MiB at least; not at more
-  than an eighth of what the system has left, if that is more) and its owner
+  than an eighth of what the system has left, if that is more). One of many,
+  as an instance is for a connection to a file (`Library::try_new_small`), has
+  all of it too, as untouched memory costs addresses only: 1,000 are 4 TiB of
+  128. On Windows it starts with a part of 256 MiB by how many there are, 32 MiB
+  at least. Where there is no room for many, for a limit on the process or
+  because the system promises no more than it has (`Core::room_for_more`), Level 2
+  gives the connections of one file one instance. The owner of a memory
   doubles it between calls when more than half is in use or a block was
-  refused (`Core::grown`), so one call can use at least as much again as is
-  in use, and one that ran out of memory has more when it is tried again. Where the process has a limit
+  refused (`Core::grown`), or makes room for a large block it is about to ask
+  for (`Core::make_room`). So one call can use at least as much again as is
+  in use, and one that ran out of memory has more when it is tried again:
+  Level 2 does that itself for what only reads
+  (`Core::more_memory`; [api.md](api.md)). Where the process has a limit
   (`ulimit -v`, `ulimit -d`), the first instance takes about half of what
   is left and later ones a share of the rest, down to 2.3 MiB, so one call
   can use a part of the limit, not all of it. When there is not even that,
   Level 2 gives `SQLITE_NOMEM` and Level 1's `Library::new` panics. Safe
   Rust has no zero pages that can be refused, so crt asks for the memory,
   gives it back, and takes it: if another thread takes the room in between,
-  the process aborts, as at any allocation. Memory set aside counts as
-  promised: a process with several instances may be refused a `fork`.
+  the process aborts, as at any allocation. Linux refuses a `fork` to a process
+  with a mapping larger than the machine's memory, and makes one mapping of those
+  that lie side by side: so there is a hole after each memory (`apart`). Where
+  the system promises no more than it has, memory set aside counts as promised,
+  and a process with several instances may be refused one all the same.
 * **The memory of an ended instance serves the next.** A new memory is made of
   zero pages the system gives at the first touch of each, which was most of the
   time an instance took to make. So when a library instance ends, its memory is
@@ -129,15 +141,18 @@ things under one name are kept apart or are an error too. The gate
   first lock is the one on its byte 128 and that was opened after a `fstat`
   of a file which the instance has locked, its database, as SQLite does it.
   Its name says nothing, and it is not written before it is mapped. Each
-  instance has a copy, brought up to date when it takes or
-  gives back a lock; what the instance changed is given to the others before
+  instance has a copy, brought up to date at the start of each call and when it
+  takes or gives back a lock; what the instance changed is given to the others before
   its next call by which they can see that it went on, a lock of any file, a
   write or a close, whatever locks it has, since SQLite changes an index
-  without a lock on it in `locking_mode=EXCLUSIVE`. A program that has turned
-  mutexes off (`SQLITE_CONFIG_SINGLETHREAD`) does not show when it looks at the
-  index again: its copy is brought up to date before each call then, so a
-  single long call (`sqlite3_exec` of several statements) does not see what
-  another instance commits meanwhile. The process keeps the
+  without a lock on it in `locking_mode=EXCLUSIVE`. The start of each call, because
+  SQLite reads the two copies of the index's header with a memory barrier
+  between, and takes the writer's lock where they differ: with an old copy
+  they would after each commit of another instance, and a writer would find
+  its lock taken by a reader. And a program that has turned mutexes off
+  (`SQLITE_CONFIG_SINGLETHREAD`) does not show when it looks at the index
+  again: a single long call of it (`sqlite3_exec` of several statements) does
+  not see what another instance commits meanwhile. The process keeps the
   file locked from others; its header in the file becomes zeros, and
   the file the index when the last instance lets go of it and the file stays),
   qsort (through
@@ -224,7 +239,11 @@ things under one name are kept apart or are an error too. The gate
   file without pages: a connection whose first commit had failed counts on from
   that, so no count is impossible. Every process that relies on
   the folder has a shared `flock` on it, and the last removes it; who begins to
-  write sees that it is still there. (A database without pages does not keep C
+  write sees that it is still there. The instances of a process rely on it
+  together, by one lock. If it was gone in WAL mode, it is made again, and the
+  log is compared with the index they share; if another program has added to it,
+  none of them writes by that index any more, one that comes later neither,
+  until all have closed the file. (A database without pages does not keep C
   out in the journal modes `MEMORY` and `OFF`. So each lock to write looks for
   C's locks then, and after that whether there are pages: who had read that
   there are none is refused, SQLITE_BUSY, until its transaction has ended. The

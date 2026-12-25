@@ -136,3 +136,37 @@ fn a_progress_handler_of_an_extension_stays() -> Result<()> {
     reset_auto_extension();
     Ok(())
 }
+
+static LENT: Mutex<Option<Connection>> = Mutex::new(None);
+
+fn keep(db: Connection) -> Result<()> {
+    *LENT.lock().unwrap() = Some(db);
+    Ok(())
+}
+
+/// An extension may keep the connection it was lent, and give it to another
+/// thread: the two take turns then. Or to a closure that the library lets go of
+/// in a call of that very connection.
+#[test]
+fn a_connection_kept_by_an_extension() -> Result<()> {
+    let _one = list();
+    register_auto_extension(keep as AutoExtension)?;
+    let db = Connection::open_in_memory()?;
+    cancel_auto_extension(keep as AutoExtension);
+    let lent = LENT.lock().unwrap().take().unwrap();
+    db.execute_batch("CREATE TABLE t(x)")?;
+    let (done, ended) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let inserts = |c: &Connection| (0..5000).try_for_each(|_| c.execute("INSERT INTO t VALUES (1)", []).map(|_| ()));
+        let other = std::thread::spawn(move || (inserts(&lent), lent));
+        inserts(&db).unwrap();
+        let (r, lent) = other.join().unwrap();
+        r.unwrap();
+        db.create_scalar_function("f", 0, Default::default(), move |_| Ok(lent.path().is_some())).unwrap();
+        db.create_scalar_function("f", 0, Default::default(), |_| Ok(7)).unwrap();
+        let n = db.query_row("SELECT count(*) * f() FROM t", [], |r| r.get::<_, i64>(0)).unwrap();
+        done.send((n, db.close().is_ok()))
+    });
+    assert_eq!(ended.recv_timeout(std::time::Duration::from_secs(60)), Ok((70_000, true)));
+    Ok(())
+}

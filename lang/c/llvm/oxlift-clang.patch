@@ -7519,10 +7519,10 @@ index 0000000000..11e18b0bdb
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/EmitCapi.cpp b/clang/lib/CIR/Rust/EmitCapi.cpp
 new file mode 100644
-index 0000000000..7cf3f62eb4
+index 0000000000..2ad125274e
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/EmitCapi.cpp
-@@ -0,0 +1,2667 @@
+@@ -0,0 +1,2732 @@
 +//===- EmitCapi.cpp - Level 1: the C API in safe Rust -------------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -9566,6 +9566,14 @@ index 0000000000..7cf3f62eb4
 +      if (target != "return" && groups.count(g) && !groups.at(g).repr.empty())
 +        codeGroup = g;
 +  if (errorType) {
++    // (memory for a WAL index is shared memory to the library)
++    std::string shmmap;
++    for (auto &[cname, cty] : apiConsts)
++      if (cname == "SQLITE_IOERR_SHMMAP")
++        shmmap = "        if extended_code == SQLITE_IOERR_SHMMAP && m.index_refused() {\n"
++                 "            // (the instance's memory had no room for a part of a log's index)\n"
++                 "            return error_at(mem, m, SQLITE_NOMEM, Ptr::NULL, None);\n"
++                 "        }\n";
 +    errDefs =
 +        "    /// An error of the library: the result code a function returned,\n"
 +        "    /// its extended code and the library's message, read at the failing call.\n"
@@ -9599,6 +9607,7 @@ index 0000000000..7cf3f62eb4
 +        "                (e, text(mem, p), (o >= 0).then_some(o))\n"
 +        "            } else {\n                (code, None, None)\n            }\n"
 +        "        };\n"
++        + shmmap +
 +        "        let message = message.or(from_db).or_else(|| { let p = engine::" + errTextFn + "(mem, m, code); text(mem, p) });\n"
 +        "        Error { code, extended_code, message, offset }\n    }\n\n";
 +    if (!stopped.empty())
@@ -9990,6 +9999,52 @@ index 0000000000..7cf3f62eb4
 +                 "        #[doc(hidden)]\n"
 +                 "        pub fn set_begun(&mut self, begun: bool) -> bool { std::mem::replace(&mut self.m.begun, begun) }\n"
 +                 "\n"
++                 "        /// Makes room, if the system has it, for a call that needs `n` bytes at\n"
++                 "        /// once: the library's own memory cannot grow during a call.\n"
++                 "        #[doc(hidden)]\n"
++                 "        pub fn make_room(&mut self, n: usize) {\n"
++                 "            if let Buf::Own(v) = &mut self.buf { self.m.make_room(v, n); }\n"
++                 "        }\n"
++                 "\n"
++                 "        /// The memory `try_new` gives, for a library of `try_new_small`.\n"
++                 "        #[doc(hidden)]\n"
++                 "        pub fn start_large(&mut self) {\n"
++                 "            if let Buf::Own(v) = &mut self.buf { self.m.start_large(v); }\n"
++                 "        }\n"
++                 "\n"
++                 "        /// Whether the system has room for more libraries with a memory like this\n"
++                 "        /// new one's, so that each connection can have one.\n"
++                 "        #[doc(hidden)]\n"
++                 "        pub fn room_for_more(&self) -> bool { self.m.room_for_more(self.mem()) }\n"
++                 "\n"
++                 "        /// How many bytes its memory has.\n"
++                 "        #[doc(hidden)]\n"
++                 "        #[inline]\n"
++                 "        pub fn memory(&self) -> usize { self.mem().len() }\n"
++                 "\n"
++                 "        /// After a call that began with a memory of `had` bytes: if it was refused\n"
++                 "        /// some, there is more for it to be made again, if the system has it.\n"
++                 "        /// Whether there is.\n"
++                 "        #[doc(hidden)]\n"
++                 "        pub fn more_memory(&mut self, had: usize) -> bool {\n"
++                 "            if let Buf::Own(v) = &mut self.buf { self.m.more_memory(v, had) } else { false }\n"
++                 "        }\n"
++                 "\n"
++                 "        /// The text of a row, which there was no memory to convert, is converted\n"
++                 "        /// now: the statement goes on (it keeps the error for its next step,\n"
++                 "        /// which would undo an open transaction).\n"
++                 "        #[doc(hidden)]\n"
++                 "        pub fn row_converted(&mut self, stmt: Handle<sqlite3_stmt>) {\n"
++                 "            use crate::engine::ir::{Access as _, Vdbe};\n"
++                 "            let (mem, m) = self.parts();\n"
++                 "            let set = std::panic::AssertUnwindSafe(|| {\n"
++                 "                m.live_handle(mem, stmt.ptr);\n"
++                 "                let rc: i32 = mem.read(stmt.ptr, Vdbe::rc);\n"
++                 "                if rc == SQLITE_NOMEM { mem.write(stmt.ptr, Vdbe::rc, 0i32); }\n"
++                 "            });\n"
++                 "            if let Err(e) = std::panic::catch_unwind(set) { engine_fault(m, \"row_converted\", e) }\n"
++                 "        }\n"
++                 "\n"
 +                 "        /// Whether another library of this process has locked a file that this\n"
 +                 "        /// one has open, and has it open still.\n"
 +                 "        #[doc(hidden)]\n"
@@ -10072,7 +10127,7 @@ index 0000000000..7cf3f62eb4
 +         "mod capi {\n"
 +         "    use crate::engine::{self, Runtime};\n    use crate::Ptr;\n    #[allow(unused_imports)]\n    use crt::Memory as _;\n" +
 +         std::string(internalCrt ? "    use crate::crt;\n" : "") +
-+         "    use std::ffi::{CStr, CString};\n    use std::marker::PhantomData;\n\n" +
++         "    #[allow(unused_imports)]\n    use std::ffi::{CStr, CString};\n    use std::marker::PhantomData;\n\n" +
 +         (inc.empty() ? std::string() : "    // The header's constants (bindgen, as ox-sqlite-sys's).\n" + inc + "\n") +
 +         "    /// A pointer to one of the library's objects (checked: a stale one panics).\n"
 +         "    pub struct Handle<T> { pub(crate) ptr: Ptr, t: PhantomData<T> }\n"
@@ -10132,7 +10187,17 @@ index 0000000000..7cf3f62eb4
 +         "        /// A new library, or None when the system has no memory for one (what\n"
 +         "        /// Level 2 makes an error of).\n"
 +         "        #[doc(hidden)]\n"
-+         "        pub fn try_new() -> Option<Library<'static>> { let (mem, m) = engine::new_mem()?; Some(Library { buf: Buf::Own(mem), m: State::Own(Box::new(m)) }) }\n"
++         "        pub fn try_new() -> Option<Library<'static>> { let (mem, m) = engine::new_mem(false)?; Some(Library { buf: Buf::Own(mem), m: State::Own(Box::new(m)) }) }\n"
++         "\n"
++         "        /// `try_new`, for one of many: where memory counts as used when it is set\n"
++         "        /// aside it starts with less, and gets more between calls.\n"
++         "        #[doc(hidden)]\n"
++         "        pub fn try_new_small() -> Option<Library<'static>> { let (mem, m) = engine::new_mem(true)?; Some(Library { buf: Buf::Own(mem), m: State::Own(Box::new(m)) }) }\n"
++         "\n"
++         "        /// For tests: memory counts from now on as on Windows (`try_new_small`),\n"
++         "        /// or as it does on this system.\n"
++         "        #[doc(hidden)]\n"
++         "        pub fn count_memory(on: bool) { crt::count_memory(on) }\n"
 +         "    }\n"
 +         "\n"
 +         "    impl<'m> Library<'m> {\n"
@@ -11826,7 +11891,7 @@ index 0000000000..a01442514f
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/EmitSafe.cpp b/clang/lib/CIR/Rust/EmitSafe.cpp
 new file mode 100644
-index 0000000000..d8ea0e7096
+index 0000000000..8dc65b1792
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/EmitSafe.cpp
 @@ -0,0 +1,858 @@
@@ -12526,19 +12591,19 @@ index 0000000000..d8ea0e7096
 +               "#[forbid(unsafe_code)]\n"
 +               "mod engine {\n"
 +               "use crate::crt;\n"
-+               "use crt::{Global, Ptr, Reloc, Target, Va};\n"
-+               "use crt::Record as _;\nuse crt::Memory as _;";
++               "#[allow(unused_imports)]\nuse crt::{Global, Ptr, Reloc, Target, Va};\n"
++               "#[allow(unused_imports)]\nuse crt::Record as _;\n#[allow(unused_imports)]\nuse crt::Memory as _;";
 +  } else if (internalCrt && lib) {
-+    preamble = "mod crt;\n\npub use crt::Ptr;\nuse crt::{Global, Reloc, Target, Va};\nuse crt::Record as _;\nuse crt::Memory as _;";
++    preamble = "mod crt;\n\npub use crt::Ptr;\n#[allow(unused_imports)]\nuse crt::{Global, Reloc, Target, Va};\n#[allow(unused_imports)]\nuse crt::Record as _;\n#[allow(unused_imports)]\nuse crt::Memory as _;";
 +  } else if (internalCrt) {
-+    preamble = "mod crt;\n\nuse crt::{Global, Ptr, Reloc, Target, Va};\nuse crt::Record as _;\nuse crt::Memory as _;";
++    preamble = "mod crt;\n\n#[allow(unused_imports)]\nuse crt::{Global, Ptr, Reloc, Target, Va};\n#[allow(unused_imports)]\nuse crt::Record as _;\n#[allow(unused_imports)]\nuse crt::Memory as _;";
 +  } else if (libApi) {
 +    preamble = "use crt::Ptr;\n\n/// The translated library (private: its API is Level 1, at the root; Level 2, rusqlite's shape, is a crate of its own).\nmod engine {\n"
-+               "use crt::{Global, Ptr, Reloc, Target, Va};\nuse crt::Record as _;\nuse crt::Memory as _;";
++               "#[allow(unused_imports)]\nuse crt::{Global, Ptr, Reloc, Target, Va};\n#[allow(unused_imports)]\nuse crt::Record as _;\n#[allow(unused_imports)]\nuse crt::Memory as _;";
 +  } else if (lib) {
-+    preamble = "pub use crt::Ptr;\nuse crt::{Global, Reloc, Target, Va};\nuse crt::Record as _;\nuse crt::Memory as _;";
++    preamble = "pub use crt::Ptr;\n#[allow(unused_imports)]\nuse crt::{Global, Reloc, Target, Va};\n#[allow(unused_imports)]\nuse crt::Record as _;\n#[allow(unused_imports)]\nuse crt::Memory as _;";
 +  } else {
-+    preamble = "use crt::{Global, Ptr, Reloc, Target, Va};\nuse crt::Record as _;\nuse crt::Memory as _;";
++    preamble = "#[allow(unused_imports)]\nuse crt::{Global, Ptr, Reloc, Target, Va};\n#[allow(unused_imports)]\nuse crt::Record as _;\n#[allow(unused_imports)]\nuse crt::Memory as _;";
 +  }
 +  std::vector<std::string> out = {
 +      "// Generated by cir-rust. Do not edit.",
@@ -12611,7 +12676,7 @@ index 0000000000..d8ea0e7096
 +  // The globals, the functions' indexes and the memory are ir-rust's
 +  out.push_back("/// The engine: the library's functions from its optimized LLVM IR (ir-rust).\n"
 +                "#[path = \"ir/main.rs\"]\npub mod ir;\n#[allow(unused_imports)]\nuse self::ir::Cv;\n"
-+                "pub use self::ir::{f, g, new_mem, GLOBALS};\n");
++                "#[allow(unused_imports)]\npub use self::ir::{f, g, new_mem, GLOBALS};\n");
 +
 +  // the records the API reaches: views of every field
 +  if (!apiFns.empty())
@@ -12995,10 +13060,10 @@ index 0000000000..9905cd351a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..21ad06cc4c
+index 0000000000..3db6c5fd28
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,11724 @@
+@@ -0,0 +1,12247 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -13006,9 +13071,8 @@ index 0000000000..21ad06cc4c
 +// (clang/lib/CIR/Rust/Level2.rs.inc) over Level 1 (`capi`, the engine
 +// crate's), bound to the library by its rules (api.level2): module `l1` names the Level 1
 +// function or constant that plays each role. A `Connection` uses the
-+// `capi::Library` instance of its database file (D46: one per file in a
-+// process, shared by its connections; a memory database has its own);
-+// every call holds it for the call; a row's value is copied out of the
++// `capi::Library` instance of its own, or shares one with those it shares a
++// memory database or a page cache with; every call holds it for the call; a row's value is copied out of the
 +// library when it is first asked for, so `Row` and `ValueRef` borrow only
 +// Rust memory.
 +
@@ -13158,6 +13222,13 @@ index 0000000000..21ad06cc4c
 +/// no memory for one.
 +fn new_library() -> Result<capi::Library<'static>> {
 +    capi::Library::try_new().ok_or_else(|| error_from_code(l1::NOMEM, None))
++}
++
++/// One for a connection to a file, of which a program may have many: where memory
++/// counts as used when it is set aside, it starts with less
++/// (`Connection::refused_memory`).
++fn new_small_library() -> Result<capi::Library<'static>> {
++    capi::Library::try_new_small().ok_or_else(|| error_from_code(l1::NOMEM, None))
 +}
 +
 +const UNKNOWN_COLUMN: usize = usize::MAX;
@@ -14746,23 +14817,30 @@ index 0000000000..21ad06cc4c
 +
 +// ---- connections
 +
-+/// A library instance and the connections that use it (oxlift D46). An
-+/// instance locks a file as a process does, so connections of two instances
-+/// (one attached the other's file) wait for each other as those of two
-+/// processes; the runtime keeps a file to one process (D40). The
-+/// connections of this process to one main database file use one instance,
-+/// held for each call: they take turns. A memory or temporary database
-+/// has an instance of its own.
++/// A library instance and the connections that use it: one, but where the
++/// library itself lets connections share something, a memory database or a page
++/// cache (`shared_name`); these take turns, the instance held for each call.
++/// An instance locks a file as a process does, so connections of two instances
++/// wait for each other as those of two processes; the runtime keeps a file to
++/// one process (D40).
 +struct Instance {
 +    lib: std::sync::Mutex<capi::Library<'static>>,
++    /// other connections may use it: a wait for a lock is made with it free
++    /// (`Connection::retrying`), else in the library's call, as in SQLite
++    shared: bool,
++    /// several use it: those that share it, or one and what it lent to an
++    /// automatic extension (`Connection::lent`), which may go to another thread.
++    /// Else its one connection is a single thread's, and that is in a call of it
++    /// if `lib` is locked
++    several: std::sync::atomic::AtomicBool,
 +    /// the connections open in it, each with whether it was called since it
 +    /// was last found to hold no lock (`others_hold`)
 +    dbs: std::sync::Mutex<Vec<(l1::Db, Arc<std::sync::atomic::AtomicBool>)>>,
 +    /// a handle was given out (`Connection::capi`): any connection may be
 +    /// called by it
 +    by_handle: std::sync::atomic::AtomicBool,
-+    /// the thread whose call holds `lib` (0: none), to refuse a call that
-+    /// would wait for itself
++    /// if `several` use it, the thread whose call holds `lib` (0: none), to
++    /// refuse a call that would wait for itself
 +    holder: std::sync::atomic::AtomicU64,
 +    /// the engine stopped with a panic in it (`Library::is_dead`): its
 +    /// connections give errors, a new one gets another instance
@@ -14947,9 +15025,11 @@ index 0000000000..21ad06cc4c
 +}
 +
 +impl LibCell {
-+    fn new(lib: capi::Library<'static>) -> LibCell {
++    fn new(lib: capi::Library<'static>, shared: bool) -> LibCell {
 +        LibCell::of(Arc::new(Instance {
 +            lib: std::sync::Mutex::new(lib),
++            shared,
++            several: std::sync::atomic::AtomicBool::new(shared),
 +            dbs: Default::default(),
 +            by_handle: std::sync::atomic::AtomicBool::new(false),
 +            holder: std::sync::atomic::AtomicU64::new(0),
@@ -14978,8 +15058,8 @@ index 0000000000..21ad06cc4c
 +    }
 +
 +    /// The library, for a call. A call made while this thread already
-+    /// holds the instance (a callback calling another connection of the
-+    /// same database file) would wait for itself: it panics instead, as a
++    /// holds the instance (a callback calling another connection that shares
++    /// it) would wait for itself: it panics instead, as a
 +    /// `RefCell` borrowed twice does. A panic in an earlier call does not
 +    /// matter here: one of the program's own, in a callback, was an error of
 +    /// that call; after one of the engine the library refuses every call and
@@ -14987,18 +15067,19 @@ index 0000000000..21ad06cc4c
 +    #[inline]
 +    fn borrow_mut(&self) -> LibraryGuard<'_> {
 +        use std::sync::atomic::Ordering;
-+        let me = thread_token();
 +        let free = if self.0.overdue.load(Ordering::Relaxed) { None } else { self.0.try_lib() };
 +        let g = free.unwrap_or_else(|| {
 +            if self.in_call() {
 +                panic!(
-+                    "a connection was called while this thread was in a call of another connection \
-+                     to the same database file (a callback): the connections of a file take turns"
++                    "a connection was called while this thread was in a call of its library: of another connection \
++                     to the same shared memory database or cache, or file where memory is limited (a callback; these take turns), or by `capi`"
 +                );
 +            }
 +            self.0.wait_in_line()
 +        });
-+        self.0.holder.store(me, Ordering::Release);
++        if self.0.several.load(Ordering::Relaxed) {
++            self.0.holder.store(thread_token(), Ordering::Release);
++        }
 +        // (read and reset only by who holds the library)
 +        self.1.store(true, Ordering::Relaxed);
 +        LibraryGuard { g, of: WakeFirst(&self.0) }
@@ -15006,7 +15087,10 @@ index 0000000000..21ad06cc4c
 +
 +    /// Whether this thread is in a call of the instance.
 +    fn in_call(&self) -> bool {
-+        self.0.holder.load(std::sync::atomic::Ordering::Acquire) == thread_token()
++        if self.0.several.load(std::sync::atomic::Ordering::Relaxed) {
++            return self.0.holder.load(std::sync::atomic::Ordering::Acquire) == thread_token();
++        }
++        self.0.try_lib().is_none()
 +    }
 +
 +    /// Puts `lib` in the instance's place, giving back what was there.
@@ -15015,12 +15099,153 @@ index 0000000000..21ad06cc4c
 +    }
 +}
 +
-+/// The instances of the database files open in this process (D46), by
-+/// the file's full path as the library gives it, or a shared memory
-+/// database's name (`shared_memory_name`).
++/// The instances that connections of this process share, by `shared_name`.
 +fn instances() -> &'static std::sync::Mutex<std::collections::HashMap<Vec<u8>, std::sync::Weak<Instance>>> {
 +    static ALL: OfProcess<std::sync::Mutex<std::collections::HashMap<Vec<u8>, std::sync::Weak<Instance>>>> = OfProcess::new();
 +    ALL.get()
++}
++
++/// A use of a shared memory database: by a connection that has opened it by its
++/// name, or attached it.
++struct MemoryUse {
++    /// `memory_key`
++    key: Vec<u8>,
++    instance: std::sync::Weak<Instance>,
++    /// the connection; `None` while it is being opened
++    db: Option<l1::Db>,
++    /// what it is attached as; `None`: opened, or being attached
++    schema: Option<CString>,
++}
++
++impl MemoryUse {
++    /// The instance that has the database. `None`: this use has ended, with the
++    /// connection, or the engine has stopped.
++    fn instance(&self) -> Option<Arc<Instance>> {
++        let i = self.instance.upgrade()?;
++        let dead = i.dead.load(std::sync::atomic::Ordering::Acquire);
++        let open = self.db.is_none_or(|db| i.dbs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().any(|(d, _)| *d == db));
++        (open && !dead).then_some(i)
++    }
++}
++
++/// The uses of shared memory databases. Such a database lives in one instance: a
++/// connection of another one that opened or attached it would get an empty one of
++/// its own, without a word (ox-sqlite issue 258). So it is the instance's that uses
++/// its name first, until the last of its uses has ended, and refused to others.
++#[derive(Default)]
++struct MemoryUses(Vec<MemoryUse>);
++
++fn memory_uses() -> std::sync::MutexGuard<'static, MemoryUses> {
++    static ALL: OfProcess<std::sync::Mutex<MemoryUses>> = OfProcess::new();
++    ALL.get().lock().unwrap_or_else(std::sync::PoisonError::into_inner)
++}
++
++/// `instance` uses `key` from now on, unless another one does.
++fn use_memory(key: &[u8], instance: &Arc<Instance>, db: Option<l1::Db>) -> Result<()> {
++    // (let go of after the lock: the last to have an instance ends it)
++    let mut held = Vec::new();
++    let mut uses = memory_uses();
++    uses.0.retain(|u| u.instance().map(|i| held.push(i)).is_some());
++    if uses.0.iter().any(|u| u.key == key && !std::ptr::eq(u.instance.as_ptr(), Arc::as_ptr(instance))) {
++        let name = String::from_utf8_lossy(&key[key.iter().position(|c| *c == b' ').map_or(0, |i| i + 1)..]).into_owned();
++        let e = format!(
++            "the shared in-memory database \"{name}\" is in use by a connection with another main database, and cannot be \
++             reached from this one: open it by its name first, in each connection, and attach the other databases to it"
++        );
++        return Err(error_from_code(l1::vfs::CANTOPEN, Some(e)));
++    }
++    uses.0.push(MemoryUse { key: key.to_vec(), instance: Arc::downgrade(instance), db, schema: None });
++    Ok(())
++}
++
++impl MemoryUses {
++    /// The last use that `instance` has added for `key` and `db`.
++    fn last(&mut self, key: &[u8], instance: &Arc<Instance>, db: Option<l1::Db>) -> Option<usize> {
++        self.0.iter().rposition(|u| u.key == key && u.db == db && u.schema.is_none() && std::ptr::eq(u.instance.as_ptr(), Arc::as_ptr(instance)))
++    }
++}
++
++/// By what the database that the library opens as `path` is shared, if it is one
++/// in memory that others can have: the kind of sharing and its name. As the library
++/// reads an address.
++fn memory_key(path: &CStr, flags: OpenFlags, vfs: Option<&CStr>) -> Option<Vec<u8>> {
++    let name = shared_memory_name(path, flags, vfs)?;
++    if vfs_of(path, vfs).is_some_and(|v| *v == *l1::SHARED_MEMORY_VFS.as_bytes()) {
++        return name.starts_with(b"/").then(|| [b"vfs ", &name[..]].concat());
++    }
++    let is = |what: &[u8], value: &[u8], flag| parameter(path, what).map_or(flags.contains(flag), |v| v == value);
++    let is_memory = path.to_bytes().starts_with(b"file:") && (is(b"mode", b"memory", OpenFlags::SQLITE_OPEN_MEMORY) || name == l1::MEMORY_DB.to_bytes());
++    (is_memory && is(b"cache", b"shared", OpenFlags::SQLITE_OPEN_SHARED_CACHE)).then(|| [b"cache ", &name[..]].concat())
++}
++
++/// The parameter `what` of the address `path`: the last of that name counts.
++fn parameter(path: &CStr, what: &[u8]) -> Option<Vec<u8>> {
++    let address = path.to_bytes().strip_prefix(b"file:")?.split(|c| *c == b'#').next()?;
++    let parameters = &address[address.iter().position(|c| *c == b'?')? + 1..];
++    parameters.rsplit(|c| *c == b'&').find_map(|p| {
++        let (name, value) = p.split_at(p.iter().position(|c| *c == b'=').unwrap_or(p.len()));
++        (decoded(name) == what).then(|| decoded(value.strip_prefix(b"=").unwrap_or_default()))
++    })
++}
++
++/// The name of the VFS that `path` is opened by, if it or the caller names one.
++fn vfs_of(path: &CStr, vfs: Option<&CStr>) -> Option<Vec<u8>> {
++    parameter(path, b"vfs").or_else(|| vfs.map(|v| v.to_bytes().to_vec()))
++}
++
++/// `%hh` made the byte it is; a zero byte is the end.
++fn decoded(mut s: &[u8]) -> Vec<u8> {
++    let mut to = Vec::with_capacity(s.len());
++    let hex = |c: Option<&u8>| c.and_then(|c| char::from(*c).to_digit(16)).map(|d| d as u8);
++    while let Some((&c, after)) = s.split_first() {
++        s = after;
++        match (c, hex(after.first()), hex(after.get(1))) {
++            (b'%', Some(0), Some(0)) => break,
++            (b'%', Some(h), Some(l)) => {
++                to.push(h << 4 | l);
++                s = &after[2..];
++            }
++            _ => to.push(c),
++        }
++    }
++    to
++}
++
++/// The expression by which `sql`, an `ATTACH`, names what it attaches: up to the
++/// `AS`.
++fn attached_expression(sql: &[u8]) -> &[u8] {
++    let (_, rest) = first_name(sql);
++    let (word, after) = first_name(rest);
++    let expression = after_blanks(if word.eq_ignore_ascii_case(b"database") { after } else { rest });
++    let (mut rest, mut depth) = (expression, 0);
++    while let Some(&c) = after_blanks(rest).first() {
++        rest = after_blanks(rest);
++        let (word, after) = first_name(rest);
++        if depth == 0 && matches!(c, b'a' | b'A') && word.eq_ignore_ascii_case(b"as") {
++            break;
++        }
++        depth += i32::from(c == b'(') - i32::from(c == b')');
++        rest = if after.len() < rest.len() { after } else { &rest[1..] };
++    }
++    &expression[..expression.len() - rest.len()]
++}
++
++/// `expression`, if it is one text or name in quotes: what is in them.
++fn quoted(expression: &[u8]) -> Option<CString> {
++    let (&quote, mut text) = expression.split_first().filter(|(q, _)| matches!(q, b'\'' | b'"' | b'`' | b'['))?;
++    let quote = if quote == b'[' { b']' } else { quote };
++    let mut path = Vec::new();
++    loop {
++        let end = text.iter().position(|c| *c == quote)?;
++        path.extend_from_slice(&text[..end]);
++        text = &text[end + 1..];
++        if quote == b']' || text.first() != Some(&quote) {
++            break;
++        }
++        path.push(quote);
++        text = &text[1..];
++    }
++    if after_blanks(text).is_empty() { CString::new(path).ok() } else { None }
 +}
 +
 +/// What each process has one of. A child made by `fork` never touches its copy
@@ -15056,6 +15281,21 @@ index 0000000000..21ad06cc4c
 +        file.drain(..drive.unwrap_or(0));
 +    }
 +    file
++}
++
++/// By what the database `path` is found by connections that may share it, or
++/// its page cache: `file`, its full path, if it is opened with a shared cache;
++/// or a memory database's name. `None`: it is this connection's alone.
++fn shared_name(path: &CStr, flags: OpenFlags, vfs: Option<&CStr>, file: Vec<u8>) -> Option<Vec<u8>> {
++    if file.is_empty() {
++        return shared_memory_name(path, flags, vfs).map(|name| [b"memory:", &name[..]].concat());
++    }
++    // (an address's parameters may be written with %hh)
++    let p = path.to_bytes();
++    let asks = p.strip_prefix(b"file:").and_then(|uri| Some(&uri[uri.iter().position(|c| *c == b'?')?..]));
++    let shares = flags.contains(OpenFlags::SQLITE_OPEN_SHARED_CACHE)
++        || asks.is_some_and(|q| q.contains(&b'%') || q.windows(l1::SHARED_CACHE.len()).any(|w| w == l1::SHARED_CACHE.as_bytes()));
++    shares.then(|| file_key(file))
 +}
 +
 +/// The name another connection may share the memory database `path` by (a
@@ -15133,6 +15373,15 @@ index 0000000000..21ad06cc4c
 +        if timeout.is_zero() { Busy::No } else { Busy::Timeout(timeout) }
 +    }
 +
++    /// `wait` in a call of the library, which works between two waits: `spent`
++    /// is the time they took, without that work.
++    fn wait_in_call(&mut self, count: i32, spent: &mut std::time::Duration) -> bool {
++        let mut start = std::time::Instant::now().checked_sub(*spent);
++        let again = self.wait(count, &mut start);
++        *spent = start.map_or(*spent, |start| start.elapsed());
++        again
++    }
++
 +    /// Waits before the next try (`count` waits so far, since `start`,
 +    /// which the first sets), or says to give up.
 +    fn wait(&mut self, count: i32, start: &mut Option<std::time::Instant>) -> bool {
@@ -15154,12 +15403,12 @@ index 0000000000..21ad06cc4c
 +    }
 +}
 +
-+/// The files a connection waits to write while others read them
-+/// (`Connection::retrying`), each with the instance it is in. In one instance,
-+/// as in one of SQLite's processes, new readers wait then, or a writer may
-+/// never have its turn; but an instance that reads the file already takes no
-+/// lock for one more reader, and does not see another instance's
-+/// (ox-sqlite issue 133).
++/// The files a connection waits to write with its instance free
++/// (`Connection::retrying`), each with the instance it is in. New readers wait
++/// then, or it may never have its turn. In one instance the library sees to
++/// that, as in one of SQLite's processes; but a shared instance that reads the file
++/// already takes no lock for one more reader, and does not see another
++/// instance's (ox-sqlite issue 133).
 +struct Writers {
 +    /// how many there are, which each start of a statement looks at (in a
 +    /// child made by `fork` maybe the parent's)
@@ -15173,9 +15422,9 @@ index 0000000000..21ad06cc4c
 +    lib: usize,
 +    file: Vec<u8>,
 +    /// the connection, if it had the lock that keeps the others out only in
-+    /// the call that asked to wait (`BEGIN EXCLUSIVE`, `VACUUM`, a backup into
-+    /// the file): nothing but this keeps them out while it waits, those of its
-+    /// instance too (ox-sqlite issue 166)
++    /// the call that asked to wait (a backup into the file; in a shared instance
++    /// `BEGIN EXCLUSIVE` and `VACUUM` too): nothing but this keeps them out while
++    /// it waits, those of its instance too (ox-sqlite issue 166)
 +    by: Option<l1::Db>,
 +}
 +
@@ -15193,13 +15442,13 @@ index 0000000000..21ad06cc4c
 +    }
 +
 +    /// Whether `file` is to be left to one by the connection `db` of the
-+    /// instance `lib`, which would read it or (`writes`) write it.
-+    fn has(&self, lib: usize, db: l1::Db, writes: bool, file: &[u8]) -> bool {
++    /// instance `lib`, which would read it. `locks`: it takes a lock for that,
++    /// and so waits for a writer that has its own.
++    fn has(&self, lib: usize, db: l1::Db, locks: bool, file: &[u8]) -> bool {
 +        self.files.get().lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().any(|w| {
 +            w.file == file
 +                && match w.by {
-+                    // (a write waits for that one's lock anyway)
-+                    None => !writes && w.lib != lib,
++                    None => !locks && w.lib != lib,
 +                    Some(by) => (w.lib, by) != (lib, db),
 +                }
 +        })
@@ -15234,8 +15483,8 @@ index 0000000000..21ad06cc4c
 +}
 +
 +/// The waits of a write that cannot be begun again, while it runs: how many
-+/// there were before, and since when.
-+type InCall = Arc<std::sync::Mutex<Option<(i32, Option<std::time::Instant>)>>>;
++/// there were before, and how long they and its own took.
++type InCall = Arc<std::sync::Mutex<Option<(i32, std::time::Duration)>>>;
 +
 +/// How long such a statement may wait with the instance held while others
 +/// want it: one of them may have to give the lock back.
@@ -15266,8 +15515,36 @@ index 0000000000..21ad06cc4c
 +    }
 +}
 +
++/// A shared memory database's use by a connection that is being opened.
++struct Opening(Option<(Vec<u8>, Arc<Instance>)>);
++
++impl Opening {
++    /// It is open: the connection `db`'s.
++    fn done(mut self, db: l1::Db) {
++        if let Some((key, instance)) = self.0.take() {
++            let mut uses = memory_uses();
++            if let Some(i) = uses.last(&key, &instance, None) {
++                uses.0[i].db = Some(db);
++            }
++        }
++    }
++}
++
++impl Drop for Opening {
++    /// It was not opened.
++    fn drop(&mut self) {
++        if let Some((key, instance)) = self.0.take() {
++            let mut uses = memory_uses();
++            if let Some(i) = uses.last(&key, &instance, None) {
++                uses.0.remove(i);
++            }
++        }
++    }
++}
++
 +impl Connection {
-+    /// Gives the library a busy handler that only records in `busy_wanted`
++    /// Gives the library its busy handler. It waits, as SQLite's own does. But
++    /// in a shared instance (`waits_outside`) it only records in `busy_wanted`
 +    /// that it would wait: the connection waits itself, with the instance
 +    /// free (`retrying`). But a write that commits when it ends is lost if
 +    /// that is refused; who it waits for then is in no call of this instance
@@ -15278,26 +15555,39 @@ index 0000000000..21ad06cc4c
 +    fn record_busy(&self, l: &mut Lib) {
 +        let (db, wanted, in_call, busy) = (self.db, self.busy_wanted.clone(), self.in_call.clone(), self.busy.clone());
 +        let (lost, instance) = (self.lost.clone(), Arc::downgrade(&self.lib.0));
-+        let since = std::sync::Mutex::new(None);
++        let (outside, interrupt) = (self.waits_outside.clone(), self.interrupt.clone());
++        let spent = std::sync::Mutex::new(std::time::Duration::ZERO);
 +        l1::busy_handler(l, db, Some(Box::new(move |l: &mut Lib, count: i32| -> i32 {
-+            let wait = |count, start: &mut _| i32::from(busy.lock().unwrap_or_else(|e| e.into_inner()).wait(count, start));
++            let wait = |count, spent: &mut std::time::Duration| i32::from(busy.lock().unwrap_or_else(|e| e.into_inner()).wait_in_call(count, spent));
++            let spent = || {
++                let mut spent = spent.lock().unwrap_or_else(|e| e.into_inner());
++                if count == 0 {
++                    *spent = std::time::Duration::ZERO;
++                }
++                spent
++            };
++            if !outside.load(std::sync::atomic::Ordering::Relaxed) {
++                let again = wait(count, &mut spent());
++                // (an interrupt does not end a wait, but the statement when it
++                // has its lock)
++                interrupt.give(l, db);
++                return again;
++            }
 +            // (the files of which a call that ends now gives the lock up that
 +            // keeps others out)
 +            let giving_up = files_of(l, db, |l, name, lock| lock == PENDING && l1::txn_state(l, db, Some(name)) != l1::TXN_WRITE);
-+            if let Some((before, start)) = &mut *in_call.lock().unwrap_or_else(|e| e.into_inner())
++            if let Some((before, spent)) = &mut *in_call.lock().unwrap_or_else(|e| e.into_inner())
 +                && (l1::get_autocommit(l, db) != 0 && l1::txn_state(l, db, None) == l1::TXN_WRITE
 +                    || !giving_up.is_empty() && !l.shares_files())
 +            {
-+                return wait(*before + count, start);
++                return wait(*before + count, spent);
 +            }
 +            if l.begun() && instance.upgrade().is_some_and(|i| i.can_wait_in_call(l, db)) {
-+                let mut since = since.lock().unwrap_or_else(|e| e.into_inner());
-+                let start = since.filter(|_| count > 0).unwrap_or_else(std::time::Instant::now);
-+                *since = Some(start);
-+                if start.elapsed() >= LONG && instance.upgrade().is_some_and(|i| !i.line().is_empty()) {
++                let mut spent = spent();
++                if *spent >= LONG && instance.upgrade().is_some_and(|i| !i.line().is_empty()) {
 +                    return 0;
 +                }
-+                return wait(count, &mut Some(start));
++                return wait(count, &mut spent);
 +            }
 +            *lost.lock().unwrap_or_else(|e| e.into_inner()) = giving_up.into_iter().map(|(_, f)| f).collect();
 +            wanted.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -15496,8 +15786,8 @@ index 0000000000..21ad06cc4c
 +pub struct Connection {
 +    lib: LibCell,
 +    /// how the connection waits for a lock another connection holds
-+    /// (`retrying`): the library itself never waits (shared with the
-+    /// connection lent to an automatic extension)
++    /// (`record_busy`; shared with the connection lent to an automatic
++    /// extension)
 +    busy: Arc<std::sync::Mutex<Busy>>,
 +    /// set by the library's busy handler: it would have waited
 +    busy_wanted: Arc<std::sync::atomic::AtomicBool>,
@@ -15505,8 +15795,14 @@ index 0000000000..21ad06cc4c
 +    busy_set: Cell<bool>,
 +    /// the files whose lock was given up when `busy_wanted` was set (`Wanted`)
 +    lost: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
-+    /// set while the library's busy handler is to wait itself
++    /// the library's busy handler does not wait, but `retrying`, with the
++    /// instance free: in a shared instance, and as `waiting_outside` says
++    waits_outside: Arc<std::sync::atomic::AtomicBool>,
++    /// set while the library's busy handler is to wait itself all the same
 +    in_call: InCall,
++    /// the last `attempt` was refused memory, there is more now, and it can be
++    /// made again (`refused_memory`)
++    more_memory: Cell<bool>,
 +    /// the waits before the try that is made, and since when (`retrying`)
 +    tries: Cell<(i32, Option<std::time::Instant>)>,
 +    /// a statement of our own is being made or run: the caller's
@@ -15524,6 +15820,8 @@ index 0000000000..21ad06cc4c
 +    /// library's busy handler is the calling connection's
 +    lent_to_callback: bool,
 +    db: l1::Db,
++    /// the flags and the VFS it was opened with, by which it attaches others
++    opened: (OpenFlags, Option<CString>),
 +    path: Option<String>,
 +    transaction_behavior: Cell<TransactionBehavior>,
 +    closed: Cell<bool>,
@@ -15983,13 +16281,16 @@ index 0000000000..21ad06cc4c
 +    /// The same connection, lent: not closed when dropped (an automatic
 +    /// extension's).
 +    fn lent(&self) -> Connection {
++        self.lib.0.several.store(true, std::sync::atomic::Ordering::Relaxed);
 +        Connection {
 +            lib: LibCell(self.lib.0.clone(), self.lib.1.clone()),
 +            busy: self.busy.clone(),
 +            busy_wanted: self.busy_wanted.clone(),
 +            busy_set: Cell::new(false),
 +            lost: self.lost.clone(),
++            waits_outside: self.waits_outside.clone(),
 +            in_call: self.in_call.clone(),
++            more_memory: Cell::new(false),
 +            tries: Cell::new((0, None)),
 +            own: self.own.clone(),
 +            waits: self.waits.clone(),
@@ -15997,6 +16298,7 @@ index 0000000000..21ad06cc4c
 +            coll_needed: self.coll_needed.clone(),
 +            preparing: self.preparing.clone(),
 +            lent_to_callback: self.lent_to_callback,
++            opened: self.opened.clone(),
 +            db: self.db,
 +            path: self.path.clone(),
 +            transaction_behavior: Cell::new(self.transaction_behavior.get()),
@@ -16010,48 +16312,121 @@ index 0000000000..21ad06cc4c
 +    }
 +
 +    fn open_c_only(path: &CStr, given: Option<&Path>, flags: OpenFlags, vfs: Option<&CStr>) -> Result<Connection> {
-+        // First in a library of its own: the full path the library gives
-+        // the file says which instance the connection belongs to (D46).
-+        let mut lib = new_library()?;
++        // In a library of its own; what it could share with others is looked
++        // for among theirs then.
++        let memory = path == l1::MEMORY_DB || path.is_empty() || shared_memory_name(path, flags, vfs).is_some();
++        let mut lib = if memory { new_library()? } else { new_small_library()? };
 +        #[cfg(windows)]
 +        system_names(&mut lib);
 +        let first = open_in(&mut lib, path, given, flags.bits(), vfs)?;
 +        let file = l1::db_filename(&mut lib, first, l1::MAIN_DB)
 +            .map(|f| lib.filename_text(f).to_bytes().to_vec())
 +            .unwrap_or_default();
-+        let key = if !file.is_empty() {
-+            file_key(file)
-+        } else if let Some(name) = shared_memory_name(path, flags, vfs) {
-+            [b"memory:", &name[..]].concat()
-+        } else {
-+            return Connection::with(LibCell::new(lib), first);
++        if file.is_empty() {
++            // (a database in memory, whatever it was opened by: all its content
++            // is in the library's memory, and one statement may add much)
++            lib.start_large();
++        }
++        // (a file's connections share a library too where there is no room for
++        // one each)
++        let crowded = !file.is_empty() && !lib.room_for_more();
++        let key = shared_name(path, flags, vfs, file.clone()).or_else(|| crowded.then(|| file_key(file)));
++        // (what it attaches is opened as it is)
++        let opened = (flags, vfs_of(path, vfs).and_then(|v| CString::new(v).ok()));
++        let Some(key) = key else {
++            return Connection::with(LibCell::new(lib, false), first, opened);
 +        };
++        // (that of a memory database others can have, as the library has it)
++        let shared = if key.starts_with(b"memory:") { memory_key(path, flags, vfs) } else { None };
 +        let mut mine = Some(lib);
 +        let cell = {
 +            let mut all = instances().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
 +            all.retain(|_, w| w.strong_count() > 0);
 +            let there = all.get(&key).and_then(std::sync::Weak::upgrade);
-+            match there.filter(|i| !i.dead.load(std::sync::atomic::Ordering::Acquire)) {
++            let cell = match there.filter(|i| !i.dead.load(std::sync::atomic::Ordering::Acquire)) {
 +                Some(i) => LibCell::of(i),
-+                None => {
-+                    let c = LibCell::new(mine.take().expect("the library"));
-+                    all.insert(key, Arc::downgrade(&c.0));
-+                    c
-+                }
++                None => LibCell::new(mine.take().expect("the library"), true),
++            };
++            if let Some(shared) = &shared {
++                use_memory(shared, &cell.0, None)?;
 +            }
++            all.insert(key, Arc::downgrade(&cell.0));
++            cell
 +        };
++        // (this one's use of it, until it is open: then the connection's)
++        let opening = Opening(shared.map(|shared| (shared, cell.0.clone())));
 +        let db = match mine {
 +            None => first,
 +            Some(mut l) => {
 +                l1::close(&mut l, first);
-+                open_in(&mut cell.borrow_mut(), path, given, flags.bits(), vfs)?
++                drop(l);
++                let mut l = cell.borrow_mut();
++                // (it is several connections' now)
++                l.start_large();
++                open_in(&mut l, path, given, flags.bits(), vfs)?
 +            }
 +        };
-+        Connection::with(cell, db)
++        let conn = Connection::with(cell, db, opened)?;
++        opening.done(db);
++        Ok(conn)
++    }
++
++    /// Before `stmt` runs, which writes nothing and gives no row. If it attaches a
++    /// memory database that others can have, that is this instance's from now on
++    /// (`Some`, its key), or refused. What `has_attached` is to be told; `None`: it
++    /// is no `ATTACH` nor `DETACH`.
++    fn attaching(&self, stmt: l1::Stmt) -> Result<Option<Option<Vec<u8>>>> {
++        let path = {
++            let mut l = self.lib.borrow_mut();
++            let word = l1::sql(&mut l, stmt).map(|s| first_name(s.to_bytes()).0.to_ascii_lowercase()).unwrap_or_default();
++            match &word[..] {
++                b"attach" => {
++                    let sql = l1::expanded_sql(&mut l, stmt).map(|s| s.to_bytes().to_vec()).unwrap_or_default();
++                    let expression = attached_expression(&sql);
++                    quoted(expression).or_else(|| self.value_of_expression(&mut l, expression))
++                }
++                b"detach" => None,
++                _ => return Ok(None),
++            }
++        };
++        let key = path.and_then(|p| memory_key(&p, self.opened.0, self.opened.1.as_deref()));
++        if let Some(key) = &key {
++            use_memory(key, &self.lib.0, Some(self.db))?;
++        }
++        Ok(Some(key))
++    }
++
++    /// The text that `expression` gives, one with no names of columns.
++    fn value_of_expression(&self, l: &mut Lib, expression: &[u8]) -> Option<CString> {
++        let stmt = self.prepare_own(l, &[b"SELECT ", expression].concat())?;
++        self.with_own(l, |l| {
++            let text = if l1::step(l, stmt) == l1::ROW { l1::column_text(l, stmt, 0).map(CStr::to_owned) } else { None };
++            l1::finalize(l, stmt);
++            text
++        })
++    }
++
++    /// After that (`ok`: it did it): the use has the name it is attached as, or has
++    /// ended; and so have those of what is attached no more.
++    fn has_attached(&self, key: Option<Vec<u8>>, ok: bool) {
++        let schemas: Vec<CString> = {
++            let mut l = self.lib.borrow_mut();
++            (0..).map_while(|i| l1::db_name(&mut l, self.db, i).map(CStr::to_owned)).collect()
++        };
++        let mut uses = memory_uses();
++        if let Some(i) = key.and_then(|key| uses.last(&key, &self.lib.0, Some(self.db))) {
++            if ok {
++                uses.0[i].schema = schemas.last().cloned();
++            } else {
++                uses.0.remove(i);
++            }
++        }
++        let ours = |u: &MemoryUse| u.db == Some(self.db) && std::ptr::eq(u.instance.as_ptr(), Arc::as_ptr(&self.lib.0));
++        uses.0.retain(|u| !ours(u) || u.schema.as_ref().is_none_or(|s| schemas.contains(s)));
 +    }
 +
 +    /// The connection `db` in `lib`'s instance.
-+    fn with(lib: LibCell, db: l1::Db) -> Result<Connection> {
++    fn with(lib: LibCell, db: l1::Db, opened: (OpenFlags, Option<CString>)) -> Result<Connection> {
 +        let path = {
 +            let mut l = lib.borrow_mut();
 +            l1::extended_result_codes(&mut l, db, 1);
@@ -16059,10 +16434,13 @@ index 0000000000..21ad06cc4c
 +            l1::db_filename(&mut l, db, l1::MAIN_DB).and_then(|f| l.filename_text(f).to_str().ok().map(file_path))
 +        };
 +        let busy_wanted = Arc::new(std::sync::atomic::AtomicBool::new(false));
++        // (a connection that is closed may have been at the same place: its uses end)
++        memory_uses().0.retain(|u| u.db != Some(db) || !std::ptr::eq(u.instance.as_ptr(), Arc::as_ptr(&lib.0)));
 +        lib.dbs().push((db, lib.1.clone()));
++        let waits_outside = Arc::new(std::sync::atomic::AtomicBool::new(lib.0.shared));
 +        // (as the library opens one: `open_c` sets rusqlite's default)
 +        let busy = Arc::new(std::sync::Mutex::new(Busy::No));
-+        let conn = Connection { lib, busy, busy_wanted, busy_set: Cell::new(false), lost: Default::default(), in_call: Default::default(), tries: Cell::new((0, None)), own: Default::default(), waits: Default::default(), writes_begun: Cell::new(1), coll_needed: Default::default(), preparing: Default::default(), lent_to_callback: false, db, path, transaction_behavior: Cell::new(TransactionBehavior::Deferred),
++        let conn = Connection { lib, busy, busy_wanted, busy_set: Cell::new(false), lost: Default::default(), waits_outside, in_call: Default::default(), more_memory: Cell::new(false), tries: Cell::new((0, None)), own: Default::default(), waits: Default::default(), writes_begun: Cell::new(1), coll_needed: Default::default(), preparing: Default::default(), lent_to_callback: false, db, opened, path, transaction_behavior: Cell::new(TransactionBehavior::Deferred),
 +            closed: Cell::new(false), cache: RefCell::new(Default::default()), cache_capacity: Cell::new(STATEMENT_CACHE_DEFAULT_CAPACITY),
 +            interrupt: Default::default(),
 +            tracer: RefCell::new(None),
@@ -16072,11 +16450,11 @@ index 0000000000..21ad06cc4c
 +        Ok(conn)
 +    }
 +
-+    /// Makes `call` (a step, a prepare, ...) in the instance, again while the
-+    /// library answers that it would wait for a lock (its busy handler
-+    /// records that and answers at once): the wait is here, with the
-+    /// instance free, so the connection of the same file that holds the
-+    /// lock can go on (oxlift D46). An answer the library gives without
++    /// Makes `call` (a step, a prepare, ...) in the instance. In a shared one
++    /// again while the library answers that it would wait for a lock (its busy
++    /// handler records that and answers at once): the wait is here, with the
++    /// instance free, so the connection of it that holds the
++    /// lock can go on. An answer the library gives without
 +    /// asking to wait (a deadlock it sees) is returned as it is.
 +    fn retrying(&self, call: impl FnMut(&mut LibraryGuard<'_>) -> i32) -> i32 {
 +        self.retrying_from(Turn::default(), false, call)
@@ -16101,6 +16479,10 @@ index 0000000000..21ad06cc4c
 +                    l1::OK => continue,
 +                    r => return r,
 +                }
++            }
++            if r & 0xff == l1::NOMEM && self.more_memory.take() {
++                again = true;
++                continue;
 +            }
 +            if r & 0xff != l1::BUSY {
 +                return r;
@@ -16137,16 +16519,16 @@ index 0000000000..21ad06cc4c
 +        if self.lent_to_callback {
 +            return Some(turn);
 +        }
-+        let writes;
++        let locks;
 +        let mut files = {
 +            let mut l = self.lib.borrow_mut();
 +            // (`EXPLAIN` does what some pragmas say)
 +            if l1::stmt_busy(&mut l, stmt) != 0 || l1::sql(&mut l, stmt).is_none_or(|s| pragma(s.to_bytes()).is_some()) {
 +                return Some(turn);
 +            }
-+            writes = l1::stmt_readonly(&mut l, stmt) == 0;
++            locks = !self.lib.0.shared || l1::stmt_readonly(&mut l, stmt) == 0;
 +            let mut files = files_of(&mut l, self.db, |_, _, lock| lock == 0);
-+            files.retain(|(_, f)| WRITERS.has(self.lib.id(), self.db, writes, f));
++            files.retain(|(_, f)| WRITERS.has(self.lib.id(), self.db, locks, f));
 +            if !files.is_empty() {
 +                let read = self.reads(&mut l, stmt);
 +                files.retain(|(i, _)| read.contains(i));
@@ -16159,9 +16541,17 @@ index 0000000000..21ad06cc4c
 +                return (!files.iter().any(|(_, f)| WRITERS.has_lost(f))).then_some(turn);
 +            }
 +            turn.waits.0 += 1;
-+            files.retain(|(_, f)| WRITERS.has(self.lib.id(), self.db, writes, f));
++            files.retain(|(_, f)| WRITERS.has(self.lib.id(), self.db, locks, f));
 +        }
 +        Some(turn)
++    }
++
++    /// Makes `call`, whose waits are made by `retrying`, not in the library.
++    fn waiting_outside<R>(&self, call: impl FnOnce() -> R) -> R {
++        self.waits_outside.store(true, std::sync::atomic::Ordering::Relaxed);
++        let r = call();
++        self.waits_outside.store(self.lib.0.shared, std::sync::atomic::Ordering::Relaxed);
++        r
 +    }
 +
 +    /// `retrying` for a call that starts `stmt`. An interrupt does not end a
@@ -16223,10 +16613,23 @@ index 0000000000..21ad06cc4c
 +        r
 +    }
 +
++    /// After a prepare, or the first step of a query, that ended for want of
++    /// memory. The library's was `had` bytes and cannot grow during a call, so it
++    /// gets more, and the call is made again (`retrying`). `free`: it only reads,
++    /// and has done nothing a program can see. Nothing may have been told of it
++    /// either. A statement that writes is never made again: it may have
++    /// committed, and has counted its rows.
++    #[cold]
++    fn refused_memory(&self, l: &mut Lib, had: usize, free: bool) {
++        let seen = self.lib.0.by_handle.load(std::sync::atomic::Ordering::Relaxed) || self.waits.is_traced();
++        self.more_memory.set(free && !seen && !self.lent_to_callback && active_writes(l, self.db) == 0 && l.more_memory(had));
++    }
++
 +    /// Makes `call` in the instance once (`again`: after a wait); whether
 +    /// it would wait for a lock is recorded.
 +    fn attempt(&self, again: bool, call: impl FnOnce(&mut LibraryGuard<'_>) -> i32) -> i32 {
 +        self.busy_wanted.store(false, std::sync::atomic::Ordering::Relaxed);
++        self.more_memory.set(false);
 +        let mut l = self.lib.borrow_mut();
 +        // (the library asks a handler that has said no again only in a step or
 +        // a prepare, or if it is set anew: ox-sqlite issue 165)
@@ -16296,9 +16699,12 @@ index 0000000000..21ad06cc4c
 +    }
 +
 +    /// Whether a commit of what the connection has written may have to wait
-+    /// for a reader: only a file with a rollback journal makes it, unless the
-+    /// connection has it for itself.
++    /// for a reader with the instance free: only a file with a rollback journal
++    /// makes it, unless the connection has it for itself.
 +    fn end_may_wait(&self, l: &mut Lib) -> bool {
++        if !self.lib.0.shared {
++            return false;
++        }
 +        // (SQLITE_LOCK_SHARED and SQLITE_LOCK_EXCLUSIVE)
 +        const WAL_WRITER: i32 = 1;
 +        const OWN_FILE: i32 = 4;
@@ -16321,7 +16727,8 @@ index 0000000000..21ad06cc4c
 +    /// be lost (`record_busy`).
 +    fn waiting_in_call<R>(&self, call: impl FnOnce() -> R) -> R {
 +        let set = |tries| *self.in_call.lock().unwrap_or_else(|e| e.into_inner()) = tries;
-+        set(Some(self.tries.get()));
++        let (count, start) = self.tries.get();
++        set(Some((count, start.map_or(std::time::Duration::ZERO, |start| start.elapsed()))));
 +        let r = call();
 +        set(None);
 +        r
@@ -16513,11 +16920,11 @@ index 0000000000..21ad06cc4c
 +    /// Makes `call` once, which reads the databases `names`, with their locks
 +    /// to read taken before: a wait is for these, since a session is of no
 +    /// use any more once a call of it was refused one.
-+    fn reading(&self, names: &[&CStr], call: impl FnOnce(&mut Lib) -> i32) -> i32 {
-+        let (mut own, mut call) = (None, Some(call));
++    fn reading(&self, names: &[&CStr], mut call: impl FnMut(&mut Lib) -> i32) -> i32 {
++        let (mut own, mut called) = (None, false);
 +        let mut again = false;
 +        let mut result = l1::OK;
-+        let r = self.retrying(|l| {
++        let r = self.waiting_outside(|| self.retrying(|l| {
 +            let l = &mut **l;
 +            if !again {
 +                // (one raised before the call is not for it, ox-sqlite
@@ -16542,11 +16949,22 @@ index 0000000000..21ad06cc4c
 +                    return r;
 +                }
 +            }
-+            if let Some(call) = call.take() {
-+                result = self.after_wait(l, again, call);
++            if !std::mem::replace(&mut called, true) {
++                let had = l.memory();
++                result = self.after_wait(l, again, &mut call);
++                if result & 0xff == l1::NOMEM {
++                    // (it only reads: if the transaction around it is still open,
++                    // nothing is lost, and there may be more now)
++                    let open = l1::get_autocommit(l, self.db) == 0;
++                    self.refused_memory(l, had, open);
++                    if self.more_memory.get() {
++                        called = false;
++                        return result;
++                    }
++                }
 +            }
 +            l1::OK
-+        });
++        }));
 +        if own.is_some() {
 +            self.end_own(&mut self.lib.borrow_mut(), &mut own);
 +        }
@@ -16702,7 +17120,7 @@ index 0000000000..21ad06cc4c
 +    }
 +
 +    /// Level 1 (`capi`): the library of this connection's instance, held
-+    /// (the other connections of its database file wait meanwhile), and
++    /// (connections that share it wait meanwhile), and
 +    /// the connection's handle in it.
 +    pub fn capi(&self) -> (LibraryGuard<'_>, l1::Db) {
 +        self.lib.0.by_handle.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -16880,7 +17298,11 @@ index 0000000000..21ad06cc4c
 +                    p.answered = 0;
 +                }
 +                self.interrupt.give(l, self.db);
++                let had = l.memory();
 +                let r = prepare(l, &mut stmt, &mut tail);
++                if r & 0xff == l1::NOMEM {
++                    self.refused_memory(l, had, true);
++                }
 +                busy_use = BusyUse::of(if r == l1::OK { &sql[..sql.len() - tail.len()] } else { sql });
 +                // (an error, "no such table" say, for which the library would
 +                // have waited to see whether the schema has changed: it is
@@ -17934,21 +18356,43 @@ index 0000000000..21ad06cc4c
 +    /// Steps it, waiting for a lock as the connection waits: the
 +    /// library's code, or the error.
 +    fn step_code(&self) -> Result<i32> {
-+        if self.writes && self.busy_use == BusyUse::Plain {
++        if self.writes && self.busy_use == BusyUse::Plain && self.conn.lib.0.shared {
 +            return self.step_write();
 +        }
++        let attaching = if self.writes || self.meta.columns > 0 { None } else { self.conn.attaching(self.stmt)? };
 +        let r = self.step_waiting();
-+        if r == l1::ROW || r == l1::DONE { Ok(r) } else { Err(self.conn.error(r)) }
++        if r == l1::ROW || r == l1::DONE {
++            if let Some(key) = attaching {
++                self.conn.has_attached(key, true);
++            }
++            return Ok(r);
++        }
++        // (the error first: what follows asks the library)
++        let e = self.conn.error(r);
++        if let Some(key) = attaching {
++            self.conn.has_attached(key, false);
++        }
++        Err(e)
 +    }
 +
 +    /// Steps it once in the library.
 +    fn step_in(&self, l: &mut Lib) -> i32 {
 +        self.conn.interrupt.give(l, self.conn.db);
++        // (what a query leaves as it was, if it did nothing: the transaction, and
++        // the count of rows written, as by a function of the library's own)
++        let query = !self.writes && !self.given.get() && self.meta.columns > 0;
++        let state = |l: &mut Lib| (l1::get_autocommit(l, self.conn.db), l1::total_changes(l, self.conn.db));
++        let (before, had) = (if query { Some(state(l)) } else { None }, l.memory());
 +        l.set_begun(self.given.get());
 +        let r = l1::step(l, self.stmt);
 +        self.given.set(r == l1::ROW);
 +        // (a COMMIT of our own that follows can be waited for)
-+        if l.set_begun(false) && r & 0xff == l1::BUSY {
++        let begun = l.set_begun(false);
++        if r & 0xff == l1::NOMEM {
++            let free = !begun && before == Some(state(l));
++            self.conn.refused_memory(l, had, free);
++        }
++        if begun && r & 0xff == l1::BUSY {
 +            // (it is not started again: refused as if the handler had said no)
 +            self.conn.busy_wanted.store(false, std::sync::atomic::Ordering::Relaxed);
 +        }
@@ -17982,9 +18426,11 @@ index 0000000000..21ad06cc4c
 +            BusyUse::TimeoutTable => self.conn.retrying_start(self.stmt, &done, |l| {
 +                // (it runs once, as it may call functions (ox-sqlite issue
 +                // 117). If it has to wait for a lock it calls none yet, and
-+                // does not read the timeout; at a row it has its locks)
-+                if l1::stmt_busy(l, self.stmt) == 0 && !self.conn.can_read(l, self.stmt) {
-+                    return self.step_in(l);
++                // does not read the timeout; at a row it has its locks. But
++                // where the library waits by the timeout it reads, it can)
++                let waits = !self.conn.lib.0.shared && !matches!(*self.conn.busy(), Busy::Handler(_));
++                if !waits && l1::stmt_busy(l, self.stmt) == 0 && !self.conn.can_read(l, self.stmt) {
++                    return if self.conn.lib.0.shared { self.step_in(l) } else { l1::BUSY };
 +                }
 +                self.conn.showing_timeout(l, &[], |l| self.step_in(l))
 +            }),
@@ -18009,7 +18455,7 @@ index 0000000000..21ad06cc4c
 +        }
 +    }
 +
-+    /// Steps a write. Outside a transaction the library commits when the
++    /// Steps a write in a shared instance. Outside a transaction the library commits when the
 +    /// statement ends. If that has to wait for a lock, the library rolls the
 +    /// write back, so waiting would be running it again, its functions and
 +    /// hooks too: a write that may have to is run in a transaction of our
@@ -18234,15 +18680,36 @@ index 0000000000..21ad06cc4c
 +        } else if t == l1::TEXT || t == l1::BLOB {
 +            if t == l1::TEXT {
 +                // the text (converted to UTF-8 by the library), then its
-+                // bytes: NULs inside kept
-+                let _ = l1::column_text(l, self.stmt, i);
++                // bytes: NULs inside kept. If the memory had no room for that
++                // the value is as it was, and there may be more now
++                let mut refused = false;
++                loop {
++                    let had = l.memory();
++                    if l1::column_text(l, self.stmt, i).is_some() {
++                        break;
++                    }
++                    refused = true;
++                    assert!(l.more_memory(had), "unexpected SQLITE_TEXT column type with NULL data");
++                }
++                if refused {
++                    l.row_converted(self.stmt);
++                }
 +            }
-+            // (asked before the bytes: the library makes a `zeroblob` then)
-+            if most < usize::MAX && l1::column_bytes(l, self.stmt, i) as usize > most {
-+                return None;
++            // (asked before the bytes: the library makes a `zeroblob` then, and
++            // if it has no room for one there is no value left)
++            if t == l1::BLOB || most < usize::MAX {
++                let n = l1::column_bytes(l, self.stmt, i) as usize;
++                if n > most {
++                    return None;
++                }
++                if t == l1::BLOB {
++                    l.make_room(n);
++                }
 +            }
 +            buffer.clear();
 +            buffer.extend_from_slice(l1::column_blob(l, self.stmt, i).unwrap_or_default());
++            // (a `zeroblob` there was no room for is NULL then)
++            assert!(!buffer.is_empty() || l1::column_type(l, self.stmt, i) == t, "unexpected SQLITE_BLOB column type with NULL data");
 +            Value::Blob(buffer)
 +        } else {
 +            Value::Null
@@ -18286,6 +18753,10 @@ index 0000000000..21ad06cc4c
 +                    return self.conn.decode(r);
 +                }
 +            };
++            // (the library has it twice, or more, when it is stored)
++            if let ValueRef::Text(b) | ValueRef::Blob(b) = v {
++                l.make_room(b.len().saturating_mul(2));
++            }
 +            match v {
 +                ValueRef::Null => l1::bind_null(&mut l, self.stmt, i),
 +                ValueRef::Integer(n) => l1::bind_int64(&mut l, self.stmt, i, n),
@@ -18804,13 +19275,15 @@ index 0000000000..21ad06cc4c
 +    } else if t == l1::FLOAT {
 +        Value::Real(l1::value_double(l, v))
 +    } else if t == l1::TEXT {
-+        // (made UTF-8 when it is not; `value_text` looks for the text's end)
-+        if l.sqlite3_value_encoding(v) != capi::TextEncoding::SQLITE_UTF8 {
-+            let _ = l1::value_text(l, v);
-+        }
++        // (made UTF-8 when it is not, but where the memory has no room for that;
++        // `value_text` looks for the text's end)
++        assert!(l.sqlite3_value_encoding(v) == capi::TextEncoding::SQLITE_UTF8 || l1::value_text(l, v).is_some(), "unexpected SQLITE_TEXT value type with NULL data");
 +        Value::Blob(l1::value_blob(l, v).map(<[u8]>::to_vec).unwrap_or_default())
 +    } else if t == l1::BLOB {
-+        Value::Blob(l1::value_blob(l, v).map(<[u8]>::to_vec).unwrap_or_default())
++        let b = l1::value_blob(l, v).map(<[u8]>::to_vec).unwrap_or_default();
++        // (a `zeroblob` there was no room for is NULL then)
++        assert!(!b.is_empty() || l1::value_type(l, v) == t, "unexpected SQLITE_BLOB value type with NULL data");
++        Value::Blob(b)
 +    } else {
 +        Value::Null
 +    };
@@ -18831,12 +19304,14 @@ index 0000000000..21ad06cc4c
 +    // the closure and copied back after it, `detach` and `rejoin`)
 +    let lib = l.detach();
 +    let conn = Connection {
-+        lib: LibCell::new(lib),
++        lib: LibCell::new(lib, false),
 +        busy: Arc::new(std::sync::Mutex::new(Busy::No)),
 +        busy_wanted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
 +        busy_set: Cell::new(false),
 +        lost: Default::default(),
++        waits_outside: Default::default(),
 +        in_call: Default::default(),
++        more_memory: Cell::new(false),
 +        tries: Cell::new((0, None)),
 +        own: Default::default(),
 +        waits: Default::default(),
@@ -18844,6 +19319,7 @@ index 0000000000..21ad06cc4c
 +        coll_needed: Default::default(),
 +        preparing: Default::default(),
 +        lent_to_callback: true,
++        opened: (OpenFlags::default(), None),
 +        db,
 +        path: None,
 +        transaction_behavior: Cell::new(TransactionBehavior::Deferred),
@@ -20128,6 +20604,7 @@ index 0000000000..21ad06cc4c
 +                    let (Some(db), Some(name)) = (db, name) else { return l1::ERROR };
 +                    let mut wal = Wal { lib: l.relend(), db, db_name: name.to_owned() };
 +                    let mut g = f.lock().unwrap_or_else(|e| e.into_inner());
++                    wal.lib.set_begun(true);
 +                    match catch_unwind(AssertUnwindSafe(|| g(&mut wal, pages))) {
 +                        Ok(Ok(())) => l1::OK,
 +                        Ok(Err(Error::SqliteFailure(e, _))) => e.extended_code,
@@ -21348,6 +21825,7 @@ index 0000000000..21ad06cc4c
 +
 +    pub(crate) fn deserialize_into(l: &mut Lib, db: l1::Db, schema: &CStr, mut data: Vec<u8>, read_only: bool) -> i32 {
 +        let n = data.len() as i64;
++        l.make_room(data.len());
 +        // (rusqlite's: the library frees its copy; resizeable unless read only)
 +        let flags = l1::deser::FREEONCLOSE as u32 | if read_only { l1::deser::READONLY as u32 } else { l1::deser::RESIZEABLE as u32 };
 +        l1::deserialize(l, db, schema, Some(&mut data), n, flags)
@@ -21366,6 +21844,7 @@ index 0000000000..21ad06cc4c
 +                    let bytes = l.alloc_bytes(p, size as usize).to_vec();
 +                    return Ok(Data::Shared(SharedData { bytes, phantom: std::marker::PhantomData }));
 +                }
++                l.make_room(usize::try_from(size).unwrap_or(0));
 +            }
 +            self.retrying_result(|l| serialize_of(l, self.db, &schema)).map(|v| Data::Owned(OwnedData(v)))
 +        }
@@ -21680,6 +22159,8 @@ index 0000000000..21ad06cc4c
 +        stale: bool,
 +        /// the step has to copy from a new image
 +        anew: bool,
++        /// that is all of the source, as one call of the library read it
++        at_once: bool,
 +    }
 +
 +    /// The statement that keeps the source read, its instance free, until
@@ -21709,6 +22190,13 @@ index 0000000000..21ad06cc4c
 +            l1::finalize(l, stmt);
 +        }
 +        Err(r)
++    }
++
++    /// The library's result of a step: busy as well when the lock is that of one
++    /// that recovers a write-ahead log, another connection of this process
++    /// (SQLITE_BUSY_RECOVERY).
++    fn plain(r: i32) -> i32 {
++        if r == l1::BUSY | 1 << 8 { l1::BUSY } else { r }
 +    }
 +
 +    /// Runs `sql`, in `db`.
@@ -21873,8 +22361,20 @@ index 0000000000..21ad06cc4c
 +            // ends its own there (ox-sqlite issue 136))
 +            let db = self.from.db;
 +            if l1::txn_state(l, db, Some(&self.from_name)) == 0 && (l1::get_autocommit(l, db) == 0 || running(l, db, |_, _| true) > 0) {
++                // (so another library may write at any time: what was looked at is
++                // one state if it is the same after that)
++                for _ in 0..20 {
++                    let pages = self.count_pages(l)?;
++                    let all = self.any_version(l);
++                    let source = self.look_reading(l, s, num_pages, whole, pages, None);
++                    if matches!(&source, Ok(source) if source.at_once) || !self.has_changed(l, all)? {
++                        return source.map(|source| (source, None));
++                    }
++                    s.version = None;
++                }
++                // (a writer that does not rest: all of it at once then)
 +                let pages = self.count_pages(l)?;
-+                return Ok((self.look_reading(l, s, num_pages, whole, pages, None)?, None));
++                return self.look_reading(l, s, num_pages, true, pages, None).map(|source| (source, None));
 +            }
 +            // (reading until this statement is reset, once the
 +            // destination is locked: two backups each way cannot each lock
@@ -21885,19 +22385,22 @@ index 0000000000..21ad06cc4c
 +                    l1::ROW => reading = Some(reader),
 +                    r => {
 +                        l1::reset(l, reader);
++                        let r = plain(r);
 +                        if r == l1::backup::BUSY || r == l1::backup::LOCKED {
 +                            return Err(r);
 +                        }
 +                    }
 +                }
 +            }
-+            let source = self.count_pages(l).and_then(|pages| {
++            let source = self.count_pages(l).and_then(|mut pages| {
 +                if reading.is_none() {
 +                    if let Some(reader) = self.reader.take() {
 +                        l1::finalize(l, reader);
 +                    }
-+                    reading = Some(row_of(l, self.from.db, &self.data_version())?);
++                    reading = Some(row_of(l, self.from.db, &self.pragma(l1::DATA_VERSION_PRAGMA))?);
 +                    self.reader.set(reading);
++                    // (another library may have written before that read)
++                    pages = self.count_pages(l)?;
 +                }
 +                let others = reading.map_or(0, |reading| l1::column_int64(l, reading, 0));
 +                self.look_reading(l, s, num_pages, whole, pages, Some(others))
@@ -21913,14 +22416,14 @@ index 0000000000..21ad06cc4c
 +            }
 +        }
 +
-+        /// The pragma that reads the source's data version.
-+        fn data_version(&self) -> Vec<u8> {
++        /// The pragma `name` of the source.
++        fn pragma(&self, name: &str) -> Vec<u8> {
 +            let mut sql = b"PRAGMA \"".to_vec();
 +            for &c in self.from_name.to_bytes() {
 +                sql.extend_from_slice(if c == b'"' { b"\"\"" } else { std::slice::from_ref(&c) });
 +            }
 +            sql.extend_from_slice(b"\".");
-+            sql.extend_from_slice(l1::DATA_VERSION_PRAGMA.as_bytes());
++            sql.extend_from_slice(name.as_bytes());
 +            sql
 +        }
 +
@@ -22003,6 +22506,52 @@ index 0000000000..21ad06cc4c
 +            Ok(())
 +        }
 +
++        /// Gives all of the source, whose number of pages it is, from its first, in
++        /// one call of the library: one state, though others may write before and
++        /// after it.
++        fn give_all(&self, l: &mut Lib, s: &mut State) -> std::result::Result<i32, i32> {
++            s.close_sink(l);
++            s.page_size = self.page_size(l)?;
++            let first = self.first_page(l, s.page_size)?;
++            {
++                // (the image read until now, which is not read again: it may be all
++                // of the source too)
++                let mut old = lock(&s.pieces);
++                (old.piece, old.at_locks) = Default::default();
++            }
++            s.pieces = Arc::default();
++            let beside = open_pieces(l, &s.pieces, |p| p.written).map_err(code_of)?;
++            let Some(b) = l1::backup_init(l, beside, MAIN_DB, self.from.db, &self.from_name) else {
++                let r = l1::errcode(l, beside);
++                l1::close(l, beside);
++                return Err(r);
++            };
++            s.sink = Some((beside, b));
++            let r = l1::backup_step(l, b, -1);
++            let pages = l1::backup_pagecount(l, b);
++            if r != l1::DONE {
++                s.close_sink(l);
++                return Err(if r == l1::OK { l1::backup::BUSY } else { plain(r) });
++            }
++            if pages == 0 {
++                s.close_sink(l);
++                return Ok(0);
++            }
++            let mut p = lock(&s.pieces);
++            let size = p.piece.get(16..18).map_or(0, |n| u16::from_be_bytes([n[0], n[1]]));
++            s.page_size = if size == 1 { 1 << 16 } else { size as usize };
++            // (the end of the library's backup has changed the first page's
++            // counters: they are those of the page as it was before, if that is
++            // the same else)
++            let counters = [24..28, 40..44, 92..100];
++            let same = |a: &[u8], b: &[u8]| a.len() == b.len() && a.iter().zip(b).enumerate().all(|(i, (a, b))| a == b || counters.iter().any(|c| c.contains(&i)));
++            let copied = p.piece[..s.page_size.min(p.piece.len())].to_vec();
++            p.first = if same(&first, &copied) { first } else { copied };
++            p.size = pages as u64 * s.page_size as u64;
++            s.given = pages;
++            Ok(pages)
++        }
++
 +        /// `look`, the source, of `pages` pages and data version `others`,
 +        /// being read (`None`: by no statement), and the first pages of the
 +        /// step (all of them, if `whole`, from a new image).
@@ -22024,6 +22573,17 @@ index 0000000000..21ad06cc4c
 +            if whole || stale && (num_pages < 0 || done.saturating_add(num_pages) >= pages) {
 +                anew = true;
 +            }
++            if whole && others.is_none() {
++                // (nothing keeps the source as it is between two calls, and it has
++                // changed: else a piece at a time, for all of it takes its size in
++                // memory)
++                let r = self.give_all(l, s);
++                let (Ok(pages), all) = (r, self.any_version(l)) else {
++                    s.version = None;
++                    return Err(r.err().unwrap_or(l1::ERROR));
++                };
++                return Ok(Source { version: Version { others, all }, pages, done, stale, anew, at_once: true });
++            }
 +            if anew && let Err(r) = self.start(l, s, pages) {
 +                s.version = None;
 +                return Err(r);
@@ -22035,7 +22595,13 @@ index 0000000000..21ad06cc4c
 +                s.taken = taken;
 +                r?;
 +            }
-+            Ok(Source { version, pages, done, stale, anew })
++            Ok(Source { version, pages, done, stale, anew, at_once: false })
++        }
++
++        /// Whether the source has changed since `any_version` gave `all`.
++        fn has_changed(&self, l: &mut Lib, all: [u8; 4]) -> std::result::Result<bool, i32> {
++            self.count_pages(l)?;
++            Ok(self.any_version(l) != all)
 +        }
 +
 +        /// What changes with every change of the source.
@@ -22083,7 +22649,10 @@ index 0000000000..21ad06cc4c
 +                    }
 +                    Err(r) => r,
 +                });
-+                let Some((source, reading)) = found else { return r };
++                let Some((source, reading)) = found else { return plain(r) };
++                // (the library would count the waits of the next step on from
++                // these; but once refused, it does not ask again)
++                self.from.busy_set.set(true);
 +                let reading = reading.map(|r| Reading(self.from, r));
 +                let r = self.copy_from(s, source, num_pages, count > 0, reading.is_some());
 +                drop(reading);
@@ -22109,7 +22678,7 @@ index 0000000000..21ad06cc4c
 +        /// `None`: all was to be copied, but the source, which is not `kept`
 +        /// from changing between two pieces, has changed.
 +        fn copy_from(&self, s: &mut State, source: Source, num_pages: i32, again: bool, kept: bool) -> Option<i32> {
-+            let Source { version, pages, done, stale, mut anew } = source;
++            let Source { version, pages, done, stale, mut anew, .. } = source;
 +            s.version = Some(version);
 +            s.stale = stale;
 +            if stale && !anew {
@@ -22120,7 +22689,8 @@ index 0000000000..21ad06cc4c
 +            let from = if anew { 0 } else { s.taken };
 +            let upto = if stale || num_pages < 0 { pages } else { from.saturating_add(num_pages).min(pages) };
 +            loop {
-+                let r = self.to.attempt(again, |l| {
++                // (it does not wait in the call: the source's lock is to be free)
++                let r = self.to.waiting_outside(|| self.to.attempt(again, |l| {
 +                    if anew {
 +                        s.close_image(l);
 +                        match open_image(l, self.to.db, &self.to_name, (pages > 0).then_some(&s.pieces), s.page_size) {
@@ -22137,24 +22707,35 @@ index 0000000000..21ad06cc4c
 +                        s.done = if stale { done.max(s.taken) } else { s.taken };
 +                    }
 +                    r
-+                });
++                }));
 +                anew = false;
 +                s.stale = false;
++                if plain(r) != r {
++                    // (the library takes that for the end of its backup: the next
++                    // try is by another one, from a new image)
++                    s.version = None;
++                }
 +                if r != l1::OK || s.taken >= upto {
-+                    return Some(r);
++                    return Some(plain(r));
 +                }
 +                let mut changed = false;
 +                let r = self.from.with_own(&mut self.from.lib.borrow_mut(), |l| {
 +                    if !kept {
-+                        self.count_pages(l)?;
-+                        changed = self.any_version(l) != version.all;
++                        changed = self.has_changed(l, version.all)?;
 +                    }
-+                    if changed { Ok(()) } else { s.give(l, upto, s.at_a_time()) }
++                    if changed {
++                        return Ok(());
++                    }
++                    let r = s.give(l, upto, s.at_a_time());
++                    // (another library may have written as this read: the
++                    // library's backup begins again then, or cannot)
++                    changed = !kept && self.has_changed(l, version.all)?;
++                    if changed { Ok(()) } else { r }
 +                });
 +                if changed {
 +                    return if upto == pages { None } else { Some(l1::OK) };
 +                } else if let Err(r) = r {
-+                    return Some(r);
++                    return Some(plain(r));
 +                }
 +            }
 +        }
@@ -22454,6 +23035,7 @@ index 0000000000..21ad06cc4c
 +        pub fn invert(&self) -> Result<Changeset> {
 +            let mut l = new_library()?;
 +            let mut out = None;
++            l.make_room(self.cs.len().saturating_mul(2));
 +            check(l1::changeset_invert(&mut l, &self.cs, Some(&mut out)))?;
 +            Ok(Changeset { cs: Arc::new(out.unwrap_or_default()) })
 +        }
@@ -22468,6 +23050,7 @@ index 0000000000..21ad06cc4c
 +            let mut l = new_library()?;
 +            let mut out = None;
 +            let (mut x, mut y) = (a.cs.to_vec(), b.cs.to_vec());
++            l.make_room((x.len() + y.len()).saturating_mul(2));
 +            check(l1::changeset_concat(&mut l, &mut x, &mut y, Some(&mut out)))?;
 +            Ok(Changeset { cs: Arc::new(out.unwrap_or_default()) })
 +        }
@@ -22739,6 +23322,7 @@ index 0000000000..21ad06cc4c
 +        /// Adds a changeset.
 +        pub fn add(&mut self, cs: &Changeset) -> Result<()> {
 +            let mut v = cs.cs.to_vec();
++            self.lib.make_room(v.len().saturating_mul(2));
 +            check(l1::changegroup_add(&mut self.lib, self.cg, &mut v))
 +        }
 +
@@ -22746,6 +23330,7 @@ index 0000000000..21ad06cc4c
 +        pub fn add_stream(&mut self, input: &mut dyn Read) -> Result<()> {
 +            let mut v = Vec::new();
 +            input.read_to_end(&mut v).map_err(|_| error_from_code(l1::cs::IOERR_READ, None))?;
++            self.lib.make_room(v.len().saturating_mul(2));
 +            check(l1::changegroup_add(&mut self.lib, self.cg, &mut v))
 +        }
 +
@@ -22782,12 +23367,15 @@ index 0000000000..21ad06cc4c
 +            let conflict = Arc::new(std::sync::Mutex::new(conflict));
 +            let (mut own, mut applied, mut undone) = (None, false, false);
 +            let mut again = false;
-+            let r = self.retrying(|l| {
++            let r = self.waiting_outside(|| self.retrying(|l| {
 +                let l = &mut **l;
 +                let waited = std::mem::replace(&mut again, true);
 +                if !waited {
 +                    // (as in `reading`)
 +                    self.interrupt.give(l, self.db);
++                    // (the library has the changeset, and a row of it, which may
++                    // be all of it, several times until it is stored)
++                    l.make_room(cs.cs.len().saturating_mul(2));
 +                }
 +                if !applied {
 +                    // The library commits as it ends, and undoes what it
@@ -22827,7 +23415,7 @@ index 0000000000..21ad06cc4c
 +                    applied = true;
 +                }
 +                self.commit_own(l, &mut own)
-+            });
++            }));
 +            if let Some(o) = &own {
 +                let l = &mut self.lib.borrow_mut();
 +                // (the library has undone its changes, and ends what is left,
@@ -22855,7 +23443,7 @@ index 0000000000..21ad06cc4c
 +
 +/// Extensions every new connection runs (rusqlite's `auto_extension`):
 +/// Rust functions, in one list for the process (its connections' library
-+/// instances, D46, share it). rusqlite's registration takes a C function
++/// instances share it). rusqlite's registration takes a C function
 +/// and is `unsafe`; this one takes the `AutoExtension` itself.
 +pub mod auto_extension {
 +    use super::*;
@@ -26993,10 +27581,10 @@ index 0000000000..f3e54041dd
 +  )
 diff --git a/clang/tools/ir-rust/ir-rust.cpp b/clang/tools/ir-rust/ir-rust.cpp
 new file mode 100644
-index 0000000000..84b520ba31
+index 0000000000..a074952bfd
 --- /dev/null
 +++ b/clang/tools/ir-rust/ir-rust.cpp
-@@ -0,0 +1,3176 @@
+@@ -0,0 +1,3178 @@
 +//===- ir-rust.cpp - the optimized program to safe Rust over crt ----------===//
 +//
 +// oxlift (its docs/safe.md): the C program as
@@ -29491,9 +30079,11 @@ index 0000000000..84b520ba31
 +    line("         unused_variables, unused_assignments, unreachable_code, unused_labels, dead_code,");
 +    line("         unused_braces, clippy::all)]");
 +    line("");
-+    line("#[allow(unused_imports)]");
-+    if (!CrtPath.empty())
++    if (!CrtPath.empty()) {
++      line("#[allow(unused_imports)]");
 +      line("use " + CrtPath + ";");
++    }
++    line("#[allow(unused_imports)]");
 +    line("use crt::{Global, Ptr, Reloc, Target, Va};");
 +    line("#[allow(unused_imports)]");
 +    line("use crt::Memory as _;");
@@ -29842,8 +30432,8 @@ index 0000000000..84b520ba31
 +    line("];");
 +    line("");
 +    // (a library's memory may be refused: its owner says so in its own way)
-+    line(std::string("pub fn new_mem() -> ") + (Lib ? "Option<(Vec<u8>, Runtime)>" : "(Vec<u8>, Runtime)") + " {");
-+    line(std::string("    let (mem, mut rt) = Runtime::") + (Lib ? "for_library(&GLOBALS)?;" : "new(&GLOBALS);"));
++    line(std::string("pub fn new_mem(") + (Lib ? "small: bool) -> Option<(Vec<u8>, Runtime)>" : ") -> (Vec<u8>, Runtime)") + " {");
++    line(std::string("    let (mem, mut rt) = Runtime::") + (Lib ? "for_library(&GLOBALS, small)?;" : "new(&GLOBALS);"));
 +    line("    rt.hooks.cmp = Some(hook_cmp);");
 +    line("    rt.hooks.void0 = Some(" + Void0 + ");");
 +    line("    rt.hooks.thread = Some(" + Thread + ");");
