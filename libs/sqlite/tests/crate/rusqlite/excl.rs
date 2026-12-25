@@ -2618,3 +2618,49 @@ fn a_crashed_file_and_its_journal_go_together() -> Result<()> {
     let _ = std::fs::remove_dir_all(&d);
     Ok(())
 }
+
+/// A program that tidies up removes empty folders, also the one that keeps
+/// other programs out: it is made again before anything is written, and who
+/// has read before that writes nothing.
+#[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+#[test]
+fn an_empty_folder_that_was_removed_comes_back() -> Result<()> {
+    let d = dir("tidied");
+    for (mode, how) in ["DELETE", "MEMORY", "WAL"].into_iter().flat_map(|m| [(m, ""), (m, "?vfs=unix")]) {
+        let path = d.join(format!("{mode}{}.db", how.len()));
+        let folder = beside(&path, "-journal");
+        let db = Connection::open(format!("file:{}{how}", path.display()))?;
+        db.pragma_update_and_check(None, "journal_mode", mode, |_| Ok(()))?;
+        db.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1)")?;
+        for n in 1..4 {
+            let _ = std::fs::remove_dir(&folder);
+            db.execute("INSERT INTO t VALUES (2)", [])?;
+            assert_eq!(count(&db)?, n + 1, "{mode} {how}");
+            assert!(folder.is_dir() || mode != "WAL" && !how.is_empty(), "{mode} {how}");
+        }
+        db.execute_batch("BEGIN")?;
+        assert_eq!(count(&db)?, 4);
+        std::fs::remove_dir(&folder).unwrap();
+        let r = db.execute("INSERT INTO t VALUES (3)", []);
+        // (in WAL mode the log says that nobody has written)
+        assert_eq!(code(r), if mode == "WAL" { 0 } else { 5 }, "{mode} {how}");
+        db.execute_batch("ROLLBACK")?;
+        db.execute("INSERT INTO t VALUES (2)", [])?;
+        assert_eq!(count(&db)?, 5);
+        if mode == "WAL" {
+            // (a program that was the last to close the file has copied the
+            // log into it, and removed it)
+            std::fs::remove_dir(&folder).unwrap();
+            std::fs::rename(beside(&path, "-wal"), beside(&path, "-was")).unwrap();
+            db.busy_timeout(Duration::ZERO)?;
+            for _ in 0..2 {
+                assert_eq!(code(db.execute("INSERT INTO t VALUES (3)", [])), 5, "{how}");
+            }
+            assert!(!beside(&path, "-wal").exists());
+        }
+        drop(db);
+        assert!(!folder.exists(), "{mode} {how}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}

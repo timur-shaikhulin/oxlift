@@ -395,6 +395,108 @@ mod against_the_system {
         std::fs::remove_file(&p).unwrap();
     }
 
+    /// Run again by the next: a process opens a database, reads, `closes` it and
+    /// ends, and its child, made by `fork`, then reads by its copy. Says what a
+    /// lock to write by another open file is told meanwhile.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_copy_reads_when_its_process_has_ended() {
+        let Ok(path) = std::env::var("CRT_FORK") else { return };
+        let closes = std::env::var("CRT_FORK_CLOSES").is_ok();
+        // SAFETY: the test's process has no other thread that has anything
+        // locked: it runs this test alone.
+        let fork = || unsafe { nix::libc::fork() };
+        let end = || -> ! { unsafe { nix::libc::_exit(0) } };
+        if fork() != 0 {
+            return;
+        }
+        with(|m| {
+            let name = m.core.new_cstr(m.mem, path.as_bytes());
+            m.core.posix.keeping = true;
+            let fd = posix::open(m.mem, m.core, name, abi::O_RDWR, Ptr::NULL);
+            let st = m.core.malloc(m.mem, posix::STAT_SIZE as u64);
+            assert_eq!(posix::fstat(m.mem, m.core, fd, st), 0);
+            m.core.posix.keeping = false;
+            // (as SQLite does: PENDING, then the range of those who read)
+            let lock = |m: &mut M, ty: i32, start: i64, len: i64| {
+                let p = m.core.malloc(m.mem, posix::FLOCK_SIZE as u64 + 8);
+                m.st(p, ty as i16);
+                m.st(p.add(2), abi::SEEK_SET as i16);
+                m.st(p.add(8), start);
+                m.st(p.add(16), len);
+                let va = p.add(posix::FLOCK_SIZE as i64);
+                m.st(va, p);
+                posix::fcntl(m.mem, m.core, fd, abi::F_SETLK, va)
+            };
+            let read = |m: &mut M| {
+                lock(m, abi::F_RDLCK, 0x4000_0000, 1) == 0
+                    && lock(m, abi::F_RDLCK, 0x4000_0002, 510) == 0
+                    && lock(m, abi::F_UNLCK, 0x4000_0000, 1) == 0
+            };
+            assert!(read(m) && lock(m, abi::F_UNLCK, 0, 0) == 0);
+            let parent = std::process::id();
+            if fork() != 0 {
+                if closes {
+                    posix::close(m.mem, m.core, fd);
+                }
+                end();
+            }
+            while std::os::unix::process::parent_id() == parent {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let mut said = String::new();
+            for _ in 0..2 {
+                let has = read(m);
+                let other = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+                #[cfg(not(feature = "byte_range_locks"))]
+                let free = other.try_lock().is_ok();
+                #[cfg(feature = "byte_range_locks")]
+                let free = {
+                    let fl = nix::libc::flock { l_type: nix::libc::F_WRLCK as i16, l_whence: 0, l_start: 0x4000_0002, l_len: 510, l_pid: 0 };
+                    nix::fcntl::fcntl(&other, nix::fcntl::FcntlArg::F_OFD_SETLK(&fl)).is_ok()
+                };
+                said += &format!("{has} {free} ");
+                assert_eq!(lock(m, abi::F_UNLCK, 0, 0), 0);
+            }
+            posix::close(m.mem, m.core, fd);
+            std::fs::write(format!("{path}.part"), said).unwrap();
+            std::fs::rename(format!("{path}.part"), format!("{path}.said")).unwrap();
+            end();
+        });
+    }
+
+    /// The locks a process has given back are not its child's either (OxSmith's
+    /// finding): one that goes on with a copy of a connection when its parent
+    /// has ended asks the system for the first lock it reads by.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_copy_has_locks_of_its_own() {
+        for closes in [true, false] {
+            let dir = std::env::temp_dir().join(format!("crt-fork-{}-{closes}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir(&dir).unwrap();
+            let path = dir.join("a");
+            std::fs::write(&path, [1; 512]).unwrap();
+            let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+            c.args(["a_copy_reads_when_its_process_has_ended", "--nocapture", "--test-threads=1"]).env("CRT_FORK", &path);
+            if closes {
+                c.env("CRT_FORK_CLOSES", "1");
+            }
+            assert!(c.output().unwrap().status.success());
+            let since = std::time::Instant::now();
+            let said = loop {
+                match std::fs::read_to_string(dir.join("a.said")) {
+                    Ok(said) => break said,
+                    Err(_) if since.elapsed().as_secs() < 20 => std::thread::sleep(std::time::Duration::from_millis(5)),
+                    Err(e) => panic!("the child says nothing: {e}"),
+                }
+            };
+            assert_eq!(said, "true false true false ", "{closes}");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "{closes}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
     /// Another program's locks, SQLite's in C (here: this process's own by
     /// `fcntl`), are seen in /proc/locks; `std`'s are none of those.
     #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]

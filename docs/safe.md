@@ -197,16 +197,26 @@ double` values (clang is told to make none of the first kind:
   is asked for C's; and while a database is used, the name of its journal is a
   folder, which C takes for a journal left by a crash and cannot read, in every
   journal mode, nor remove (`posix::foreign`). First the folder is there, then
-  `/proc/locks` is asked; C locks first, then looks for the journal: one of the
+  `/proc/locks` is asked for any lock; C locks first, then looks for the journal: one of the
   two sees the other. The library's own journal is a file in the folder, and its
   name says which file's it is (its number and when it was made, the folder's,
   and the database's count of changes), so a database, its copy and the backup
   that takes its place are told apart after a crash. Every process that relies on
-  the folder has a shared `flock` on it, and the last removes it. A journal that C
+  the folder has a shared `flock` on it, and the last removes it; who begins to
+  write sees that it is still there. A journal that C
   left is taken into such a folder in one step, by a link that is renamed over
   the journal (`app.db-journal` leads to the folder `app.db-ox-jrn0` then); what
   has `-ox-` in its name so and nothing leads to was left by a crash in that step,
-  and nobody needs it. With the feature `byte_range_locks` the lock
+  and nobody needs it. A program that comes and is gone again while a journal is
+  taken over is known by the time at which the database was written, where the
+  file system's clock is as fine as it seems (parts of a second, else two
+  seconds). What is left are the two system calls from the last look at that
+  journal to the rename: the journal of a program that comes in between, rolls
+  back, begins a transaction and is killed in it is lost. Not seen, so not to be shared without the feature, is a program in
+  another container, or on the host of one: /proc/locks has only the processes of
+  one's own namespace of numbers, and a database file mounted alone has another
+  folder beside it. Nothing tells such a database from one that a container keeps
+  to itself, so it is not refused. With the feature `byte_range_locks` the lock
   is `nix`'s `F_OFD_*` there, for the range, and a folder that was left makes way.
   On Windows `std`'s lock is
   `LockFileEx`, of the whole file too, and keeps every other handle from its

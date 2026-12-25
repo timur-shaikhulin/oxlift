@@ -495,43 +495,78 @@ pub(super) mod foreign {
         }
     }
 
-    /// The journals in the folder `at` leads to: the one of `db`, and those
-    /// nobody needs if nobody else relies on the folder. An error: there are
-    /// some of which nothing says which is the database's.
-    fn look(at: &Path, db: &File, folder: &File) -> Result<(Option<PathBuf>, Vec<PathBuf>)> {
+    /// What a journal is called that is not to be rolled back, before its name.
+    const PAST: &str = "past-";
+
+    /// The journals in the folder `at` leads to.
+    #[derive(Default)]
+    struct Found {
+        /// the one of the database
+        its: Option<PathBuf>,
+        /// those of it that another state of it had: a crashed database was
+        /// copied, and copied back over one that crashed later, say. Only as
+        /// long as `its` is there does something say which is which.
+        past: Vec<PathBuf>,
+        /// those nobody needs if nobody else relies on the folder
+        others: Vec<PathBuf>,
+    }
+
+    /// Finds the journals of `db`. An error: there are some of which nothing
+    /// says which is the database's now.
+    fn look(at: &Path, db: &File, folder: &File) -> Result<Found> {
         let is = Name::new(db, folder)?;
         // (the database was renamed, and another one may have the name: what
         // is not `db`'s for certain may be that one's)
         let named = is_same(&database(at), &db.metadata()?);
-        let (mut own, mut along, mut others) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut hot, mut cold, mut found) = (Vec::new(), None, Found::default());
         for e in std::fs::read_dir(at)? {
             let e = e?.file_name();
-            let Some(name) = e.to_str().and_then(Name::parse) else { continue };
-            let p = at.join(&e);
-            match is_hot(&p) {
-                true if name.db == is.db => own.insert(0, p),
-                false if name.db == is.db => own.push(p),
-                _ if !named => {}
-                true if name.came_along(&is) => along.push((name.fits(&is), p)),
-                _ => others.push(p),
+            let Some(e) = e.to_str() else { continue };
+            let p = at.join(e);
+            let Some(name) = Name::parse(e.strip_prefix(PAST).unwrap_or(e)) else { continue };
+            let own = name.db == is.db;
+            match is_hot(&p) && !e.starts_with(PAST) {
+                _ if !own && !named => {}
+                true if own || name.came_along(&is) => hot.push((name.fits(&is), own, p)),
+                false if own && !e.starts_with(PAST) => cold = Some(p),
+                _ => found.others.push(p),
             }
         }
-        if along.is_empty() || own.first().is_some_and(|p| is_hot(p)) {
-            return Ok((own.into_iter().next(), others));
+        // (one is it, whatever its count says: that may be an old one)
+        if hot.len() > 1 {
+            let fits: Vec<_> = hot.iter().map(|(fits, ..)| *fits).collect();
+            let one = |f: &dyn Fn(&(bool, bool, PathBuf)) -> bool| hot.iter().filter(|h| f(h)).count() == 1;
+            let of = if one(&|h| h.0) {
+                fits
+            } else if one(&|h| h.1) && !fits.contains(&true) {
+                hot.iter().map(|h| h.1).collect()
+            } else {
+                return Err(ErrorKind::InvalidData.into());
+            };
+            let mut is_it = of.into_iter();
+            let (its, past): (Vec<_>, Vec<_>) = hot.into_iter().partition(|_| is_it.next() == Some(true));
+            found.past = past.into_iter().map(|h| h.2).collect();
+            hot = its;
         }
-        // (a folder that was copied into again and again has old ones too)
-        if along.len() > 1 {
-            along.retain(|(fits, _)| *fits);
-        }
-        if along.len() == 1 { Ok((along.pop().map(|(_, p)| p), others)) } else { Err(ErrorKind::InvalidData.into()) }
+        found.its = hot.pop().map(|h| h.2).or(cold);
+        Ok(found)
     }
 
     /// Removes the journals from the folder that nobody needs: for who has it
-    /// alone. The one that is left is to be rolled back.
+    /// alone. The one that is left is to be rolled back. (The past ones first
+    /// say so, on the disk: they go when it is gone.)
     fn clear(at: &Path, db: &File, folder: &File) -> Result<Option<PathBuf>> {
-        let (its, others) = look(at, db, folder)?;
-        others.iter().for_each(|p| drop(std::fs::remove_file(p)));
-        Ok(its.filter(|p| is_hot(p) || std::fs::remove_file(p).is_err()))
+        let found = look(at, db, folder)?;
+        for p in &found.past {
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                std::fs::rename(p, at.join(format!("{PAST}{name}")))?;
+            }
+        }
+        if !found.past.is_empty() {
+            folder.sync_all()?;
+        }
+        found.others.iter().for_each(|p| drop(std::fs::remove_file(p)));
+        Ok(found.its.filter(|p| is_hot(p) || std::fs::remove_file(p).is_err()))
     }
 
     /// The library's journal of a database that this instance has not locked, a
@@ -548,7 +583,7 @@ pub(super) mod foreign {
         }
         // (an error: the folder, which SQLite takes for one it cannot read)
         match (look(&at, &db, &folder), Name::new(&db, &folder)) {
-            (Ok((Some(p), _)), _) => p,
+            (Ok(Found { its: Some(p), .. }), _) => p,
             (Ok(_), Ok(name)) => at.join(name.to_string()),
             _ => at,
         }
@@ -633,7 +668,8 @@ pub(super) mod foreign {
                         old_goes(at);
                         continue;
                     }
-                    if linked && !is_link(at) {
+                    // (somebody else's: a pipe is not to be opened)
+                    if linked && !is_link(at) || !linked && !is.is_dir() {
                         return Ok(None);
                     }
                 }
@@ -702,7 +738,7 @@ pub(super) mod foreign {
             if alone && !self.relied_on() {
                 return Ok(false);
             }
-            self.journal = look(&self.at, db, folder).map_err(|_| abi::EIO)?.0;
+            self.journal = look(&self.at, db, folder).map_err(|_| abi::EIO)?.its;
             self.settled = alone;
             Ok(true)
         }
@@ -732,6 +768,21 @@ pub(super) mod foreign {
         /// Whether it is where it was put. (C removes a link, but no folder.)
         pub fn is_there(&self) -> bool {
             self.folder.is_none() || is_at(&self.at, self.id)
+        }
+
+        /// `is_there`, also under another name: the folder that the database and
+        /// it are in was renamed.
+        pub fn is_found(&mut self, db: &File) -> bool {
+            if self.is_there() {
+                return true;
+            }
+            let Some(p) = self.folder.as_ref().and_then(now_at) else { return false };
+            if !db.metadata().is_ok_and(|md| is_same(&database(&p), &md)) {
+                return false;
+            }
+            self.journal = self.journal.take().and_then(|j| Some(p.join(j.file_name()?)));
+            self.at = p;
+            true
         }
 
         pub fn is_beside(&self, dir: &Path) -> bool {
@@ -807,13 +858,15 @@ pub(super) mod foreign {
     fn replace(db: &File, at: &Path, alone: bool) -> std::result::Result<bool, i32> {
         use std::os::unix::fs::OpenOptionsExt;
         let Some(was) = stamp(db) else { return Ok(true) };
-        if locks(db, alone) {
+        if locks(db, true) {
             return Err(abi::EAGAIN);
         }
         let mut o = std::fs::OpenOptions::new();
         let journal = match o.read(true).custom_flags(abi::host::O_NOFOLLOW).open(at) {
             Ok(f) => f,
-            Err(e) => return Ok(e.kind() == ErrorKind::NotFound),
+            Err(e) if matches!(abi::errno_from_io(&e), abi::ENOENT | abi::ELOOP) => return Ok(true),
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => return Ok(false),
+            Err(e) => return Err(abi::errno_from_io(&e)),
         };
         // (of this library's processes one at a time)
         if journal.try_lock().is_err() || !journal.metadata().is_ok_and(|md| md.is_file() && is_same(at, &md)) {
@@ -822,16 +875,23 @@ pub(super) mod foreign {
         match is_needed(at, db) {
             true if !alone => Ok(false),
             true => replace_hot(db, at, &journal, was),
-            false => replace_cold(db, at, alone),
+            false => replace_cold(db, at),
         }
     }
 
     /// When the database was last written; None: so lately that the next time
-    /// may be the same (the system's clock for that goes by steps).
+    /// may be the same. The system's clock for that goes by steps, of some
+    /// milliseconds, or where a file system knows no parts of a second, as it
+    /// seems then, of one or two seconds.
     fn stamp(db: &File) -> Option<std::time::SystemTime> {
-        let t = db.metadata().and_then(|md| md.modified()).ok()?;
-        let since = std::time::SystemTime::now().duration_since(t).unwrap_or_default();
-        (since >= std::time::Duration::from_millis(20)).then_some(t)
+        use std::time::{Duration, SystemTime};
+        let md = db.metadata().ok()?;
+        let t = md.modified().ok()?;
+        let step = if md.mtime_nsec() == 0 { Duration::from_millis(2100) } else { Duration::from_millis(20) };
+        // (to either side: a clock may have been set back)
+        let now = SystemTime::now();
+        let since = now.duration_since(t).unwrap_or_else(|e| e.duration());
+        (since >= step).then_some(t)
     }
 
     /// Whether the journal is to be rolled back into the database. (One without
@@ -841,13 +901,13 @@ pub(super) mod foreign {
     }
 
     /// `replace` for a journal without which nothing is lost: it is removed.
-    fn replace_cold(db: &File, at: &Path, alone: bool) -> std::result::Result<bool, i32> {
+    fn replace_cold(db: &File, at: &Path) -> std::result::Result<bool, i32> {
         let aside = with(&database(at), ASIDE);
         if let Err(e) = std::fs::rename(at, &aside) {
             return Ok(e.kind() == ErrorKind::NotFound);
         }
         let made = std::fs::create_dir(at).is_ok();
-        if locks(db, alone) || is_needed(&aside, db) {
+        if locks(db, true) || is_needed(&aside, db) {
             // (a program came meanwhile, and may have opened it for its own; or
             // it was killed since)
             if made {
@@ -875,10 +935,20 @@ pub(super) mod foreign {
         let base = database(at);
         let link = with(&base, LINK);
         let ours = db.metadata().map(|md| Id::of(&md));
-        let free = |p: &PathBuf| std::fs::create_dir(p).is_ok() || is_left(p, journal, ours.as_ref().ok()) && std::fs::create_dir(p).is_ok();
-        let Some(folder) = (0..10).map(|i| with(&base, &format!("{FOLDER}{i}"))).find(free) else { return Ok(false) };
+        let mut all = (0..10).map(|i| with(&base, &format!("{FOLDER}{i}")));
+        for p in all.clone().filter(|p| p.exists()) {
+            let _ = is_left(&p, journal, ours.as_ref().ok());
+        }
+        let Some(folder) = all.find(|p| std::fs::create_dir(p).is_ok()) else { return Ok(false) };
         let own = File::open(&folder).and_then(|f| Name::new(db, &f)).map(|n| Name { count: None, ..n });
-        let Ok(own) = own.map(|n| folder.join(n.to_string())) else { return Ok(false) };
+        let own = match own {
+            Ok(n) => folder.join(n.to_string()),
+            // (no descriptor is left)
+            Err(e) => {
+                let _ = std::fs::remove_dir(&folder);
+                return Err(abi::errno_from_io(&e));
+            }
+        };
         let _ = std::fs::remove_file(&link);
         // (each step on the disk before the next)
         let ready = std::fs::hard_link(at, &own)
@@ -1180,6 +1250,71 @@ pub(super) mod foreign {
                 assert!(!b_at.exists());
             }
 
+            /// Two journals of one database, which was copied and copied back:
+            /// the one of the state it has now is taken, and the other one
+            /// never, also if the process ends in between. Where nothing tells
+            /// them apart nothing is changed.
+            #[test]
+            fn two_journals_of_one_database() {
+                let d = dir("two");
+                let (a, at) = (d.0.join("a"), d.0.join("a-journal"));
+                std::fs::create_dir(&at).unwrap();
+                let (db, folder) = (Id::of(&std::fs::metadata(&a).unwrap()), Id::of(&std::fs::metadata(&at).unwrap()));
+                let [now, later, much_later] = [7, 8, 40].map(|n| Name { db, folder, count: Some(n) }.to_string());
+                std::fs::write(at.join(&now), HOT).unwrap();
+                std::fs::write(at.join(&later), HOT).unwrap();
+                for alone in [false, true] {
+                    let g = some(&a, alone);
+                    assert_eq!(g.journal, Some(at.join(&now)));
+                    assert!(alone || at.join(&later).exists());
+                    g.give_back(&open(&a));
+                    assert!(at.join(&now).exists());
+                }
+                // (rolled back, and the process has ended)
+                std::fs::remove_file(at.join(&now)).unwrap();
+                let g = some(&a, true);
+                assert!(g.journal.is_none());
+                g.give_back(&open(&a));
+                assert_eq!(names(&d.0), ["a"]);
+
+                for (count, both) in [(8, [&now, &later]), (7, [&later, &much_later])] {
+                    database_of(&a, count);
+                    std::fs::create_dir(&at).unwrap();
+                    both.iter().for_each(|n| std::fs::write(at.join(n), HOT).unwrap());
+                    let before = names(&at);
+                    for alone in [false, true] {
+                        assert_eq!(take(&a, alone).err(), Some(abi::EIO));
+                    }
+                    assert_eq!(names(&at), before);
+                    std::fs::remove_dir_all(&at).unwrap();
+                }
+            }
+
+            /// A database that was written in the future, by a clock that was
+            /// set back since, is one as any other; and where a file system
+            /// knows only seconds a time is waited for that is another one.
+            #[test]
+            fn times_of_a_database() {
+                let d = dir("times");
+                let (a, at) = (d.0.join("a"), d.0.join("a-journal"));
+                let now = std::time::SystemTime::now();
+                let set = |t| open(&a).set_modified(t).unwrap();
+                for journal in [HOT, &[0; 28]] {
+                    std::fs::write(&at, journal).unwrap();
+                    set(now + std::time::Duration::from_secs(3600));
+                    let g = some(&a, true);
+                    assert_eq!(g.journal.is_some(), journal == HOT);
+                    g.journal.iter().for_each(|p| std::fs::remove_file(p).unwrap());
+                    g.give_back(&open(&a));
+                }
+                let seconds = now.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+                let at = |s| std::time::UNIX_EPOCH + std::time::Duration::from_secs(s);
+                set(at(seconds));
+                assert_eq!(stamp(&open(&a)), None);
+                set(at(seconds - 3));
+                assert_eq!(stamp(&open(&a)), Some(at(seconds - 3)));
+            }
+
             /// A folder that cannot go (a file of somebody else's is in it) is
             /// relied on by a shared lock, as any other.
             #[test]
@@ -1268,6 +1403,8 @@ pub(super) mod foreign {
                 // (the folder of one that was killed before the exchange)
                 std::fs::create_dir(d.0.join("a-ox-jrn0")).unwrap();
                 std::fs::hard_link(&at, d.0.join("a-ox-jrn0/x")).unwrap();
+                // (and an empty one)
+                std::fs::create_dir(d.0.join("a-ox-jrn7")).unwrap();
                 let older = Name { db: Id::of(&std::fs::metadata(&a).unwrap()), folder: Id(1, 1), count: None };
                 std::fs::write(d.0.join("a-ox-jrn0").join(older.to_string()), HOT).unwrap();
                 let g = some(&a, true);
@@ -1319,16 +1456,16 @@ pub(super) mod foreign {
                 let c = c_locks(&a, nix::libc::F_WRLCK);
                 assert_eq!(replace_hot(&db, &at, &open(&at), was), Err(abi::EAGAIN));
                 assert!(is_there());
-                assert_eq!(replace_cold(&db, &at, true), Err(abi::EAGAIN));
+                assert_eq!(replace_cold(&db, &at), Err(abi::EAGAIN));
                 assert!(is_there());
                 // (it was here and has gone: it has written the database)
                 drop(c);
                 std::thread::sleep(std::time::Duration::from_millis(30));
                 database_of(&a, 9);
                 assert_eq!(replace_hot(&db, &at, &open(&at), was), Err(abi::EAGAIN));
-                assert!(is_there() && stamp(&db).is_none());
+                assert!(is_there());
                 // (it was killed, and has left a journal where a cold one was)
-                assert_eq!(replace_cold(&db, &at, true), Err(abi::EAGAIN));
+                assert_eq!(replace_cold(&db, &at), Err(abi::EAGAIN));
                 assert!(is_there());
                 // (it has removed the journal, and made one)
                 let old = open(&at);
@@ -1431,7 +1568,8 @@ pub(super) mod foreign {
             let f = folder(&at);
             f.try_lock_shared().unwrap();
             assert_eq!(make_way(&at), None);
-            drop(f);
+            // (not only closed: a process that is being started has a copy)
+            f.unlock().unwrap();
             assert_eq!(make_way(&at), Some(at.clone()));
             assert!(!at.exists());
             // a journal, in the folder and by a link to it
@@ -1453,7 +1591,7 @@ pub(super) mod foreign {
             let db = open(&a);
             db.try_lock_shared().unwrap();
             assert_eq!(make_way(&at), None);
-            drop(db);
+            db.unlock().unwrap();
             assert_eq!(make_way(&at), Some(at.clone()));
             assert_eq!(std::fs::read(&at).unwrap(), HOT);
         }
@@ -1546,7 +1684,12 @@ pub(super) mod shared {
     pub const MARK: (i64, i64) = (128, 129);
     /// The byte whoever adds to the log has an exclusive lock on
     /// (WAL_WRITE_LOCK).
-    const WRITER: i64 = 120;
+    pub const WRITER: i64 = 120;
+    /// The byte whoever copies the log into the database has one on
+    /// (WAL_CKPT_LOCK).
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(feature = "byte_range_locks", allow(dead_code))]
+    pub const COPIER: i64 = 121;
     /// The bytes who reads the log has a shared lock on one of (WAL_READ_LOCK).
     const READERS: (i64, i64) = (123, 128);
     /// Page numbers in a part; the hash table's slots are after them.
@@ -1680,6 +1823,11 @@ pub(super) mod shared {
         /// process: this one may only read
         #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
         left: bool,
+        /// the instances that had a lock when the guard was found to be gone:
+        /// another program may have written since they read, so they write no
+        /// more until they have given their locks back
+        #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+        outdated: Vec<u64>,
         /// another program was found to use the database
         #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
         met: bool,
@@ -2010,11 +2158,11 @@ pub(super) mod shared {
             {
                 use super::{foreign, LockMode};
                 super::apply_std_lock(&self.os, LockMode::None, self.mode)?;
-                if self.needs != LockMode::None && foreign::locks(&self.os, self.needs == LockMode::Exclusive) {
+                self.guard.take_if(|g| !g.reopen());
+                if self.needs != LockMode::None && foreign::locks(&self.os, true) {
                     let _ = self.os.unlock();
                     return Err(abi::EAGAIN);
                 }
-                self.guard.take_if(|g| !g.reopen());
                 Ok(())
             }
         }
@@ -2265,34 +2413,38 @@ pub(super) mod shared {
         }
 
         /// Other programs than this library's are kept from the database as
-        /// long as this process has a lock on it: it just got one, to write or
-        /// not. An error: it is to give that back. There is nothing to do where
-        /// the guard is there, but in three cases (`guard`).
+        /// long as this process has a lock on it: the instance `owner` just got
+        /// one, to write (`first`: its first one to write) or not. An error: it
+        /// is to give that back. Where the guard is there, only who begins to
+        /// write looks whether it still is, and there are three cases more
+        /// (`guard`).
         #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
         #[inline]
-        fn keep_out(&mut self, write: bool) -> Result<(), i32> {
+        fn keep_out(&mut self, owner: u64, write: bool, first: bool) -> Result<(), i32> {
+            if write && self.outdated.contains(&owner) {
+                return Err(abi::EAGAIN);
+            }
             let alone = self.writable && self.mode == super::LockMode::Exclusive;
             match &self.guard {
-                Some(g) if (g.settled || !alone) && !g.linked && (self.begun || !write) => Ok(()),
-                _ => self.guard(write, alone),
+                Some(g) if (g.settled || !alone) && !g.linked && (self.begun || !write) && !first => Ok(()),
+                _ => self.guard(write, first, alone),
             }
         }
         #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
         #[cold]
-        fn guard(&mut self, write: bool, alone: bool) -> Result<(), i32> {
-            use super::{foreign, LockMode};
+        fn guard(&mut self, write: bool, first: bool, alone: bool) -> Result<(), i32> {
+            use super::foreign;
             // (one that is a link is made anew for the next transaction: a
             // program that finds a database without pages removes it)
             if self.locks.len() == 1 && let Some(g) = self.guard.take_if(|g| g.linked && alone) {
                 g.give_back(&self.os);
             }
-            // (a program that writes would be in trouble by a guard that comes
-            // and goes: where there was one, it is looked for first)
-            if self.guard.is_none() && self.met && foreign::locks_of(self.id, write || self.needs == LockMode::Exclusive) {
+            if first && !self.is_guarded() {
+                self.outdated = self.locks.iter().map(|r| r.owner).collect();
+                let _ = self.guard_anew(alone);
                 return Err(abi::EAGAIN);
             }
-            let mut size = None;
-            let look = match &mut self.guard {
+            match &mut self.guard {
                 Some(g) => {
                     if g.linked && !g.is_there() {
                         return Err(abi::EAGAIN);
@@ -2302,28 +2454,55 @@ pub(super) mod shared {
                         self.guard = None;
                         return Err(abi::EAGAIN);
                     }
-                    write
-                }
-                None => {
-                    if let Some((db, md)) = foreign::place(&self.os, self.id, self.name.take()) {
-                        let mut at = db.clone().into_os_string();
-                        at.push(foreign::JOURNAL);
-                        (self.name, size) = (Some(db), Some(md.len()));
-                        self.guard = foreign::Guard::take(&self.os, &md, at.as_ref(), alone).inspect_err(|_| self.met = true)?;
-                        self.left = self.guard.is_none() && !alone && std::path::Path::new(&at).is_file();
+                    // (while there are no pages one that comes is not kept out
+                    // in every journal mode)
+                    if !self.begun {
+                        self.begun = self.os.metadata().is_ok_and(|md| md.len() > 0);
                     }
-                    true
+                    if write && (!self.begun || g.linked) && foreign::locks_of(self.id, true) { Err(abi::EAGAIN) } else { Ok(()) }
                 }
-            };
-            // A program that began before the guard was there is seen now. And
-            // while there are no pages, or no guard can be made, one that comes
-            // is not kept out in every journal mode: who writes looks again.
-            self.begun = size.or_else(|| Some(self.os.metadata().ok()?.len())).is_some_and(|n| n > 0);
-            if look && foreign::locks_of(self.id, write || self.needs == LockMode::Exclusive) {
-                self.met = true;
+                None => self.guard_anew(alone),
+            }
+        }
+
+        /// Puts the guard there, and looks for programs that began before: also
+        /// for those that only read, which have looked for the journal already
+        /// and may write next. Refused, there is none: it would be taken for
+        /// one that such a program has seen.
+        #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+        #[cold]
+        fn guard_anew(&mut self, alone: bool) -> Result<(), i32> {
+            use super::foreign;
+            // (a program that writes would be in trouble by a guard that comes
+            // and goes: where there was one, it is looked for first)
+            if self.met && foreign::locks_of(self.id, true) {
+                return Err(abi::EAGAIN);
+            }
+            // (no name: no other program opens it)
+            if let Some((db, md)) = foreign::place(&self.os, self.id, self.name.take()) {
+                let mut at = db.clone().into_os_string();
+                at.push(foreign::JOURNAL);
+                (self.name, self.begun) = (Some(db), md.len() > 0);
+                self.guard = foreign::Guard::take(&self.os, &md, at.as_ref(), alone).inspect_err(|_| self.met = true)?;
+                self.left = self.guard.is_none() && !alone && std::path::Path::new(&at).is_file();
+            }
+            self.met = foreign::locks_of(self.id, true);
+            if self.met {
+                self.let_in();
                 return Err(abi::EAGAIN);
             }
             Ok(())
+        }
+
+        /// Whether the guard is there, if there is to be one. (It is an empty
+        /// folder most of the time: one who tidies up may have removed it.)
+        #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+        fn is_guarded(&mut self) -> bool {
+            if self.guard.as_mut().is_none_or(|g| g.linked || g.is_found(&self.os)) {
+                return true;
+            }
+            self.guard.take().iter().for_each(|g| g.let_go());
+            false
         }
 
         /// This process gives its lock on the database back.
@@ -2576,6 +2755,22 @@ pub(super) mod shared {
         return nix::fcntl::fcntl(f, nix::fcntl::FcntlArg::F_OFD_SETLK(&flock(0, i64::MAX, abi::F_UNLCK))).is_ok();
         #[cfg(not(feature = "byte_range_locks"))]
         f.unlock().is_ok()
+    }
+
+    /// Whether a lock on the database, by another open file than `f`, keeps
+    /// others from reading it.
+    #[cfg(target_os = "linux")]
+    fn is_kept_whole(f: &File) -> bool {
+        #[cfg(feature = "byte_range_locks")]
+        {
+            let mut fl = flock(0x4000_0002, 0x4000_0200, abi::F_RDLCK);
+            let r = nix::fcntl::fcntl(f, nix::fcntl::FcntlArg::F_OFD_GETLK(&mut fl));
+            r.is_ok() && fl.l_type as i32 != nix::libc::F_UNLCK
+        }
+        #[cfg(not(feature = "byte_range_locks"))]
+        {
+            f.try_lock_shared().is_err() || f.unlock().is_err()
+        }
     }
 
     /// A file whose locks or shared memory an instance has used.
@@ -2844,6 +3039,8 @@ pub(super) mod shared {
                 #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
                 left: false,
                 #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+                outdated: Vec::new(),
+                #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
                 met: false,
                 #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
                 begun: false,
@@ -2885,6 +3082,15 @@ pub(super) mod shared {
             self.file.process.load(Ordering::Relaxed) != std::process::id()
         }
 
+        /// Whether this is a copy, and the process that opened the file has
+        /// ended.
+        #[cfg(target_os = "linux")]
+        #[cold]
+        pub fn is_orphan(&self) -> bool {
+            let process = self.file.process.load(Ordering::Relaxed);
+            self.is_copy() && copied_tables().any(|t| t.process == process && has_ended(t))
+        }
+
         /// Whether its locks were given back (`let_go_of`).
         pub fn is_let_go(&self) -> bool {
             self.file.let_go.load(Ordering::Relaxed)
@@ -2907,18 +3113,17 @@ pub(super) mod shared {
         /// else has the file. `open`s the file anew, to write or not, for a
         /// lock that is this process's: the one of the copy is any other
         /// child's too. `same`: whether a database's log is still as the
-        /// header of its index says. Else SQLite is to make the index again,
+        /// header of its index says (`logged`: it has one open). Else SQLite is to make the index again,
         /// and finds what others have committed since the fork; by the old one
         /// it would copy the wrong pages into the database (ox-sqlite issue
         /// 211).
         #[cfg(target_os = "linux")]
         #[cold]
         pub fn take_over(
-            &self, open: impl FnOnce(bool) -> Option<File>, same: impl FnOnce(&[u8]) -> bool,
+            &self, open: impl FnOnce(bool) -> Option<File>, logged: bool, same: impl FnOnce(&[u8]) -> bool,
         ) -> Result<(), i32> {
             use std::os::unix::fs::MetadataExt;
-            let process = self.file.process.load(Ordering::Relaxed);
-            if !copied_tables().any(|t| t.process == process && has_ended(t)) {
+            if !self.is_orphan() {
                 return Err(abi::EAGAIN);
             }
             // (locked: by a thread there was at the fork)
@@ -2930,6 +3135,14 @@ pub(super) mod shared {
             }
             let os = open(st.writable).ok_or(abi::EAGAIN)?;
             if os.metadata().map(|md| (md.dev(), md.ino())).ok() != Some(self.file.file) {
+                return Err(abi::EAGAIN);
+            }
+            // In the middle of a transaction without a log: nothing says what
+            // others wrote if its lock was given back meanwhile. It was not, if
+            // nobody can read the file now. (If that is another's lock, it is
+            // in the way of this process's next.)
+            let in_transaction = !logged && !self.is_index() && !st.locks.is_empty();
+            if in_transaction && st.writable && !is_kept_whole(&os) {
                 return Err(abi::EAGAIN);
             }
             let same = st.index.parts.first().is_none_or(|p| same(&p[..HEAD]));
@@ -3011,6 +3224,8 @@ pub(super) mod shared {
             // (what it has, if this is refused: a part of the range, read)
             #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
             let had = st.locks.iter().find(|r| r.owner == self.owner && r.start <= start && end <= r.end).map_or((abi::F_UNLCK, false), |r| (if r.write { abi::F_WRLCK } else { abi::F_RDLCK }, r.alone));
+            #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+            let wrote = st.writing(self.owner, 0, i64::MAX);
             let r = st.lock(self.owner, start, end, ty, keep, index);
             #[cfg(target_os = "linux")]
             let r = match r {
@@ -3025,10 +3240,14 @@ pub(super) mod shared {
             }
             #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
             let r = r.and_then(|()| {
+                if ty == abi::F_UNLCK && !st.outdated.is_empty() && !st.locks.iter().any(|r| r.owner == self.owner) {
+                    st.outdated.retain(|o| *o != self.owner);
+                }
                 if ty == abi::F_UNLCK || self.is_index() || !super::foreign::is_database(start, end) {
                     return Ok(());
                 }
-                st.keep_out(ty == abi::F_WRLCK).inspect_err(|_| {
+                let write = ty == abi::F_WRLCK;
+                st.keep_out(self.owner, write, write && !wrote).inspect_err(|_| {
                     st.set(self.owner, start, end, had.0, had.1);
                     st.lent = true;
                     st.settle(start, end, true);
@@ -3076,6 +3295,32 @@ pub(super) mod shared {
             if !self.is_copy() && !self.is_index() {
                 locked(&self.file.state).only_reads(self.owner);
             }
+        }
+
+        /// Whether other programs were kept from the database, in WAL mode, by
+        /// the guard. If it is gone: who adds to the log (`adds`) makes it anew,
+        /// and goes on if no program came since (`same`: the log is as it was).
+        #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+        pub fn is_guarded(&self, adds: bool, same: impl FnOnce() -> Option<()>) -> bool {
+            let mut st = locked(&self.file.state);
+            if self.is_copy() || st.outdated.contains(&self.owner) {
+                return self.is_copy();
+            }
+            if st.is_guarded() {
+                return true;
+            }
+            let alone = st.writable && st.mode == super::LockMode::Exclusive;
+            if adds && st.guard_anew(alone).is_ok() && same().is_some() {
+                return true;
+            }
+            st.outdated = st.locks.iter().map(|r| r.owner).collect();
+            false
+        }
+
+        /// Whether the log is as the index says (`is_logs`).
+        #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+        pub fn is_of_log(&self, read: impl Fn(u64) -> Option<[u8; 8]>) -> bool {
+            locked(&self.file.state).index.parts.first().is_none_or(|p| is_logs(&p[..HEAD], read))
         }
 
         /// Where the library's journal of the database is, whose name for
@@ -3436,7 +3681,16 @@ fn record_lock(m: &mut M, fd: i32, cmd: i32, p: Ptr) -> Result<i32, i32> {
         // (else a child that closes its copy of a connection copies the
         // parent's log into the database and removes it. Not asked for each
         // lock to read, which is to cost no call of the system)
-        if (ty == abi::F_WRLCK || ty == abi::F_RDLCK && (used.is_let_go() || refused)) && used.is_copy() {
+        // But where the process that opened the file has ended, it may have
+        // closed it before, and given its locks back: who begins to read is not
+        // to rely on them, nor to write by what it has read then.
+        let orphan = || {
+            #[cfg(target_os = "linux")]
+            return !used.is_index() && !used.has_database() && used.is_orphan();
+            #[cfg(not(target_os = "linux"))]
+            false
+        };
+        if used.is_copy() && (ty == abi::F_WRLCK || ty == abi::F_RDLCK && (used.is_let_go() || refused || orphan())) {
             let db = used.database();
             if let Err(e) = take_over(m.core, db) {
                 break Err(e);
@@ -3445,7 +3699,16 @@ fn record_lock(m: &mut M, fd: i32, cmd: i32, p: Ptr) -> Result<i32, i32> {
         }
         // (a file only read here is not kept from others who read it)
         let keep = writable && m.core.posix.kept_fds.contains(&fd);
-        match used.lock(start, end, ty, writable, keep, || plat::lock_file(m.core, fd)) {
+        let got = used.lock(start, end, ty, writable, keep, || plat::lock_file(m.core, fd));
+        #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+        let got = got.and_then(|()| {
+            if ty != abi::F_WRLCK || !used.is_index() || is_writer_kept_out(m.core, used, start, end) {
+                return Ok(());
+            }
+            let _ = used.lock(start, end, abi::F_UNLCK, writable, keep, || Err(abi::EBADF));
+            Err(abi::EAGAIN)
+        });
+        match got {
             Err(abi::EAGAIN) if !refused && ty == abi::F_RDLCK && used.is_copy() => refused = true,
             Err(abi::EAGAIN) if cmd == abi::F_SETLKW => std::thread::sleep(std::time::Duration::from_millis(1)),
             r => break r.map(|()| 0),
@@ -3458,6 +3721,28 @@ fn record_lock(m: &mut M, fd: i32, cmd: i32, p: Ptr) -> Result<i32, i32> {
         m.st(p.add(24), 0i32);
     }
     Ok(0)
+}
+
+/// Whether other programs are kept from a database in WAL mode by the guard
+/// (`foreign`), asked by who just got the lock `[start, end)` on its index: to
+/// add to the log, or to copy it into the database. A guard that is gone is made
+/// anew. If a program came meanwhile, and the log is not as the index says, or
+/// is another file, the instances that use it write no more.
+#[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+fn is_writer_kept_out(m: &Core, index: &shared::Use, start: i64, end: i64) -> bool {
+    let (adds, copies) = (start <= shared::WRITER && shared::WRITER < end, start <= shared::COPIER && shared::COPIER < end);
+    let db = index.database();
+    let Some(u) = plat::uses(&m.posix).find(|u| !u.is_index() && u.is_of(db)).filter(|_| adds || copies) else { return true };
+    u.is_guarded(adds, || {
+        let (fd, _) = m.posix.logs.iter().find(|(_, l)| l.is_of(db))?;
+        let (log, name) = (m.posix.files.get(fd)?, &m.posix.names.iter().find(|(f, _)| f == fd)?.1);
+        let same = (plat::NAMES.id)(name) == file_id(m, *fd);
+        let read = |at: u64| {
+            let mut b = [0; 8];
+            std::os::unix::fs::FileExt::read_exact_at(&**log, &mut b, at).ok().map(|()| b)
+        };
+        (same && index.is_of_log(read)).then_some(())
+    })
 }
 
 /// What the instance has of the database `db` by a `fork`, from a process that
@@ -3494,7 +3779,7 @@ fn take_over(m: &mut Core, db: shared::Id) -> Result<(), i32> {
         if u.is_copy() {
             let process = u.process();
             // (all of them or none: SQLite asks for one lock to copy the log)
-            if let Err(e) = u.take_over(open, |h| shared::is_logs(h, read)) {
+            if let Err(e) = u.take_over(open, log.is_some(), |h| shared::is_logs(h, read)) {
                 taken.iter().for_each(|(u, process): &(&std::sync::Arc<shared::Use>, u32)| u.undo(*process));
                 return Err(e);
             }

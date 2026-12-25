@@ -398,6 +398,26 @@ fn cmd_c_beside(dir: &Path, c_shell: &Path) {
             c.end();
             drop(ox);
             assert_eq!(run_c_shell(c_shell, &db, "SELECT count(*) - 1 FROM t; PRAGMA integrity_check;"), format!("{n}\nok"));
+
+            // the same with a connection that shares the file: refused while C
+            // reads the log, it has no lock left, and when C has removed the log
+            // it writes to one that is there
+            let mut c = CShell::open(c_shell, &db);
+            c.run("SELECT count(*) FROM t;");
+            let ox = Connection::open(format!("file:{}?vfs=unix", db.display())).unwrap();
+            ox.busy_timeout(Duration::ZERO).unwrap();
+            let read = || ox.query_row("SELECT count(*) - 1 FROM t", [], |r| r.get::<_, i64>(0));
+            if !SEEN_BY_C || WHOLE {
+                assert!(read().is_err_and(|e| e.sqlite_error_code() == Some(ox_rusqlite::ErrorCode::DatabaseBusy)));
+            }
+            c.end();
+            for _ in 0..3 {
+                ox.execute("INSERT INTO t VALUES ('ox')", []).unwrap();
+            }
+            assert!(fs::metadata(beside("-wal")).unwrap().len() > 0);
+            drop(ox);
+            let rows = n.parse::<i64>().unwrap() + 3;
+            assert_eq!(run_c_shell(c_shell, &db, "SELECT count(*) - 1 FROM t; PRAGMA integrity_check;"), format!("{rows}\nok"));
         }
     }
     // a connection that shares the file, a database without a log: C reads and
@@ -427,8 +447,10 @@ fn cmd_c_beside(dir: &Path, c_shell: &Path) {
         // both read at once, C first
         let mut c = CShell::open(c_shell, &db);
         assert_eq!(c.run("BEGIN; SELECT count(*) FROM t;"), n.to_string());
-        if WHOLE && shares == "vfs=unix" {
-            // (who can write needs the file for itself, also to read)
+        if WHOLE && shares == "vfs=unix" || !SEEN_BY_C {
+            // (who can write needs the file for itself, also to read. And where
+            // C does not see the locks it has looked for the guard already, and
+            // could write next)
             assert!(count().is_err_and(|e| e.sqlite_error_code() == Some(ox_rusqlite::ErrorCode::DatabaseBusy)));
         } else {
             assert_eq!(count().unwrap(), n, "{shares}");
@@ -453,15 +475,15 @@ fn cmd_c_beside(dir: &Path, c_shell: &Path) {
         child.kill().unwrap();
         child.wait().unwrap();
         let journal = dir.join(format!("killed-{by}.db-journal"));
-        let folder = dir.join(format!("killed-{by}.db-folder"));
+        let hot = dir.join(format!("killed-{by}.db-hot"));
         if !SEEN_BY_C {
             assert!(run_c_shell_err(c_shell, &db, "SELECT count(*) FROM t;").contains(C_REFUSED));
             if by == "hand" {
                 // (as the README says)
-                fs::rename(&journal, &folder).unwrap();
-                let own = fs::read_dir(&folder).unwrap().next().unwrap().unwrap().path();
-                fs::rename(own, &journal).unwrap();
-                fs::remove_dir(&folder).unwrap();
+                let own = fs::read_dir(&journal).unwrap().next().unwrap().unwrap().path();
+                fs::rename(own, &hot).unwrap();
+                fs::remove_dir(&journal).unwrap();
+                fs::rename(&hot, &journal).unwrap();
             }
         }
         if by == "ox" {

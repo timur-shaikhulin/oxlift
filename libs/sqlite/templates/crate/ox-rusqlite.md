@@ -120,29 +120,44 @@ Each runs with `cargo run --example NAME` in the crate's folder.
   As in SQLite, a file in WAL mode has a `-shm` file beside it: where that
   cannot be made, in a directory that cannot be written, even a read fails
   (`SQLITE_READONLY`, or `SQLITE_CANTOPEN` if a log was left there).
+- **Linux: do not share a database between containers**, or between a container
+  and its host, without the feature `byte_range_locks`: a program does not see
+  that one in another container uses the file, and the file can be damaged. Nor
+  mount a database file alone into a container (`-v app.db:/app.db`), with or
+  without the feature: what SQLite keeps beside the file is not shared then.
+  Mount its folder. A container that keeps a database to itself is fine.
 - **Linux: other SQLite programs are kept out by a folder**, unless the feature
   `byte_range_locks` is on. While a connection uses a database, the name of its
   journal (`app.db-journal`) is a folder: other programs take it for a journal
   they cannot read, and give up with "disk I/O error" ("unable to open database
   file" where they write to a file that has no pages yet). The crate's own
-  journal is a file in that folder. A file that another program has locked when a
-  connection asks for it is refused: "database is locked".
+  journal is a file in that folder. A file that another program has locked, also
+  only to read, when a connection asks for it is refused: "database is locked".
   - If your program is killed, or ends with a connection open (one in a
     `static`, or by `std::process::exit`), the folder stays, until this crate
     opens the file and closes it again. To use the file with another program
-    first, when no program has it open: `rmdir app.db-journal`. If the folder is
-    not empty, the file in it is a journal that is needed to repair the database:
-    do not delete it, but give it the name that SQLite looks for:
-    `mv app.db-journal app.db-folder && mv app.db-folder/* app.db-journal &&
-    rmdir app.db-folder`.
+    first, when no program has it open, in its folder:
+
+    ```sh
+    rmdir app.db-journal
+    mv app.db-journal/* app.db-hot && rm -d app.db-journal && mv app.db-hot app.db-journal
+    rmdir "$(readlink app.db-journal)" && rm app.db-journal
+    ```
+
+    Each of the three does nothing where it does not fit. The first is for an
+    empty folder. The second gives a journal in it the name that SQLite looks
+    for: it is needed to repair the database, so do not delete it. The third is
+    for a link to an empty folder, `app.db-ox-jrn0`, which a kill can leave. If
+    there is a folder after that, open the database with this crate.
   - Copy, rename or restore a database after a crash together with its
     `app.db-journal`, as SQLite asks for (`cp -r`: it may be a folder). A program
     that copies the files beside a database in use one by one, or asks that they
-    be regular files, meets the folder: use `byte_range_locks` there.
+    be regular files, meets the folder: use `byte_range_locks` there. Do not
+    remove the folder while the database is open: this crate makes it again
+    before it writes, but another program may come in between.
   - It does not work in a folder your program may not write to: there another
-    program is only refused if it has the file locked first. Nor is a program in
-    another container seen that has the file open first, nor one that opens a file
-    without pages with `journal_mode=MEMORY` or `OFF`.
+    program is only refused if it has the file locked first. Nor against a
+    program that opens a file without pages with `journal_mode=MEMORY` or `OFF`.
   - A connection opened read-only, or with `vfs=unix`, has the folder only while
     it reads or writes. The lock is on the whole file, and a connection that
     can write takes it for itself even to read: processes with this crate read
