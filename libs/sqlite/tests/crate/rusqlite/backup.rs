@@ -441,3 +441,90 @@ fn a_backup_in_a_transaction_follows_the_changes_of_others() -> Result<()> {
     let _ = std::fs::remove_dir_all(&d);
     Ok(())
 }
+
+/// A database is copied in pieces: neither side ever needs memory for all of
+/// it (ox-sqlite: one of 2 GiB could not be copied).
+#[test]
+fn a_copy_needs_little_memory() -> Result<()> {
+    let d = dir("memory");
+    // (a limit for each side: they are two libraries here, one in rusqlite)
+    let little = |c: &Connection| c.query_row("PRAGMA hard_heap_limit=8000000", [], |r| r.get::<_, i64>(0)).unwrap();
+    let from = open(&d.join("from.db"));
+    from.execute_batch(
+        "PRAGMA synchronous=off; CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<20000) INSERT INTO t SELECT i, zeroblob(1200) FROM n",
+    )?;
+    assert_eq!(little(&from), 8_000_000);
+    for pages in [-1, 1000, 100_000] {
+        let mut to = open(&d.join("to.db"));
+        to.execute_batch("PRAGMA synchronous=off")?;
+        little(&to);
+        {
+            let b = Backup::new(&from, &mut to)?;
+            while b.step(pages)? != Done {}
+            assert_eq!(b.progress().remaining, 0);
+            assert!(b.progress().pagecount > 6000);
+        }
+        assert_eq!(rows(&to), 20_000);
+        drop(to);
+        std::fs::remove_file(d.join("to.db")).unwrap();
+    }
+    drop(from);
+    std::fs::remove_dir_all(&d).unwrap();
+    Ok(())
+}
+
+/// A copy of more than one piece, by steps of any size, while the source
+/// changes: it is the source as it is at the end.
+#[test]
+fn pieces_and_changes() -> Result<()> {
+    let d = dir("pieces");
+    for (size, step) in [(512, 700), (65536, 20)] {
+        for (i, (from, file)) in kinds(&d, &format!("from-{size}-{step}")).into_iter().enumerate() {
+            let own = file.is_none();
+            if own || i == 0 {
+                from.execute_batch(&format!("PRAGMA page_size={size}"))?;
+            }
+            from.execute_batch(
+                "CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<3000) INSERT INTO t SELECT i, zeroblob(1100) FROM n",
+            )?;
+            let other = file.map(|f| open(&f));
+            for changes in [0, 2] {
+                let mut to = Connection::open_in_memory()?;
+                {
+                    let b = Backup::new(&from, &mut to)?;
+                    let mut n = 0;
+                    while b.step(step)? != Done {
+                        n += 1;
+                        if n <= changes {
+                            other.as_ref().unwrap_or(&from).execute("UPDATE t SET b=b||?1 WHERE a%500=1", [n])?;
+                        }
+                    }
+                }
+                let sum = |c: &Connection| c.query_row("SELECT count(*)||' '||sum(length(b))||' '||max(b) FROM t", [], |r| r.get::<_, String>(0)).unwrap();
+                assert_eq!((rows(&to), sum(&to)), (rows(&from), sum(&from)), "{size} {step} {i} {changes}");
+            }
+        }
+    }
+    std::fs::remove_dir_all(&d).unwrap();
+    Ok(())
+}
+
+/// A source without pages still has a page size, which a destination in
+/// memory cannot change to: refused, and nothing is lost there.
+#[test]
+fn a_source_without_pages_has_a_page_size() -> Result<()> {
+    let from = Connection::open_in_memory()?;
+    from.execute_batch("PRAGMA page_size=1024")?;
+    let mut to = Connection::open_in_memory()?;
+    to.execute_batch("CREATE TABLE t(a); INSERT INTO t VALUES(1)")?;
+    let e = Backup::new(&from, &mut to)?.step(-1).unwrap_err();
+    assert_eq!(e.to_string(), "attempt to write a readonly database");
+    assert_eq!(rows(&to), 1);
+    // (of the same page size: it is emptied)
+    from.execute_batch("PRAGMA page_size=4096")?;
+    assert_eq!(Backup::new(&from, &mut to)?.step(-1)?, Done);
+    assert_eq!(to.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get::<_, i64>(0))?, 0);
+    Ok(())
+}
