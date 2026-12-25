@@ -192,14 +192,20 @@ app.db-journal` first. "Unable to open database file", from this crate
 too: `chmod u+rw app.db-journal`, if that is a file, as the user who owns it.) If this crate says "disk I/O error" and the folder has
 several files, crashed states of the database were mixed by copying: move the
 database and its folder away together, then put the copy you want in their
-place, with its own folder.
+place, with its own folder. If the folder has one file, the database is an older
+state than that journal's. Where you have put a backup there after a crash, move
+the folder away. Where it is the crashed database itself (the power went with
+`synchronous=OFF`), it needs the journal: the second line above.
 
 Copy, rename or restore a database after a crash together with its
 `app.db-journal`, as SQLite asks for (`cp -r`: it may be a folder). A program that
 copies the files beside a database in use one by one, or asks that they be
 regular files, meets the folder: the feature `byte_range_locks` does without. Do
 not remove the folder while the database is open: this crate makes it again
-before it writes, but another program may come in between.
+before it writes, but another program may come in between. Before you put a backup
+in a crashed database's place, move the old folder away: as in SQLite, it is not
+always noticed that the two do not belong together (not after a crash in the first
+transaction of a new file).
 
 The folder does not work where the program may not make one, in a folder it may
 not write to; there another program is only refused if it has the file locked

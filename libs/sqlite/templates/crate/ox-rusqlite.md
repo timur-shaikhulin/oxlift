@@ -161,13 +161,20 @@ Each runs with `cargo run --example NAME` in the crate's folder.
     user who owns it.) If this crate says "disk I/O
     error" and the folder has several files, crashed states of the database were
     mixed by copying: move the database and its folder away together, then put
-    the copy you want in their place, with its own folder.
+    the copy you want in their place, with its own folder. If the folder has one
+    file, the database is an older state than that journal's. Where you have put
+    a backup there after a crash, move the folder away. Where it is the crashed
+    database itself (the power went with `synchronous=OFF`), it needs the
+    journal: the second line above.
   - Copy, rename or restore a database after a crash together with its
     `app.db-journal`, as SQLite asks for (`cp -r`: it may be a folder). A program
     that copies the files beside a database in use one by one, or asks that they
     be regular files, meets the folder: use `byte_range_locks` there. Do not
     remove the folder while the database is open: this crate makes it again
-    before it writes, but another program may come in between.
+    before it writes, but another program may come in between. Before you put a
+    backup in a crashed database's place, move the old folder away: as in SQLite,
+    it is not always noticed that the two do not belong together (not after a
+    crash in the first transaction of a new file).
   - It does not work in a folder your program may not write to: there another
     program is only refused if it has the file locked first. Nor does it stop a
     program that writes to a file without pages with `journal_mode=MEMORY` or
