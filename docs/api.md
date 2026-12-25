@@ -57,7 +57,7 @@ How each C type is written:
 | an `int` that is not a code (`sqlite3_column_count`, `sqlite3_errcode`) | `i32` | (no rule) |
 | an `int` that takes a group of the header's constants (open flags, `sqlite3_db_config`'s ops, `sqlite3_limit`'s ids, a value's type) | a type of the group: `OpenFlags`, `DbConfig`, `Limit`, `Datatype`, ...: a newtype of C's integer whose constants keep C's names and values (`OpenFlags::SQLITE_OPEN_READWRITE`); a flag set has `\|`, `&`, `contains`; `Display` shows C's names; `.0` and `From` give the integer | rule `api.constants` |
 | a callback's arguments a code selects (`sqlite3_trace_v2`'s P and X) | one enum: `TraceEvent::Stmt { stmt, sql }`, `Profile { stmt, nanoseconds }`, `Row { stmt }`, `Close { db }` | rule `api.event` |
-| constants | `pub const`, C's names | header (bindgen) |
+| constants, those of the headers it includes too (not the system's) | `pub const`, C's names; an enum's have the number type behind it (`color_RED: u32`) | header (bindgen) |
 | global variables | functions of `Library` | header |
 
 An `Error` displays as SQLite's own name, number and message, and the

@@ -20,8 +20,18 @@ The output is deterministic and behaves as the C build. The C program's
 memory is its instance's own (below): nothing the program does reaches
 outside it. What has no safe Rust stops the translation instead: a call
 to `setjmp`, inline assembly other than `rdtsc`, vector types, `long
-double` values (clang is told to make none of the first kind:
-`IRFLAGS`, lang/c/env.sh).
+double` values (clang is told to make no vectors, `IRFLAGS` in
+lang/c/env.sh; the few it makes of small structs are taken apart by
+LLVM's scalarizer).
+
+`ir-rust` looks at everything the IR carries before it writes a line:
+attributes of functions, parameters and calls, calling conventions,
+types, linkage, sections, variables of threads, functions that run
+before `main`. Each is written as it means, or is on a short list of
+what changes nothing, with the reason (`refuse`, `harmless` in
+ir-rust.cpp); anything else is an error with its name. Two different
+things under one name are kept apart or are an error too. The gate
+`refusals` (`lang/c/refusals.py`) plants one of each kind.
 
 ## Memory (lang/c/crt)
 
@@ -239,6 +249,12 @@ thing is written) reads the program as LLVM IR after `clang -O2`:
   phi and the values that flow into it share a variable where they are
   never alive at once); a block that only returns is written at each
   branch to it.
+- An access to a record's field is written by C's name of it. Where the
+  program has several structs of one name, the field is the one of the
+  struct with the access's layout; a second place for one name is
+  `field_2`, and a field that cannot be named is its offset.
+- A struct that C passes by value in memory (`byval` in the IR) is copied by the
+  function that gets it, into its own frame, before anything else.
 - Control flow is structured from the dominator tree (labelled blocks and
   loops, `break` and `continue`), so rustc sees the control flow graph
   clang made. One shape is written as the C has it: clang turns

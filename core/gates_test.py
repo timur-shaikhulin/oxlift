@@ -173,7 +173,7 @@ class Registry(unittest.TestCase):
     def test_tiers(self):
         names = {t: {j.name for j in gates.registry(t)} for t in ("smoke", "full")}
         # (a library without gates.py: its crate job, in both tiers)
-        both = {"lit", "gates_test", "confidential", "crt", "safe", "examples"} | {f"{n}_crate" for n in gates.libraries() if not gates.lib_gates(n)}
+        both = {"lit", "gates_test", "confidential", "crt", "safe", "refusals", "examples"} | {f"{n}_crate" for n in gates.libraries() if not gates.lib_gates(n)}
         smoke_only = {"safe_check", "crate_check", "api_ux_check"}
         # (a place may name gates it cannot run: OXLIFT_SKIP_GATES)
         both -= set(os.environ.get("OXLIFT_SKIP_GATES", "").split())

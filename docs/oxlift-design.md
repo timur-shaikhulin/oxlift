@@ -88,7 +88,7 @@ module's (`lang/c/rules`); clang compiles both in (CMake's
 | `TRANSLATE` | its driver: `oxlift <NAME> ...`, sources to Rust (a program, or `--lib`: crates) |
 | `SUITES` | its own suites (`oxlift run c-tests`) |
 | `LIT` | its lit tests' folders |
-| `jobs(J, SMOKE, S, END)` | its own gates (C: `lit`, `crt`, `safe`) |
+| `jobs(J, SMOKE, S, END)` | its own gates (C: `lit`, `crt`, `safe`, `refusals`, `examples`) |
 | `PACKAGES` | its system packages |
 
 and `lang/c/env.sh` (sourced by core/env.sh after the library's
