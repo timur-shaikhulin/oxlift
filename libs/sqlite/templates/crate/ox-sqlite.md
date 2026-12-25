@@ -162,7 +162,8 @@ holds one. For a file opened read-only or with
 the `unix` VFS the folder is there only while it is read or written. The lock is
 on the whole file, and a connection that can write takes it for itself even to
 read: processes with this crate read a file at the same time only if they opened
-it read-only.
+it read-only. It may wait as long as reads of other processes overlap, where
+SQLite lets it go first: try again after SQLITE_BUSY, or use the feature.
 
 If the program ends with a file open (a library in a `static`), the folder goes
 too, as its first thread ends (where the C library is glibc, and unless a
