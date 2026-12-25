@@ -2712,6 +2712,88 @@ fn a_backup_in_the_place_of_a_crashed_file_stays_as_it_is() -> Result<()> {
     Ok(())
 }
 
+/// What a crash has left is copied with `cp -r`: to another folder, renamed, or
+/// away and back, and that twice. The copy is repaired as the database would be.
+/// Not if its file is older than its journal: a backup copied over it, or the
+/// file copied a transaction before the journal. Rolled back that would be
+/// neither state, so it is refused and stays as it is. (`unknown`: as above.)
+#[cfg(target_os = "linux")]
+#[test]
+fn a_copy_of_a_crashed_file_is_repaired_if_the_two_belong_together() -> Result<()> {
+    let d = dir("crash-copied");
+    let own_way = !cfg!(feature = "byte_range_locks");
+    let cp = |from: &Path, to: &Path| {
+        assert!(std::process::Command::new("cp").arg("-r").args([from, to]).status().unwrap().success());
+    };
+    let gone = |p: &Path| {
+        let _ = std::fs::remove_file(p);
+        let j = beside(p, "-journal");
+        let _ = std::fs::remove_file(&j).or_else(|_| std::fs::remove_dir_all(&j));
+    };
+    let sum = |p: &Path| -> Result<(i64, String)> {
+        let db = Connection::open(p)?;
+        Ok((db.query_row("SELECT sum(v) FROM t", [], |r| r.get(0))?, db.query_row("PRAGMA integrity_check", [], |r| r.get(0))?))
+    };
+    let unknown_here = |p: &Path| std::fs::metadata(p).unwrap().created().is_err();
+    for unknown in [false, true] {
+        let (path, saved) = (d.join(format!("{unknown}.db")), d.join(format!("{unknown}-saved.db")));
+        let (older, before) = (d.join("older.db"), d.join("before.db"));
+        Connection::open(&path)?.execute_batch(&filled(1))?;
+        std::fs::copy(&path, &older).unwrap();
+        Connection::open(&path)?.execute_batch(&filled(2))?;
+        std::fs::copy(&path, &before).unwrap();
+        Connection::open(&path)?.execute_batch("UPDATE t SET v = 3")?;
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["child_crashes", "--exact", "--test-threads=1"]).env("OX_SQLITE_CRASH", &path);
+        assert!(child.output().unwrap().status.success());
+        let (journal, saved_journal) = (beside(&path, "-journal"), beside(&saved, "-journal"));
+        if unknown && own_way {
+            let old = std::fs::read_dir(&journal).unwrap().next().unwrap().unwrap().path();
+            let name = old.file_name().unwrap().to_str().unwrap().to_owned();
+            let p: Vec<_> = name.split('-').collect();
+            std::fs::rename(&old, journal.join(format!("{}-0-{}-0-{}", p[0], p[2], p[4]))).unwrap();
+        }
+        cp(&path, &saved);
+        cp(&journal, &saved_journal);
+        // (to a new name, and to its own)
+        for (to, way) in [&d.join("new.db"), &path].into_iter().flat_map(|to| ["new", "over"].map(|w| (to, w))) {
+            if way == "new" {
+                gone(to);
+            }
+            cp(&saved, to);
+            cp(&saved_journal, &beside(to, "-journal"));
+            assert_eq!(sum(to)?, (900, "ok".to_owned()), "{way} {to:?}");
+            assert!(!beside(to, "-journal").exists(), "{way} {to:?}");
+        }
+        // (C and `byte_range_locks` take any journal of that name)
+        for (file, v) in [(&older, 300), (&before, 600)].into_iter().filter(|_| own_way) {
+            let to = d.join("not.db");
+            gone(&to);
+            cp(file, &to);
+            cp(&saved_journal, &beside(&to, "-journal"));
+            for _ in 0..2 {
+                match sum(&to) {
+                    // (the new folder has the number of the crashed one's, and no
+                    // time says that it is another: the journal is a third file's)
+                    Ok(got) => assert!((unknown || unknown_here(&d)) && got == (v, "ok".to_owned()), "{file:?}: {got:?}"),
+                    Err(e) => {
+                        assert_eq!(e.to_string(), "disk I/O error", "{file:?}");
+                        assert_eq!(std::fs::read_dir(beside(&to, "-journal")).unwrap().count(), 1);
+                    }
+                }
+                assert!(std::fs::read(&to).unwrap() == std::fs::read(file).unwrap(), "{file:?}");
+            }
+        }
+        // a rename of both
+        std::fs::rename(&saved, d.join("other.db")).unwrap();
+        std::fs::rename(&saved_journal, d.join("other.db-journal")).unwrap();
+        assert_eq!(sum(&d.join("other.db"))?, (900, "ok".to_owned()));
+        gone(&d.join("other.db"));
+    }
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
 /// A program that tidies up removes empty folders, also the one that keeps
 /// other programs out: it is made again before anything is written, and who
 /// has read before that writes nothing.

@@ -535,11 +535,13 @@ pub(super) mod foreign {
 
         /// Whether the file has fewer changes than when the journal was made for
         /// it: it is another state of the database, a backup that was copied over
-        /// it, or that got the number of the one that was removed. Rolled back
-        /// into that, the journal would damage it. (No transaction takes a change
-        /// back but by its journal, whose count that is; so not the journal's own
-        /// database, unless `synchronous` was off and the system crashed. The count
-        /// goes round. Not told of a journal made for a file without pages.)
+        /// it, or that got the number of the one that was removed; or the journal
+        /// came along with a later state, or was copied after the file in the middle
+        /// of the work. Rolled back into that, the journal would damage it. (No
+        /// transaction takes a change back but by its journal, whose count that is;
+        /// so not the journal's own database nor a copy of both, unless
+        /// `synchronous` was off and the system crashed. The count goes round. Not
+        /// told of a journal made for a file without pages.)
         pub fn is_later(&self, is: &Name) -> bool {
             self.count.zip(is.count).is_some_and(|(was, now)| (now.wrapping_sub(was) as i32) < 0)
         }
@@ -639,7 +641,7 @@ pub(super) mod foreign {
             unbar(&p, db);
             match is_hot(&p) {
                 _ if !own && !named => {}
-                true if own || name.came_along(&is) => hot.push((name.fits(&is), own, own && name.is_later(&is), p)),
+                true if own || name.came_along(&is) => hot.push((name.fits(&is), own, name.is_later(&is), p)),
                 false if own => cold = Some(p),
                 _ => found.others.push(p),
             }

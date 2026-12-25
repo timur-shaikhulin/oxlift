@@ -177,10 +177,11 @@ Each runs with `cargo run --example NAME` in the crate's folder.
     move both away: `rm -f` and `remove_file` do not delete a folder. After a
     crash the journal of the old database is in it. This crate says "disk I/O
     error" and changes nothing if it sees that the journal is of a later state
-    than the file. As in SQLite, it is not always noticed that the two do not
-    belong together: not after a crash in the first transaction of a new file,
-    nor, with musl, where a new file has the number of the old one and as many
-    changes or more.
+    than the file: a backup was put in its place, or the database was copied
+    while it was in use. As in SQLite, it is not always noticed that the two do
+    not belong together: not after a crash in the first transaction of a new
+    file, nor with every copy that was made in use, nor, with musl, where a new
+    file has the number of the old one and as many changes or more.
   - It does not work in a folder your program may not write to: there another
     program is only refused if it has the file locked first. Nor does it stop a
     program that writes to a file without pages with `journal_mode=MEMORY` or
