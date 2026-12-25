@@ -169,7 +169,7 @@ SQLite lets it go first: try again after SQLITE_BUSY, or use the feature.
 
 If the program ends with a file open (a library in a `static`), the folder goes
 too, as its first thread ends (where the C library is glibc, and unless a
-transaction is under way), but only if that thread has opened or used a database:
+transaction is under way), but only if that thread has opened a database:
 with a pool or an async runtime often only others have. Close the files there
 before the end. If the program is killed, or another thread calls
 `std::process::exit`, or the last process that reads the file may not write to
@@ -205,10 +205,12 @@ The folder does not work where the program may not make one, in a folder it may
 not write to; there another program is only refused if it has the file locked
 first. Nor does it stop a program that writes to a file without pages with
 `journal_mode=MEMORY` or `OFF`: a transaction that had begun here fails after
-that (SQLITE_BUSY, or SQLITE_IOERR_FSYNC if the program came during the commit:
-roll it back and begin again), so nothing is lost. Only a program that comes
-between this library's last look and its first write to the file, some
-microseconds later, is not seen: one of the two commits is lost then.
+that, and nothing is lost. Begin it again (after SQLITE_BUSY, roll it back first;
+after SQLITE_IOERR_FSYNC, if the program came during the commit, it is gone
+already). One of the two commits is lost, without an error, only if the program
+comes right between this library's last look and its first write to the file; or
+during the commit, and yours is killed before it has looked; or in
+`locking_mode=EXCLUSIVE`, after a large first transaction was rolled back.
 
 On Windows, without the feature, the whole file is locked too, and Windows then
 lets no other program read a byte of it: the `sqlite3` tool says "disk I/O

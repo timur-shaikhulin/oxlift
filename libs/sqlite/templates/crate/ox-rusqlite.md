@@ -137,7 +137,7 @@ Each runs with `cargo run --example NAME` in the crate's folder.
   two while it is in use, where SQLite holds one.
   - If your program ends with a connection open (one in a `static`), the folder
     goes too, as its first thread ends (where the C library is glibc, and unless
-    a transaction is under way), but only if that thread has opened or used a
+    a transaction is under way), but only if that thread has opened a
     database: with a pool or an async runtime often only others have. Close the
     connections there before the end. If the program is killed, or another thread
     calls `std::process::exit`, or the last process that reads the file may not
@@ -171,11 +171,13 @@ Each runs with `cargo run --example NAME` in the crate's folder.
   - It does not work in a folder your program may not write to: there another
     program is only refused if it has the file locked first. Nor does it stop a
     program that writes to a file without pages with `journal_mode=MEMORY` or
-    `OFF`: a transaction that had begun here fails after that ("database is
-    locked", or "disk I/O error" if the program came during the commit: roll it
-    back and begin again), so nothing is lost. Only a program that comes between
-    this crate's last look and its first write to the file, some microseconds
-    later, is not seen: one of the two commits is lost then.
+    `OFF`: a transaction that had begun here fails after that, and nothing is
+    lost. Begin it again (after "database is locked", roll it back first; after
+    "disk I/O error", if the program came during the commit, it is gone already).
+    One of the two commits is lost, without an error, only if the program comes
+    right between this crate's last look and its first write to the file; or
+    during the commit, and yours is killed before it has looked; or in
+    `locking_mode=EXCLUSIVE`, after a large first transaction was rolled back.
   - A connection opened read-only, or with `vfs=unix`, has the folder only while
     it reads or writes, and pays for it at each transaction, more than a short
     read costs: put many short reads into one `BEGIN` ... `COMMIT`, or use
