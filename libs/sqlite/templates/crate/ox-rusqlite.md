@@ -246,6 +246,12 @@ Each runs with `cargo run --example NAME` in the crate's folder.
   or fails with "database is locked" at once, without waiting for the busy
   timeout, if the lock belongs to a connection of the same process to the same
   file.
+- **Callbacks that can run again.** While a call waits for a lock, the progress
+  handler can be called for each try, the authorizer too for `VACUUM`, a pragma
+  that needs a lock (`journal_mode`, `wal_checkpoint`, `user_version`) and a
+  changeset's `apply`, and a trace for the statements of an `apply`. Functions,
+  collations, the update and commit hooks and a virtual table's `sync` are not
+  called again.
 - **An aggregate's state is `'static`.** `Aggregate<A, T>` needs an `A`
   that borrows nothing (rusqlite's may), as safe Rust cannot keep another
   between the calls for two rows.
