@@ -7518,10 +7518,10 @@ index 0000000000..98fda4d265
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/EmitCapi.cpp b/clang/lib/CIR/Rust/EmitCapi.cpp
 new file mode 100644
-index 0000000000..4c42d5a97a
+index 0000000000..065432b530
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/EmitCapi.cpp
-@@ -0,0 +1,2646 @@
+@@ -0,0 +1,2664 @@
 +//===- EmitCapi.cpp - Level 1: the C API in safe Rust -------------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -9881,20 +9881,38 @@ index 0000000000..4c42d5a97a
 +      "        pub fn free_record<R: Struct>(&mut self, h: Handle<R>) { let (mem, m) = self.parts(); " +
 +      (freeOf.empty() ? std::string("m.free(mem, h.ptr)") : "engine::" + freeOf + "(mem, m, h.ptr)") + " }\n\n";
 +  if (handles.count("sqlite3_changeset_iter"))
-+    accessors += "        /// `sqlite3changeset_start` of bytes that are not given back: the\n"
-+                 "        /// library does not change them.\n"
++    accessors += "        /// `sqlite3changeset_start_strm` of a changeset the iterator shares:\n"
++                 "        /// the library has a piece of it at a time, never a copy of it all.\n"
 +                 "        #[doc(hidden)]\n"
-+                 "        pub fn changeset_from(&mut self, changeset: &[u8]) -> Result<Handle<sqlite3_changeset_iter>, Error> {\n"
++                 "        pub fn changeset_from(&mut self, changeset: std::sync::Arc<Vec<u8>>) -> Result<Handle<sqlite3_changeset_iter>, Error> {\n"
++                 "            // (the library's own pieces of 1024 bytes cost a call each)\n"
++                 "            const PIECE: u32 = 1 << 16;\n"
 +                 "            let (mem, m) = self.parts();\n"
 +                 "            if m.is_dead() { return Err(stopped(\"changeset_from\")); }\n"
++                 "            let at = std::sync::atomic::AtomicUsize::new(0);\n"
++                 "            let piece = move |mem: &mut [u8], _: &mut Runtime, _: Ptr, to: Ptr, n: Ptr| -> i32 {\n"
++                 "                let room: i32 = mem.ld(n);\n"
++                 "                let from = at.load(std::sync::atomic::Ordering::Relaxed);\n"
++                 "                let left = changeset.get(from..).unwrap_or_default();\n"
++                 "                let left = &left[..left.len().min(usize::try_from(room).unwrap_or(0))];\n"
++                 "                mem.bytes_mut(to, left.len()).copy_from_slice(left);\n"
++                 "                mem.st(n, left.len() as i32);\n"
++                 "                at.store(from + left.len(), std::sync::atomic::Ordering::Relaxed);\n"
++                 "                0\n"
++                 "            };\n"
++                 "            let input = m.new_shared_object(std::sync::Arc::new(Box::new(piece) as Box<dyn Fn(&mut [u8], &mut Runtime, Ptr, Ptr, Ptr) -> i32 + Send + Sync>));\n"
 +                 "            let mut short = false;\n"
 +                 "            let pp = place(mem, m, &mut short, Ptr::NULL);\n"
-+                 "            let n = i32::try_from(changeset.len()).unwrap_or(i32::MAX);\n"
-+                 "            let copy = copied(&mut short, m.new_bytes(mem, changeset));\n"
-+                 "            let r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| if short { SQLITE_NOMEM } else { engine::sqlite3changeset_start(mem, m, pp, n, copy) })) { Ok(r) => r, Err(e) => engine_fault(m, \"changeset_from\", e) };\n"
++                 "            let r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {\n"
++                 "                if short { return SQLITE_NOMEM; }\n"
++                 "                mem.st(pp, PIECE);\n"
++                 "                engine::sqlite3session_config(mem, m, SQLITE_SESSION_CONFIG_STRMSIZE, pp);\n"
++                 "                mem.st(pp, Ptr::NULL);\n"
++                 "                engine::sqlite3changeset_start_strm(mem, m, pp, input, Ptr::NULL)\n"
++                 "            })) { Ok(r) => r, Err(e) => engine_fault(m, \"changeset_from\", e) };\n"
 +                 "            let it: Option<Handle<sqlite3_changeset_iter>> = if short { None } else { Handle::of(mem.ld(pp)) };\n"
 +                 "            m.free(mem, pp);\n"
-+                 "            match it { Some(it) if r == 0 => { m.keep_for(it.ptr, copy); Ok(it) } _ => { m.free(mem, copy); Err(error_at(mem, m, if r == 0 { SQLITE_NOMEM } else { r }, Ptr::NULL, None)) } }\n"
++                 "            match it { Some(it) if r == 0 => { m.hold_more(\"changeset_from\".to_owned(), it.ptr, vec![input]); Ok(it) } _ => { m.free_object(input); Err(error_at(mem, m, if r == 0 { SQLITE_NOMEM } else { r }, Ptr::NULL, None)) } }\n"
 +                 "        }\n"
 +                 "\n";
 +  // (what Level 2's own transactions need of the engine)
@@ -12948,10 +12966,10 @@ index 0000000000..ed770db01a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..9fcb8b4df5
+index 0000000000..1492e0fe96
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,11273 @@
+@@ -0,0 +1,11274 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -21883,7 +21901,7 @@ index 0000000000..9fcb8b4df5
 +        pub fn changeset(&mut self) -> Result<Changeset> {
 +            let mut out = None;
 +            check(self.conn.reading(&[&self.name], |l| l1::session_changeset(l, self.s, Some(&mut out))))?;
-+            Ok(Changeset { cs: out.unwrap_or_default() })
++            Ok(Changeset { cs: Arc::new(out.unwrap_or_default()) })
 +        }
 +
 +        /// The changes recorded, written to `output`.
@@ -21896,7 +21914,7 @@ index 0000000000..9fcb8b4df5
 +        pub fn patchset(&mut self) -> Result<Changeset> {
 +            let mut out = None;
 +            check(self.conn.reading(&[&self.name], |l| l1::session_patchset(l, self.s, Some(&mut out))))?;
-+            Ok(Changeset { cs: out.unwrap_or_default() })
++            Ok(Changeset { cs: Arc::new(out.unwrap_or_default()) })
 +        }
 +
 +        /// The changes recorded as a patchset, written to `output`.
@@ -21963,7 +21981,8 @@ index 0000000000..9fcb8b4df5
 +    /// grouping) uses a library instance of its own.
 +    #[derive(Debug, Clone)]
 +    pub struct Changeset {
-+        cs: Vec<u8>,
++        /// (shared with the iterators, which read it in pieces)
++        cs: Arc<Vec<u8>>,
 +    }
 +
 +    impl Changeset {
@@ -21972,7 +21991,7 @@ index 0000000000..9fcb8b4df5
 +            let mut l = new_library()?;
 +            let mut out = None;
 +            check(l1::changeset_invert(&mut l, &self.cs, Some(&mut out)))?;
-+            Ok(Changeset { cs: out.unwrap_or_default() })
++            Ok(Changeset { cs: Arc::new(out.unwrap_or_default()) })
 +        }
 +
 +        /// Its changes, one at a time.
@@ -21984,9 +22003,9 @@ index 0000000000..9fcb8b4df5
 +        pub fn concat(a: &Changeset, b: &Changeset) -> Result<Changeset> {
 +            let mut l = new_library()?;
 +            let mut out = None;
-+            let (mut x, mut y) = (a.cs.clone(), b.cs.clone());
++            let (mut x, mut y) = (a.cs.to_vec(), b.cs.to_vec());
 +            check(l1::changeset_concat(&mut l, &mut x, &mut y, Some(&mut out)))?;
-+            Ok(Changeset { cs: out.unwrap_or_default() })
++            Ok(Changeset { cs: Arc::new(out.unwrap_or_default()) })
 +        }
 +    }
 +
@@ -21994,7 +22013,7 @@ index 0000000000..9fcb8b4df5
 +    pub fn invert_strm(input: &mut dyn Read, output: &mut dyn Write) -> Result<()> {
 +        let mut v = Vec::new();
 +        input.read_to_end(&mut v).map_err(|_| error_from_code(l1::cs::IOERR_READ, None))?;
-+        let inv = Changeset { cs: v }.invert()?;
++        let inv = Changeset { cs: Arc::new(v) }.invert()?;
 +        output.write_all(&inv.cs).map_err(|_| error_from_code(l1::cs::IOERR_WRITE, None))
 +    }
 +
@@ -22004,7 +22023,7 @@ index 0000000000..9fcb8b4df5
 +        let (mut a, mut b) = (Vec::new(), Vec::new());
 +        input_a.read_to_end(&mut a).map_err(|_| error_from_code(l1::cs::IOERR_READ, None))?;
 +        input_b.read_to_end(&mut b).map_err(|_| error_from_code(l1::cs::IOERR_READ, None))?;
-+        let c = Changeset::concat(&Changeset { cs: a }, &Changeset { cs: b })?;
++        let c = Changeset::concat(&Changeset { cs: Arc::new(a) }, &Changeset { cs: Arc::new(b) })?;
 +        output.write_all(&c.cs).map_err(|_| error_from_code(l1::cs::IOERR_WRITE, None))
 +    }
 +
@@ -22018,9 +22037,9 @@ index 0000000000..9fcb8b4df5
 +    }
 +
 +    impl ChangesetIter<'_> {
-+        fn of<'a>(cs: &[u8]) -> Result<ChangesetIter<'a>> {
++        fn of<'a>(cs: &Arc<Vec<u8>>) -> Result<ChangesetIter<'a>> {
 +            let mut lib = new_library()?;
-+            let it = lib.changeset_from(cs).map_err(|e| error_from_code(e.code, None))?;
++            let it = lib.changeset_from(cs.clone()).map_err(|e| error_from_code(e.code, None))?;
 +            Ok(ChangesetIter { lib: Arc::new(std::sync::Mutex::new(lib)), it: Some(it), item: None, phantom: std::marker::PhantomData })
 +        }
 +
@@ -22255,7 +22274,7 @@ index 0000000000..9fcb8b4df5
 +
 +        /// Adds a changeset.
 +        pub fn add(&mut self, cs: &Changeset) -> Result<()> {
-+            let mut v = cs.cs.clone();
++            let mut v = cs.cs.to_vec();
 +            check(l1::changegroup_add(&mut self.lib, self.cg, &mut v))
 +        }
 +
@@ -22270,7 +22289,7 @@ index 0000000000..9fcb8b4df5
 +        pub fn output(&mut self) -> Result<Changeset> {
 +            let mut out = None;
 +            check(l1::changegroup_output(&mut self.lib, self.cg, Some(&mut out)))?;
-+            Ok(Changeset { cs: out.unwrap_or_default() })
++            Ok(Changeset { cs: Arc::new(out.unwrap_or_default()) })
 +        }
 +
 +        /// The changes grouped, written to `output`.
@@ -22336,7 +22355,7 @@ index 0000000000..9fcb8b4df5
 +                            Err(_) => l1::cs::SQLITE_CHANGESET_ABORT,
 +                        }
 +                    }) as Box<dyn Fn(&mut Lib, i32, Option<l1::Iter>) -> i32 + Send + Sync>;
-+                    let r = self.after_wait(l, waited, |l| l1::changeset_apply(l, self.db, &mut cs.cs.clone(), fcb, Some(ccb)));
++                    let r = self.after_wait(l, waited, |l| l1::changeset_apply(l, self.db, &mut cs.cs.to_vec(), fcb, Some(ccb)));
 +                    if r != l1::OK {
 +                        undone = !matches!(r & 0xff, l1::backup::BUSY | l1::backup::LOCKED);
 +                        return r;
@@ -22365,7 +22384,7 @@ index 0000000000..9fcb8b4df5
 +        {
 +            let mut v = Vec::new();
 +            input.read_to_end(&mut v).map_err(|_| error_from_code(l1::cs::IOERR_READ, None))?;
-+            self.apply(&Changeset { cs: v }, filter, conflict)
++            self.apply(&Changeset { cs: Arc::new(v) }, filter, conflict)
 +        }
 +    }
 +}
