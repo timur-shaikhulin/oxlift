@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        code: [after]
+        code: [before, after]
     defaults:
       run:
         shell: bash
@@ -21,7 +21,6 @@ jobs:
       - run: |
           [ "${{ matrix.code }}" = after ] || cp src/posix.old src/posix.rs
           cargo test --release --no-default-features --no-run 2>&1 | tail -3
-          fsutil behavior query disablelastaccess || true
-          for t in a_log_in_use probe_others; do for n in 1 2 3; do
-            cargo test --release --no-default-features -- --nocapture $t 2>&1 | grep -E "^test tests|TRACE|panicked|^[0-9]+ \[|finished in" | cut -c1-1500 | head -20
-          done; done
+          for n in 1 2 3 4 5 6; do cargo test --release --no-default-features -- a_log_that_grows 2>&1 | grep -E "^test tests|left:|finished in"; done
+          [ "${{ matrix.code }}" = before ] || { cargo test --release --no-default-features 2>&1 | grep -E "^test tests.*FAILED|panicked|finished in"
+            cargo test --release --no-default-features --features byte_range_locks 2>&1 | grep -E "^test tests.*FAILED|panicked|finished in"; }
