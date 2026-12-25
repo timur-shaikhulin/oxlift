@@ -959,7 +959,7 @@ pub(super) mod foreign {
         Some(at.into())
     }
 
-    #[cfg(all(test, feature = "host"))]
+    #[cfg(test)]
     mod tests {
         use super::*;
 

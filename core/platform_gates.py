@@ -553,10 +553,15 @@ def cmd_safe_ext(_args):
         got_crash = r_crash.stdout.replace("\r\n", "\n").strip()
         if got_crash != f"ok\n{expected}":
             raise AssertionError(f"mp_wal_crash C parity mismatch: got {got_crash!r}, expected {'ok\\n' + expected!r}")
-        # (on Linux C is kept out of a file of ours by a link in the place of
-        # its journal, also after a crash: removed, as the README says, it is C's)
-        if (mp_dir / "crash_raw_c.db-journal").is_symlink():
-            (mp_dir / "crash_raw_c.db-journal").unlink()
+        # (on Linux C is kept out of a file of ours by a folder in the place of
+        # its journal, also after a crash. As the README says: the journal in it,
+        # if there is one, gets the folder's name, else the folder goes)
+        guard = mp_dir / "crash_raw_c.db-journal"
+        if guard.is_dir():
+            folder = guard.rename(mp_dir / "crash_raw_c.db-folder")
+            for journal in list(folder.iterdir()):
+                journal.rename(guard)
+            folder.rmdir()
         r_raw = run(
             [
                 cshell,
