@@ -279,7 +279,7 @@ pub(super) mod foreign {
     use super::{abi, bytes_to_os_string};
     use std::ffi::OsStr;
     use std::fs::{File, Metadata};
-    use std::io::{ErrorKind, Result};
+    use std::io::{ErrorKind, Read, Result};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{FileExt, MetadataExt};
     use std::path::{Path, PathBuf};
@@ -301,11 +301,20 @@ pub(super) mod foreign {
     /// or the last, for other reasons. But the list is another one then. So it is
     /// read until it is the same twice in a row; and if it never is, as others
     /// lock files all the time, what any reading has counts.
-    pub fn read_whole<F: std::io::Read>(open: impl Fn() -> Result<F>) -> Result<Vec<u8>> {
+    ///
+    /// The lock that went may be back, and go again at the same moment of the next
+    /// reading: with the same cuts that is the same list, twice without the one
+    /// that is held. So no two readings have the same cuts: the first piece is of
+    /// another length in each (`FIRST`), and there is room for the rest, as
+    /// `read_to_end` cuts by the room it finds.
+    pub fn read_whole<F: Read>(open: impl Fn() -> Result<F>) -> Result<Vec<u8>> {
         let (mut all, mut last) = (Vec::new(), 0..0);
         for i in 0..READINGS {
             let begins = all.len();
-            open()?.read_to_end(&mut all)?;
+            all.reserve(ROOM);
+            let mut f = open()?;
+            f.by_ref().take(FIRST * (READINGS - i) as u64).read_to_end(&mut all)?;
+            f.read_to_end(&mut all)?;
             if i > 0 && all[last] == all[begins..] {
                 all.truncate(begins);
                 break;
@@ -316,10 +325,17 @@ pub(super) mod foreign {
     }
     /// How often it is read at most. Measured, with lists of 4 to 25 kB and up to
     /// 60 programs that did nothing but lock files, on a busy machine: 1 to 15 of
-    /// 100 readings were without a lock that was held, never one that was the same
-    /// as the last, and in a row as many as chance has it, at most 3 of 20 000. So
-    /// all eight are in one of some millions of looks at the very worst.
+    /// 100 readings were without a lock that was held, and in a row as many as
+    /// chance has it, at most 3 of 20 000. So all eight are in one of some millions
+    /// of looks at the very worst. (That was with cuts left to `read_to_end`. None
+    /// was then the same as the last; but it could have been.)
     const READINGS: usize = 8;
+    /// More than two lines, so that the cuts are at others, and all eight times
+    /// less than the smallest page, after which they would be the same again. (The
+    /// longest first: a lock and those who wait for it are not cut, and where that
+    /// is the first, shorter pieces than it would end with it alike.)
+    const FIRST: u64 = 400;
+    const ROOM: usize = 32 << 10;
 
     /// What one of the next says, or the errno with which it could not look: no
     /// descriptor is left, say. Then nobody goes on as if there were no lock;
@@ -1352,34 +1368,41 @@ pub(super) mod foreign {
         /// The list of locks as the system gives it: whole records from the one on
         /// whose turn it is, as the list is then, a page of them, or one that is
         /// larger (a lock and those who wait for it). `moves`: what happens to the
-        /// list before each page.
-        struct Pages<'a, M: FnMut(&mut Vec<String>)> {
+        /// list before each page, and which record is the first of that.
+        struct Pages<'a, M: FnMut(&mut Vec<String>, usize)> {
             list: &'a std::cell::RefCell<(Vec<String>, M, u32)>,
             page: usize,
             next: usize,
             rest: Vec<u8>,
         }
-        impl<M: FnMut(&mut Vec<String>)> std::io::Read for Pages<'_, M> {
+        impl<M: FnMut(&mut Vec<String>, usize)> std::io::Read for Pages<'_, M> {
             fn read(&mut self, to: &mut [u8]) -> Result<usize> {
-                if self.rest.is_empty() {
+                // (what is left of the last page first, then a new one, but no more
+                // records than fill the request)
+                let mut left = to.len().min(self.rest.len());
+                to[..left].copy_from_slice(&self.rest[..left]);
+                self.rest.drain(..left);
+                if left < to.len() {
                     let (list, moves, n) = &mut *self.list.borrow_mut();
-                    moves(list);
+                    moves(list, self.next);
                     *n += 1;
                     for l in list.iter().skip(self.next) {
-                        if !self.rest.is_empty() && self.rest.len() + l.len() > self.page {
+                        let has = self.rest.len();
+                        if has > 0 && (has + l.len() > self.page || has >= to.len() - left) {
                             break;
                         }
                         self.rest.extend_from_slice(l.as_bytes());
                         self.next += 1;
                     }
+                    let n = (to.len() - left).min(self.rest.len());
+                    to[left..left + n].copy_from_slice(&self.rest[..n]);
+                    self.rest.drain(..n);
+                    left += n;
                 }
-                let n = to.len().min(self.rest.len());
-                to[..n].copy_from_slice(&self.rest[..n]);
-                self.rest.drain(..n);
-                Ok(n)
+                Ok(left)
             }
         }
-        fn reads(list: Vec<String>, page: usize, moves: impl FnMut(&mut Vec<String>)) -> (String, u32) {
+        fn reads(list: Vec<String>, page: usize, moves: impl FnMut(&mut Vec<String>, usize)) -> (String, u32) {
             let list = std::cell::RefCell::new((list, moves, 0));
             let all = read_whole(|| Ok(Pages { list: &list, page, next: 0, rest: Vec::new() })).unwrap();
             (String::from_utf8(all).unwrap(), list.into_inner().2)
@@ -1403,12 +1426,12 @@ pub(super) mod foreign {
                         list.insert(at, ours.clone());
                         let len: usize = list.iter().map(String::len).sum();
                         let what = format!("page {page}, {} before, at {at}, {behind} behind", before.len());
-                        let (all, n) = reads(list.clone(), page, |_| {});
-                        assert!(all == list.concat() && n as usize <= 2 * (2 + len / 2000), "{what}: {n} pages");
+                        let (all, n) = reads(list.clone(), page, |_, _| {});
+                        assert!(all == list.concat() && n as usize <= 2 * (4 + len / 2000), "{what}: {n} pages");
                         // one that goes, or some, before the second page, the third ...
                         for (gone, when) in [1, 2, 30].into_iter().flat_map(|g| [1, 2, 3].map(|w| (g, w))) {
                             let mut n = 0;
-                            let (all, _) = reads(list.clone(), page, |l| {
+                            let (all, _) = reads(list.clone(), page, |l, _| {
                                 if n == when {
                                     l.drain(..gone.min(l.iter().position(|l| *l == ours).unwrap()));
                                 }
@@ -1424,7 +1447,7 @@ pub(super) mod foreign {
             for _ in 0..3000 {
                 let mut list = others(75);
                 list.push(ours.clone());
-                let (all, n) = reads(list, 4096, |l| {
+                let (all, n) = reads(list, 4096, |l, _| {
                     x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
                     if x >> 63 == 0 && l.len() < 90 { l.insert(0, line(9000)) } else if l.len() > 60 { drop(l.remove(0)) }
                 });
@@ -1432,6 +1455,34 @@ pub(super) mod foreign {
                 assert!(all.contains(&ours));
             }
             assert!(most <= 8 * READINGS as u32, "{most}");
+        }
+
+        /// The worst that others can do: a lock before the held one goes just before
+        /// the page that would begin with that, and is back for the next reading.
+        /// Two readings with the same cuts are the same then, and both without it.
+        #[test]
+        fn a_lock_at_the_same_cut_twice_is_seen() {
+            let line = |i: usize| format!("1: FLOCK  ADVISORY  WRITE {} 08:01:{} 0 EOF\n", 100_000 + i, 26_000_000 + i);
+            let lists = (20..400).step_by(9).map(|n| (4096, n, 0)).chain([(4096, 1000, 0), (16384, 300, 0), (16384, 700, 0), (65536, 1500, 0), (4096, 200, 20), (4096, 201, 35)]);
+            let mut cuts = 0;
+            for (page, many, wait) in lists {
+                // (the second is in the way of others, and it is the first that goes)
+                let mut list: Vec<_> = (0..many).map(line).collect();
+                (0..wait).for_each(|i| list[1] += &line(5000 + i).replace(": ", ": -> "));
+                for held in 1..many {
+                    let (all, _) = reads(list.clone(), page, |l, first| {
+                        if first == 0 {
+                            l.clone_from(&list);
+                        } else if first == held && l.len() == many {
+                            l.remove(0);
+                            cuts += 1;
+                        }
+                    });
+                    assert!(all.contains(&list[held]), "page {page}, {many} locks, at {held}");
+                }
+            }
+            // (it was missed that often in one reading)
+            assert!(cuts > 200, "{cuts}");
         }
 
         #[test]

@@ -211,7 +211,8 @@ things under one name are kept apart or are an error too. The gate
   journal mode, nor remove (`posix::foreign`). First the folder is there, then
   `/proc/locks` is asked for any lock; C locks first, then looks for the journal: one of the
   two sees the other. (The system gives that list in pieces, and it may change
-  between two: it is read until it is the same twice, or eight times.) The library's own journal is a file in the folder, and its
+  between two: it is read until it is the same twice, or eight times, and cut at
+  other places each time, so that the same change does not hide the same lock twice.) The library's own journal is a file in the folder, and its
   name says which file's it is (its number and when it was made, the folder's,
   and the database's count of changes), so a database, its copy and the backup
   that takes its place are told apart after a crash. Every process that relies on
