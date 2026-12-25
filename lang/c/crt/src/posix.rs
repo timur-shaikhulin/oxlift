@@ -3242,7 +3242,7 @@ pub(super) mod shared {
         #[cold]
         fn guard_anew(&mut self, alone: bool) -> Result<(), i32> {
             use super::foreign;
-            let _ = END.try_with(|_| ());
+            at_end();
             // (a program that writes would be in trouble by a guard that comes
             // and goes: where there was one, it is looked for first)
             if self.met && foreign::locks_of(self.id, true)? {
@@ -3758,6 +3758,12 @@ pub(super) mod shared {
     #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
     thread_local! {
         static END: End = const { End };
+    }
+
+    /// This thread drops the value as it ends.
+    #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+    pub fn at_end() {
+        let _ = END.try_with(|_| ());
     }
 
     /// The first thread has ended.
@@ -6693,6 +6699,9 @@ pub fn open64(mem: &mut [u8], m: &mut Core, p: Ptr, flags: i32, va: Ptr) -> i32 
         }
     };
     if fd >= 0 {
+        // (the first thread may open a database that only others use)
+        #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+        shared::at_end();
         m.posix.names.push((fd, name));
     }
     if fd >= 0

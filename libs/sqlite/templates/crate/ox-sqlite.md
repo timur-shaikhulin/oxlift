@@ -159,7 +159,9 @@ that folder. A file that another program has locked, also only to read, when a
 library asks for it is refused (SQLITE_BUSY). The folder takes a file descriptor:
 a database with a rollback journal holds two while it is in use, where SQLite
 holds one. For a file opened read-only or with
-the `unix` VFS the folder is there only while it is read or written. The lock is
+the `unix` VFS the folder is there only while it is read or written, and paid for
+at each transaction, more than a short read costs: put many short reads into one
+`BEGIN` ... `COMMIT`, or use the feature. The lock is
 on the whole file, and a connection that can write takes it for itself even to
 read: processes with this crate read a file at the same time only if they opened
 it read-only. It may wait as long as reads of other processes overlap, where
@@ -167,10 +169,12 @@ SQLite lets it go first: try again after SQLITE_BUSY, or use the feature.
 
 If the program ends with a file open (a library in a `static`), the folder goes
 too, as its first thread ends (where the C library is glibc, and unless a
-transaction is under way). If it is killed, or another thread calls
+transaction is under way), but only if that thread has opened or used a database:
+with a pool or an async runtime often only others have. Close the files there
+before the end. If the program is killed, or another thread calls
 `std::process::exit`, or the last process that reads the file may not write to
-its folder, the folder stays, until this crate opens the file and
-closes it again. To use the file with another program first, when no program has
+its folder, the folder stays too, until this crate opens the file and closes it
+again. To use the file with another program first, when no program has
 it open, in its folder:
 
 ```sh
