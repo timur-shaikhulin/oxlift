@@ -560,9 +560,10 @@ pub struct Core {
     dead: bool,
     /// `live_handle` refused a handle: the program itself did not stop
     refused: bool,
-    /// the handle `live_handle` found live last, until its block is freed
-    /// (`release`): the calls on a statement come one after the other
-    known: Ptr,
+    /// the two handles `live_handle` found live last, until their blocks are
+    /// freed (`release`): the calls on a statement come one after the other,
+    /// those of a function in turns on its context and its argument
+    known: [Ptr; 2],
 }
 
 static NEXT_CORE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -1219,8 +1220,10 @@ impl M<'_> {
     pub(crate) fn release(&mut self, p: Ptr) {
         let b = self.live(p, "free");
         self.set_hdr(p.off(), &Block { live: false, ..b });
-        if b.serial == self.known.serial() {
-            self.known = Ptr::NULL;
+        for k in &mut self.known {
+            if b.serial == k.serial() {
+                *k = Ptr::NULL;
+            }
         }
         match slot_of(b.len) {
             Slot::Small(bin, _) => self.bins[bin].push(p.off()),
@@ -1456,7 +1459,7 @@ impl Core {
             posix: posix::State::default(),
             dead: false,
             refused: false,
-            known: Ptr::NULL,
+            known: [Ptr::NULL; 2],
         }
     }
 
@@ -1767,18 +1770,18 @@ impl Core {
     }
     #[inline]
     pub fn live_handle(&mut self, mem: &mut [u8], p: Ptr) {
-        if p != self.known {
+        if p != self.known[0] && p != self.known[1] {
             self.test_handle(mem, p);
         }
     }
 
-    /// `live_handle` for another handle than the last.
+    /// `live_handle` for another handle than the last two.
     #[inline(never)]
     fn test_handle(&mut self, mem: &mut [u8], p: Ptr) {
         self.refused = true;
         M { mem, core: self }.live_handle(p);
         self.refused = false;
-        self.known = p;
+        self.known = [p, self.known[0]];
     }
 
     /// The program panicked: what it was changing is half changed, in its
@@ -2366,6 +2369,29 @@ mod tests {
             assert_ne!(two, q);
             refused(&mut core, &mut mem, q);
             core.live_handle(&mut mem, two);
+        }
+    }
+
+    /// Of two handles used in turn, the one whose block is freed is refused,
+    /// also once a new block has its address; the other stays good.
+    #[test]
+    fn either_of_two_handles_in_turn_is_refused_once_freed() {
+        for (n, freed, last) in [24, 300, 100_000].into_iter().flat_map(|n| [(n, 0, 0), (n, 0, 1), (n, 1, 0), (n, 1, 1)]) {
+            let (mut mem, mut core) = Core::new(&[], 64 << 20);
+            let blocks = [(); 2].map(|()| core.new_bytes(&mut mem, &vec![7; n]));
+            let handles = blocks.map(|p| p.add(8));
+            for k in [last, 1 - last, last, 1 - last, last] {
+                core.live_handle(&mut mem, handles[k]);
+            }
+            core.free(&mut mem, blocks[freed]);
+            let new = core.new_bytes(&mut mem, &vec![7; n]);
+            assert_eq!(new.off(), blocks[freed].off());
+            for _ in 0..2 {
+                assert!(panics(|| core.live_handle(&mut mem, handles[freed])).contains("dangling"), "{n} {freed} {last}");
+                core.stopped();
+                core.live_handle(&mut mem, handles[1 - freed]);
+                core.live_handle(&mut mem, new.add(8));
+            }
         }
     }
 

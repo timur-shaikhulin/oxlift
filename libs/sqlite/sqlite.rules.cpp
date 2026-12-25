@@ -431,6 +431,7 @@ OXLIFT_LIBRARY(sqlite) {
        "a value's type, and the types", rusqlite);
   fact(Rule::ApiLevel2, {"sqlite3_column_int64"}, "column_int64", "an integer", rusqlite);
   fact(Rule::ApiLevel2, {"sqlite3_column_double"}, "column_double", "a real", rusqlite);
+  fact(Rule::ApiLevel2, {"sqlite3_column_bytes"}, "column_bytes", "a text's or blob's length", rusqlite);
   fact(Rule::ApiLevel2, {"sqlite3_column_text"}, "column_text", "text", rusqlite);
   fact(Rule::ApiLevel2, {"sqlite3_column_blob"}, "column_blob", "a blob (and text's bytes)", rusqlite);
   fact(Rule::ApiLevel2, {"sqlite3_bind_parameter_count"}, "bind_parameter_count", "parameters", rusqlite);

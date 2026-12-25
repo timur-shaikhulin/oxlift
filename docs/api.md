@@ -170,7 +170,8 @@ it is busy when the library's own backup would be, and when it has changed
 the last step copies all of it again, from a new image (the destination
 shows nothing of a copy before its end). The two instances are never held
 at once. A changeset, its iterator and a changegroup use a library instance
-of their own.
+of their own; the iterator reads the changeset, which it shares, in pieces of
+64 KiB (`Library::changeset_from`).
 
 Conversions: std's `NonZero*`, and other crates' types
 behind rusqlite's feature names (`chrono`, `time`, `jiff`, `url`, `uuid`,
