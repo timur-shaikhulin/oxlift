@@ -381,9 +381,8 @@ pub(super) mod foreign {
 
     pub const JOURNAL: &str = "-journal";
     /// What the library calls files it needs for a moment beside the database
-    /// (none longer than `JOURNAL`, so there is room for them): a journal set
-    /// aside, the link and, with a digit, the folder that take its place.
-    const ASIDE: &str = "-ox-old";
+    /// (none longer than `JOURNAL`, so there is room for them): the link and,
+    /// with a digit, the folder that take a journal's place.
     const LINK: &str = "-ox-link";
     const FOLDER: &str = "-ox-jrn";
     /// The guard of versions 0.2.23 to 0.2.25, a link that says this, and what
@@ -649,7 +648,7 @@ pub(super) mod foreign {
     }
 
     /// The folder to which the name is a link that has taken a journal's place
-    /// (`replace_hot`). None: it is another link. An error: it is none (now).
+    /// (`exchange`). None: it is another link. An error: it is none (now).
     fn linked_to(at: &Path) -> Result<Option<PathBuf>> {
         let digit = |b: &[u8]| b.last().is_some_and(u8::is_ascii_digit) && b[..b.len() - 1].ends_with(FOLDER.as_bytes());
         let to = std::fs::read_link(at)?;
@@ -959,10 +958,13 @@ pub(super) mod foreign {
         if journal.try_lock().is_err() || !journal.metadata().is_ok_and(|md| md.is_file() && is_same(at, &md)) {
             return Ok(true);
         }
-        match is_needed(at, db) {
-            true if !alone => Ok(false),
-            true => replace_hot(db, at, &journal, was),
-            false => replace_cold(db, at, &journal),
+        // (it is judged by the open file: another one may have its name by now)
+        step("replace: open");
+        match is_hot_file(&journal) && has_pages(db) {
+            // (it stays; if it is another one by now, that is looked at)
+            true if !alone => Ok(!journal.metadata().is_ok_and(|md| is_same(at, &md))),
+            true => exchange(db, at, &journal, was),
+            false => replace_cold(db, at, &journal, was),
         }
     }
 
@@ -981,11 +983,7 @@ pub(super) mod foreign {
         (since >= step).then_some(t)
     }
 
-    /// Whether the journal is to be rolled back into the database. (One without
-    /// pages needs none: SQLite removes it.)
-    fn is_needed(p: &Path, db: &File) -> bool {
-        is_hot(p) && has_pages(db)
-    }
+    /// (A database without pages needs no journal: SQLite removes it.)
     fn has_pages(db: &File) -> bool {
         !db.metadata().is_ok_and(|md| md.len() == 0)
     }
@@ -1030,41 +1028,29 @@ pub(super) mod foreign {
     }
 
     /// `replace` for a journal without which nothing is lost: it is removed.
-    fn replace_cold(db: &File, at: &Path, journal: &File) -> std::result::Result<bool, i32> {
+    fn replace_cold(db: &File, at: &Path, journal: &File, was: std::time::SystemTime) -> std::result::Result<bool, i32> {
+        let is_it = || journal.metadata().is_ok_and(|md| is_same(at, &md));
         let Ok(barred) = Barred::new(journal, at) else { return Ok(true) };
         step("cold: barred");
-        if barred.holds {
-            if locks(db, true)? {
-                return Err(abi::EAGAIN);
-            }
-            // (one that is gone by now may have used it: then it is not cold any
-            // more, or not there, and is looked at anew)
-            if !(is_hot_file(journal) && has_pages(db)) && journal.metadata().is_ok_and(|md| is_same(at, &md)) {
-                let _ = std::fs::remove_file(at);
-            }
+        if !is_it() {
             return Ok(true);
         }
-        drop(barred);
-        // Not certain: a program may open it. So it is set aside first, and gets
-        // its name back if one has.
-        let aside = with(&database(at), ASIDE);
-        if let Err(e) = std::fs::rename(at, &aside) {
-            return Ok(e.kind() == ErrorKind::NotFound);
+        if !barred.holds {
+            // (a program may open it at any moment, and is not to lose it)
+            drop(barred);
+            let r = exchange(db, at, journal, was)?;
+            // (no links, as on FAT)
+            let goes = !r && !locks(db, true)? && !(is_hot_file(journal) && has_pages(db)) && is_it();
+            return Ok(r || goes && std::fs::remove_file(at).is_ok());
         }
-        step("cold: aside");
-        let made = std::fs::create_dir(at).is_ok();
-        // (not known: one may have)
-        if locks(db, true).unwrap_or(true) || is_needed(&aside, db) {
-            // (a program came meanwhile, and may have opened it for its own; or
-            // it was killed since)
-            if made {
-                let _ = std::fs::remove_dir(at);
-            }
-            step("cold: free");
-            back(&aside, at);
+        if locks(db, true)? {
             return Err(abi::EAGAIN);
         }
-        let _ = std::fs::remove_file(&aside);
+        // (one that is gone by now may have used it: then it is not cold any
+        // more, or not there, and is looked at anew)
+        if !(is_hot_file(journal) && has_pages(db)) && is_it() {
+            let _ = std::fs::remove_file(at);
+        }
         Ok(true)
     }
 
@@ -1076,9 +1062,10 @@ pub(super) mod foreign {
         }
     }
 
-    /// `replace` for a journal that is to be rolled back: a link to a folder
-    /// that has it takes its place in one step. Where there are no links
-    /// SQLite rolls it back where it is, and the guard is made after that.
+    /// `replace` for a journal that is to be rolled back, or that a program may
+    /// begin to use: a link to a folder that has it takes its place in one step.
+    /// Where there are no links SQLite rolls it back where it is, and the guard
+    /// is made after that.
     ///
     /// The rename that does it takes the place of whatever has the name then.
     /// That is the journal, as long as it is `Barred`. Where that does not hold
@@ -1086,7 +1073,7 @@ pub(super) mod foreign {
     /// the last look and the rename, roll the journal back and make its own: that
     /// one is gone then, and what the program has written stays half done if it
     /// is killed before it commits.
-    fn replace_hot(db: &File, at: &Path, journal: &File, was: std::time::SystemTime) -> std::result::Result<bool, i32> {
+    fn exchange(db: &File, at: &Path, journal: &File, was: std::time::SystemTime) -> std::result::Result<bool, i32> {
         let base = database(at);
         let link = with(&base, LINK);
         let ours = db.metadata().map(|md| Id::of(&md));
@@ -1169,7 +1156,7 @@ pub(super) mod foreign {
         static STEP: std::cell::RefCell<Option<Step>> = const { std::cell::RefCell::new(None) };
     }
 
-    /// Whether the folder was left by a crash in `replace_hot`: nobody relies on
+    /// Whether the folder was left by a crash in `exchange`: nobody relies on
     /// it, and it has nothing but names of the journal, and older ones of the
     /// same database, `ours`. Then it is removed.
     fn is_left(p: &Path, journal: &File, ours: Option<&Id>) -> bool {
@@ -1329,7 +1316,7 @@ pub(super) mod foreign {
                 database_of(&p, 1);
                 let md = std::fs::metadata(&p).unwrap();
                 assert_ne!(Id::of(&md), first);
-                for end in [JOURNAL, ASIDE, LINK, &format!("{FOLDER}0")] {
+                for end in [JOURNAL, LINK, &format!("{FOLDER}0")] {
                     std::fs::write(with(&p, end), HOT).unwrap();
                     std::fs::remove_file(with(&p, end)).unwrap();
                 }
@@ -1664,25 +1651,25 @@ pub(super) mod foreign {
                 let ino = std::fs::metadata(&at).unwrap().ino();
                 let is_there = || (std::fs::metadata(&at).unwrap().ino(), names(&d.0).len()) == (ino, 2);
                 let c = c_locks(&a, nix::libc::F_WRLCK);
-                assert_eq!(replace_hot(&db, &at, &open(&at), was), Err(abi::EAGAIN));
+                assert_eq!(exchange(&db, &at, &open(&at), was), Err(abi::EAGAIN));
                 assert!(is_there());
-                assert_eq!(replace_cold(&db, &at, &open(&at)), Err(abi::EAGAIN));
+                assert_eq!(replace_cold(&db, &at, &open(&at), was), Err(abi::EAGAIN));
                 assert!(is_there());
                 // (it was here and has gone: it has written the database)
                 drop(c);
                 std::thread::sleep(std::time::Duration::from_millis(30));
                 database_of(&a, 9);
-                assert_eq!(replace_hot(&db, &at, &open(&at), was), Err(abi::EAGAIN));
+                assert_eq!(exchange(&db, &at, &open(&at), was), Err(abi::EAGAIN));
                 assert!(is_there());
                 // (it was killed, and has left a journal where a cold one was)
-                assert_eq!(replace_cold(&db, &at, &open(&at)), Ok(true));
+                assert!(matches!(replace_cold(&db, &at, &open(&at), was), Ok(true) | Err(abi::EAGAIN)));
                 assert!(is_there());
                 // (it has removed the journal, and made one)
                 let old = open(&at);
                 std::fs::remove_file(&at).unwrap();
                 std::fs::write(&at, HOT).unwrap();
                 let ino = std::fs::metadata(&at).unwrap().ino();
-                assert_eq!(replace_hot(&db, &at, &old, was), Ok(true));
+                assert_eq!(exchange(&db, &at, &old, was), Ok(true));
                 assert_eq!((std::fs::metadata(&at).unwrap().ino(), names(&d.0).len()), (ino, 2));
                 // (`back` takes no name that somebody has by now)
                 std::fs::write(d.0.join("x"), "old").unwrap();
@@ -1724,7 +1711,7 @@ pub(super) mod foreign {
                     let (seen, c) = (Rc::new(RefCell::new(Vec::new())), Rc::new(RefCell::new(None)));
                     let (to, lock, p, db) = (seen.clone(), c.clone(), at.clone(), a.clone());
                     let steps = move |step: &str| {
-                        if step.starts_with("take") {
+                        if step.starts_with("take") || step.starts_with("replace") {
                             return;
                         }
                         // (after the exchange it is the folder)
@@ -1755,10 +1742,15 @@ pub(super) mod foreign {
                             assert_eq!((std::fs::read(&at).unwrap(), md.ino(), md.mode()), (HOT.to_vec(), was.ino(), was.mode()));
                             std::fs::remove_file(&at).unwrap();
                         }
+                        // (exchanged as one that is needed, if any program opens it)
+                        (false, true) if all => {
+                            assert_eq!(r.err(), Some(abi::EAGAIN));
+                            std::fs::remove_file(&at).unwrap();
+                        }
                         _ => {
                             assert!(seen.borrow().iter().all(|s| all || s == "cold: barred, permission denied"), "{seen:?}");
                             let g = r.unwrap().unwrap();
-                            assert!(g.journal.is_none() && !g.linked);
+                            assert!(all || g.journal.is_none() && !g.linked);
                             g.give_back(&open(&a));
                         }
                     }
@@ -1805,6 +1797,34 @@ pub(super) mod foreign {
                 assert_eq!(names(&d.0), ["a"]);
             }
 
+            /// While a cold journal is looked at, its program ends its transaction
+            /// and begins the next: the journal at the name is another one, and
+            /// live, and stays.
+            #[test]
+            fn the_next_journal_is_not_taken_for_the_last() {
+                let d = dir("next");
+                let (a, at) = (d.0.join("a"), d.0.join("a-journal"));
+                for (last, when) in [(HOT, "replace: open"), (&[0; 28][..], "replace: open"), (&[0; 28], "cold: barred")] {
+                    std::fs::write(&at, last).unwrap();
+                    let c = std::rc::Rc::new(std::cell::RefCell::new(None));
+                    let (lock, p, db) = (c.clone(), at.clone(), a.clone());
+                    let next = move |step: &str| {
+                        if step == when && lock.borrow().is_none() {
+                            let c = c_locks(&db, nix::libc::F_WRLCK);
+                            std::fs::remove_file(&p).unwrap();
+                            std::fs::write(&p, [HOT, b"next"].concat()).unwrap();
+                            *lock.borrow_mut() = Some((c, std::fs::metadata(&p).unwrap().ino()));
+                        }
+                    };
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    let r = at_steps(next, || take(&a, false));
+                    let ino = c.take().unwrap().1;
+                    assert_eq!((r.err(), std::fs::metadata(&at).unwrap().ino()), (Some(abi::EAGAIN), ino), "{when}");
+                    assert_eq!(names(&d.0), ["a", "a-journal"]);
+                    std::fs::remove_file(&at).unwrap();
+                }
+            }
+
             /// A process was killed as it took a journal over, and nobody can
             /// open that: the next one can, but not one that only reads.
             #[test]
@@ -1840,14 +1860,14 @@ pub(super) mod foreign {
                 for (alone, cold) in [(false, &b""[..]), (true, &[0; 512]), (false, &[0; 512])] {
                     std::fs::write(&at, cold).unwrap();
                     let g = some(&a, alone);
-                    assert!(at.is_dir() && !g.linked && g.journal.is_none());
+                    assert!(at.is_dir() && (opens_all(&d.0) || !g.linked && g.journal.is_none()));
                     g.give_back(&open(&a));
                     assert_eq!(names(&d.0), ["a"]);
                 }
                 // (that of a database without pages, whatever it says)
                 std::fs::write(&a, "").unwrap();
                 std::fs::write(&at, HOT).unwrap();
-                assert!(some(&a, false).journal.is_none());
+                assert!(some(&a, false).journal.is_none() || opens_all(&d.0));
             }
 
             /// What versions 0.2.23 to 0.2.25 left.

@@ -234,8 +234,7 @@ things under one name are kept apart or are an error too. The gate
   journal of a program that comes in between, rolls back, and begins a
   transaction is gone, and if it is killed before it commits, what it had
   written of that transaction stays in the database, which may be damaged. The
-  same is so of a journal kept for the next transaction (`journal_mode=PERSIST`),
-  which is set aside there for a moment. A program that has come and gone is known
+  same is so on a file system without permissions, as FAT. A program that has come and gone is known
   by the time at which the database was written, where the file system's clock is
   as fine as it seems (parts of a second, else two seconds). Where the system
   cannot be asked for locks, as no descriptor is left, nobody goes on, and it is
