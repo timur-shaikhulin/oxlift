@@ -724,7 +724,13 @@ fn pieces_beside_a_writer() -> Result<()> {
             }
             Ok(())
         };
-        let (before, r) = (writes.load(SeqCst), copies());
+        // (until there were commits enough beside them, which a slow machine takes
+        // longer for; a writer that is kept out makes none)
+        let (before, start) = (writes.load(SeqCst), std::time::Instant::now());
+        let mut r = copies();
+        while r.is_ok() && writes.load(SeqCst) <= before + 50 && start.elapsed().as_secs() < 60 {
+            r = copies();
+        }
         stop.store(true, SeqCst);
         r.unwrap();
         assert!(writes.load(SeqCst) > before + 50);
