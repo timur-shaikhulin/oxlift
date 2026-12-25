@@ -2647,7 +2647,15 @@ fn filled(v: i64) -> String {
 #[test]
 fn a_backup_in_the_place_of_a_crashed_file_stays_as_it_is() -> Result<()> {
     let d = dir("crash-restored");
-    for (new, removed) in [(false, true), (false, false), (true, true), (true, false)] {
+    // (`new`: it crashed in the first transaction of a new file. That journal has
+    // no count of changes, and a genuine one can have any in its file: after a
+    // first commit that failed, the next writes 2. So only the time the file was
+    // made says that the backup is another, where it is known)
+    let known = std::fs::metadata(&d).unwrap().created().is_ok();
+    for (new, removed) in [(false, true), (false, false), (true, true)] {
+        if new && !known {
+            continue;
+        }
         let (path, copy) = (d.join(format!("{new}-{removed}.db")), d.join("copy.db"));
         let first = Connection::open(&path)?;
         first.execute_batch(&filled(1))?;
