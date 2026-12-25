@@ -461,3 +461,29 @@ fn an_array_scanned_again() {
     drop(s);
     assert_eq!(std::rc::Rc::strong_count(&values), 1);
 }
+
+/// A commit refused after `OR FAIL` stopped the statement: the message is
+/// still the first error's, also with a program's own busy handler.
+#[cfg(feature = "hooks")]
+#[test]
+fn a_refused_commit_keeps_the_first_message() {
+    let d = Folder::new("refused");
+    let mut c = Connection::open(d.0.join("a.db")).unwrap();
+    c.execute_batch("CREATE TABLE t(a UNIQUE); INSERT INTO t VALUES(1)").unwrap();
+    c.busy_handler(Some(|_| false)).unwrap();
+    c.commit_hook(Some(|| true)).unwrap();
+    let sql = "INSERT OR FAIL INTO t VALUES(2), (1)";
+    let message = Some("UNIQUE constraint failed: t.a");
+    let e = c.execute(sql, []).unwrap_err();
+    assert_eq!(failure(&e), (ErrorCode::ConstraintViolation, 531, message));
+    let e = c.prepare(sql).unwrap().execute([]).unwrap_err();
+    assert_eq!(failure(&e), (ErrorCode::ConstraintViolation, 531, message));
+    c.commit_hook(None::<fn() -> bool>).unwrap();
+    assert_eq!(c.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+
+    // (a foreign key the commit finds broken has a message of its own)
+    c.execute_batch("PRAGMA foreign_keys = 1; CREATE TABLE p(a PRIMARY KEY); CREATE TABLE u(a UNIQUE, b REFERENCES p)").unwrap();
+    c.execute("INSERT INTO u VALUES(1, NULL)", []).unwrap();
+    let e = c.execute("INSERT OR FAIL INTO u VALUES(2, 9), (1, NULL)", []).unwrap_err();
+    assert_eq!(failure(&e), (ErrorCode::ConstraintViolation, 787, Some("FOREIGN KEY constraint failed")));
+}
