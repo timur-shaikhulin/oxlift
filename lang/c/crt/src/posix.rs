@@ -488,11 +488,14 @@ pub(super) mod foreign {
     /// Whether SQLite takes the journal for one to be rolled back: something is
     /// at its start. (Not known: it does.)
     fn is_hot(p: &Path) -> bool {
-        let mut b = [0];
-        match File::open(p).and_then(|mut f| f.read(&mut b)) {
-            Ok(n) => n > 0 && b[0] != 0,
+        match File::open(p) {
+            Ok(f) => is_hot_file(&f),
             Err(e) => e.kind() != ErrorKind::NotFound,
         }
+    }
+    fn is_hot_file(f: &File) -> bool {
+        let mut b = [0];
+        f.read_at(&mut b, 0).map_or(true, |n| n > 0 && b[0] != 0)
     }
 
     /// SQLite in C gives what it opened as the journal and finds empty the mode
@@ -515,6 +518,14 @@ pub(super) mod foreign {
         let mut r = f();
         for _ in 0..5 {
             let denied = r.as_ref().is_err_and(|e| e.kind() == ErrorKind::PermissionDenied);
+            // (a journal of a process that was killed as it took it over: who
+            // does that has the database locked)
+            if denied && p.as_os_str().as_bytes().ends_with(JOURNAL.as_bytes())
+                && File::open(database(p)).is_ok_and(|db| db.try_lock().is_ok() && unbar(p, &db))
+            {
+                r = f();
+                continue;
+            }
             let guard = p.parent().filter(|d| denied && d.as_os_str().as_bytes().ends_with(JOURNAL.as_bytes()));
             if guard.is_none_or(|d| File::open(d).and_then(|d| enter(&d)).is_err()) {
                 break;
@@ -552,6 +563,8 @@ pub(super) mod foreign {
             let p = at.join(e);
             let Some(name) = Name::parse(e) else { continue };
             let own = name.db == is.db;
+            // (in the folder nobody is at work with it any more)
+            unbar(&p, db);
             match is_hot(&p) {
                 _ if !own && !named => {}
                 true if own || name.came_along(&is) => hot.push((name.fits(&is), own, p)),
@@ -619,13 +632,21 @@ pub(super) mod foreign {
         std::fs::read_link(at).is_ok_and(|to| to.as_os_str() == OLD)
     }
 
-    /// Whether the name is a link that has taken a journal's place (`hot`).
-    fn is_link(at: &Path) -> bool {
+    /// The folder to which the name is a link that has taken a journal's place
+    /// (`replace_hot`). None: it is another link. An error: it is none (now).
+    fn linked_to(at: &Path) -> Result<Option<PathBuf>> {
         let digit = |b: &[u8]| b.last().is_some_and(u8::is_ascii_digit) && b[..b.len() - 1].ends_with(FOLDER.as_bytes());
-        std::fs::read_link(at).is_ok_and(|to| to.parent() == Some(Path::new("")) && digit(to.as_os_str().as_bytes()))
+        let to = std::fs::read_link(at)?;
+        Ok((to.parent() == Some(Path::new("")) && digit(to.as_os_str().as_bytes())).then(|| at.with_file_name(to)))
+    }
+    #[cfg(feature = "byte_range_locks")]
+    fn is_link(at: &Path) -> bool {
+        linked_to(at).is_ok_and(|to| to.is_some())
     }
 
-    /// The journal of an older version gets its name back, or the link goes.
+    /// The journal of an older version gets its name back, in one step, or the
+    /// link goes. (That was looked at right before. A program in C can open
+    /// neither, and removes the link of a database without pages only.)
     fn old_goes(at: &Path) {
         if std::fs::rename(with(at, OLD_OWN), at).is_err() {
             let _ = std::fs::remove_file(at);
@@ -675,7 +696,7 @@ pub(super) mod foreign {
                     Err(e) if e.kind() == ErrorKind::AlreadyExists => false,
                     Err(_) => return Ok(None),
                 };
-                let mut linked = false;
+                let (mut linked, mut link) = (false, None);
                 if !new {
                     let Ok(is) = std::fs::symlink_metadata(at) else { continue };
                     if is.is_file() {
@@ -694,16 +715,32 @@ pub(super) mod foreign {
                         continue;
                     }
                     // (somebody else's: a pipe is not to be opened)
-                    if linked && !is_link(at) || !linked && !is.is_dir() {
+                    if !linked && !is.is_dir() {
                         return Ok(None);
                     }
+                    if linked {
+                        // (an error: it was changed since)
+                        match linked_to(at) {
+                            Ok(Some(folder)) => link = Some(folder),
+                            Ok(None) => return Ok(None),
+                            Err(_) => continue,
+                        }
+                    }
+                    step("take: found");
                 }
                 let folder = match File::open(at) {
                     Ok(f) => f,
                     Err(e) if e.kind() == ErrorKind::NotFound => {
-                        if linked && std::fs::symlink_metadata(at).is_ok() {
-                            // (its folder is gone)
-                            let _ = std::fs::remove_file(at);
+                        // The link's folder is gone: it is made again. Never is
+                        // the name removed for that: it may be the journal of a
+                        // program by now, which came as another process of this
+                        // library's had just given the guard back.
+                        step("take: gone");
+                        if let Some(folder) = link
+                            && std::fs::create_dir(&folder).is_ok()
+                            && linked_to(at).ok().flatten() != Some(folder.clone())
+                        {
+                            let _ = std::fs::remove_dir(&folder);
                         }
                         continue;
                     }
@@ -853,6 +890,11 @@ pub(super) mod foreign {
                     if std::fs::read_dir(&p).ok()?.next().is_some() {
                         return None;
                     }
+                    // (looked at right before: a program in C removes the link
+                    // of a database without pages, and its journal is there then)
+                    if linked_to(&at).ok()?.as_ref() != Some(&p) {
+                        return None;
+                    }
                     std::fs::remove_file(&at).ok()?;
                 }
                 std::fs::remove_dir(&p).ok()
@@ -893,7 +935,8 @@ pub(super) mod foreign {
         let journal = match o.read(true).custom_flags(abi::host::O_NOFOLLOW).open(at) {
             Ok(f) => f,
             Err(e) if matches!(abi::errno_from_io(&e), abi::ENOENT | abi::ELOOP) => return Ok(true),
-            Err(e) if e.kind() == ErrorKind::PermissionDenied => return Ok(false),
+            // (`alone`: nobody else is at work with it)
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => return Ok(alone && unbar(at, db)),
             Err(e) => return Err(abi::errno_from_io(&e)),
         };
         // (of this library's processes one at a time)
@@ -903,7 +946,7 @@ pub(super) mod foreign {
         match is_needed(at, db) {
             true if !alone => Ok(false),
             true => replace_hot(db, at, &journal, was),
-            false => replace_cold(db, at),
+            false => replace_cold(db, at, &journal),
         }
     }
 
@@ -925,15 +968,74 @@ pub(super) mod foreign {
     /// Whether the journal is to be rolled back into the database. (One without
     /// pages needs none: SQLite removes it.)
     fn is_needed(p: &Path, db: &File) -> bool {
-        is_hot(p) && !db.metadata().is_ok_and(|md| md.len() == 0)
+        is_hot(p) && has_pages(db)
+    }
+    fn has_pages(db: &File) -> bool {
+        !db.metadata().is_ok_and(|md| md.len() == 0)
+    }
+
+    /// A journal nobody can open: SQLite takes one like that for one that is to
+    /// be rolled back, cannot, and gives up, before it reads the database,
+    /// changes it, or removes the journal. So no program that comes now does
+    /// anything to the journal or makes another one in its place; one that has
+    /// it open has a lock on the database (`locks`). Root's programs open it all
+    /// the same, and nobody but its owner can do that to a journal.
+    struct Barred<'a> {
+        journal: &'a File,
+        mode: u32,
+        /// it is so for programs like this one
+        holds: bool,
+    }
+
+    impl Barred<'_> {
+        fn new<'a>(journal: &'a File, at: &Path) -> Result<Barred<'a>> {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = journal.metadata()?.mode() & 0o7777;
+            let is_set = journal.set_permissions(std::fs::Permissions::from_mode(0)).is_ok();
+            let holds = is_set && File::open(at).is_err_and(|e| e.kind() == ErrorKind::PermissionDenied);
+            Ok(Barred { journal, mode, holds })
+        }
+    }
+
+    impl Drop for Barred<'_> {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = self.journal.set_permissions(std::fs::Permissions::from_mode(self.mode));
+        }
+    }
+
+    /// A journal of `db` that a process left `Barred` when it was killed can be
+    /// opened again. Only by who is certain that none is at work with it.
+    fn unbar(p: &Path, db: &File) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        let is = std::fs::symlink_metadata(p).is_ok_and(|md| md.is_file() && md.mode() & 0o777 == 0);
+        let Ok(md) = db.metadata() else { return false };
+        is && std::fs::set_permissions(p, std::fs::Permissions::from_mode(md.mode() & 0o666)).is_ok()
     }
 
     /// `replace` for a journal without which nothing is lost: it is removed.
-    fn replace_cold(db: &File, at: &Path) -> std::result::Result<bool, i32> {
+    fn replace_cold(db: &File, at: &Path, journal: &File) -> std::result::Result<bool, i32> {
+        let Ok(barred) = Barred::new(journal, at) else { return Ok(true) };
+        step("cold: barred");
+        if barred.holds {
+            if locks(db, true) {
+                return Err(abi::EAGAIN);
+            }
+            // (one that is gone by now may have used it: then it is not cold any
+            // more, or not there, and is looked at anew)
+            if !(is_hot_file(journal) && has_pages(db)) && journal.metadata().is_ok_and(|md| is_same(at, &md)) {
+                let _ = std::fs::remove_file(at);
+            }
+            return Ok(true);
+        }
+        drop(barred);
+        // Not certain: a program may open it. So it is set aside first, and gets
+        // its name back if one has.
         let aside = with(&database(at), ASIDE);
         if let Err(e) = std::fs::rename(at, &aside) {
             return Ok(e.kind() == ErrorKind::NotFound);
         }
+        step("cold: aside");
         let made = std::fs::create_dir(at).is_ok();
         if locks(db, true) || is_needed(&aside, db) {
             // (a program came meanwhile, and may have opened it for its own; or
@@ -941,6 +1043,7 @@ pub(super) mod foreign {
             if made {
                 let _ = std::fs::remove_dir(at);
             }
+            step("cold: free");
             back(&aside, at);
             return Err(abi::EAGAIN);
         }
@@ -959,6 +1062,13 @@ pub(super) mod foreign {
     /// `replace` for a journal that is to be rolled back: a link to a folder
     /// that has it takes its place in one step. Where there are no links
     /// SQLite rolls it back where it is, and the guard is made after that.
+    ///
+    /// The rename that does it takes the place of whatever has the name then.
+    /// That is the journal, as long as it is `Barred`. Where that does not hold
+    /// (a program of root's, a journal of another user's) a program may, between
+    /// the last look and the rename, roll the journal back and make its own: that
+    /// one is gone then, and what the program has written stays half done if it
+    /// is killed before it commits.
     fn replace_hot(db: &File, at: &Path, journal: &File, was: std::time::SystemTime) -> std::result::Result<bool, i32> {
         let base = database(at);
         let link = with(&base, LINK);
@@ -983,33 +1093,62 @@ pub(super) mod foreign {
             .and_then(|()| std::os::unix::fs::symlink(folder.file_name().unwrap_or_default(), &link))
             .and_then(|()| std::fs::File::open(&folder)?.sync_all())
             .and_then(|()| sync_beside(at));
-        // (that took a while)
+        // (that took a while. First nobody can come any more, then it is looked
+        // who has: until the end of this function)
+        let _barred = Barred::new(journal, at);
+        step("hot: barred");
+        let came = || locks(db, true) || stamp(db) != Some(was);
+        let before = came();
         let is_it = journal.metadata().is_ok_and(|md| is_same(at, &md));
-        let done = ready.is_ok() && is_it && std::fs::rename(&link, at).is_ok();
-        let came = done && (locks(db, true) || stamp(db) != Some(was));
-        if came {
+        step("hot: looked");
+        let done = ready.is_ok() && !before && is_it && std::fs::rename(&link, at).is_ok();
+        step("hot: done");
+        let after = done && came();
+        if after {
             // It is as it was, but not if the program had removed the journal
-            // before the link took its name (that changes both files' times);
-            // and what the program made there since is its.
+            // before the link took its name (that changes both files' times).
             let time = |md: Metadata| (md.ctime(), md.ctime_nsec());
             let gone = match (journal.metadata(), std::fs::symlink_metadata(at)) {
                 (Ok(j), Ok(l)) => l.is_symlink() && time(j) < time(l),
                 _ => false,
             };
-            if std::fs::rename(at, &link).is_ok() {
-                let is_link = std::fs::read_link(&link).is_ok_and(|to| Some(to.as_os_str()) == folder.file_name());
-                match is_link {
-                    true if gone => {}
-                    true => back(&own, at),
-                    false => back(&link, at),
-                }
-            }
+            undo(at, &own, &folder, gone);
+            step("hot: undone");
         }
-        if came || !done {
+        if after || !done {
             let _ = (std::fs::remove_file(&link), std::fs::remove_file(&own), std::fs::remove_dir(&folder));
         }
         let _ = sync_beside(at);
-        if came { Err(abi::EAGAIN) } else { Ok(done || ready.is_ok() && !is_it) }
+        if before && is_it || after { Err(abi::EAGAIN) } else { Ok(done || ready.is_ok() && !is_it) }
+    }
+
+    /// The journal, `own` in the `folder`, takes the place of the link at `at`
+    /// again, in one step: at no moment is there none, for which a program would
+    /// take the database, half written, for a whole one. If it is `gone`, rolled
+    /// back by who had it, the link goes. (What has the name is looked at right
+    /// before: somebody may have made something there. A program in C removes the
+    /// link of a database without pages only.)
+    fn undo(at: &Path, own: &Path, folder: &Path, gone: bool) {
+        match std::fs::read_link(at).is_ok_and(|to| Some(to.as_os_str()) == folder.file_name()) {
+            true if gone => drop(std::fs::remove_file(at)),
+            true => drop(std::fs::rename(own, at)),
+            false if gone => {}
+            false => back(own, at),
+        }
+    }
+
+    /// The tests do something here, between two steps.
+    #[cfg(not(test))]
+    fn step(_: &str) {}
+    #[cfg(test)]
+    fn step(at: &str) {
+        STEP.with_borrow_mut(|f| f.as_mut().map(|f| f(at)));
+    }
+    #[cfg(test)]
+    type Step = Box<dyn FnMut(&str)>;
+    #[cfg(test)]
+    thread_local! {
+        static STEP: std::cell::RefCell<Option<Step>> = const { std::cell::RefCell::new(None) };
     }
 
     /// Whether the folder was left by a crash in `replace_hot`: nobody relies on
@@ -1509,7 +1648,7 @@ pub(super) mod foreign {
                 let c = c_locks(&a, nix::libc::F_WRLCK);
                 assert_eq!(replace_hot(&db, &at, &open(&at), was), Err(abi::EAGAIN));
                 assert!(is_there());
-                assert_eq!(replace_cold(&db, &at), Err(abi::EAGAIN));
+                assert_eq!(replace_cold(&db, &at, &open(&at)), Err(abi::EAGAIN));
                 assert!(is_there());
                 // (it was here and has gone: it has written the database)
                 drop(c);
@@ -1518,7 +1657,7 @@ pub(super) mod foreign {
                 assert_eq!(replace_hot(&db, &at, &open(&at), was), Err(abi::EAGAIN));
                 assert!(is_there());
                 // (it was killed, and has left a journal where a cold one was)
-                assert_eq!(replace_cold(&db, &at), Err(abi::EAGAIN));
+                assert_eq!(replace_cold(&db, &at, &open(&at)), Ok(true));
                 assert!(is_there());
                 // (it has removed the journal, and made one)
                 let old = open(&at);
@@ -1531,6 +1670,147 @@ pub(super) mod foreign {
                 std::fs::write(d.0.join("x"), "old").unwrap();
                 back(&d.0.join("x"), &at);
                 assert_eq!((std::fs::metadata(&at).unwrap().ino(), names(&d.0).len()), (ino, 2));
+            }
+
+            /// Does `f` at each step of `g` (`step`).
+            fn at_steps<T>(f: impl FnMut(&str) + 'static, g: impl FnOnce() -> T) -> T {
+                STEP.set(Some(Box::new(f)));
+                let r = g();
+                STEP.set(None);
+                r
+            }
+            /// Whether this process opens any file (root's does).
+            fn opens_all(d: &Path) -> bool {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::write(d.join("no"), "").unwrap();
+                std::fs::set_permissions(d.join("no"), std::fs::Permissions::from_mode(0)).unwrap();
+                let r = File::open(d.join("no")).is_ok();
+                std::fs::remove_file(d.join("no")).unwrap();
+                r
+            }
+
+            /// While a journal is taken over it is there at each step, and no
+            /// program that comes can open it, and so none makes its own in its
+            /// place, which would be lost: until it is where it was, or in the
+            /// guard.
+            #[test]
+            fn nobody_opens_a_journal_that_is_taken_over() {
+                use std::cell::RefCell;
+                use std::rc::Rc;
+                let d = dir("c-barred");
+                let (a, at) = (d.0.join("a"), d.0.join("a-journal"));
+                let all = opens_all(&d.0);
+                for (journal, comes) in [(HOT, false), (HOT, true), (&[0; 512][..], false), (&[0; 512][..], true)] {
+                    std::fs::write(&at, journal).unwrap();
+                    let was = std::fs::metadata(&at).unwrap();
+                    let (seen, c) = (Rc::new(RefCell::new(Vec::new())), Rc::new(RefCell::new(None)));
+                    let (to, lock, p, db) = (seen.clone(), c.clone(), at.clone(), a.clone());
+                    let steps = move |step: &str| {
+                        if step.starts_with("take") {
+                            return;
+                        }
+                        // (after the exchange it is the folder)
+                        let is = File::open(&p).map_or_else(|e| e.kind().to_string(), |f| if f.metadata().unwrap().is_dir() { "folder" } else { "open" }.into());
+                        to.borrow_mut().push(format!("{step}, {is}"));
+                        // a program that got a lock, as the last look has been
+                        if comes && step == "hot: looked" {
+                            *lock.borrow_mut() = Some(c_locks(&db, nix::libc::F_RDLCK));
+                        }
+                    };
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    let r = at_steps(steps, || take(&a, true));
+                    let closed = if all { "open" } else { "permission denied" };
+                    let hot = [("barred", closed), ("looked", closed), ("done", "folder"), ("undone", closed)].map(|(s, is)| format!("hot: {s}, {is}"));
+                    match (journal == HOT, comes) {
+                        (true, false) => {
+                            assert_eq!(*seen.borrow(), hot[..3]);
+                            let g = r.unwrap().unwrap();
+                            let p = g.journal.clone().unwrap();
+                            assert_eq!((std::fs::read(&p).unwrap(), std::fs::metadata(&p).unwrap().mode()), (HOT.to_vec(), was.mode()));
+                            std::fs::remove_file(p).unwrap();
+                            g.give_back(&open(&a));
+                        }
+                        (true, true) => {
+                            assert_eq!(*seen.borrow(), hot);
+                            assert_eq!(r.err(), Some(abi::EAGAIN));
+                            let md = std::fs::metadata(&at).unwrap();
+                            assert_eq!((std::fs::read(&at).unwrap(), md.ino(), md.mode()), (HOT.to_vec(), was.ino(), was.mode()));
+                            std::fs::remove_file(&at).unwrap();
+                        }
+                        _ => {
+                            assert!(seen.borrow().iter().all(|s| all || s == "cold: barred, permission denied"), "{seen:?}");
+                            let g = r.unwrap().unwrap();
+                            assert!(g.journal.is_none() && !g.linked);
+                            g.give_back(&open(&a));
+                        }
+                    }
+                    c.take();
+                    assert_eq!(names(&d.0), ["a"]);
+                }
+            }
+
+            /// The guard is a link, and is given back by another process while
+            /// this one takes it: a program in C may have its journal there then,
+            /// at any step, and keeps it.
+            #[test]
+            fn a_journal_in_the_place_of_a_link_is_left() {
+                let d = dir("link-gone");
+                let (a, at, folder) = (d.0.join("a"), d.0.join("a-journal"), d.0.join("a-ox-jrn0"));
+                for when in ["take: found", "take: gone"] {
+                    std::os::unix::fs::symlink("a-ox-jrn0", &at).unwrap();
+                    if when == "take: found" {
+                        std::fs::create_dir(&folder).unwrap();
+                    }
+                    let (p, f, db) = (at.clone(), folder.clone(), a.clone());
+                    let c = std::rc::Rc::new(std::cell::RefCell::new(None));
+                    let lock = c.clone();
+                    let comes = move |step: &str| {
+                        if step == when && lock.borrow().is_none() {
+                            std::fs::remove_file(&p).unwrap();
+                            let _ = std::fs::remove_dir(&f);
+                            *lock.borrow_mut() = Some(c_locks(&db, nix::libc::F_WRLCK));
+                            std::fs::write(&p, HOT).unwrap();
+                        }
+                    };
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    let r = at_steps(comes, || take(&a, false));
+                    assert!(c.borrow().is_some(), "{when}");
+                    assert_eq!((r.err(), std::fs::read(&at).ok()), (Some(abi::EAGAIN), Some(HOT.to_vec())), "{when}");
+                    assert_eq!(names(&d.0), ["a", "a-journal"]);
+                    std::fs::remove_file(&at).unwrap();
+                }
+                // (nobody has it: the folder is made again)
+                std::os::unix::fs::symlink("a-ox-jrn0", &at).unwrap();
+                let g = some(&a, false);
+                assert!(g.linked && folder.is_dir());
+                g.give_back(&open(&a));
+                assert_eq!(names(&d.0), ["a"]);
+            }
+
+            /// A process was killed as it took a journal over, and nobody can
+            /// open that: the next one can, but not one that only reads.
+            #[test]
+            fn a_journal_left_barred_is_opened_again() {
+                use std::os::unix::fs::PermissionsExt;
+                let d = dir("left-barred");
+                let (a, at) = (d.0.join("a"), d.0.join("a-journal"));
+                let bar = |p: &Path| std::fs::set_permissions(p, std::fs::Permissions::from_mode(0)).unwrap();
+                std::fs::write(&at, HOT).unwrap();
+                bar(&at);
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                assert!(take(&a, false).unwrap().is_none() && at.is_file());
+                // (before the exchange, and after it)
+                for _ in 0..2 {
+                    let g = some(&a, true);
+                    let p = g.journal.clone().unwrap();
+                    assert_eq!(std::fs::read(&p).unwrap(), HOT);
+                    bar(&p);
+                    g.give_back(&open(&a));
+                }
+                let g = some(&a, true);
+                std::fs::remove_file(g.journal.as_ref().unwrap()).unwrap();
+                g.give_back(&open(&a));
+                assert_eq!(names(&d.0), ["a"]);
             }
 
             /// A journal that a program keeps for its next transaction is in
@@ -1605,6 +1885,28 @@ pub(super) mod foreign {
                     g.give_back(&open(&a));
                 }
             }
+        }
+
+        /// The other build finds a journal that was left as it was taken over.
+        #[cfg(feature = "byte_range_locks")]
+        #[test]
+        fn a_journal_left_barred_is_opened() {
+            use std::os::unix::fs::PermissionsExt;
+            let d = dir("way-barred");
+            let (a, at) = (d.0.join("a"), d.0.join("a-journal"));
+            let journal = || {
+                std::fs::write(&at, HOT).unwrap();
+                std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0)).unwrap();
+            };
+            journal();
+            assert_eq!(entered(&at, || std::fs::read(&at)).unwrap(), HOT);
+            std::fs::remove_file(&at).unwrap();
+            journal();
+            // (one is at work with it)
+            let f = open(&a);
+            f.try_lock().unwrap();
+            let r = entered(&at, || std::fs::read(&at));
+            assert!(r.is_err() || std::fs::metadata(&at).unwrap().mode() & 0o777 == 0);
         }
 
         /// The other build finds a guard: who relies on it is not disturbed,

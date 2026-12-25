@@ -219,12 +219,25 @@ things under one name are kept apart or are an error too. The gate
   left is taken into such a folder in one step, by a link that is renamed over
   the journal (`app.db-journal` leads to the folder `app.db-ox-jrn0` then); what
   has `-ox-` in its name so and nothing leads to was left by a crash in that step,
-  and nobody needs it. A program that comes and is gone again while a journal is
-  taken over is known by the time at which the database was written, where the
-  file system's clock is as fine as it seems (parts of a second, else two
-  seconds). What is left are the two system calls from the last look at that
-  journal to the rename: the journal of a program that comes in between, rolls
-  back, begins a transaction and is killed in it is lost. Not seen, so not to be shared without the feature, is a program in
+  and nobody needs it. While that is done the journal has no permissions at
+  all: C takes a journal it cannot open for one to be rolled back, and gives up
+  before it reads the database or touches the journal ("unable to open database
+  file"). So from the last look at the locks and at the journal to the rename
+  nobody can roll it back, nor make another one in its place, which the rename
+  would destroy. If the exchange is undone, since a program was seen, the
+  journal is renamed over the link, so it is there at every moment. A process
+  that is killed in between leaves a journal without permissions, which the
+  next one of this library's that may write the database gives back.
+  That holds for all but programs of root's, which open any file, and
+  journals of another user's, whose permissions only that user can change. What
+  is left there are the two system calls from the last look to the rename: the
+  journal of a program that comes in between, rolls back, and begins a
+  transaction is gone, and if it is killed before it commits, what it had
+  written of that transaction stays in the database, which may be damaged. The
+  same is so of a journal kept for the next transaction (`journal_mode=PERSIST`),
+  which is set aside there for a moment. A program that has come and gone is known
+  by the time at which the database was written, where the file system's clock is
+  as fine as it seems (parts of a second, else two seconds). Not seen, so not to be shared without the feature, is a program in
   another container, or on the host of one: /proc/locks has only the processes of
   one's own namespace of numbers, and a database file mounted alone has another
   folder beside it. Nothing tells such a database from one that a container keeps
