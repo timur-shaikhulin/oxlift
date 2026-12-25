@@ -748,6 +748,8 @@ pub(super) mod foreign {
 
     /// How often a guard is tried that others put and remove meanwhile.
     const TRIES: u32 = 2000;
+    /// How long one waits at most for a journal that is taken over (`Barred`).
+    const BARRED: std::time::Duration = std::time::Duration::from_millis(50);
 
     impl Guard {
         /// Puts the guard at the name `at` of the journal of `db`, or finds it
@@ -759,6 +761,7 @@ pub(super) mod foreign {
             use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
             // (who may write the database may write its journal, as in C)
             let mode = md.mode() & 0o666 | (md.mode() & 0o444) >> 2;
+            let until = std::time::Instant::now() + BARRED;
             for i in 0..TRIES {
                 if i > 20 {
                     std::thread::sleep(std::time::Duration::from_micros(100));
@@ -772,7 +775,7 @@ pub(super) mod foreign {
                 if !new {
                     let Ok(is) = std::fs::symlink_metadata(at) else { continue };
                     if is.is_file() {
-                        if !replace(db, at, alone)? {
+                        if !replace(db, at, alone, until)? {
                             return Ok(None);
                         }
                         continue;
@@ -997,7 +1000,7 @@ pub(super) mod foreign {
     /// two looks at its locks. It has written the database then, whose time of
     /// that is another one, if it was not written just before (`stamp`).
     #[cold]
-    fn replace(db: &File, at: &Path, alone: bool) -> std::result::Result<bool, i32> {
+    fn replace(db: &File, at: &Path, alone: bool, until: std::time::Instant) -> std::result::Result<bool, i32> {
         use std::os::unix::fs::OpenOptionsExt;
         let Some(was) = stamp(db) else { return Ok(true) };
         if locks(db, true)? {
@@ -1010,9 +1013,25 @@ pub(super) mod foreign {
             // `Barred`, by one that is at work with it, or was. `alone`: nobody
             // is. Else that is waited for: whoever goes on now would do so
             // without a guard, though there is to be one in a moment.
+            // (One that is `Barred` for long is so by a process that was stopped or
+            // killed: who waits for that waits as for a lock.)
             Err(e) if e.kind() == ErrorKind::PermissionDenied => {
                 step("replace: denied");
-                return Ok(if alone { unbar(at, db) } else { !std::fs::symlink_metadata(at).is_ok_and(|md| md.mode() & 0o777 != 0) });
+                if alone && unbar(at, db) {
+                    return Ok(true);
+                }
+                return match std::fs::symlink_metadata(at) {
+                    Ok(md) if md.mode() & 0o777 == 0 && !alone => {
+                        if std::time::Instant::now() > until {
+                            return Err(abi::EAGAIN);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        Ok(true)
+                    }
+                    // (it may have been given back since)
+                    Ok(_) => Ok(o.open(at).is_ok()),
+                    Err(_) => Ok(true),
+                };
             }
             Err(e) => return Err(abi::errno_from_io(&e)),
         };
@@ -1092,6 +1111,12 @@ pub(super) mod foreign {
     /// `replace` for a journal without which nothing is lost: it is removed.
     fn replace_cold(db: &File, at: &Path, journal: &File, was: std::time::SystemTime) -> std::result::Result<bool, i32> {
         let is_it = || journal.metadata().is_ok_and(|md| is_same(at, &md));
+        // (it stays where nobody may change the folder: then nothing is done to
+        // it, which others would see at each of these reads)
+        let folder = at.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        if super::plat::may(folder, abi::W_OK).is_err() {
+            return Ok(false);
+        }
         let Ok(barred) = Barred::new(journal, at) else { return Ok(true) };
         step("cold: barred");
         if !is_it() {
@@ -1113,7 +1138,7 @@ pub(super) mod foreign {
         if (is_hot_file(journal) && has_pages(db)) || !is_it() {
             return Ok(true);
         }
-        // (it stays where nobody may change the folder, say)
+        // (it stays where the system refuses it)
         Ok(std::fs::remove_file(at).map_or_else(|e| e.kind() == ErrorKind::NotFound, |()| true))
     }
 
@@ -1205,8 +1230,12 @@ pub(super) mod foreign {
     /// back by who had it, the link goes. (What has the name is looked at right
     /// before: somebody may have made something there. A program in C removes the
     /// link of a database without pages only.) Whether the folder is of no use any
-    /// more: not if the system refused it.
+    /// more: not if the system refused it. (One that is `gone` is not to be found
+    /// there: it would be rolled back once more.)
     fn undo(at: &Path, own: &Path, folder: &Path, gone: bool) -> bool {
+        if gone {
+            let _ = std::fs::remove_file(own);
+        }
         match std::fs::read_link(at).is_ok_and(|to| Some(to.as_os_str()) == folder.file_name()) {
             true if gone => std::fs::remove_file(at).is_ok(),
             true => std::fs::rename(own, at).is_ok(),
@@ -1947,7 +1976,7 @@ pub(super) mod foreign {
                 let (p, mut n) = (at.clone(), 0);
                 let other = move |step: &str| {
                     n += (step == "replace: denied") as u32;
-                    if n == 3 {
+                    if n == 1 {
                         std::fs::remove_file(&p).unwrap();
                         n += 1;
                     }
@@ -1959,6 +1988,31 @@ pub(super) mod foreign {
                 std::fs::write(&at, [0; 28]).unwrap();
                 mode(0o200);
                 assert!(take(&a, false).unwrap().is_none() && at.is_file());
+            }
+
+            /// Readers of a database in a folder that may not be changed are in
+            /// nobody's way, nor in each other's: nothing is done to the journal.
+            #[test]
+            fn readers_in_a_folder_that_may_not_be_changed() {
+                use std::os::unix::fs::PermissionsExt;
+                let d = dir("readers");
+                let (a, at) = (d.0.join("a"), d.0.join("a-journal"));
+                if opens_all(&d.0) {
+                    return;
+                }
+                std::fs::write(&at, [0; 28]).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                let mode = |m| std::fs::set_permissions(&d.0, std::fs::Permissions::from_mode(m)).unwrap();
+                mode(0o555);
+                let was = std::fs::metadata(&at).unwrap();
+                let all = std::thread::scope(|s| {
+                    let one = || (0..200).all(|_| File::open(&at).is_ok() && take(&a, false).is_ok_and(|g| g.is_none()));
+                    let all: Vec<_> = (0..4).map(|_| s.spawn(one)).collect();
+                    all.into_iter().all(|t| t.join().unwrap())
+                });
+                let is = std::fs::metadata(&at).unwrap();
+                mode(0o755);
+                assert!(all && (is.ctime(), is.ctime_nsec()) == (was.ctime(), was.ctime_nsec()));
             }
 
             /// Where the folder may not be changed a journal stays, and that is
@@ -1982,6 +2036,43 @@ pub(super) mod foreign {
                     assert_eq!(r, [Ok(true); 2]);
                     assert_eq!((std::fs::read(&at).unwrap(), std::fs::metadata(&at).unwrap().mode()), (journal.to_vec(), was));
                 }
+            }
+
+            /// Who was stopped while it took a journal over is not waited for long.
+            #[test]
+            fn a_journal_that_stays_barred() {
+                use std::os::unix::fs::PermissionsExt;
+                let d = dir("stays-barred");
+                let (a, at) = (d.0.join("a"), d.0.join("a-journal"));
+                if opens_all(&d.0) {
+                    return;
+                }
+                std::fs::write(&at, [0; 28]).unwrap();
+                std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0)).unwrap();
+                let n = std::rc::Rc::new(std::cell::Cell::new(0));
+                let looks = n.clone();
+                let r = at_steps(move |step| looks.set(looks.get() + (step == "replace: denied") as u32), || take(&a, false));
+                assert!(r.err() == Some(abi::EAGAIN) && (2..60).contains(&n.get()), "{}", n.get());
+            }
+
+            /// A journal that was rolled back meanwhile is not kept, also where the
+            /// link to it cannot be removed.
+            #[test]
+            fn a_journal_that_is_gone_is_not_found_again() {
+                use std::os::unix::fs::PermissionsExt;
+                let d = dir("gone");
+                let (at, folder) = (d.0.join("a-journal"), d.0.join("f"));
+                if opens_all(&d.0) {
+                    return;
+                }
+                std::fs::create_dir(&folder).unwrap();
+                std::fs::write(folder.join("j"), HOT).unwrap();
+                std::os::unix::fs::symlink("f", &at).unwrap();
+                let mode = |m| std::fs::set_permissions(&d.0, std::fs::Permissions::from_mode(m)).unwrap();
+                mode(0o555);
+                let needless = undo(&at, &folder.join("j"), &folder, true);
+                mode(0o755);
+                assert!(!needless && at.is_symlink() && !folder.join("j").exists());
             }
 
             /// The exchange is to be undone, and the system refuses that, or says
