@@ -3143,27 +3143,27 @@ pub(super) mod shared {
 
         /// Other programs than this library's are kept from the database as
         /// long as this process has a lock on it: the instance `owner` just got
-        /// one, to write (`first`: its first one to write) or not, its first at all
-        /// or not (`begins`). An error: it
-        /// is to give that back. Where the guard is there, only who begins to
-        /// write looks whether it still is, and there are three cases more
-        /// (`guard`).
+        /// one, to write or not, its first at all or not (`begins`), and had one to
+        /// write or not (`wrote`). An error: it is to give that back. Where the
+        /// guard is there, only who begins to write looks whether it still is, and
+        /// there are a few cases more (`guard`).
         #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
         #[inline]
-        fn keep_out(&mut self, owner: u64, begins: bool, write: bool, first: bool) -> Result<(), i32> {
+        fn keep_out(&mut self, owner: u64, begins: bool, wrote: bool, write: bool) -> Result<(), i32> {
             if write && self.outdated.contains(&owner) {
                 return Err(abi::EAGAIN);
             }
             let alone = self.writable && self.mode == super::LockMode::Exclusive;
             match &self.guard {
-                Some(g) if (g.settled || !alone) && !g.linked && (self.begun || !write) && !first => Ok(()),
-                _ => self.guard(begins, write, first, alone),
+                Some(g) if (g.settled || !alone) && !g.linked && (self.begun || !write && !begins) && write == wrote => Ok(()),
+                _ => self.guard(owner, begins, wrote, write, alone),
             }
         }
         #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
         #[cold]
-        fn guard(&mut self, begins: bool, write: bool, first: bool, alone: bool) -> Result<(), i32> {
+        fn guard(&mut self, owner: u64, begins: bool, wrote: bool, write: bool, alone: bool) -> Result<(), i32> {
             use super::foreign;
+            let first = write && !wrote;
             // (one that is a link is made anew for the next transaction: a
             // program that finds a database without pages removes it. Not sooner:
             // SQLite may have the journal open that it has just rolled back, and
@@ -3186,15 +3186,39 @@ pub(super) mod shared {
                         self.guard = None;
                         return Err(abi::EAGAIN);
                     }
-                    // (while there are no pages one that comes is not kept out
-                    // in every journal mode)
-                    if !self.begun {
-                        self.begun = self.os.metadata().is_ok_and(|md| md.len() > 0);
+                    let linked = g.linked;
+                    if wrote && !write {
+                        self.begun = self.has_pages();
+                    } else if !self.begun {
+                        return self.guard_without_pages(owner, begins, write);
                     }
-                    if write && (!self.begun || g.linked) && foreign::locks_of(self.id, true)? { Err(abi::EAGAIN) } else { Ok(()) }
+                    if write && linked && foreign::locks_of(self.id, true)? { Err(abi::EAGAIN) } else { Ok(()) }
                 }
                 None => self.guard_anew(alone),
             }
+        }
+
+        #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+        fn has_pages(&self) -> bool {
+            self.os.metadata().is_ok_and(|md| md.len() > 0)
+        }
+
+        /// `guard`, while the database had no pages when that was last looked at:
+        /// a program that comes then is not kept out in every journal mode. One
+        /// that has a lock is seen; one that has written and is gone, by the pages
+        /// (so they are looked at last): an instance that had a lock meanwhile has
+        /// read that there are none, and would write its own over them. (None of
+        /// this process's wrote them: that takes a lock nobody has another beside,
+        /// and who gives it back looks at the pages.)
+        #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+        #[cold]
+        fn guard_without_pages(&mut self, owner: u64, begins: bool, write: bool) -> Result<(), i32> {
+            let came = write && super::foreign::locks_of(self.id, true)?;
+            self.begun = self.has_pages();
+            if self.begun {
+                self.outdated = self.locks.iter().map(|r| r.owner).filter(|o| !begins || *o != owner).collect();
+            }
+            if came || self.begun && !begins { Err(abi::EAGAIN) } else { Ok(()) }
         }
 
         /// Puts the guard there, and looks for programs that began before: also
@@ -3223,6 +3247,10 @@ pub(super) mod shared {
             if self.met {
                 self.let_in();
                 return Err(known.err().unwrap_or(abi::EAGAIN));
+            }
+            // (one may have written them and gone since)
+            if !self.begun {
+                self.begun = self.has_pages();
             }
             Ok(())
         }
@@ -3993,7 +4021,7 @@ pub(super) mod shared {
                     return Ok(());
                 }
                 let write = ty == abi::F_WRLCK;
-                st.keep_out(self.owner, begins, write, write && !wrote).inspect_err(|_| {
+                st.keep_out(self.owner, begins, wrote, write).inspect_err(|_| {
                     st.set(self.owner, start, end, had.0, had.1);
                     st.lent = true;
                     st.settle(start, end, true);

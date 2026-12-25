@@ -2735,3 +2735,44 @@ fn a_transaction_after_a_rollback_has_a_journal() -> Result<()> {
     let _ = std::fs::remove_dir_all(&d);
     Ok(())
 }
+
+/// A database without pages does not keep a program in C out in every journal
+/// mode. One that has come, committed and gone while a transaction here had read
+/// that there are no pages keeps what it wrote: the transaction is refused, and
+/// the next one finds it. (Its database is copied over the file: such a program
+/// leaves neither a lock nor a journal.)
+#[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+#[test]
+fn a_commit_to_a_file_without_pages_is_not_written_over() -> Result<()> {
+    let d = dir("no-pages");
+    let theirs = d.join("theirs.db");
+    Connection::open(&theirs)?.execute_batch("CREATE TABLE theirs(x); INSERT INTO theirs VALUES (1)")?;
+    let theirs = std::fs::read(theirs).unwrap();
+    for (i, begun) in ["SELECT * FROM sqlite_schema", "CREATE TABLE mine(x)"].into_iter().enumerate() {
+        for by in ["", "?vfs=unix"] {
+            let path = d.join(format!("{i}{}.db", by.len()));
+            let db = Connection::open(format!("file:{}{by}", path.display()))?;
+            db.busy_timeout(Duration::ZERO)?;
+            db.execute_batch(&format!("BEGIN; {begun}"))?;
+            std::fs::write(&path, &theirs).unwrap();
+            let ends = db.execute_batch("CREATE TABLE IF NOT EXISTS mine(x); COMMIT");
+            assert_eq!(code(ends) & 0xff, 5, "{begun} {by}");
+            db.execute_batch("ROLLBACK")?;
+            assert_eq!(db.query_row("SELECT x FROM theirs", [], |r| r.get::<_, i64>(0))?, 1);
+            // (its own first pages are nobody else's, also while it reads on)
+            db.execute_batch("CREATE TABLE mine(x); INSERT INTO mine VALUES (1)")?;
+            drop(db);
+            let db = Connection::open(&path)?;
+            assert_eq!(db.query_row("SELECT count(*) FROM theirs, mine", [], |r| r.get::<_, i64>(0))?, 1);
+        }
+    }
+    let db = Connection::open(d.join("own.db"))?;
+    db.execute_batch("BEGIN; CREATE TABLE t(x); INSERT INTO t VALUES (1), (2); COMMIT")?;
+    let mut s = db.prepare("SELECT x FROM t")?;
+    let mut rows = s.query([])?;
+    assert!(rows.next()?.is_some());
+    db.execute_batch("INSERT INTO t VALUES (3)")?;
+    drop(rows);
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
