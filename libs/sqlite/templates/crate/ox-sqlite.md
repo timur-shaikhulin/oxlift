@@ -203,8 +203,11 @@ file's, if the old file was deleted first.
 
 The folder does not work where the program may not make one, in a folder it may
 not write to; there another program is only refused if it has the file locked
-first. Nor against a program that opens a file without pages with
-`journal_mode=MEMORY` or `OFF`.
+first. Nor does it stop a program that writes to a file without pages with
+`journal_mode=MEMORY` or `OFF`: a transaction that had begun here is refused
+after that (SQLITE_BUSY: roll it back and begin again), so nothing is lost,
+unless the program comes in the moment in which this library begins to write the
+file.
 
 On Windows, without the feature, the whole file is locked too, and Windows then
 lets no other program read a byte of it: the `sqlite3` tool says "disk I/O

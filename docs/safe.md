@@ -216,7 +216,12 @@ things under one name are kept apart or are an error too. The gate
   and the database's count of changes), so a database, its copy and the backup
   that takes its place are told apart after a crash. Every process that relies on
   the folder has a shared `flock` on it, and the last removes it; who begins to
-  write sees that it is still there. A journal that C
+  write sees that it is still there. (A database without pages does not keep C
+  out in the journal modes `MEMORY` and `OFF`. So each lock to write looks for
+  C's locks then, and after that whether there are pages: who had read that
+  there are none is refused, SQLITE_BUSY, until its transaction has ended. What
+  is left is C coming between that look at the lock for the commit and the first
+  page written.) A journal that C
   left is taken into such a folder in one step, by a link that is renamed over
   the journal (`app.db-journal` leads to the folder `app.db-ox-jrn0` then); what
   has `-ox-` in its name so and nothing leads to was left by a crash in that step,

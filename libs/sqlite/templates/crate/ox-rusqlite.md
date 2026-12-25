@@ -171,8 +171,11 @@ Each runs with `cargo run --example NAME` in the crate's folder.
     and the new file can have the old one's number. With glibc this crate sees
     that the journal is another file's, if the old file was deleted first.
   - It does not work in a folder your program may not write to: there another
-    program is only refused if it has the file locked first. Nor against a
-    program that opens a file without pages with `journal_mode=MEMORY` or `OFF`.
+    program is only refused if it has the file locked first. Nor does it stop a
+    program that writes to a file without pages with `journal_mode=MEMORY` or
+    `OFF`: a transaction that had begun here is refused after that ("database is
+    locked": roll it back and begin again), so nothing is lost, unless the
+    program comes in the moment in which this crate begins to write the file.
   - A connection opened read-only, or with `vfs=unix`, has the folder only while
     it reads or writes. The lock is on the whole file, and a connection that
     can write takes it for itself even to read: processes with this crate read
