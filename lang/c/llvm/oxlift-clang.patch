@@ -10192,7 +10192,7 @@ index 0000000000..7cf3f62eb4
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/EmitLevel2.cpp b/clang/lib/CIR/Rust/EmitLevel2.cpp
 new file mode 100644
-index 0000000000..32d4f5d74c
+index 0000000000..5d54bea880
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/EmitLevel2.cpp
 @@ -0,0 +1,628 @@
@@ -10363,8 +10363,8 @@ index 0000000000..32d4f5d74c
 +    {"column_origin_name", "", "Stmt, i32", "Option<&CStr>"},
 +    // virtual tables: Level 1's struct of closures
 +    {"create_module", "", "Db, &CStr, sqlite3_module", "i32"},
-+    {"vfs_find", "", "Option<&CStr>", "Option<Handle<crate::capi::sqlite3_vfs>>"},
-+    {"vfs_register", "", "Handle<crate::capi::sqlite3_vfs>, i32", "i32"},
++    {"vfs_find", "", "Option<&CStr>", "Option<Handle<sqlite3_vfs>>"},
++    {"vfs_register", "", "Handle<sqlite3_vfs>, i32", "i32"},
 +    {"declare_vtab", "", "Db, &CStr", "i32"},
 +    {"vtab_config", "", "Db, i32, &mut [Arg<'_>]", "i32"},
 +    {"vtab_nochange", "", "Ctx", "i32"},
