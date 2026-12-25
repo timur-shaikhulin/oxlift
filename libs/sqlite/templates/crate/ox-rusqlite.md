@@ -137,10 +137,12 @@ Each runs with `cargo run --example NAME` in the crate's folder.
   two while it is in use, where SQLite holds one.
   - If your program ends with a connection open (one in a `static`), the folder
     goes too, as its first thread ends (where the C library is glibc, and unless
-    a transaction is under way). If it is killed, or another thread calls
-    `std::process::exit`, or the last process that reads the file may not write to
-    its folder, the folder stays, until this crate
-    opens the file and closes it again. To use the file with another program
+    a transaction is under way), but only if that thread has opened or used a
+    database: with a pool or an async runtime often only others have. Close the
+    connections there before the end. If the program is killed, or another thread
+    calls `std::process::exit`, or the last process that reads the file may not
+    write to its folder, the folder stays too, until this crate opens the file and
+    closes it again. To use the file with another program
     first, when no program has it open, in its folder:
 
     ```sh
@@ -175,7 +177,9 @@ Each runs with `cargo run --example NAME` in the crate's folder.
     this crate's last look and its first write to the file, some microseconds
     later, is not seen: one of the two commits is lost then.
   - A connection opened read-only, or with `vfs=unix`, has the folder only while
-    it reads or writes. The lock is on the whole file, and a connection that
+    it reads or writes, and pays for it at each transaction, more than a short
+    read costs: put many short reads into one `BEGIN` ... `COMMIT`, or use
+    `byte_range_locks`. The lock is on the whole file, and a connection that
     can write takes it for itself even to read: processes with this crate read
     a file at the same time only if they opened it read-only. It may wait as long
     as reads of other processes overlap, where SQLite lets it go first: try again

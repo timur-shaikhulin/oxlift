@@ -218,7 +218,11 @@ things under one name are kept apart or are an error too. The gate
   the folder has a shared `flock` on it, and the last removes it; who begins to
   write sees that it is still there. A process may end with a connection open,
   which nobody closes then: a value of its first thread, which glibc's `exit`
-  drops, removes the folders of the databases that are not in a transaction. If
+  drops, removes the folders of the databases that are not in a transaction (made
+  when that thread opens a file or takes a folder, so not where only others do).
+  A parent that ends so takes the folder away also from a child made by `fork`
+  that goes on with its copy of the connection, which SQLite forbids: C can come
+  between, and the child is not to rely on what it reads then. If
   the process lives on (its first thread can end alone), that is as if somebody
   had removed them: they are made again. (A database without pages does not keep C
   out in the journal modes `MEMORY` and `OFF`. So each lock to write looks for
