@@ -11,7 +11,7 @@ use ::ox_rusqlite::vtab::{
 };
 use ::ox_rusqlite::{Connection, Error, Result, ffi};
 
-/// Rows 1 to 3, whose number is the value; writes to an odd one fail.
+/// Rows 1 to 5, whose number is the value; writes to an odd one fail.
 struct Odd;
 struct Rows(i64);
 
@@ -63,7 +63,7 @@ impl VTabCursor for Rows {
         Ok(())
     }
     fn eof(&self) -> bool {
-        self.0 > 3
+        self.0 > 5
     }
     fn column(&self, ctx: &mut Context<'_>, i: i32) -> Result<()> {
         match (i, self.0) {
@@ -71,6 +71,11 @@ impl VTabCursor for Rows {
             _ if ctx.no_change() => Ok(()),
             (_, 1) => fail(19),
             (_, 2) => fail(18),
+            // (a value set before the error)
+            (_, 4 | 5) => {
+                ctx.set_result(&"already set")?;
+                fail(if self.0 == 4 { 18 } else { 7 })
+            }
             _ => Err(Error::SqliteFailure(ffi::Error::new(19), None)),
         }
     }
@@ -116,5 +121,7 @@ fn the_error_of_a_column() -> Result<()> {
     assert_eq!(code(&at(1)), (1, "text of 19"));
     assert_eq!(code(&at(2)), (18, "string or blob too big"));
     assert_eq!(code(&at(3)), (19, "constraint failed"));
+    assert_eq!(code(&at(4)), (18, "string or blob too big"));
+    assert_eq!(code(&at(5)), (7, "out of memory"));
     Ok(())
 }
