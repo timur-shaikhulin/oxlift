@@ -21,12 +21,12 @@ point over the scripts, not a rewrite); `oxlift --help` lists them, and
 | `oxlift library -o DIR \| --check DIR` | the generated zones of the library's repository, from its `oxlift.toml` | `core/library.sh` |
 | `oxlift det [--lib L]` | the translation twice, byte-identical | `core/determinism.sh` |
 | `oxlift report NAME [--check\|--write]` | a measured report and its lock (`api-coverage`, `api-facts`, `api-ux`, `rusqlite-api`) | the report's script |
-| `oxlift run SUITE [ARGS]` | one of the library's suites by name (`shell`, `fuzzcheck`, `speed`, `slt`, `slt-api`, `ext`, `tcl-eval`, `progs`, `survey`) | the library's script |
+| `oxlift run SUITE [ARGS]` | one of the library's suites by name (`shell`, `fuzzcheck`, `speed`, `slt`, `slt-api`, `ext`, `tcl-eval`, `progs`, `survey`, `app`, `pgo`, `size`), or of the C module's (`c-tests`, `refusals`, `examples`, `lit`) | the suite's script |
 | `oxlift update [--lib L]` | a new upstream release (when it exists) | the library's `update` |
 | `oxlift setup` / `oxlift doctor` | the machine set up and the libraries' inputs fetched / the machine checked | `core/bootstrap.sh` (the C module's `setup.sh`), `core/fetch.sh` / `core/check_toolchain.sh` (the C module's `doctor.sh`) |
 | `oxlift fetch` | the libraries' inputs alone | `core/fetch.sh` (each library's `fetch.sh`) |
 
-`--lib L` (default `sqlite`, the one there is; `OXLIFT_LIB`) names the
+`--lib L` (default `sqlite`; `tinyhash` is the other one; `OXLIFT_LIB`) names the
 library under `libs/`. An unknown library is refused with the
 list of known ones.
 
@@ -45,9 +45,10 @@ core/                 the shared part: names neither the C module nor a library
   library.sh, libtoml.py   a library's repository's zones, from its oxlift.toml
   reports.py, written.py, factory.py, repo.py   its reports, hand-written zone's checks, updates, settings
   platform_gates.py   the checks on the other platforms
+  no_unsafe.sh, no_unsafe.py, advisories.sh   the `unsafe` under the crates, counted; the dependencies' advisories
   determinism.sh      a library's crates translated twice (and its det.sh)
   fetch.sh, bootstrap.sh, check_toolchain.sh
-  reports/            the reports any library's crate has (records, locals, api-facts)
+  reports/            the report any library's crate has (api-facts)
 lang/c/               the C module
   module.py, env.sh   its interface (below) and its toolchain's settings
   translate.py, classify.py, fingerprint.py
@@ -86,7 +87,7 @@ module's (`lang/c/rules`); clang compiles both in (CMake's
 | --- | --- |
 | `NAME` | the word of the command (`c`) |
 | `TRANSLATE` | its driver: `oxlift <NAME> ...`, sources to Rust (a program, or `--lib`: crates) |
-| `SUITES` | its own suites (`oxlift run c-tests`) |
+| `SUITES` | its own suites (`oxlift run c-tests`, `refusals`, `examples`) |
 | `LIT` | its lit tests' folders |
 | `jobs(J, SMOKE, S, END)` | its own gates (C: `lit`, `crt`, `safe`, `refusals`, `examples`) |
 | `PACKAGES` | its system packages |
@@ -118,7 +119,7 @@ what the shared tools need:
 | `LIB_NOTICE`, `lib_notice`, `LIB_NOTICE_CHECK` | `NOTICE-SQLITE`, a function, a phrase of it | the upstream's notice each crate carries (beside the crate's own `NOTICE`, which core/crate.sh writes from `LIB_TITLE`, the upstream's version and the root's `NOTICE`: D68) |
 | `LIB_FEATURES2` | `bundled-full,session,...` | Level 2's features checked to build |
 | `LIB_REPO_URL` | `https://github.com/timur-shaikhulin/ox-sqlite` | the library's repository |
-| `LIB_PACKAGES` | `tcl8.6-dev fossil` | the system packages its suites need |
+| `LIB_PACKAGES` | `tcl8.6-dev fossil clang-18 libclang-rt-18-dev` | the system packages its suites need |
 
 Its own pins (SQLite's version and sums, rusqlite's, sqllogictest's) are
 there too, not in toolchain.lock.

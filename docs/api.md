@@ -115,7 +115,7 @@ library: `Connection`, `Statement`, `Rows`, `Row`, `Params` and `params!`,
 `Transaction` / `Savepoint`, `OpenFlags`. It calls only the module `l1`,
 which EmitLevel2.cpp makes from the library's rules: a rule `api.level2`
 on a function gives its role (`sqlite3_step` is `step`, `sqlite3_prepare_v3`
-is `prepare`, 47 roles) and the constants, SQL and names the pattern needs
+is `prepare`, 158 roles) and the constants, SQL and names the pattern needs
 (`ROW=SQLITE_ROW`, `BEGIN_DEFERRED="BEGIN DEFERRED"`,
 `code.ConstraintViolation=SQLITE_CONSTRAINT`,
 `open.SQLITE_OPEN_READ_ONLY=SQLITE_OPEN_READONLY`). Each role's signature
@@ -320,7 +320,9 @@ the original:
   leaves one, with nothing in it);
 - the progress handler counts the steps of each try of a statement that waits.
 
-The timeout is counted from the first wait.
+The timeout of these calls is counted from the first wait. Where the
+library waits itself, in its busy handler, it is the time spent waiting,
+without the work between two waits (`Busy::wait_in_call`).
 
 Turns: threads that call connections of a shared instance stand in a line. A
 thread that calls without a pause may still take the instance before the
@@ -385,6 +387,7 @@ connections in one instance (a shared cache, `unlock_notify`) is Level 1's
 Level 2's connections: those of one shared memory database, or of one file
 opened with a shared cache, share an instance. A memory database is known by the name in its
 URI, decoded as the library does, where the name, the flags or the VFS could
-make it shared; whether it is, the library says. Not covered: a shared
-memory database attached to a connection of another instance is an empty one
-of its own.
+make it shared; whether it is, the library says. A shared memory database
+that a connection of another instance attaches or opens is refused (above).
+Not covered: an `ATTACH` made through `capi()`, and a second `Library` of
+Level 1, get an empty database of their own.

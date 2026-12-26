@@ -135,7 +135,7 @@ pre{font-size:14px;line-height:1.6;overflow-x:auto}
 <button type="button" aria-pressed="true">Past the end of the memory</button><button type="button" aria-pressed="false">Null pointer</button><button type="button" aria-pressed="false">Double free</button><button type="button" aria-pressed="false">Past an object, still inside</button></div>
 <div class="mem stop" id="mem" style="--x:75%;--w:75%" aria-hidden="true"><b class="l1">Your <span>program</span><em>app</em></b><div class="own"></div><b class="l2">SQLite’s memory</b><b class="l3">Your <span>program</span><em>app</em></b><i class="hit"></i><i class="wall"></i></div>
 <div class="out" aria-live="polite"><div><h3>SQLite in C</h3><p id="inc">Reads or overwrites your program’s data, or crashes.</p></div><div><h3>ox-sqlite</h3><p id="inr">Stops with a panic. Your program’s memory is not touched.</p></div></div>
-<p class="fine"><span>Both crates, and the runtime under them, say <code>#![forbid(unsafe_code)]</code>. They reach the operating system through Rust’s standard library, <code>nix</code>, <code>jiff</code> and <code>file-guard</code>, which use <code>unsafe</code> inside.</span></p>
+<p class="fine"><span>Both crates, and the runtime under them, say <code>#![forbid(unsafe_code)]</code>. They reach the operating system through Rust’s standard library alone, and no crate they depend on has <code>unsafe</code> either. One optional feature, <code>byte_range_locks</code>, brings in crates that do.</span></p>
 </div></section>
 
 <style>
@@ -189,9 +189,10 @@ pre{font-size:14px;line-height:1.6;overflow-x:auto}
 </ul></div>
 <div class="no"><h2>Stay with C SQLite when</h2><ul>
 <li>speed matters more than isolation;</li>
-<li>several processes open one database file. Here a second process is refused;</li>
-<li>you load C extensions, rely on memory-mapped I/O, or need more than 4 GiB of memory for one instance;</li>
+<li>other programs use the database file while yours does. Here a file belongs to one process while it is open, and on Linux and Windows other SQLite programs, the <code>sqlite3</code> tool for one, cannot read it meanwhile. Sharing one takes SQLite’s <code>unix</code> file layer and no WAL mode; the feature <code>byte_range_locks</code> adds SQLite’s own locks, through crates that have <code>unsafe</code> code;</li>
+<li>you load C extensions, rely on memory-mapped I/O, or need more than 4 GiB of memory for one connection;</li>
 <li>you build for a 32-bit or big-endian target.</li>
+<li>All the limits, and what to do about each, are in <a href="https://github.com/timur-shaikhulin/ox-sqlite/blob/main/docs/limitations.md">the crates’ list of limits</a>.</li>
 </ul></div>
 </div></section>
 

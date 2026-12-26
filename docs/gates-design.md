@@ -79,7 +79,7 @@ Two tiers (D54), filters over one registry:
 
 | Tier | Purpose | Content |
 | --- | --- | --- |
-| `smoke` | work in progress, about 3 minutes | lit, crt, the C tests, the driver's own tests; the programs and the crates translated and checked by the compiler's front end (no code generation); the friendliness report; the second library's crate |
+| `smoke` | work in progress, about 3 minutes | lit, crt, the C tests, the examples, the refusals, the driver's own tests, nothing confidential; the programs and the crates translated and checked by the compiler's front end (no code generation); the friendliness report; the second library's crate |
 | `full` | finishes an item | every gate |
 
 ## The scheduler

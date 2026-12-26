@@ -29,7 +29,7 @@ Run them with `./oxlift run lit` (all), or `./oxlift run lit libs/sqlite`.
 
 ## SQLite's rules
 
-`libs/sqlite/sqlite.rules.cpp` has about 290 facts. They fall into a few
+`libs/sqlite/sqlite.rules.cpp` has about 360 facts. They fall into a few
 groups:
 
 | Rule | What it states | Example |

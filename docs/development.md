@@ -100,7 +100,7 @@ machine.
 
 | Tier | What | Time (8 cores) |
 | --- | --- | --- |
-| `smoke` (work in progress) | lit, crt, the C tests, the driver's own tests (`core/gates_test.py`), nothing confidential; the programs and the crates translated and checked by the compiler's front end; the friendliness report | about 3 minutes |
+| `smoke` (work in progress) | lit, crt, the C tests, the examples, the refusals, the driver's own tests (`core/gates_test.py`), nothing confidential; the programs and the crates translated and checked by the compiler's front end (`safe_check`, `crate_check`); the friendliness report (`api_ux_check`); the second library's crate | about 3 minutes |
 | `full` (the default; an item is done) | every gate below | about 20 minutes |
 
 The gates run on a snapshot of the two translators and crt taken at the start, so you
@@ -125,7 +125,7 @@ paths it reads (`inputs`) and, for a build, the folder its dependants read
 | `safe_slt` | sqllogictest: 622 files, optimizer on and off, 11,879,758 queries, as on the C build |
 | `safe_slt_api` | sqllogictest again, through ox-rusqlite's public API |
 | `safe_speed` | speedtest1 gives the C build's output (its times: `./oxlift bench`) |
-| `crate` | ox-sqlite and ox-rusqlite build with no C and no path dependency (but ox-rusqlite's on ox-sqlite), have no `unsafe` and only their allowed dependencies, refuse other targets, package, and pass their tests on the pinned and the minimum Rust; on the pinned one they build without a warning |
+| `crate` | ox-sqlite and ox-rusqlite build with no C and no path dependency (but ox-rusqlite's on ox-sqlite), have no `unsafe` and only their allowed dependencies, refuse other targets, package, and pass their tests, their examples and their READMEs' code blocks on the pinned and the minimum Rust; on the pinned one the crates, their tests and their examples build without a warning (`-Dwarnings`); their documentation builds with the README as its front page |
 | `safe_ext` | the crates with several processes and threads, a killed process, corrupt database files, out-of-memory and I/O faults, fuzzing, and each optional feature alone |
 | `rusqlite_api` | rusqlite's tests against ox-rusqlite give the results in `libs/sqlite/tests/crate/sqlite3/rusqlite-api.txt` |
 | `api` | the coverage of SQLite's C API and the pointer facts match the committed lists |
@@ -221,7 +221,8 @@ how it is laid out and checked. From here it takes:
 | `reports/` | `core/reports.py` |
 | its workflows' steps | `.github/workflows/library.yml`, `factory.yml`, `release.yml`, `issues.yml`, `retry.yml`, `dependencies.yml` |
 
-Its README, `docs/` and `examples/` are written there by hand. The
+Its README, `docs/` and `examples/` are written there by hand; the
+crates' limits are its [docs/limitations.md](https://github.com/timur-shaikhulin/ox-sqlite/blob/main/docs/limitations.md). The
 translation is refused when it links to a repository of the owner's that
 is not public or names a path of the machine that made it (`core/repo.py
 check-public`), or carries the marker of the project's private files
@@ -296,14 +297,15 @@ rebase while gates are running.
 | Path | What is there |
 | --- | --- |
 | `oxlift` | the command (docs/oxlift-design.md) |
-| `core/` | the shared part: settings (`env.sh`), the gate driver, a library's crates (`crate.sh`) and its repository's zones, reports, factory and settings (`library.sh`, `reports.py`, `written.py`, `factory.py`, `repo.py`), the determinism check, setup, the reports any crate has (`reports/`) |
+| `core/` | the shared part: settings (`env.sh`), the gate driver, a library's crates (`crate.sh`) and its repository's zones, reports, factory and settings (`library.sh`, `reports.py`, `written.py`, `factory.py`, `repo.py`), the checks on the other platforms (`platform_gates.py`), the count of `unsafe` under the crates (`no_unsafe.sh`) and the dependencies' advisories (`advisories.sh`), the check for private files (`confidential.py`), the determinism check, setup, the reports any crate has (`reports/`) |
 | `lang/c/` | the C module: its interface (`module.py`, `env.sh`), the driver (`translate.py`), the runtime (`crt/`), the core rules and their lit tests (`rules/`), the C tests (`tests/`, `test.sh`), its toolchain's setup and check (`setup.sh`, `doctor.sh`), the LLVM branch's setup, rebase and patch (`llvm/`) |
 | `libs/DEFAULT` | the library the commands use when none is named (`sqlite`) |
-| `libs/sqlite/` | SQLite: `lib.sh` (its data), `lib.py` (its repository's facts), `options` (its compile-time options), `sqlite.rules.cpp` and `test/` (its rules and their lit tests), `gates.py` (its gates, CI groups, benchmark), `oxlift.toml` (the input oxlift's own gates translate), `fetch.sh`, `latest.py`, `det.sh`, `header_docs.py`, `suites/` (its suites' scripts), `tests/` (their tests), `templates/` (the crates' READMEs in oxlift's own gates), `compare/` (the comparison of 2026-12) |
+| `libs/sqlite/` | SQLite: `lib.sh` (its data), `lib.py` (its repository's facts), `options` (its compile-time options), `sqlite.rules.cpp` and `test/` (its rules and their lit tests), `gates.py` (its gates, CI groups, benchmark), `oxlift.toml` (the input oxlift's own gates translate), `fetch.sh`, `latest.py`, `det.sh`, `header_docs.py`, `suites/` (its suites' scripts), `tests/` (their tests), `templates/` (the crates' READMEs in oxlift's own gates; in the ox-sqlite repository each crate's README is that repository's own page) |
 | `libs/sqlite/tests/crate` | the crates' tests (`sqlite3`: ox-sqlite's, `rusqlite`: ox-rusqlite's) and the committed lists the gates compare against (in `sqlite3`) |
 | `libs/sqlite/tests/progs` | the programs that share one translation of SQLite |
 | `libs/sqlite/tests/ext`, `libs/sqlite/tests/slt_api`, `libs/sqlite/tests/tcl_eval` | the external suite, sqllogictest's runner over the API, the TCL tests' bridge |
 | `libs/sqlite/tests/shell` | extra SQL scripts for the shell |
+| `libs/sqlite/tests/bench` | the application of the benchmark |
 | `libs/sqlite/tests/timings.json` | the sqllogictest shards' timings |
 | `libs/tinyhash/` | a second, tiny library: `lib.sh`, its C (`src/`) and its crate's test |
 | `toolchain.lock` | the pinned toolchain (a library's own pins are in its `lib.sh`) |

@@ -213,7 +213,7 @@ things under one name are kept apart or are an error too. The gate
   user is who owns a pipe just made, and whether a file may be written is
   tried. crt's tests compare that with the system's own calls. `crt::linux_abi` maps Linux x86-64 guest ABI
   constants and errnos onto every supported host (`x86_64-unknown-linux-gnu`,
-  `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`,
+  `aarch64-unknown-linux-gnu`, the same two with musl, `aarch64-apple-darwin`,
   `x86_64-pc-windows-msvc`, and `aarch64-pc-windows-msvc`), rejecting
   `O_TMPFILE` off Linux with `EOPNOTSUPP`. On Unix a file is locked by `File::try_lock*`
   (`flock(2)`, on the instance's own descriptor, so a database takes as many as
@@ -315,7 +315,7 @@ thing is written) reads the program as LLVM IR after `clang -O2`:
   instance's memory as a slice, its state beside it. One that needs no
   state takes only `mem`: it has no frame, calls nothing of the C
   library and nothing through a pointer, is called only by its name,
-  and so is everything it calls (in SQLite 134 of 2,374 functions;
+  and so is everything it calls (in SQLite 113 of 2,341 functions;
   `ir-rust` stops if such a function's lines name `rt`). An SSA value is a `let`; one
   that only computes and is used once is written inside its use. Integers
   are unsigned of the next width Rust has; signed operations cast. A
