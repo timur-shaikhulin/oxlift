@@ -19,9 +19,6 @@ python3 build.py && python3 -m http.server -d dist
   proves it. `build.py` also writes it as text, with links, to `dist/llms.txt`.
 - `data/samples.json` holds the side-by-side samples, copied from oxlift's examples and ox-sqlite by
   `python3 update_samples.py ../.. OX_SQLITE_CHECKOUT SQLITE3_C`. Run it after a new translation; it says which samples changed.
-- On the day of the first release on crates.io, set `ON_CRATES_IO = True` in `build.py`: the page and
-  `llms.txt` then install the crates from there, not from git. Take the sentence about crates.io out of
-  oxlift's `README.md` with it.
 - `.github/workflows/pages.yml` publishes it when it changes on `master` and once a day.
   The build stops, and the site stays as it was, if a check of ox-sqlite does not pass.
 

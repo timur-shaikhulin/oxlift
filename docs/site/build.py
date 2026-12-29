@@ -3,15 +3,11 @@
 index.html, and llms.txt, the first screen as plain text with the links.
 
     python3 build.py [status.json]      (default: data/status.json)
-
-Set ON_CRATES_IO to True on the day of the first release: the page then
-installs the crates from crates.io, not from git.
 """
 import html, json, re, shutil, sys
 from datetime import date
 from pathlib import Path
 
-ON_CRATES_IO = False
 RUSQLITE = "0.43"  # the version whose API ox-rusqlite has: RUSQLITE_VERSION in libs/sqlite/lib.sh
 ROOT = Path(__file__).resolve().parent
 GIT = "https://github.com/timur-shaikhulin/ox-sqlite"
@@ -114,16 +110,14 @@ def build(status):
     plats = [re.sub(r", (\w+)$", r" (\1)", p["name"]) for p in status["platforms"]]
     major = ".".join(status["crates"]["version"].split(".")[:2])
     d = date.fromisoformat(status["measured"]["date"])
-    src = f'version = "{major}"' if ON_CRATES_IO else f'git = "{GIT}"'
     tabs, panels = samples(json.loads((ROOT / "data/samples.json").read_text()))
     values = {
         "sample_tabs": tabs, "sample_panels": panels,
         "sqlite": html.escape(status["source"]["version"]), "rusqlite": RUSQLITE,
-        "add": "cargo add ox-rusqlite" + ("" if ON_CRATES_IO else f" --git {GIT}"),
-        "add_engine": "cargo add ox-sqlite" + ("" if ON_CRATES_IO else f" --git {GIT}"),
-        "dep": html.escape(f'rusqlite = {{ package = "ox-rusqlite", {src} }}', quote=False),
-        "release_note": "The API may still change before 1.0." if ON_CRATES_IO
-        else "Not on crates.io yet, so both take the crate from GitHub. The API may still change.",
+        "add": "cargo add ox-rusqlite",
+        "add_engine": "cargo add ox-sqlite",
+        "dep": html.escape(f'rusqlite = {{ package = "ox-rusqlite", version = "{major}" }}', quote=False),
+        "release_note": "The API may still change before 1.0.",
         "rq_pass": m[1], "rq_na": m[3],
         "speed": f"{speed:.1f}",
         "speed_rows": "\n".join(rows),
