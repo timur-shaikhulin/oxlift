@@ -27581,10 +27581,10 @@ index 0000000000..f3e54041dd
 +  )
 diff --git a/clang/tools/ir-rust/ir-rust.cpp b/clang/tools/ir-rust/ir-rust.cpp
 new file mode 100644
-index 0000000000..a074952bfd
+index 0000000000..f6d08ece88
 --- /dev/null
 +++ b/clang/tools/ir-rust/ir-rust.cpp
-@@ -0,0 +1,3178 @@
+@@ -0,0 +1,3192 @@
 +//===- ir-rust.cpp - the optimized program to safe Rust over crt ----------===//
 +//
 +// oxlift (its docs/safe.md): the C program as
@@ -27809,7 +27809,8 @@ index 0000000000..a074952bfd
 +  DenseMap<const Instruction *, unsigned> Pos;
 +  // a load or a store is written from its base pointer (`mem.read(p, 8)`
 +  // for the IR's `q = p + 8; load q`): it reads the base where it stands,
-+  // a use of the base the IR does not show
++  // a use of the base the IR does not show (and a use of what the base
++  // reads, where the base itself is written there: chooseInlined)
 +  DenseMap<const Value *, SmallVector<const Instruction *, 4>> BaseUses;
 +
 +  Emitter(Module &M) : M(M), DL(M.getDataLayout()) {}
@@ -28972,8 +28973,6 @@ index 0000000000..a074952bfd
 +        T = L->getType();
 +      else if (auto *St = dyn_cast<StoreInst>(User); St && St->getPointerOperand() == &I && St->getValueOperand() != &I)
 +        T = St->getValueOperand()->getType();
-+      else if (auto *R = dyn_cast<AtomicRMWInst>(User); R && R->getPointerOperand() == &I && R->getValOperand() != &I)
-+        T = R->getType();
 +      if (T) {
 +        // (an integer of a width Rust has no type for is read from the pointer itself)
 +        auto *IT = dyn_cast<IntegerType>(T);
@@ -28992,22 +28991,36 @@ index 0000000000..a074952bfd
 +    return NeededMemo[&I] = N;
 +  }
 +
++  // Whether V's variable still holds V where each of At is written: with V
++  // alive until there, none of the variable's other values is set meanwhile.
++  bool holds(const Value *V, ArrayRef<const Instruction *> At) {
++    SmallVector<const Instruction *, 4> Own = BaseUses.lookup(V), All = Own;
++    All.append(At.begin(), At.end());
++    BaseUses[V] = std::move(All);
++    LiveOf.erase(V);
++    bool Ok = none_of(Vars[VarOf.lookup(V)].Members, [&](const Value *M) { return interfere(V, M); });
++    BaseUses[V] = std::move(Own);
++    LiveOf.erase(V);
++    return Ok;
++  }
++
 +  // The values written inside their one use, now that the variables are
 +  // known: a variable's own values are not, and a value that reads a
-+  // variable is not carried past a line that sets it.
++  // variable is not carried past a line that sets it: neither to its use,
++  // nor, a base, to the loads and stores written from it.
 +  void chooseInlined(const Function &F) {
 +    Inl.clear();
 +    for (const BasicBlock &B : F) {
 +      if (!Rpo.count(&B))
 +        continue;
-+      DenseMap<const Instruction *, SmallVector<unsigned, 4>> Reads;
++      DenseMap<const Instruction *, SmallVector<const Value *, 4>> Reads;
 +      for (const Instruction &I : B) {
 +        if (VarOf.count(&I) || !inlined(I))
 +          continue;
-+        SmallVector<unsigned, 4> R;
++        SmallVector<const Value *, 4> R;
 +        for (const Value *Op : I.operands()) {
-+          if (auto It = VarOf.find(Op); It != VarOf.end())
-+            R.push_back(It->second);
++          if (VarOf.count(Op))
++            R.push_back(Op);
 +          else if (auto *OI = dyn_cast<Instruction>(Op))
 +            if (Inl.count(OI)) {
 +              auto &X = Reads[OI];
@@ -29015,13 +29028,9 @@ index 0000000000..a074952bfd
 +            }
 +        }
 +        const Instruction *U = cast<Instruction>(I.user_back());
-+        bool Ok = true;
-+        if (!R.empty())
-+          for (const Instruction *J = I.getNextNode(); J && J != U; J = J->getNextNode())
-+            if (auto It = VarOf.find(J); It != VarOf.end() && is_contained(R, It->second)) {
-+              Ok = false;
-+              break;
-+            }
++        SmallVector<const Instruction *, 4> At = BaseUses.lookup(&I);
++        At.push_back(U);
++        bool Ok = all_of(R, [&](const Value *V) { return holds(V, At); });
 +        if (Ok) {
 +          Inl.insert(&I);
 +          Reads[&I] = R;
@@ -29155,6 +29164,11 @@ index 0000000000..a074952bfd
 +    }
 +    return LiveOf.insert({V, std::move(L)}).first->second;
 +  }
++  // Whether I reads its operands after D has its value. (An atomicrmw is
++  // two lines, `old = load; store(old + x)`: it reads them after its own.)
++  bool readsAfter(const Instruction *I, const Instruction *D) {
++    return isa<PHINode>(D) || Pos.lookup(I) > Pos.lookup(D) || (I == D && isa<AtomicRMWInst>(I));
++  }
 +  // Whether A is alive just after D is defined (A's definition is before D's).
 +  bool liveAfter(const Value *A, const Value *D) {
 +    auto *DI = dyn_cast<Instruction>(D);
@@ -29165,11 +29179,11 @@ index 0000000000..a074952bfd
 +      return true;
 +    if (auto BU = BaseUses.find(A); BU != BaseUses.end())
 +      for (const Instruction *I : BU->second)
-+        if (I->getParent() == B && (isa<PHINode>(DI) || Pos.lookup(I) > Pos.lookup(DI)))
++        if (I->getParent() == B && readsAfter(I, DI))
 +          return true;
 +    for (const Use &U : A->uses()) {
 +      auto *I = dyn_cast<Instruction>(U.getUser());
-+      if (I && I->getParent() == B && !isa<PHINode>(I) && (isa<PHINode>(DI) || Pos.lookup(I) > Pos.lookup(DI)))
++      if (I && I->getParent() == B && !isa<PHINode>(I) && readsAfter(I, DI))
 +        return true;
 +    }
 +    return false;
