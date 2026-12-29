@@ -120,6 +120,7 @@ def build(status):
         "sample_tabs": tabs, "sample_panels": panels,
         "sqlite": html.escape(status["source"]["version"]), "rusqlite": RUSQLITE,
         "add": "cargo add ox-rusqlite" + ("" if ON_CRATES_IO else f" --git {GIT}"),
+        "add_engine": "cargo add ox-sqlite" + ("" if ON_CRATES_IO else f" --git {GIT}"),
         "dep": html.escape(f'rusqlite = {{ package = "ox-rusqlite", {src} }}', quote=False),
         "release_note": "The API may still change before 1.0." if ON_CRATES_IO
         else "Not on crates.io yet, so both take the crate from GitHub. The API may still change.",

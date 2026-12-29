@@ -24,7 +24,8 @@ spoils the engine's own data, the database included.
 
 - other programs, processes or containers use the database file while yours
   does. One process uses a file at a time by default, and a database in WAL mode
-  cannot be shared between processes at all.
+  cannot be shared between processes at all
+  ([how to share a file](@REPO_URL@/blob/main/docs/limitations.md#other-processes-and-other-sqlite-programs)).
 - you need C's speed. It takes about 1.5 times as long as SQLite in C on
   SQLite's own benchmark (speedtest1), and about 3 to 8 times where many rows, or
   calls of functions written in your program, cross between the engine and your
@@ -38,6 +39,18 @@ not through another crate such as r2d2_sqlite, moves by one line of its
 
 ```toml
 rusqlite = { package = "ox-rusqlite", version = "@CRATES_REQ@" }
+```
+
+Keep the features the line has. What to do about an error after that, of the
+compiler or when the program runs:
+[Moving from rusqlite](@REPO_URL@/blob/main/docs/ox-rusqlite.md#moving-from-rusqlite-errors-and-what-to-do).
+
+A debug build of the engine is about ten times slower. These lines in your
+`Cargo.toml` keep `cargo test` and `cargo run` fast:
+
+```toml
+[profile.dev.package.ox-sqlite]
+opt-level = 3
 ```
 
 **What proves it.** The engine gives the same results as SQLite in C on the 5.9

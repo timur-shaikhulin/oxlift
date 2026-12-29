@@ -18,14 +18,15 @@ A translation of SQLite, not made or endorsed by the SQLite developers.
 enough), or where an error in the database engine must not corrupt your
 program's memory: at worst it ends the program, with a panic as a rule, or
 spoils the engine's own data, the database included. This crate, not
-ox-rusqlite, is for code that calls SQLite's C functions, or needs one that
-rusqlite's API does not have.
+ox-rusqlite, is for code written against SQLite's C functions, by their names,
+or that needs one rusqlite's API does not have.
 
 **Do not use it when**
 
 - other programs, processes or containers use the database file while yours
   does. One process uses a file at a time by default, and a database in WAL mode
-  cannot be shared between processes at all.
+  cannot be shared between processes at all
+  ([how to share a file](@REPO_URL@/blob/main/docs/limitations.md#other-processes-and-other-sqlite-programs)).
 - you need C's speed. It takes about 1.5 times as long as SQLite in C on
   SQLite's own benchmark (speedtest1), and about 3 to 8 times where many rows, or
   calls of functions written in your program, cross between the engine and your
@@ -33,6 +34,14 @@ rusqlite's API does not have.
 - you need extensions written in C, encryption, or raw pointers.
 
 **Install.** `cargo add ox-sqlite`.
+
+A debug build of the engine is about ten times slower. These lines in your
+`Cargo.toml` keep `cargo test` and `cargo run` fast:
+
+```toml
+[profile.dev.package.ox-sqlite]
+opt-level = 3
+```
 
 **What proves it.** It gives the same results as SQLite in C on the 5.9 million
 statements and queries of sqllogictest, each run with the optimizer on and off,

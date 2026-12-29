@@ -7519,7 +7519,7 @@ index 0000000000..11e18b0bdb
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/EmitCapi.cpp b/clang/lib/CIR/Rust/EmitCapi.cpp
 new file mode 100644
-index 0000000000..2ad125274e
+index 0000000000..6b0ec4c6c8
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/EmitCapi.cpp
 @@ -0,0 +1,2732 @@
@@ -9593,7 +9593,7 @@ index 0000000000..2ad125274e
 +        "            if let Some(o) = self.offset {\n                write!(f, \" at offset {o}\")?;\n            }\n"
 +        "            Ok(())\n        }\n    }\n\n"
 +        "    impl std::error::Error for Error {}\n\n"
-+        "    /// Level 1's result: a value, or the library's `Error`.\n"
++        "    /// A result: a value, or the library's `Error`.\n"
 +        "    pub type Result<T, E = Error> = std::result::Result<T, E>;\n\n"
 +        "    /// The error of `code`: the message, extended code and offset of the\n"
 +        "    /// connection `db` when they are this error's, else the code's text.\n"
@@ -10120,7 +10120,7 @@ index 0000000000..2ad125274e
 +    }
 +    m = out + m.substr(pos);
 +  }
-+  return "/// Level 1 (docs/api.md, D30): the library's C API in safe Rust, as close\n"
++  return "/// The library's C API in safe Rust, as close\n"
 +         "/// to the header as safe Rust allows: its functions as methods of\n"
 +         "/// `Library`, which owns the library's memory, with C's names.\n" +
 +         std::string(internalCrt ? "#[forbid(unsafe_code)]\n" : "") +
@@ -13060,10 +13060,10 @@ index 0000000000..9905cd351a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..3db6c5fd28
+index 0000000000..4ddf3988d5
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,12247 @@
+@@ -0,0 +1,12248 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -13149,7 +13149,7 @@ index 0000000000..3db6c5fd28
 +}
 +
 +/// The library's error codes and constants (rusqlite's `ffi`; no unsafe
-+/// functions: those are Level 1's, `capi`).
++/// functions: those are the crate `ox_sqlite`'s).
 +pub mod ffi {
 +    pub use crate::capi::*;
 +    pub use crate::ErrorCode;
@@ -17119,7 +17119,7 @@ index 0000000000..3db6c5fd28
 +        l1::OK
 +    }
 +
-+    /// Level 1 (`capi`): the library of this connection's instance, held
++    /// For calls of `ox_sqlite`: the library of this connection's instance, held
 +    /// (connections that share it wait meanwhile), and
 +    /// the connection's handle in it.
 +    pub fn capi(&self) -> (LibraryGuard<'_>, l1::Db) {
@@ -17599,7 +17599,8 @@ index 0000000000..3db6c5fd28
 +    }
 +
 +
-+    /// Waits up to `timeout` for a locked database.
++    /// Waits up to `timeout` for a locked database. (A new connection waits up
++    /// to 5 seconds.)
 +    pub fn busy_timeout(&self, timeout: std::time::Duration) -> Result<()> {
 +        *self.busy() = Busy::up_to(timeout);
 +        self.busy_set.set(true);
@@ -21883,7 +21884,7 @@ index 0000000000..3db6c5fd28
 +}
 +
 +/// Copying a database (rusqlite's `backup`). Two connections are two
-+/// instances (D31), and the library's backup needs both of its databases in
++/// instances, and the library's backup needs both of its databases in
 +/// one. So there are two backups of the library, with a file between them that
 +/// is a piece of memory: one in the source's library writes pages to it, one
 +/// in the destination's reads them, about a megabyte at a time, and the two
@@ -23500,8 +23501,8 @@ index 0000000000..3db6c5fd28
 +    }
 +}
 +
-+/// Virtual tables (rusqlite's `vtab`), over Level 1's `sqlite3_module`, a
-+/// struct of closures (D35). Safe traits: a table and its cursors
++/// Virtual tables (rusqlite's `vtab`), over `ox_sqlite`'s `sqlite3_module`, a
++/// struct of closures. Safe traits: a table and its cursors
 +/// are Rust values the module holds by their handles (a cursor owns what
 +/// it reads: it does not borrow its table); errors are given to the
 +/// library as the table's message. The pattern reads and writes

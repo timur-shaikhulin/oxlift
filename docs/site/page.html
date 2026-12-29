@@ -96,7 +96,7 @@ pre{font-size:14px;line-height:1.6;overflow-x:auto}
 <div class="add"><pre id="cmd" tabindex="0">{{add}}</pre><button class="copy" type="button" data-copy="cmd">Copy</button></div>
 <p>A project that uses rusqlite {{rusqlite}} itself, not through another crate such as <code>r2d2_sqlite</code>, moves by one line of its <code>Cargo.toml</code>, if none of the three points of “Do not use it when” applies to it:</p>
 <div class="add"><pre id="dep" tabindex="0">{{dep}}</pre><button class="copy" type="button" data-copy="dep">Copy</button></div>
-<p class="note">{{release_note}}</p>
+<p class="note">For SQLite’s own API: <code>{{add_engine}}</code>. {{release_note}}</p>
 <h2>What proves it</h2>
 <p>It gives the same results as SQLite in C on the 5.9 million statements and queries of sqllogictest, each run with the optimizer on and off, and on 46,391 cases of SQLite’s fuzz corpus, and passes the {{rq_pass}} of rusqlite’s own tests that apply. The own tests of 68 open-source projects <a href="https://github.com/timur-shaikhulin/ox-sqlite-qa/blob/main/checks/8-real-projects/README.md">ran on the version of 24 December 2026</a>: 39,405 tests, 38,823 with the same result as on C; most of the others open one file from two processes or read the files beside an open database. AI agents write the translator; a change is accepted only when the tests against C pass.</p>
 <p class="all"><a href="https://github.com/timur-shaikhulin/ox-sqlite/blob/main/docs/limitations.md">All limits, and what to do about each</a></p>
