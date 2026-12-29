@@ -86,7 +86,10 @@ things under one name are kept apart or are an error too. The gate
   as an instance is for a connection to a file (`Library::try_new_small`), has
   all of it too, as untouched memory costs addresses only: 1,000 are 4 TiB of
   128. On Windows it starts with a part of 256 MiB by how many there are, 32 MiB
-  at least. Where there is no room for many, for a limit on the process or
+  at least. The same where the program's allocator writes the zeros of a new
+  block itself (`filled`: the crate mimalloc did to 0.1.48 at least), which
+  would make all of it real memory: 128 MiB, and 32 MiB at least for one of
+  many. Where there is no room for many, for a limit on the process or
   because the system promises no more than it has (`Core::room_for_more`), Level 2
   gives the connections of one file one instance. The owner of a memory
   doubles it between calls when more than half is in use or a block was

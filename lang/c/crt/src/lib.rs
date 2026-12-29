@@ -1597,7 +1597,12 @@ impl Core {
     /// A memory of `size` bytes at least and its state (`Core::made`).
     pub fn new(globals: &[Global], size: usize) -> (Vec<u8>, Core) {
         let image = Image::new(globals);
-        Core::made(&image, image.ptrs.clone().into(), false, |least, _| zeroed(size.clamp(least, LEN_MAX), &one_at_a_time()).or_else(|| library_memory(least, false)))
+        let memory = |least, _: &mut Core| {
+            // (its own statement: `library_memory` waits for the same lock)
+            let whole = zeroed(size.clamp(least, LEN_MAX), &one_at_a_time());
+            whole.or_else(|| library_memory(least, false))
+        };
+        Core::made(&image, image.ptrs.clone().into(), false, memory)
             .unwrap_or_else(|| panic!("{NO_MEMORY}"))
     }
 
@@ -1947,27 +1952,35 @@ fn counted() -> bool {
     cfg!(windows) || COUNTED.load(std::sync::atomic::Ordering::Relaxed) || filled()
 }
 
-/// Whether the program's allocator writes the zeros of a block itself, instead
-/// of leaving the system's zero pages untouched: then all of a memory is real
-/// memory, 4 GiB for each connection, and takes seconds to make. mimalloc
-/// does, and one that has no `alloc_zeroed` of its own. (On Windows memories
-/// start small anyway.) Tried once.
+/// Whether the program's allocator writes the zeros of a large block itself,
+/// instead of leaving the system's zero pages untouched: then all of a memory
+/// is real memory, 4 GiB for each connection, and takes seconds to make. The
+/// crate mimalloc did to 0.1.48 at least (0.1.52 does not), and so does an
+/// allocator that has no `alloc_zeroed` of its own. (On Windows memories start
+/// small anyway, and under a limit on the process no memory is a whole one.)
+/// Tried once.
 fn filled() -> bool {
     static FILLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    !cfg!(windows) && *FILLED.get_or_init(|| gives(PROBE + SPARE) && fills(|| vec![0; PROBE]))
+    !cfg!(windows)
+        && *FILLED.get_or_init(|| {
+            // (the large block first: what is given back may be written the next time)
+            limits().is_none_or(|left| left == u64::MAX) && (gives(2 * LEN_MAX) || gives(PROBES * FRESH + SPARE)) && fills(|| vec![0; FRESH])
+        })
 }
 
-/// Whether what makes `PROBE` zero bytes writes them, by the time it takes:
+/// Whether what makes `FRESH` zero bytes writes them, by the time it takes:
 /// some microseconds where nothing is written, some milliseconds where it is.
-/// (Only what holds each time is believed: the machine may be busy.)
+/// Each block is held while the next is made, or that one would be the same
+/// again, used. (Only what holds each time is believed: the machine may be busy.)
 fn fills(make: impl Fn() -> Vec<u8>) -> bool {
-    (0..5).all(|_| {
+    let mut held = Vec::new();
+    (0..PROBES).all(|_| {
         let start = std::time::Instant::now();
-        std::hint::black_box(&make());
+        held.push(std::hint::black_box(make()));
         start.elapsed() > std::time::Duration::from_micros(500)
     })
 }
-const PROBE: usize = 64 << 20;
+const PROBES: usize = 4;
 
 static COUNTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// For tests: memories start small from now on, as on Windows, or as they do here.
@@ -1996,8 +2009,9 @@ fn small_memory(live: usize) -> usize {
 }
 
 /// What an instance starts with at most where all of it is real memory from the
-/// start (`filled`): a program in a small container has room for it.
-const FILLED_MEMORY: usize = 64 << 20;
+/// start (`filled`): a program in a small container has room for it, and a
+/// statement with values of some MiB too.
+const FILLED_MEMORY: usize = 128 << 20;
 
 /// The least memory a library's instance starts with on Windows, if the
 /// system has it.
@@ -3397,13 +3411,13 @@ mod tests {
     #[test]
     fn an_allocator_that_fills_is_seen() {
         assert!(fills(|| {
-            let mut v = Vec::with_capacity(PROBE);
+            let mut v = Vec::with_capacity(FRESH);
             // (or the compiler asks for zero pages after all)
-            v.resize(PROBE, std::hint::black_box(0));
+            v.resize(FRESH, std::hint::black_box(0));
             v
         }));
         // (the tests' own is the system's, which does not: on Windows it is not asked)
-        assert!(cfg!(windows) || !fills(|| vec![0; PROBE]));
+        assert!(cfg!(windows) || !fills(|| vec![0; FRESH]));
         assert!(!filled());
     }
 

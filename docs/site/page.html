@@ -98,7 +98,7 @@ pre{font-size:14px;line-height:1.6;overflow-x:auto}
 <div class="add"><pre id="dep" tabindex="0">{{dep}}</pre><button class="copy" type="button" data-copy="dep">Copy</button></div>
 <p class="note">For SQLite’s own API: <code>{{add_engine}}</code>. {{release_note}}</p>
 <h2>What proves it</h2>
-<p>It gives the same results as SQLite in C on the 5.9 million statements and queries of sqllogictest, each run with the optimizer on and off, and on 46,391 cases of SQLite’s fuzz corpus, and passes the {{rq_pass}} of rusqlite’s own tests that apply. The own tests of 68 open-source projects <a href="https://github.com/timur-shaikhulin/ox-sqlite-qa/blob/main/checks/8-real-projects/README.md">ran on the version of 24 December 2026</a>: 39,405 tests, 38,823 with the same result as on C; most of the others open one file from two processes or read the files beside an open database. AI agents write the translator; a change is accepted only when the tests against C pass.</p>
+<p>It gives the same results as SQLite in C on the 5.9 million statements and queries of sqllogictest, each run with the optimizer on and off, and on 46,391 cases of SQLite’s fuzz corpus, and passes the {{rq_pass}} of rusqlite’s own tests that apply. The own tests of 68 open-source projects <a href="https://github.com/timur-shaikhulin/ox-sqlite-qa/blob/main/checks/8-real-projects/README.md">ran on 29 December 2026</a>: 39,405 tests, 38,798 with the same result as on C; most of the others open one file from two processes or read the files beside an open database. AI agents write the translator; a change is accepted only when the tests against C pass.</p>
 <p class="all"><a href="https://github.com/timur-shaikhulin/ox-sqlite/blob/main/docs/limitations.md">All limits, and what to do about each</a></p>
 </div>
 </section>
@@ -181,7 +181,7 @@ pre{font-size:14px;line-height:1.6;overflow-x:auto}
 <div><dt>5.9 million</dt><dd>statements and queries of sqllogictest, each run with the optimizer on and off, with the same results as C</dd></div>
 <div><dt>46,391</dt><dd>SQL cases from SQLite’s fuzzcheck corpus with the same output as C</dd></div>
 <div><dt>{{rq_pass}}</dt><dd>of rusqlite’s own tests pass on ox-rusqlite and none fail. Another {{rq_na}} don’t apply to it.</dd></div>
-<div><dt>38,823 of 39,405</dt><dd>tests of 68 open-source projects with the same result as on C, on the version of 24 December 2026. <a href="https://github.com/timur-shaikhulin/ox-sqlite-qa/blob/main/checks/8-real-projects/README.md">The report</a> says why the others differ.</dd></div>
+<div><dt>38,798 of 39,405</dt><dd>tests of 68 open-source projects with the same result as on C, on 29 December 2026. <a href="https://github.com/timur-shaikhulin/ox-sqlite-qa/blob/main/checks/8-real-projects/README.md">The report</a> says why the others differ.</dd></div>
 </dl>
 <div class="bugs"><h3>Would the tests notice a bug? 129 were planted to find out.</h3>
 <div class="grid" id="bugs" role="img" aria-label="129 planted bugs: 112 caught by the tests, 17 missed"></div>

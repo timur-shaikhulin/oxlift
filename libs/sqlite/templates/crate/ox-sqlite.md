@@ -47,8 +47,8 @@ opt-level = 3
 statements and queries of sqllogictest, each run with the optimizer on and off,
 and on 46,391 cases of SQLite's fuzz corpus, and with ox-rusqlite over it passes
 the @RUSQLITE_PASS@ of rusqlite's own tests that apply. The own tests of 68
-open-source projects ran over ox-rusqlite on the version of 24 December 2026:
-39,405 tests, 38,823 with the same result as on C; most of the others open one
+open-source projects ran over ox-rusqlite on 29 December 2026:
+39,405 tests, 38,798 with the same result as on C; most of the others open one
 file from two processes or read the files beside an open database. AI agents
 write the translator; a change is accepted only when the tests against C pass.
 
