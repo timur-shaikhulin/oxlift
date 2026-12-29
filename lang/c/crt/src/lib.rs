@@ -1956,12 +1956,12 @@ fn counted() -> bool {
 /// instead of leaving the system's zero pages untouched: then all of a memory
 /// is real memory, 4 GiB for each connection, and takes seconds to make. The
 /// crate mimalloc did to 0.1.48 at least (0.1.52 does not), and so does an
-/// allocator that has no `alloc_zeroed` of its own. (On Windows memories start
-/// small anyway, and under a limit on the process no memory is a whole one.)
-/// Tried once.
+/// allocator that has no `alloc_zeroed` of its own. Tried once, on Linux only:
+/// macOS's own takes as long for a block like that, and on Windows memories start
+/// small anyway. (Under a limit on the process no memory is a whole one.)
 fn filled() -> bool {
     static FILLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    !cfg!(windows)
+    cfg!(target_os = "linux")
         && *FILLED.get_or_init(|| {
             // (the large block first: what is given back may be written the next time)
             limits().is_none_or(|left| left == u64::MAX) && (gives(2 * LEN_MAX) || gives(PROBES * FRESH + SPARE)) && fills(|| vec![0; FRESH])
@@ -3416,8 +3416,8 @@ mod tests {
             v.resize(FRESH, std::hint::black_box(0));
             v
         }));
-        // (the tests' own is the system's, which does not: on Windows it is not asked)
-        assert!(cfg!(windows) || !fills(|| vec![0; FRESH]));
+        // (the tests' own is the system's, which does not on Linux: elsewhere it is not asked)
+        assert!(!cfg!(target_os = "linux") || !fills(|| vec![0; FRESH]));
         assert!(!filled());
     }
 
