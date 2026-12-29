@@ -11,7 +11,7 @@ python3 build.py && python3 -m http.server -d dist
   speed, platforms, SQLite's version and rusqlite's test counts. Do not write those numbers by hand.
 - What is not in that report is written by hand, and is read again before a release:
   - sqllogictest's statements and queries, fuzzcheck's cases (oxlift's README);
-  - "3 to 8 times" (ox-sqlite, `docs/limitations.md`, "Speed"). It stands wherever "about 1.5 times" does;
+  - "3 to 8 times" (ox-sqlite, `docs/limitations.md`, "Speed"). It stands wherever the speed on speedtest1 does;
   - the real projects, with their date (ox-sqlite-qa, `checks/8-real-projects/README.md`);
   - the planted bugs (ox-sqlite-qa, `reports/oracle-strength.md`);
   - the version of rusqlite whose API ox-rusqlite has: `RUSQLITE` in `build.py`, and the next one in `page.html`.
