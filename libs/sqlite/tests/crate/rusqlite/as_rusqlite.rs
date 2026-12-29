@@ -197,8 +197,11 @@ fn errors_say_what_rusqlites_say() {
     let mut c = memory();
     let e = c.serialize("nope").map(|_| ()).unwrap_err();
     assert_eq!(failure(&e), (ErrorCode::OutOfMemory, 7, Some("out of memory")));
-    let e = c.db_config(::ox_rusqlite::config::DbConfig::SQLITE_DBCONFIG_FP_DIGITS).unwrap_err();
-    assert_eq!(failure(&e), (ErrorCode::Unknown, 1, None));
+    // (a debug build's of SQLite)
+    let traced = ::ox_rusqlite::config::DbConfig::SQLITE_DBCONFIG_VDBE_TRACE;
+    for r in [c.db_config(traced), c.set_db_config(traced, true)] {
+        assert_eq!(failure(&r.unwrap_err()), (ErrorCode::Unknown, 1, None));
+    }
 }
 
 /// Where the journal of a database is now: on Linux, while the database is

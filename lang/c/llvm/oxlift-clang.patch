@@ -13060,10 +13060,10 @@ index 0000000000..9905cd351a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..abea6c302f
+index 0000000000..63c1693891
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,12250 @@
+@@ -0,0 +1,12253 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -20908,8 +20908,9 @@ index 0000000000..abea6c302f
 +        SQLITE_DBCONFIG_ENABLE_ATTACH_WRITE = l1::dbconfig::SQLITE_DBCONFIG_ENABLE_ATTACH_WRITE,
 +        /// SQL comments allowed.
 +        SQLITE_DBCONFIG_ENABLE_COMMENTS = l1::dbconfig::SQLITE_DBCONFIG_ENABLE_COMMENTS,
-+        /// The digits of a floating-point value as text.
-+        SQLITE_DBCONFIG_FP_DIGITS = l1::dbconfig::SQLITE_DBCONFIG_FP_DIGITS,
++        /// Tracing of the bytecode engine (a debug build's of SQLite: an error
++        /// here).
++        SQLITE_DBCONFIG_VDBE_TRACE = l1::dbconfig::SQLITE_DBCONFIG_VDBE_TRACE,
 +    }
 +
 +    impl Connection {
@@ -20974,6 +20975,8 @@ index 0000000000..abea6c302f
 +        SQLITE_LIMIT_SCHEMA = l1::limit::SQLITE_LIMIT_SCHEMA,
 +        /// The most steps of a trigger.
 +        SQLITE_LIMIT_TRIGGER_STEPS = l1::limit::SQLITE_LIMIT_TRIGGER_STEPS,
++        /// The most common table expressions of a statement.
++        SQLITE_LIMIT_CTES = l1::limit::SQLITE_LIMIT_CTES,
 +    }
 +
 +    impl Connection {

@@ -511,6 +511,11 @@ fn options_and_limits() -> Result<()> {
     assert_eq!(db.limit(Limit::SQLITE_LIMIT_LENGTH)?, 100);
     assert_eq!(db.query_row("SELECT length(?1)", [&"x".repeat(200)], |r| r.get::<_, i64>(0)).unwrap_err().sqlite_error_code(), Some(ErrorCode::TooBig));
     assert!(db.set_limit(Limit::SQLITE_LIMIT_LENGTH, -1).is_err());
+    let two = "WITH a AS (SELECT 1), b AS (SELECT 2) SELECT * FROM a, b";
+    assert!(db.prepare(two).is_ok());
+    db.set_limit(Limit::SQLITE_LIMIT_CTES, 1)?;
+    assert_eq!(db.limit(Limit::SQLITE_LIMIT_CTES)?, 1);
+    assert!(db.prepare(two).unwrap_err().to_string().starts_with("too many CTEs"));
     Ok(())
 }
 

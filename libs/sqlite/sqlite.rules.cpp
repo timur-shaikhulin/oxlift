@@ -554,7 +554,7 @@ OXLIFT_LIBRARY(sqlite) {
        "; dbconfig.SQLITE_DBCONFIG_ENABLE_ATTACH_CREATE=SQLITE_DBCONFIG_ENABLE_ATTACH_CREATE"
        "; dbconfig.SQLITE_DBCONFIG_ENABLE_ATTACH_WRITE=SQLITE_DBCONFIG_ENABLE_ATTACH_WRITE"
        "; dbconfig.SQLITE_DBCONFIG_ENABLE_COMMENTS=SQLITE_DBCONFIG_ENABLE_COMMENTS"
-       "; dbconfig.SQLITE_DBCONFIG_FP_DIGITS=SQLITE_DBCONFIG_FP_DIGITS",
+       "; dbconfig.SQLITE_DBCONFIG_VDBE_TRACE=SQLITE_DBCONFIG_VDBE_TRACE",
        "a connection's on/off options (rusqlite's DbConfig: int on/off, int *result)",
        "rusqlite 0.44 src/config.rs: Connection::db_config, set_db_config");
   fact(Rule::ApiLevel2, {"sqlite3_limit"},
@@ -573,7 +573,8 @@ OXLIFT_LIBRARY(sqlite) {
        "; limit.SQLITE_LIMIT_WORKER_THREADS=SQLITE_LIMIT_WORKER_THREADS"
        "; limit.SQLITE_LIMIT_PARSER_DEPTH=SQLITE_LIMIT_PARSER_DEPTH"
        "; limit.SQLITE_LIMIT_SCHEMA=SQLITE_LIMIT_SCHEMA"
-       "; limit.SQLITE_LIMIT_TRIGGER_STEPS=SQLITE_LIMIT_TRIGGER_STEPS",
+       "; limit.SQLITE_LIMIT_TRIGGER_STEPS=SQLITE_LIMIT_TRIGGER_STEPS"
+       "; limit.SQLITE_LIMIT_CTES=SQLITE_LIMIT_CTES",
        "a connection's limits (rusqlite's Limit)", "rusqlite 0.44 src/limits.rs: Connection::limit, set_limit");
   // control: rusqlite's file_control and its ops
   fact(Rule::ApiLevel2, {"sqlite3_file_control"},
