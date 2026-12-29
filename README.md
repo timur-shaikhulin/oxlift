@@ -23,7 +23,9 @@ stays inside the memory does what it does in C. Otherwise the Rust
 behaves as the C build does, on every test in this repository, and the same
 input always gives byte-identical Rust.
 
-The project is a work in progress. Nothing is published on crates.io yet.
+The project is a work in progress. SQLite, translated by it, is on crates.io:
+[ox-rusqlite](https://crates.io/crates/ox-rusqlite) with rusqlite's API and
+[ox-sqlite](https://crates.io/crates/ox-sqlite) with SQLite's own.
 
 ## A whole program
 
