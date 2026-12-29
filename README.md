@@ -209,7 +209,7 @@ Do not use them when
 - other programs, processes or containers use the database file while yours
   does. One process uses a file at a time by default, and a database in WAL
   mode cannot be shared between processes at all;
-- you need C's speed. They take about 1.5 times as long as SQLite in C on
+- you need C's speed. They take about 1.6 times as long as SQLite in C on
   SQLite's own benchmark (speedtest1), and about 3 to 8 times where many rows,
   or calls of functions written in your program, cross between the engine and
   your code, or where connections are opened and closed all the time;
@@ -329,7 +329,7 @@ The SQLite crates and every test:
   Windows x86-64 (`x86_64-pc-windows-msvc`), with Windows ARM64
   (`aarch64-pc-windows-msvc`) also admitted by the target guard; 32-bit and
   big-endian targets are rejected at compile time.
-- About 1.5 times C's time (an application about 1.35 times), and 3 to 8 times where many
+- About 1.6 times C's time (an application about 1.35 times), and 3 to 8 times where many
   rows or calls cross between SQLite and the program; where the rest goes:
   [docs/safe.md](docs/safe.md), "Speed".
 - Only SQLite, tinyhash, the programs in `examples/` and the test programs
