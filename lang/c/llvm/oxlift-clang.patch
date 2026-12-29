@@ -13060,10 +13060,10 @@ index 0000000000..9905cd351a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..4ddf3988d5
+index 0000000000..abea6c302f
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,12248 @@
+@@ -0,0 +1,12250 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -13096,7 +13096,7 @@ index 0000000000..4ddf3988d5
 +// oxlift:feature functions = []
 +// oxlift:feature hooks = ["wal"]
 +// oxlift:feature limits = []
-+// oxlift:feature modern-full = ["backup", "blob", "modern_sqlite", "chrono", "collation", "column_metadata", "column_decltype", "csvtab", "extra_check", "functions", "hooks", "i128_blob", "jiff", "limits", "serde_json", "serialize", "time", "trace", "url", "uuid", "vtab", "wal", "window", "array", "series", "unlock_notify", "fallible_uint"]
++// oxlift:feature modern-full = ["backup", "blob", "modern_sqlite", "collation", "column_metadata", "column_decltype", "csvtab", "extra_check", "functions", "hooks", "i128_blob", "jiff", "limits", "serde_json", "serialize", "time", "trace", "url", "uuid", "vtab", "wal", "window", "array", "series", "unlock_notify", "fallible_uint"]
 +// oxlift:feature modern_sqlite = []
 +// oxlift:feature preupdate_hook = ["hooks"]
 +// oxlift:feature serialize = []
@@ -13118,6 +13118,7 @@ index 0000000000..4ddf3988d5
 +// oxlift:feature ffi-sqlite-wasm-rs = []
 +// oxlift:feature hashlink = []
 +// oxlift:feature in_gecko = ["modern_sqlite"]
++// oxlift:feature wasm-bindgen = []
 +// oxlift:feature wasm32-wasi-vfs = []
 +// oxlift:feature with-asan = []
 +pub use fallible_iterator;
@@ -14167,7 +14168,7 @@ index 0000000000..4ddf3988d5
 +        }
 +    }
 +
-+    // oxlift:dependency serde_json = { version = "1.0", optional = true }
++    // oxlift:dependency serde_json = { version = "1.0.45", optional = true }
 +    #[cfg(feature = "serde_json")]
 +    mod serde_json_conv {
 +        use super::*;
@@ -14199,6 +14200,8 @@ index 0000000000..4ddf3988d5
 +        }
 +    }
 +
++    // (rusqlite 0.44 deprecates it, for jiff or time: a feature of its own, not
++    // in modern-full)
 +    // oxlift:dependency chrono = { version = "0.4.42", optional = true, default-features = false, features = ["clock"] }
 +    #[cfg(feature = "chrono")]
 +    mod chrono_conv {
@@ -14290,7 +14293,7 @@ index 0000000000..4ddf3988d5
 +        }
 +    }
 +
-+    // oxlift:dependency time = { version = "0.3.47", optional = true, features = ["formatting", "macros", "parsing"] }
++    // oxlift:dependency time = { version = "0.3.52", optional = true, features = ["formatting", "macros", "parsing"] }
 +    #[cfg(feature = "time")]
 +    mod time_conv {
 +        use super::*;
@@ -14393,8 +14396,7 @@ index 0000000000..4ddf3988d5
 +        }
 +    }
 +
-+    // (the engine depends on jiff too, for local time: crt's, D47)
-+    // oxlift:dependency jiff = { version = "0.2", optional = true, default-features = false, features = ["std"] }
++    // oxlift:dependency jiff = { version = "1.0", optional = true, default-features = false, features = ["std"] }
 +    #[cfg(feature = "jiff")]
 +    mod jiff_conv {
 +        use super::*;
