@@ -1597,7 +1597,12 @@ impl Core {
     /// A memory of `size` bytes at least and its state (`Core::made`).
     pub fn new(globals: &[Global], size: usize) -> (Vec<u8>, Core) {
         let image = Image::new(globals);
-        Core::made(&image, image.ptrs.clone().into(), false, |least, _| zeroed(size.clamp(least, LEN_MAX), &one_at_a_time()).or_else(|| library_memory(least, false)))
+        let memory = |least, _: &mut Core| {
+            // (its own statement: `library_memory` waits for the same lock)
+            let whole = zeroed(size.clamp(least, LEN_MAX), &one_at_a_time());
+            whole.or_else(|| library_memory(least, false))
+        };
+        Core::made(&image, image.ptrs.clone().into(), false, memory)
             .unwrap_or_else(|| panic!("{NO_MEMORY}"))
     }
 
@@ -1942,10 +1947,41 @@ impl Drop for Live {
 /// is touched or not: Windows does. Elsewhere it costs addresses only, of
 /// which there are enough for thousands of whole memories, so an instance has
 /// all of it at once: what a call is refused, in a transaction, ends the
-/// transaction.
+/// transaction. Not where the program's allocator touches it all (`filled`).
 fn counted() -> bool {
-    cfg!(windows) || COUNTED.load(std::sync::atomic::Ordering::Relaxed)
+    cfg!(windows) || COUNTED.load(std::sync::atomic::Ordering::Relaxed) || filled()
 }
+
+/// Whether the program's allocator writes the zeros of a large block itself,
+/// instead of leaving the system's zero pages untouched: then all of a memory
+/// is real memory, 4 GiB for each connection, and takes seconds to make. The
+/// crate mimalloc did to 0.1.48 at least (0.1.52 does not), and so does an
+/// allocator that has no `alloc_zeroed` of its own. Tried once, on Linux only:
+/// macOS's own takes as long for a block like that, and on Windows memories start
+/// small anyway. (Under a limit on the process no memory is a whole one.)
+fn filled() -> bool {
+    static FILLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(target_os = "linux")
+        && *FILLED.get_or_init(|| {
+            // (the large block first: what is given back may be written the next time)
+            limits().is_none_or(|left| left == u64::MAX) && (gives(2 * LEN_MAX) || gives(PROBES * FRESH + SPARE)) && fills(|| vec![0; FRESH])
+        })
+}
+
+/// Whether what makes `FRESH` zero bytes writes them, by the time it takes:
+/// some microseconds where nothing is written, some milliseconds where it is.
+/// Each block is held while the next is made, or that one would be the same
+/// again, used. (Only what holds each time is believed: the machine may be busy.)
+fn fills(make: impl Fn() -> Vec<u8>) -> bool {
+    let mut held = Vec::new();
+    (0..PROBES).all(|_| {
+        let start = std::time::Instant::now();
+        held.push(std::hint::black_box(make()));
+        start.elapsed() > std::time::Duration::from_micros(500)
+    })
+}
+const PROBES: usize = 4;
+
 static COUNTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// For tests: memories start small from now on, as on Windows, or as they do here.
 pub fn count_memory(on: bool) {
@@ -1968,8 +2004,14 @@ const MANY: usize = 32;
 
 /// What an instance that starts small starts with, beside `live` others.
 fn small_memory(live: usize) -> usize {
-    (SMALL_MEMORY / (live + 1)).max(SMALLEST_MEMORY)
+    let most = if filled() { FILLED_MEMORY } else { SMALL_MEMORY };
+    (most / (live + 1)).max(SMALLEST_MEMORY)
 }
+
+/// What an instance starts with at most where all of it is real memory from the
+/// start (`filled`): a program in a small container has room for it, and a
+/// statement with values of some MiB too.
+const FILLED_MEMORY: usize = 128 << 20;
 
 /// The least memory a library's instance starts with on Windows, if the
 /// system has it.
@@ -2049,7 +2091,8 @@ fn limits() -> Option<u64> {
 /// room for others and for the host program; the least it can be (`least`) when there is no
 /// more. `Core::grown` makes it larger between calls. On Windows, which sets
 /// memory aside when it is asked for, it starts smaller (`windows_memory`), and
-/// `small`, one of many, smaller yet (`small_memory`).
+/// `small`, one of many, smaller yet (`small_memory`); so it does where the
+/// program's allocator writes all of it (`filled`).
 /// None when the system has not even the least.
 fn library_memory(least: usize, small: bool) -> Option<Vec<u8>> {
     let one = one_at_a_time();
@@ -2057,6 +2100,8 @@ fn library_memory(least: usize, small: bool) -> Option<Vec<u8>> {
         small_memory(live(true))
     } else if cfg!(windows) {
         windows_memory(live(false), room(64 * LIBRARY_MEMORY, LIBRARY_MEMORY))
+    } else if filled() {
+        FILLED_MEMORY
     } else if gives(2 * LEN_MAX) {
         LEN_MAX
     } else {
@@ -2089,7 +2134,7 @@ const IDLE_MAX: usize = 4 << 20;
 
 /// An idle memory, if a new one would not be larger, else that.
 fn idle_or_new(least: usize, small: bool, core: &mut Core) -> Option<Vec<u8>> {
-    let enough = if small && counted() { small_memory(live(true)) } else if cfg!(windows) { windows_memory(live(false), usize::MAX) } else { LEN_MAX };
+    let enough = if small && counted() { small_memory(live(true)) } else if cfg!(windows) { windows_memory(live(false), usize::MAX) } else if filled() { FILLED_MEMORY } else { LEN_MAX };
     let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(mem, _)| mem.len() >= enough);
     if let Some((mem, cleared)) = idle {
         core.cleared = cleared;
@@ -3360,6 +3405,20 @@ mod tests {
         assert!(mem.len() >= LIBRARY_MEMORY && large.len() >= LIBRARY_MEMORY && (cfg!(windows) || mem.len() == large.len()));
         assert_eq!(mem.bytes(kept, 4), b"kept");
         assert!(cfg!(windows) || !b.malloc(&mut mem, 1 << 30).is_null());
+    }
+
+    /// An allocator that writes a block's zeros is known by it.
+    #[test]
+    fn an_allocator_that_fills_is_seen() {
+        assert!(fills(|| {
+            let mut v = Vec::with_capacity(FRESH);
+            // (or the compiler asks for zero pages after all)
+            v.resize(FRESH, std::hint::black_box(0));
+            v
+        }));
+        // (the tests' own is the system's, which does not on Linux: elsewhere it is not
+        // asked. More than once: the tests beside this one keep the machine busy)
+        assert!(!cfg!(target_os = "linux") || (0..50).any(|_| !fills(|| vec![0; FRESH])));
     }
 
     #[test]

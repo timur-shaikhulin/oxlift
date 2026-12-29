@@ -11,8 +11,9 @@ repository's CI in [ci-gates.md](ci-gates.md).
 Almost all of a run's time is building and running translations of
 SQLite: a translation is tens of megabytes of Rust whose compilation is
 mostly LLVM code generation on few cores, and the suites over it
-(sqllogictest's 11.9 million queries, fuzzcheck's 46,391 cases) are long
-but split into independent units. So the driver:
+(sqllogictest's 5.9 million statements and queries, each run twice, and
+fuzzcheck's 46,391 cases) are long but split into independent units. So the
+driver:
 
 - builds each thing once, in a run and across runs (the cache), and shares
   one translation of SQLite between the programs that need it (the shell,

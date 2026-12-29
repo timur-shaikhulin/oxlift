@@ -8,8 +8,10 @@
 #             branch release/next = main + the crates' next version
 #             ([crates] in oxlift.toml and, through the translator, each
 #             Cargo.toml) + the changelog's unreleased part closed under
-#             it. The pull request "Release X.Y.Z" is opened once and
-#             kept; it never merges by itself.
+#             it + README.md and docs/ as they are from the release on
+#             (core/factory.py: the blocks "until the release"). The pull
+#             request "Release X.Y.Z" is opened once and kept; it never
+#             merges by itself.
 #   publish   (a push to main whose crates' version has no tag yet, i.e.
 #             the release's pull request merged): in the environment
 #             `release`, which waits for its required reviewer, the
@@ -103,8 +105,10 @@ jobs:
           python3 $F release . "$v" "$(date +%Y-%m-%d)"
           git config user.name "oxlift factory" && git config user.email "factory@oxlift.invalid"
           git checkout -q -b release/next
-          git add -A oxlift.toml crates platform reports CHANGELOG.md
-          git commit -q -m "Release $v" -m "The crates' version and the changelog's unreleased part closed under it. Merging this is the release: the publication then waits for the owner's approval."
+          git add -A oxlift.toml crates platform reports CHANGELOG.md README.md docs
+          git commit -q -m "Release $v" -m "The crates' version, the changelog's unreleased part closed under it, and the texts that change with a release. Merging this is the release: the publication then waits for the owner's approval."
+          # (a changed file the line above does not name would stay out of the release without a word)
+          left=$(git status --porcelain); [ -z "$left" ] || { echo "::error::the release changed files it does not commit: $left"; exit 1; }
           git bundle create /tmp/release.bundle HEAD~1..release/next
           echo "version=$v" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
@@ -131,7 +135,7 @@ jobs:
           git push -q --force origin release/next
           v="${{ needs.prepare.outputs.version }}"
           pr=$(gh pr list --head release/next --state open --json number --jq '.[0].number // empty')
-          body="The release of the crates as version $v: \`[crates]\` in oxlift.toml, each Cargo.toml through the translator, and the changelog's unreleased part closed under it. Kept up to date with main. It does not merge by itself; merging it is the release, and the publication then waits for the owner's approval (the environment \`release\`). It cannot merge while an issue labelled \`likelihood:high\` is open."
+          body="The release of the crates as version $v: \`[crates]\` in oxlift.toml, each Cargo.toml through the translator, the changelog's unreleased part closed under it, and in README.md and docs/ what is true from the release on. Kept up to date with main. It does not merge by itself; merging it is the release, and the publication then waits for the owner's approval (the environment \`release\`). It cannot merge while an issue labelled \`likelihood:high\` is open."
           if [ -z "$pr" ]; then gh pr create --head release/next --base main --title "Release $v" --body "$body"
           else gh pr edit "$pr" --title "Release $v" --body "$body"; fi
           gh workflow run ci.yml --ref release/next

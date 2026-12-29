@@ -18,14 +18,14 @@ Fts5ExtensionApi 16 xPhraseFirst.3 kind=out access=write
 Fts5ExtensionApi 16 xPhraseFirst.4 kind=out access=write
 Fts5ExtensionApi 17 xPhraseNext.0 kind=handle
 Fts5ExtensionApi 17 xPhraseNext.1 kind=handle
-Fts5ExtensionApi 17 xPhraseNext.2 kind=out access=write
-Fts5ExtensionApi 17 xPhraseNext.3 kind=out access=write
+Fts5ExtensionApi 17 xPhraseNext.2 kind=inout access=both
+Fts5ExtensionApi 17 xPhraseNext.3 kind=inout access=both
 Fts5ExtensionApi 18 xPhraseFirstColumn.0 kind=handle
 Fts5ExtensionApi 18 xPhraseFirstColumn.2 kind=handle
 Fts5ExtensionApi 18 xPhraseFirstColumn.3 kind=out access=write
 Fts5ExtensionApi 19 xPhraseNextColumn.0 kind=handle
 Fts5ExtensionApi 19 xPhraseNextColumn.1 kind=handle
-Fts5ExtensionApi 19 xPhraseNextColumn.2 kind=out access=write
+Fts5ExtensionApi 19 xPhraseNextColumn.2 kind=inout access=both
 Fts5ExtensionApi 2 xColumnCount.0 kind=handle
 Fts5ExtensionApi 20 xQueryToken.0 kind=handle
 Fts5ExtensionApi 20 xQueryToken.3 kind=op

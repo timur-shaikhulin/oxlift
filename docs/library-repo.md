@@ -45,7 +45,7 @@ are named by digest, never by a tag.
 | `oxlift.toml` | a pull request | `core/libtoml.py check`; the source's sum when it is fetched |
 | `crates/`, `platform/` | `./oxlift library -o DIR` only | `./oxlift library --check DIR`: translated again, byte-identical; then the gates and the platform checks |
 | `reports/` | `core/reports.py write DIR`, by the pipeline that changes `crates/` | `core/reports.py check DIR`: its versions and digests are oxlift.toml's, STATUS.md is exactly what status.json gives, no gate in it failed |
-| `README.md`, `docs/`, `examples/` | people and agents | `core/written.py DIR`: links, headings, the source's version in the text, the examples built and run on `crates/`, the READMEs' code blocks run as tests (`docs/readme-tests`) |
+| `README.md`, `docs/`, `examples/` | people and agents | `core/written.py DIR`: links, headings, the source's version in the text, the examples built and run on `crates/`, the READMEs' code blocks run as tests (`docs/readme-tests`), the texts that change with a release well formed ("A release") |
 
 `./oxlift library -o DIR` fetches the source, checks its sum, translates
 it (`core/crate.sh` with `CRATE_LAYOUT=repo`) and writes `DIR/crates/PKG`
@@ -140,7 +140,8 @@ opens an issue labelled `dependencies`, once. No pull request waits for it.
 Merging into `main` is not a release. After a merge, and every night for
 the merges the factory made, `.github/workflows/release.yml` keeps one pull request, "Release X.Y.Z",
 up to date: the crates' next version (the present one, if it was never
-released) and the changelog's unreleased part closed under it. It never
+released), the changelog's unreleased part closed under it, and `README.md`
+and `docs/` as they are from the release on. It never
 merges by itself. Its CI fails while an issue labelled `likelihood:high`
 is open, and until QA (the input `qa` of `library.yml`: a repository
 whose `qa.yml` has a job "Checked COMMIT") has passed on the commit of
@@ -148,6 +149,42 @@ whose `qa.yml` has a job "Checked COMMIT") has passed on the commit of
 publication, which waits for the owner's approval in the environment
 `release`: the tag, the GitHub release and, where the repository's
 variable `CRATES_IO` is `true`, the crates on crates.io.
+
+A text that is true only until the release stands in `README.md` or `docs/`
+as a block, with the text that takes its place:
+
+```html
+<!-- until the release -->
+It is not on crates.io yet.
+<!-- at the release
+It is on crates.io.
+-->
+```
+
+A reader sees the first text, since the second is a comment. The release's
+pull request leaves the second one alone (`core/factory.py release`).
+Each mark is a line of its own; what is nearly a block, or not closed, fails
+in `core/written.py` and stops the release. crates.io shows a crate's README
+as it was in the commit the crate was published from, and takes its relative
+links from the crate's folder, so the READMEs use full addresses
+(`https://github.com/.../blob/main/...`); a release with another one, or with
+a block left, fails in `core/written.py`. The documentation of a
+crate's root, its page on docs.rs, is not written there: the translator makes
+it from the library's text here (`LIB_DOCS`, `libs/NAME/templates/`).
+
+**Before a publication**, `core/publish_check.py DIR` looks at the crates of
+a checkout as crates.io and docs.rs will take them: a dry run of both
+together, each package's files, licences and size, the manifests, and the
+documentation built from the packages. `cargo publish --dry-run` in one
+crate's folder is not enough: ox-rusqlite needs an ox-sqlite that is not on
+crates.io yet.
+
+**The first version** of a crate is published by hand, with a token:
+crates.io's trusted publishing, which `release.yml` uses, is set up for a
+crate that exists. From a clean checkout of the release's commit: `cargo
+publish` in `crates/ox-sqlite`, then in `crates/ox-rusqlite`, which depends on
+it by exact version. After that trusted publishing is set up for both and
+`CRATES_IO` set to `true`.
 
 ## Its issues
 

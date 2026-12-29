@@ -14,13 +14,13 @@
 #    the package (src, tests) has the keyword, the dependencies are its
 #    allowed list (libs/LIB/lib.py SAFE_DEPS; none listed: the runtime's own)
 # 3. cargo test --release (LIB_CRATE: the runtime's + LIB_TESTS; LIB_CRATE2:
-#    LIB_TESTS2; both: README doctests); the examples run; a warning of
+#    LIB_TESTS2; both: the doctests); the examples run; a warning of
 #    rustc's in one of the packages is an error
 # 4. cargo package --list --allow-dirty + licence + the notice (LIB_NOTICE)
 #    (LIB_CRATE: + the runtime's files)
 # 5. minimum Rust (RUST_MIN_VERSION) cargo test --release
 # 6. OTHER_TARGET refused with compile_error! (LIB_CRATE2: LIB_CRATE's)
-# 7. docs (`cargo doc --no-deps`, README as front page); LIB_CRATE2: also
+# 7. docs (`cargo doc --no-deps` without a warning, LIB_DOCS as front page); LIB_CRATE2: also
 #    its features (LIB_FEATURES2)
 # CRATE_CHECK_ONLY=1 (the gates' tier smoke): 1, 2 and `cargo check` of
 # the packages and their tests, no code generation.
@@ -50,11 +50,16 @@ args=(--no-build --lib -o "$out/$LIB_CRATE" --name "$LIB_CRATE"
 [ -n "${LIB_HEADER_DOCS:-}" ] && args+=(--header-docs "$LIB_HEADER_DOCS")
 # (CRATE_LAYOUT=repo, core/library.sh: the crates as a library's repository
 # holds them, crates/PKG: their README is the repository's, written by
-# hand there, LIB_REPO_README from the package's folder; no template)
+# hand there, LIB_REPO_README from the package's folder. The documentation
+# of a crate's root is the library's text LIB_DOCS in both layouts; without a
+# repository around it, it is the README too)
+if [ -n "${LIB_DOCS:-}" ]; then
+  python3 core/repo.py fill "$LIB_DOCS" "$meta/$LIB_CRATE.md"
+  args+=(--package-docs "$meta/$LIB_CRATE.md")
+fi
 if [ "${CRATE_LAYOUT:-}" = repo ] && [ -n "${LIB_REPO_README:-}" ]; then
   args+=(--package-readme-path "$LIB_REPO_README")
-elif [ -n "${LIB_README:-}" ]; then
-  python3 core/repo.py fill "$LIB_README" "$meta/$LIB_CRATE.md"
+elif [ -n "${LIB_DOCS:-}" ]; then
   args+=(--package-readme "$meta/$LIB_CRATE.md")
 fi
 for m in "${LIB_META[@]}"; do args+=(--package-meta "$m"); done
@@ -82,10 +87,11 @@ fi
 [ "${CRATE_LAYOUT:-}" != repo ] && [ -n "${LIB_EXAMPLES:-}" ] && args+=(--crate-examples "$LIB_EXAMPLES")
 if [ -n "${LIB_CRATE2:-}" ]; then
   args+=(--level2-out "$out/$LIB_CRATE2" --level2-name "$LIB_CRATE2" --level2-tests "$LIB_TESTS2")
+  python3 core/repo.py fill "$LIB_DOCS2" "$meta/$LIB_CRATE2.md"
+  args+=(--level2-docs "$meta/$LIB_CRATE2.md")
   if [ "${CRATE_LAYOUT:-}" = repo ] && [ -n "${LIB_REPO_README2:-}" ]; then
     args+=(--level2-readme-path "$LIB_REPO_README2")
   else
-    python3 core/repo.py fill "$LIB_README2" "$meta/$LIB_CRATE2.md"
     args+=(--level2-readme "$meta/$LIB_CRATE2.md" --level2-examples "$LIB_EXAMPLES2")
   fi
   for m in "${LIB_META2[@]}"; do args+=(--level2-meta "$m"); done
@@ -301,7 +307,7 @@ for p in "${pkgs[@]}"; do
   rm -f "$pd/Cargo.lock"
   lic=$(sed -n 's/^license = "\(.*\)"$/\1/p' "$pd/Cargo.toml")
   files="LICENSE-MIT LICENSE-APACHE NOTICE ${LIB_NOTICE:-} src/lib.rs"
-  [ -n "${LIB_README:-}" ] && files="$files README.md"
+  [ -n "${LIB_DOCS:-}" ] && files="$files README.md"
   [ "$p" = "$LIB_CRATE" ] && files="$files src/api_consts.rs $(for f in $LANG_RUNTIME_FILES; do printf ' src/%s/%s' "$LANG_RUNTIME_IN_CRATE" "$f"; done)"
   nofile=$(for f in $files; do grep -qx "$f" "$check/$p.package-list.txt" || echo "$f"; done)
   if [ $list_rc -eq 0 ] && [ "$lic" = "MIT OR Apache-2.0" ] && [ -z "$nofile" ] &&
@@ -342,7 +348,7 @@ for p in "${pkgs[@]}"; do
   fi
 
   # 7. documentation (cargo doc --no-deps) + LIB_CRATE2: its features (LIB_FEATURES2)
-  ( cd "$pd" && CARGO_TARGET_DIR=$check/doc-target \
+  ( cd "$pd" && CARGO_TARGET_DIR=$check/doc-target RUSTDOCFLAGS=-Dwarnings \
       cargo doc --no-deps --quiet $CARGO_OFFLINE > "$check/$p.doc.log" 2>&1 )
   doc_rc=$?
   rm -f "$pd/Cargo.lock"
@@ -355,8 +361,8 @@ for p in "${pkgs[@]}"; do
     rm -f "$pd/Cargo.lock"
   fi
   if [ "$doc_rc" -eq 0 ] && [ -f "$check/doc-target/doc/${p//-/_}/index.html" ] &&
-     { [ -z "${LIB_README:-}" ] || grep -q 'translated to safe Rust' "$check/doc-target/doc/${p//-/_}/index.html"; } && [ "$feat_rc" -eq 0 ]; then
-    pass "$p: documentation${feats:+ & features} (cargo doc --no-deps OK${LIB_README:+; README front page}${feats:+; $feats OK})"
+     { [ -z "${LIB_DOCS:-}" ] || tr '\n' ' ' < "$check/doc-target/doc/${p//-/_}/index.html" | grep -q 'translated to Rust by a program'; } && [ "$feat_rc" -eq 0 ]; then
+    pass "$p: documentation${feats:+ & features} (cargo doc --no-deps OK${LIB_DOCS:+; its first screen the front page}${feats:+; $feats OK})"
   else
     flunk "$p: documentation${feats:+ & features}: doc_rc=$doc_rc feat_rc=$feat_rc (see $check/$p.doc.log${feats:+, $check/$p.feat.log})"
     tail -10 "$check/$p.doc.log" ${feats:+"$check/$p.feat.log"} 2>/dev/null
