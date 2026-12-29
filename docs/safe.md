@@ -317,7 +317,8 @@ thing is written) reads the program as LLVM IR after `clang -O2`:
   library and nothing through a pointer, is called only by its name,
   and so is everything it calls (in SQLite 113 of 2,341 functions;
   `ir-rust` stops if such a function's lines name `rt`). An SSA value is a `let`; one
-  that only computes and is used once is written inside its use. Integers
+  that only computes and is used once is written inside its use, if the
+  variables it reads still hold there what they held. Integers
   are unsigned of the next width Rust has; signed operations cast. A
   conversion from floating point to an integer gives what the machine's
   gives where the value does not fit (crt's `ops`).
