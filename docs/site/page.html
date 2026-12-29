@@ -86,7 +86,7 @@ pre{font-size:14px;line-height:1.6;overflow-x:auto}
 <p>you want SQLite in a program that builds without a C compiler (also for Alpine/musl and when cross-compiling; the linker Rust needs is enough), or where an error in the database engine must not corrupt your program’s memory: at worst it ends the program, with a panic as a rule, or spoils the engine’s own data, the database included.</p>
 <h2>Do not use it when</h2>
 <ul>
-<li>other programs, processes or containers use the database file while yours does. One process uses a file at a time by default, and a database in WAL mode cannot be shared between processes at all.</li>
+<li>other programs, processes or containers use the database file while yours does. One process uses a file at a time by default, and a database in WAL mode cannot be shared between processes at all. Search your code for <code>journal_mode</code>: a program’s own tests may not show this.</li>
 <li>you need C’s speed. It takes about {{speed}} times as long as SQLite in C on SQLite’s own benchmark (speedtest1), and about 3 to 8 times where many rows, or calls of functions written in your program, cross between the engine and your code, or where connections are opened and closed all the time.</li>
 <li>you need what rusqlite 0.44 changed, extensions written in C, encryption, or raw pointers.</li>
 </ul>
@@ -94,11 +94,11 @@ pre{font-size:14px;line-height:1.6;overflow-x:auto}
 <div class="in">
 <h2 id="install">Install</h2>
 <div class="add"><pre id="cmd" tabindex="0">{{add}}</pre><button class="copy" type="button" data-copy="cmd">Copy</button></div>
-<p>A project that uses rusqlite {{rusqlite}} itself, not through another crate such as <code>r2d2_sqlite</code>, moves by one line of its <code>Cargo.toml</code>, if none of the three points of “Do not use it when” applies to it:</p>
+<p>A project that uses rusqlite {{rusqlite}} itself, not through another crate such as <code>r2d2_sqlite</code> or <code>rusqlite_migration</code> (<a href="https://github.com/timur-shaikhulin/ox-sqlite/blob/main/docs/ox-rusqlite.md#a-crate-between-your-program-and-rusqlite">what to do then</a>), moves by one line of its <code>Cargo.toml</code>, if none of the three points of “Do not use it when” applies to it:</p>
 <div class="add"><pre id="dep" tabindex="0">{{dep}}</pre><button class="copy" type="button" data-copy="dep">Copy</button></div>
-<p class="note">For SQLite’s own API: <code>{{add_engine}}</code>. {{release_note}}</p>
+<p class="note">For SQLite’s own API: <code>{{add_engine}}</code>. {{release_note}} Rust 1.93 or newer. Documentation: <a href="https://docs.rs/ox-rusqlite">ox-rusqlite</a>, <a href="https://docs.rs/ox-sqlite">ox-sqlite</a>. A debug build is about ten times slower; <a href="https://github.com/timur-shaikhulin/ox-sqlite/blob/main/docs/limitations.md#speed">two lines in <code>Cargo.toml</code></a> repair that.</p>
 <h2>What proves it</h2>
-<p>It gives the same results as SQLite in C on the 5.9 million statements and queries of sqllogictest, each run with the optimizer on and off, and on 46,391 cases of SQLite’s fuzz corpus, and passes the {{rq_pass}} of rusqlite’s own tests that apply. The own tests of 68 open-source projects <a href="https://github.com/timur-shaikhulin/ox-sqlite-qa/blob/main/checks/8-real-projects/README.md">ran on 29 December 2026</a>: 39,405 tests, 38,798 with the same result as on C; most of the others open one file from two processes or read the files beside an open database. AI agents write the translator; a change is accepted only when the tests against C pass.</p>
+<p>It gives the same results as SQLite in C on the 5.9 million statements and queries of sqllogictest, each run with the optimizer on and off, and on 46,391 cases of SQLite’s fuzz corpus, and passes the {{rq_pass}} of rusqlite’s own tests that apply. The own tests of 68 open-source projects <a href="https://github.com/timur-shaikhulin/ox-sqlite-qa/blob/main/checks/8-real-projects/README.md">ran on 29 December 2026</a> (a 69th does not compile with ox-rusqlite): 39,405 tests, 38,796 with the same result as on C; most of the others open one file from two processes or read the files beside an open database. AI agents write the translator; a change is accepted only when the tests against C pass.</p>
 <p class="all"><a href="https://github.com/timur-shaikhulin/ox-sqlite/blob/main/docs/limitations.md">All limits, and what to do about each</a></p>
 </div>
 </section>
@@ -179,13 +179,13 @@ pre{font-size:14px;line-height:1.6;overflow-x:auto}
 <p class="lead">The same C is also built by clang. Both run the same tests and the answers are compared. If they differ, the translation is wrong and <a href="https://github.com/timur-shaikhulin/ox-sqlite/issues">we want the report</a>.</p>
 <dl class="big">
 <div><dt>5.9 million</dt><dd>statements and queries of sqllogictest, each run with the optimizer on and off, with the same results as C</dd></div>
-<div><dt>46,391</dt><dd>SQL cases from SQLite’s fuzzcheck corpus with the same output as C</dd></div>
+<div><dt>46,391</dt><dd>cases (SQL scripts and databases) from SQLite’s fuzzcheck corpus with the same output as C</dd></div>
 <div><dt>{{rq_pass}}</dt><dd>of rusqlite’s own tests pass on ox-rusqlite and none fail. Another {{rq_na}} don’t apply to it.</dd></div>
-<div><dt>38,798 of 39,405</dt><dd>tests of 68 open-source projects with the same result as on C, on 29 December 2026. <a href="https://github.com/timur-shaikhulin/ox-sqlite-qa/blob/main/checks/8-real-projects/README.md">The report</a> says why the others differ.</dd></div>
+<div><dt>38,796 of 39,405</dt><dd>tests of 68 open-source projects with the same result as on C, on 29 December 2026. <a href="https://github.com/timur-shaikhulin/ox-sqlite-qa/blob/main/checks/8-real-projects/README.md">The report</a> says why the others differ.</dd></div>
 </dl>
 <div class="bugs"><h3>Would the tests notice a bug? 129 were planted to find out.</h3>
 <div class="grid" id="bugs" role="img" aria-label="129 planted bugs: 112 caught by the tests, 17 missed"></div>
-<p>The tests caught 112. The 17 at the end got past them. Each of those has a test now, and <a href="https://github.com/timur-shaikhulin/ox-sqlite-qa/blob/main/reports/oracle-strength.md">the report lists them</a>.</p></div>
+<p>The tests caught 112. Of the 17 at the end, 16 got past them and one was not tried against all. Each of those has a test now, and <a href="https://github.com/timur-shaikhulin/ox-sqlite-qa/blob/main/reports/oracle-strength.md">the report lists them</a>.</p></div>
 </div></section>
 
 <style>
@@ -244,7 +244,7 @@ fn main() -&gt; Result&lt;()&gt; {
     Ok(())
 }</pre></div>
 </div>
-<p class="note">Checked in CI on {{platforms}}. 32-bit and big-endian targets are refused at compile time.</p>
+<p class="note">Checked in CI on {{platforms}}. macOS on Intel, 32-bit and big-endian targets are refused at compile time.</p>
 </div></section>
 
 <style>
