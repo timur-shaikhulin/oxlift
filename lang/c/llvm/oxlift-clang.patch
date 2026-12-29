@@ -13060,10 +13060,10 @@ index 0000000000..9905cd351a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..63c1693891
+index 0000000000..4b752e8db0
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,12253 @@
+@@ -0,0 +1,12267 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -19454,6 +19454,10 @@ index 0000000000..63c1693891
 +        }
 +
 +        /// The auxiliary data of argument `arg`, made by `func` the first time.
++        ///
++        /// # Panics
++        ///
++        /// If the function has no argument `arg`, as [`Context::set_aux`].
 +        pub fn get_or_create_aux<T, E, F>(&self, arg: c_int, func: F) -> Result<Arc<T>>
 +        where
 +            T: Send + Sync + 'static,
@@ -19470,8 +19474,14 @@ index 0000000000..63c1693891
 +
 +        /// Sets the auxiliary data of argument `arg` (kept by the library
 +        /// while the argument is the same).
++        ///
++        /// # Panics
++        ///
++        /// If the function has no argument `arg`: a negative one, or
++        /// [`Context::len`] or more. (Below 0 the library's own functions keep
++        /// theirs.)
 +        pub fn set_aux<T: Send + Sync + 'static>(&self, arg: c_int, value: T) -> Result<Arc<T>> {
-+            assert!(arg < self.len() as i32);
++            assert!(arg >= 0 && arg < self.len() as i32);
 +            let orig: Arc<T> = Arc::new(value);
 +            let inner: AuxInner = orig.clone();
 +            let mut l = self.lib.borrow_mut();
@@ -19481,8 +19491,12 @@ index 0000000000..63c1693891
 +
 +        /// The auxiliary data of argument `arg`, if any (another type is an
 +        /// error).
++        ///
++        /// # Panics
++        ///
++        /// If the function has no argument `arg`, as [`Context::set_aux`].
 +        pub fn get_aux<T: Send + Sync + 'static>(&self, arg: c_int) -> Result<Option<Arc<T>>> {
-+            assert!(arg < self.len() as i32);
++            assert!(arg >= 0 && arg < self.len() as i32);
 +            let mut l = self.lib.borrow_mut();
 +            match l1::get_auxdata(&mut l, self.ctx, arg) {
 +                None => Ok(None),

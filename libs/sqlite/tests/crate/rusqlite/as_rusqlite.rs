@@ -204,6 +204,27 @@ fn errors_say_what_rusqlites_say() {
     }
 }
 
+/// A function keeps data with its own arguments only: below 0 SQLite's
+/// functions keep theirs (its JSON's, at -429938).
+#[test]
+fn auxiliary_data_is_an_arguments() {
+    let c = memory();
+    c.create_scalar_function("put", 2, Default::default(), |x| x.set_aux(x.get(0)?, 5_i64).map(|v| *v)).unwrap();
+    c.create_scalar_function("got", 2, Default::default(), |x| x.get_aux::<i64>(x.get(0)?).map(|v| v.is_some())).unwrap();
+    c.create_scalar_function("made", 2, Default::default(), |x| {
+        x.get_or_create_aux(x.get(0)?, |v| v.as_i64()).map(|v: Arc<i64>| *v)
+    })
+    .unwrap();
+    for at in [-429_938, -1, i32::MIN, 2, i32::MAX] {
+        for f in ["put", "got", "made"] {
+            let sql = format!("SELECT {f}(?1, 1), json_extract('{{\"a\": 1}}', '$.a')");
+            let e = c.query_row(&sql, [at], |_| Ok(())).unwrap_err();
+            assert_eq!(e.to_string(), "unwinding panic", "{f} {at}");
+        }
+    }
+    assert_eq!(c.query_row("SELECT put(1, 1) + made(1, 2)", [], |r| r.get::<_, i64>(0)), Ok(7));
+}
+
 /// Where the journal of a database is now: on Linux, while the database is
 /// used, its name is a folder that keeps other programs out, and the journal is
 /// in that, if there is one.
