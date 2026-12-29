@@ -1,21 +1,20 @@
 #!/usr/bin/env python3
-"""Builds the site into dist/ from page.html and ox-sqlite's status report.
+"""Builds the site into dist/ from page.html and ox-sqlite's status report:
+index.html, and llms.txt, the first screen as plain text with the links.
 
     python3 build.py [status.json]      (default: data/status.json)
 
-Set ON_CRATES_IO to True in the change that follows the first release.
+Set ON_CRATES_IO to True on the day of the first release: the page then
+installs the crates from crates.io, not from git.
 """
 import html, json, re, shutil, sys
 from datetime import date
 from pathlib import Path
 
 ON_CRATES_IO = False
+RUSQLITE = "0.43"  # the version whose API ox-rusqlite has: RUSQLITE_VERSION in libs/sqlite/lib.sh
 ROOT = Path(__file__).resolve().parent
 GIT = "https://github.com/timur-shaikhulin/ox-sqlite"
-
-
-def words(ratio):
-    return f"{round(ratio, 1):.1f}×"
 
 
 TOKEN = re.compile(r"""(?P<m>//[^\n]*)|(?P<v>b?"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])'|\b\d[\w.]*\b)|(?P<w>[A-Za-z_]\w*)""")
@@ -67,6 +66,31 @@ def samples(items):
     return "\n".join(tabs), "\n".join(panels)
 
 
+def plain(part):
+    """The first screen as Markdown. Only the tags it uses are known."""
+    part = re.sub(r"<button.*?</button>|<!--.*?-->", "", part, flags=re.S)
+    part = re.sub(r'<pre[^>]*>(.*?)</pre>', r"\n```\n\1\n```\n", part)
+    part = re.sub(r'<a href="([^"]*)">(.*?)</a>', r"[\2](\1)", part)
+    for tag, text in (("</?code>", "`"), ("<h1>", "# "), ("<h2[^>]*>", "\n## "), ("<li>", "- "),
+                      ("</(h1|h2|p|ul)>", "\n"), ("</?(section|div|p|ul|li)[^>]*>", "")):
+        part = re.sub(tag, text, part)
+    if left := re.search(r"<[^>]*>", part):
+        sys.exit(f"not built: llms.txt does not know {left[0]}")
+    return re.sub(r"\n{3,}", "\n\n", html.unescape(part)).strip()
+
+
+LINKS = f"""## Links
+
+- [All limits]({GIT}/blob/main/docs/limitations.md): what the crates do less than SQLite's C or differently, and what to do about each
+- [Differences from rusqlite]({GIT}/blob/main/docs/ox-rusqlite.md#differences-from-rusqlite)
+- [Examples]({GIT}/tree/main/examples): common tasks through both APIs
+- [Status report]({GIT}/blob/main/reports/STATUS.md): the tests, speed, size and platforms of this version
+- [Report a problem]({GIT}/issues)
+- [ox-sqlite]({GIT}): the repository of both crates
+- [oxlift](https://github.com/timur-shaikhulin/oxlift): the translator
+"""
+
+
 def build(status):
     bad = [n for n, g in status["gates"].items() if g["verdict"] != "pass"]
     if bad:
@@ -86,7 +110,7 @@ def build(status):
         rows.append(f'<div class="run"><p>{html.escape(name)}</p>' + bar("", "C", s["c_seconds"])
                     + bar(" x", "ox-sqlite", s["rust_seconds"], f', {s["ratio"]}×') + "</div>")
 
-    ratios = sorted({words(s["ratio"]) for s in status["speed"]})
+    speed = next(s["ratio"] for s in status["speed"] if s["suite"].startswith("speedtest1"))
     plats = [re.sub(r", (\w+)$", r" (\1)", p["name"]) for p in status["platforms"]]
     major = ".".join(status["crates"]["version"].split(".")[:2])
     d = date.fromisoformat(status["measured"]["date"])
@@ -94,12 +118,13 @@ def build(status):
     tabs, panels = samples(json.loads((ROOT / "data/samples.json").read_text()))
     values = {
         "sample_tabs": tabs, "sample_panels": panels,
-        "sqlite": html.escape(status["source"]["version"]),
+        "sqlite": html.escape(status["source"]["version"]), "rusqlite": RUSQLITE,
+        "add": "cargo add ox-rusqlite" + ("" if ON_CRATES_IO else f" --git {GIT}"),
         "dep": html.escape(f'rusqlite = {{ package = "ox-rusqlite", {src} }}', quote=False),
         "release_note": "The API may still change before 1.0." if ON_CRATES_IO
-        else "Not on crates.io yet, so this line takes it from GitHub. The API may still change.",
+        else "Not on crates.io yet, so both take the crate from GitHub. The API may still change.",
         "rq_pass": m[1], "rq_na": m[3],
-        "ratio_words": ratios[0] if len(ratios) == 1 else f"{ratios[0][:-1]} to {ratios[-1]}",
+        "speed": f"{speed:.1f}",
         "speed_rows": "\n".join(rows),
         "date": f"{d.day} {d:%B %Y}",
         "machine": html.escape(status["measured"]["machine"].split(", Linux")[0].replace("(R)", "")),
@@ -114,6 +139,8 @@ def build(status):
     shutil.rmtree(out, ignore_errors=True)
     shutil.copytree(ROOT / "static", out)
     (out / "index.html").write_text(page)
+    first = re.search("<!--first screen.*?<!--/first screen-->", page, re.S)[0]
+    (out / "llms.txt").write_text(f"{plain(first)}\n\n{LINKS}")
     print(f"dist/index.html: SQLite {values['sqlite']}, measured {values['date']}")
 
 
