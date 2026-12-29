@@ -100,7 +100,7 @@ machine.
 
 | Tier | What | Time (8 cores) |
 | --- | --- | --- |
-| `smoke` (work in progress) | lit, crt, the C tests, the examples, the refusals, the driver's own tests (`core/gates_test.py`), nothing confidential; the programs and the crates translated and checked by the compiler's front end (`safe_check`, `crate_check`); the friendliness report (`api_ux_check`); the second library's crate | about 3 minutes |
+| `smoke` (work in progress) | lit, crt, the C tests, the examples, the refusals, the driver's own tests (`gates_test`), nothing confidential; the programs and the crates translated and checked by the compiler's front end (`safe_check`, `crate_check`); the friendliness report (`api_ux_check`); the second library's crate | about 3 minutes |
 | `full` (the default; an item is done) | every gate below | about 20 minutes |
 
 The gates run on a snapshot of the two translators and crt taken at the start, so you
@@ -125,7 +125,7 @@ paths it reads (`inputs`) and, for a build, the folder its dependants read
 | `safe_slt` | sqllogictest: 622 files, optimizer on and off, 11,879,758 queries, as on the C build |
 | `safe_slt_api` | sqllogictest again, through ox-rusqlite's public API |
 | `safe_speed` | speedtest1 gives the C build's output (its times: `./oxlift bench`) |
-| `crate` | ox-sqlite and ox-rusqlite build with no C and no path dependency (but ox-rusqlite's on ox-sqlite), have no `unsafe` and only their allowed dependencies, refuse other targets, package, and pass their tests, their examples and their READMEs' code blocks on the pinned and the minimum Rust; on the pinned one the crates, their tests and their examples build without a warning (`-Dwarnings`); their documentation builds with the README as its front page |
+| `crate` | ox-sqlite and ox-rusqlite build with no C and no path dependency (but ox-rusqlite's on ox-sqlite), have no `unsafe` and only their allowed dependencies, refuse other targets, package, and pass their tests, their examples and the example of their documentation on the pinned and the minimum Rust; on the pinned one the crates, their tests and their examples build without a warning (`-Dwarnings`); their documentation builds without a warning, with the library's text (`LIB_DOCS`) as its front page |
 | `safe_ext` | the crates with several processes and threads, a killed process, corrupt database files, out-of-memory and I/O faults, fuzzing, and each optional feature alone |
 | `rusqlite_api` | rusqlite's tests against ox-rusqlite give the results in `libs/sqlite/tests/crate/sqlite3/rusqlite-api.txt` |
 | `api` | the coverage of SQLite's C API and the pointer facts match the committed lists |
@@ -136,7 +136,7 @@ paths it reads (`inputs`) and, for a build, the folder its dependants read
 | `crt` | `lang/c/crt`'s own tests pass |
 | `lit` | the rule files, the rules engine and the record views pass their lit tests |
 | `det` | the shell and the crates translated twice are byte-identical |
-| `gates_test` | the gate driver's own tests |
+| `gates_test` | the gate driver's own tests (`core/gates_test.py`), and those of what a release does and of the checks before it (`core/release_test.py`) |
 | `no_unsafe` | no `unsafe` in the crates or under them but what `libs/sqlite/unsafe.txt` names, after macro expansion, on every target; first the check tries itself on planted faults (`core/no_unsafe.sh`; [safe.md](safe.md)) |
 | `confidential` | nothing in the repository, nor in its commits not pushed yet, carries the marker of the project's private files (`core/confidential.py`, which also runs in CI on every push and pull request) |
 | `tinyhash_crate` | the second library's crate, made from its directory of data alone, passes the crate checks and its tests |
@@ -218,6 +218,7 @@ how it is laid out and checked. From here it takes:
 | --- | --- |
 | `crates/`, `platform/` | `./oxlift library -o DIR` (core/library.sh), from `DIR/oxlift.toml` |
 | the first lines of every Rust file, each crate's `NOTICE` and `authors` | `core/crate.sh` from the root's `NOTICE` and the library's name and version; `lang/c/translate.py` (`--origin`, `--package-notice`) |
+| each crate's description, keywords and homepage, and the documentation of its root (its page on docs.rs) | `libs/sqlite/lib.sh` (`LIB_META`), `libs/sqlite/templates/crate/` |
 | `reports/` | `core/reports.py` |
 | its workflows' steps | `.github/workflows/library.yml`, `factory.yml`, `release.yml`, `issues.yml`, `retry.yml`, `dependencies.yml` |
 
@@ -260,7 +261,8 @@ fails. Then the release needs a change here:
 2. Rebuild the translator (the rules are compiled in), then build both
    crates. A typed check that fails (a fact that changed, a Level 2 role
    whose Level 1 type moved) says what the release changed.
-3. Rewrite the measurement lists that change (`--write`), run every gate.
+3. Rewrite the measurement lists that change (`--write`), and the numbers of
+   cases in `libs/sqlite/templates/crate/`; run every gate.
 4. Commit here and in the LLVM branch, then make a new version of oxlift
    as above.
 
@@ -297,10 +299,10 @@ rebase while gates are running.
 | Path | What is there |
 | --- | --- |
 | `oxlift` | the command (docs/oxlift-design.md) |
-| `core/` | the shared part: settings (`env.sh`), the gate driver, a library's crates (`crate.sh`) and its repository's zones, reports, factory and settings (`library.sh`, `reports.py`, `written.py`, `factory.py`, `repo.py`), the checks on the other platforms (`platform_gates.py`), the count of `unsafe` under the crates (`no_unsafe.sh`) and the dependencies' advisories (`advisories.sh`), the check for private files (`confidential.py`), the determinism check, setup, the reports any crate has (`reports/`) |
+| `core/` | the shared part: settings (`env.sh`), the gate driver, a library's crates (`crate.sh`) and its repository's zones, reports, factory and settings (`library.sh`, `reports.py`, `written.py`, `factory.py`, `repo.py`), the look at the crates before a publication (`publish_check.py`), the checks on the other platforms (`platform_gates.py`), the count of `unsafe` under the crates (`no_unsafe.sh`) and the dependencies' advisories (`advisories.sh`), the check for private files (`confidential.py`), the determinism check, setup, the reports any crate has (`reports/`) |
 | `lang/c/` | the C module: its interface (`module.py`, `env.sh`), the driver (`translate.py`), the runtime (`crt/`), the core rules and their lit tests (`rules/`), the C tests (`tests/`, `test.sh`), its toolchain's setup and check (`setup.sh`, `doctor.sh`), the LLVM branch's setup, rebase and patch (`llvm/`) |
 | `libs/DEFAULT` | the library the commands use when none is named (`sqlite`) |
-| `libs/sqlite/` | SQLite: `lib.sh` (its data), `lib.py` (its repository's facts), `options` (its compile-time options), `sqlite.rules.cpp` and `test/` (its rules and their lit tests), `gates.py` (its gates, CI groups, benchmark), `oxlift.toml` (the input oxlift's own gates translate), `fetch.sh`, `latest.py`, `det.sh`, `header_docs.py`, `suites/` (its suites' scripts), `tests/` (their tests), `templates/` (the crates' READMEs in oxlift's own gates; in the ox-sqlite repository each crate's README is that repository's own page) |
+| `libs/sqlite/` | SQLite: `lib.sh` (its data), `lib.py` (its repository's facts), `options` (its compile-time options), `sqlite.rules.cpp` and `test/` (its rules and their lit tests), `gates.py` (its gates, CI groups, benchmark), `oxlift.toml` (the input oxlift's own gates translate), `fetch.sh`, `latest.py`, `det.sh`, `header_docs.py`, `suites/` (its suites' scripts), `tests/` (their tests), `templates/` (the documentation of each crate's root; in the ox-sqlite repository each crate's README is that repository's own page) |
 | `libs/sqlite/tests/crate` | the crates' tests (`sqlite3`: ox-sqlite's, `rusqlite`: ox-rusqlite's) and the committed lists the gates compare against (in `sqlite3`) |
 | `libs/sqlite/tests/progs` | the programs that share one translation of SQLite |
 | `libs/sqlite/tests/ext`, `libs/sqlite/tests/slt_api`, `libs/sqlite/tests/tcl_eval` | the external suite, sqllogictest's runner over the API, the TCL tests' bridge |

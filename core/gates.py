@@ -146,7 +146,7 @@ def registry(tier, own=False):
     SMOKE = ("smoke", "full")     # in both tiers
     S = ("smoke",)                # smoke's own short forms of full's gates
     END = r"^== "                 # the checks' own last line
-    jobs = [J("gates_test", "python3 core/gates_test.py", 1, 0.5, 10, tiers=SMOKE, verdict=r"^(Ran|OK|FAILED)"),
+    jobs = [J("gates_test", "python3 core/gates_test.py && python3 core/release_test.py", 1, 0.5, 10, tiers=SMOKE, verdict=r"^(Ran|OK|FAILED)"),
             # (the whole repository and its commits not pushed yet)
             J("confidential", "python3 core/confidential_test.py && python3 core/confidential.py tree .", 1, 0.5, 2,
               tiers=SMOKE, verdict=END, cache=False)]

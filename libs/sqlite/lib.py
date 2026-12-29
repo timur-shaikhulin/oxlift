@@ -41,7 +41,8 @@ def facts():
     t.update(lock(os.path.join(HERE, "lib.sh")))
     # (what is translated: the input, oxlift.toml: core/libtoml.py)
     with open(os.environ.get("OXLIFT_TOML") or os.path.join(HERE, "oxlift.toml"), "rb") as f:
-        src = tomllib.load(f)["source"]
+        toml = tomllib.load(f)
+    src = toml["source"]
     a, b, c = (src["version"].split(".") + ["0"])[:3]
     t["SQLITE_VERSION"] = f"{int(a)}{int(b):02d}{int(c):02d}00"
     t["SQLITE_AMALGAMATION_SHA3"] = src["sha3"]
@@ -52,6 +53,9 @@ def facts():
         "RUST_MIN": t["RUST_MIN_VERSION"].removesuffix(".0"),
         "RUSTC_VERSION": t["RUSTC_VERSION"],
         "RUSQLITE_VERSION": t["RUSQLITE_VERSION"],
+        # (what a Cargo.toml names: "0.1" takes 0.1.0 and what is compatible with it)
+        "RUSQLITE_API": t["RUSQLITE_VERSION"].rsplit(".", 1)[0],
+        "CRATES_REQ": toml["crates"]["version"].rsplit(".", 1)[0],
         "LLVM_COMMIT": t["LLVM_COMMIT"],
         "REPO_URL": REPO_URL,
         "SQLITE_VERSION_NUMBER": t["SQLITE_VERSION"],
