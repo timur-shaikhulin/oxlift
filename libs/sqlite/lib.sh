@@ -21,8 +21,8 @@ SQLITE_URL=${OXLIFT_SOURCE_URL%/*}                              # the release's 
 # it does not list)
 SQLITE_SRC_SHA3=$(awk -v v="$OXLIFT_SOURCE_VERSION" '$1 == v { print $2 }' "$LIB_DIR/sources.txt")
 # rusqlite, whose tests the gate `rusqlite_api` runs on ox-rusqlite (suites/rusqlite_api.sh)
-RUSQLITE_VERSION=0.43.0
-RUSQLITE_SHA256=f172c4812a19b26d1c23cdb0070e69db335503dfa378b910eb857386e5b8beba   # rusqlite-0.43.0.crate, as the crates.io index lists
+RUSQLITE_VERSION=0.44.0
+RUSQLITE_SHA256=18c59678a9392184cbb205d0b162dd5a96950101ed44679c7afbe676dd6e2cb9   # rusqlite-0.44.0.crate, as the crates.io index lists
 SLT_ARCHIVE_SHA256=bf6a3f90d2890aff942884a9126036a74d8f24a7b3e74d7d62bcaf95f938ffb6   # that check-in as the release asset the platform checks fetch
 SLT_CHECKIN=ab599cbdd0976a63c5cfc7755588f716a7621f27         # sqllogictest (fossil https://sqlite.org/sqllogictest), 2026-10-07: the gate `slt`
 LIB_VERSION=$SQLITE_VERSION

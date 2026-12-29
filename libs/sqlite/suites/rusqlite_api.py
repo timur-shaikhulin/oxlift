@@ -31,7 +31,7 @@ BY_DESIGN = {
     "row::tests::test_pointer": "needs `unsafe` by design: the library writes through a raw pointer the test passes",
     "session::test::changeset_strm": "needs `unsafe` by design: the changeset is read through `& &mut dyn Read`",
 }
-FEATURES = ["cache", "modern-full", "session", "preupdate_hook"]   # rusqlite's test features and its default
+FEATURES = ["cache", "chrono", "modern-full", "session", "preupdate_hook"]   # rusqlite's test features and its default
 BASE_FEATURES = FEATURES + ["bundled"]
 DEPS = '''fallible-iterator = "0.3"
 fallible-streaming-iterator = "0.1"
@@ -41,9 +41,9 @@ self_cell = "1.1.0"
 unicase = "2.6.0"
 uuid = { version = "1.28", features = ["v4"] }
 chrono = { version = "0.4.42", default-features = false, features = ["clock"] }
-time = { version = "0.3.47", features = ["formatting", "macros", "parsing"] }
-jiff = { version = "0.2", default-features = false, features = ["std"] }
-serde_json = "1.0"
+time = { version = "0.3.52", features = ["formatting", "macros", "parsing"] }
+jiff = { version = "1.0", default-features = false, features = ["std"] }
+serde_json = "1.0.45"
 url = "2.1"
 csv = "1.1"
 smallvec = "1.6.1"
@@ -589,7 +589,7 @@ def feature_table(src):
     feats = {}
     for m in re.finditer(r'^([\w-]+) = \[(.*?)\]', sec, re.S | re.M):
         feats[m.group(1)] = [x for x in re.findall(r'"([^"]+)"', m.group(2))]
-    names = set(feats)
+    names = set(feats) | set(FEATURES)   # (chrono: an optional dependency, which no feature names)
     for v in list(feats.values()):
         for x in v:
             if "/" not in x and not x.startswith("dep:"):
