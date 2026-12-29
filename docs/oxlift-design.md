@@ -39,11 +39,12 @@ core/                 the shared part: names neither the C module nor a library
   env.sh              settings; loads the library's lib.sh and the C module's env.sh
   langs.py            reads the C module (lang/c/module.py)
   gates.py            the gate driver: core's jobs, the C module's, each library's
-  gates_test.py, rustc_mem.py
+  gates_test.py, release_test.py, rustc_mem.py
   confidential.py     nothing of the project's private files in a public repository (and its tests)
   crate.sh            a library's crates from its lib.sh
   library.sh, libtoml.py   a library's repository's zones, from its oxlift.toml
   reports.py, written.py, factory.py, repo.py   its reports, hand-written zone's checks, updates, settings
+  publish_check.py    its crates as crates.io and docs.rs will take them
   platform_gates.py   the checks on the other platforms
   no_unsafe.sh, no_unsafe.py, advisories.sh   the `unsafe` under the crates, counted; the dependencies' advisories
   determinism.sh      a library's crates translated twice (and its det.sh)
@@ -68,7 +69,7 @@ libs/sqlite/          SQLite: data and its own suites
   fetch.sh, latest.py, det.sh, header_docs.py
   suites/             its suites' scripts (shell, fuzzcheck, sqllogictest, ...)
   tests/              their tests (shell, crate, ext, slt_api, tcl_eval, progs, bench)
-  templates/          the crates' READMEs in oxlift's own gates
+  templates/          the documentation of each crate's root
 libs/tinyhash/        a second, tiny library: lib.sh, its C (src/), its test
 examples/             small C programs beside their Rust, run.sh, a guide to reading the Rust
 docs/                 the documents
@@ -114,7 +115,7 @@ what the shared tools need:
 | `LIB_RULES`, `LIB_HEADER_DOCS` | `sqlite`, `header_docs.py` | its rule file's id; the parser of its header's documentation (both optional) |
 | `LIB_CRATE`, `LIB_CRATE2` | `ox-sqlite`, `ox-rusqlite` | the crates (`LIB_CRATE2`: Level 2, if any) |
 | `LIB_CRATE_VERSION`, `LIB_META`, `LIB_META2` | `0.1.0+sqlite.3.55.0`, ... | the packages' version and manifest lines |
-| `LIB_TESTS`, `LIB_EXAMPLES`, `LIB_README` (and `...2`) | `tests/crate/sqlite3`, ... | each crate's tests, examples and README template |
+| `LIB_TESTS`, `LIB_EXAMPLES`, `LIB_DOCS` (and `...2`) | `tests/crate/sqlite3`, ... | each crate's tests, examples and the documentation of its root |
 | `LIB_LOCKS` | `tests/crate/sqlite3` | the reports' committed lists |
 | `LIB_NOTICE`, `lib_notice`, `LIB_NOTICE_CHECK` | `NOTICE-SQLITE`, a function, a phrase of it | the upstream's notice each crate carries (beside the crate's own `NOTICE`, which core/crate.sh writes from `LIB_TITLE`, the upstream's version and the root's `NOTICE`: D68) |
 | `LIB_FEATURES2` | `bundled-full,session,...` | Level 2's features checked to build |

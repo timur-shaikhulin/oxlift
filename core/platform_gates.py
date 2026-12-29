@@ -330,8 +330,9 @@ def cmd_crate(_args):
             idx_html = doc_target / "doc" / pkg.replace("-", "_") / "index.html"
             if not idx_html.is_file():
                 raise AssertionError(f"{pkg}: missing rustdoc {idx_html}")
-            if "translated to safe Rust" not in idx_html.read_text(encoding="utf-8", errors="replace"):
-                raise AssertionError(f"{pkg}: rustdoc front page missing README text")
+            # (the crate's first screen, not an empty page: its fixed words)
+            if "translated to Rust by a program" not in " ".join(idx_html.read_text(encoding="utf-8", errors="replace").split()):
+                raise AssertionError(f"{pkg}: rustdoc's front page does not say what the crate is")
             print(f"pass {pkg}: documentation", flush=True)
 
             env_other = os.environ.copy()

@@ -19,8 +19,9 @@ Outputs in OUT: tu<k>.bc (a library: tu<k>.cir too), Cargo.toml, src/
   * a program (default): OUT/<name>          (exactly one unit defines main)
   * --lib: a library crate, crt inside it as src/crt/ (no `unsafe` in it:
     its root forbids it); --package-version, --package-license (SPDX),
-    --package-rust-version, --package-readme PATH (its README.md and
-    documentation), --package-meta 'KEY = VALUE' (a manifest field),
+    --package-rust-version, --package-readme PATH (its README.md),
+    --package-docs PATH (its root's documentation; else the README is),
+    --package-meta 'KEY = VALUE' (a manifest field),
     --package-file NAME=PATH (a file copied into it), --package-notice PATH
     (its NOTICE, the package's name put in), --crate-tests DIR and
     --crate-examples DIR. With --api-header H (or the rules' header) the
@@ -28,7 +29,8 @@ Outputs in OUT: tu<k>.bc (a library: tu<k>.cir too), Cargo.toml, src/
   * --lib with the library's Level 2 rules and --level2-out DIR: also DIR,
     a package of Level 2 (rusqlite's shape) over the crate's `capi`,
     depending on it by path and exact version; --level2-name its package
-    name, --level2-readme, --level2-meta, --level2-tests, --level2-examples.
+    name, --level2-readme, --level2-docs, --level2-meta, --level2-tests,
+    --level2-examples.
   * --c: also the C program, built by the pinned clang at -O0, as
     OUT/<name>.c, the reference the translation is compared with; -l NAME,
     -L DIR and --link-arg ARG for its link.
@@ -347,11 +349,14 @@ def main():
     ap.add_argument("--package-version", metavar="V", default="0.1.0", help="with --lib: the crate's version (default 0.1.0)")
     ap.add_argument("--package-license", metavar="EXPR", help="with --lib: the licence (SPDX expression)")
     ap.add_argument("--package-rust-version", metavar="V", help="with --lib: the minimum Rust (rust-version)")
-    ap.add_argument("--package-readme", metavar="PATH", help="with --lib: its README.md, also the crate's documentation")
+    ap.add_argument("--package-readme", metavar="PATH", help="with --lib: its README.md, also the crate's documentation without --package-docs")
     ap.add_argument("--package-readme-path", metavar="REL",
                     help="with --lib: the manifest's `readme` is REL (a file outside the package, in its "
-                         "repository); the crate's documentation is its description, not that file")
+                         "repository)")
     ap.add_argument("--level2-readme-path", metavar="REL", help="the same for Level 2's package")
+    ap.add_argument("--package-docs", metavar="PATH",
+                    help="with --lib: the documentation of the crate's root (a Markdown file)")
+    ap.add_argument("--level2-docs", metavar="PATH", help="the same for Level 2's package")
     ap.add_argument("--package-meta", action="append", default=[], metavar="'KEY = VALUE'",
                     help="with --lib: a line of the manifest's [package] (TOML), e.g. description = \"...\"")
     ap.add_argument("--package-file", action="append", default=[], metavar="NAME=PATH",
@@ -378,7 +383,7 @@ def main():
     ap.add_argument("--level2-out", metavar="DIR",
                     help="with --lib --name: Level 2 (rusqlite's shape) as a package of its own in DIR")
     ap.add_argument("--level2-name", metavar="PKG", help="with --level2-out: its package name (default: DIR's name)")
-    ap.add_argument("--level2-readme", metavar="PATH", help="with --level2-out: its README.md, also its documentation")
+    ap.add_argument("--level2-readme", metavar="PATH", help="with --level2-out: its README.md, also its documentation without --level2-docs")
     ap.add_argument("--level2-meta", action="append", default=[], metavar="'KEY = VALUE'",
                     help="with --level2-out: a manifest field of its own")
     ap.add_argument("--level2-tests", metavar="DIR", help="with --level2-out: its tests (copied to DIR/tests)")
@@ -464,35 +469,30 @@ def main():
     return safe_build(e, out, name, cirs, c_objs, a)
 
 
-def described(code, meta_lines, rel):
-    """A package whose README is its repository's (the manifest's `readme`
-    is REL): its root `code` documented by its description, every public
-    item documented (the compiler holds it)."""
-    desc, repo = "", ""
-    for m in meta_lines:
-        k, _, v = m.partition("=")
-        if k.strip() == "description":
-            desc = v.strip().strip('"')
-        if k.strip() == "repository":
-            repo = v.strip().strip('"')
-    lines = [desc + "." if desc and not desc.endswith(".") else desc or "A translation made with oxlift."]
-    if repo:
-        lines += ["", f"What it is, how it is checked and how to start: <{repo}>."]
-    doc = "".join("#![doc = " + json.dumps(l) + "]\n" for l in lines)
-    return re.sub(r'^#!\s*\[\s*(deny|forbid)\(unsafe_code\)\s*\]',
-                  lambda m: doc + f"#![{m.group(1)}(unsafe_code)]\n#![deny(missing_docs)]", code, count=1, flags=re.M)
-
-
-def readme(path, out, code, opt):
-    """README.md copied into the package OUT, and made the documentation of
-    its root `code` (before its unsafe_code attribute): its examples run as
-    doctests."""
-    if not os.path.isfile(path):
-        sys.exit(f"oxlift: {opt}: no file '{path}'")
-    shutil.copy(path, os.path.join(out, "README.md"))
-    # every public item documented: the compiler holds it
-    return re.sub(r'^#!\s*\[\s*(deny|forbid)\(unsafe_code\)\s*\]',
-                  r'#![doc = include_str!("../README.md")]\n#![\1(unsafe_code)]\n#![deny(missing_docs)]', code, count=1, flags=re.M)
+def front(code, out, readme, readme_path, docs, opt):
+    """A package's first page: its README (a file copied into the package
+    OUT, or readme_path, a file of its repository outside the package) and
+    the documentation of its root `code`, before its unsafe_code attribute:
+    the Markdown file `docs` as `//!` lines, else the README. The examples in
+    it run as doctests. Returns the code and the manifest's `readme` line."""
+    for path, o in ((readme, f"--{opt}-readme"), (docs, f"--{opt}-docs")):
+        if path and not os.path.isfile(path):
+            sys.exit(f"oxlift: {o}: no file '{path}'")
+    doc, meta = "", ""
+    if readme_path:
+        meta = f'readme = "{readme_path}"\n'
+    elif readme:
+        shutil.copy(readme, os.path.join(out, "README.md"))
+        meta = 'readme = "README.md"\n'
+        doc = '#![doc = include_str!("../README.md")]\n'
+    if docs:
+        with open(docs) as f:
+            doc = "".join(f"//! {l}".rstrip() + "\n" for l in f.read().strip("\n").split("\n"))
+    if doc:
+        # every public item documented: the compiler holds it
+        code = re.sub(r'^#!\s*\[\s*(deny|forbid)\(unsafe_code\)\s*\]',
+                      lambda m: doc + f"#![{m.group(1)}(unsafe_code)]\n#![deny(missing_docs)]", code, count=1, flags=re.M)
+    return code, meta
 
 
 def generated_deps(rs, more=()):
@@ -587,12 +587,8 @@ def level2_package(a, l2, engine_out, engine_pkg, engine_meta, target):
     with open(rs) as f:
         code = f.read()
     meta = "".join(l for l in engine_meta.splitlines(True) if l.startswith(("license =", "rust-version =")))
-    if a.level2_readme_path:
-        code = described(code, a.level2_meta, a.level2_readme_path)
-        meta += f'readme = "{a.level2_readme_path}"\n'
-    elif a.level2_readme:
-        code = readme(a.level2_readme, l2, code, "--level2-readme")
-        meta += 'readme = "README.md"\n'
+    code, line = front(code, l2, a.level2_readme, a.level2_readme_path, a.level2_docs, "level2")
+    meta += line
     with open(rs, "w") as f:
         f.write(code)
     meta += "".join(m + "\n" for m in a.level2_meta)
@@ -763,19 +759,15 @@ def cargo(e, out, name, src, rs, c_objs, a, l2):
         shutil.copytree(a.crate_tests, os.path.join(out, "tests"), dirs_exist_ok=True,
                         ignore=shutil.ignore_patterns("*.txt"))
     # a library crate's package facts (the --package-* options): its
-    # target guard, README (also the crate's documentation, its examples run
-    # as doctests), licence, files, version, minimum Rust, manifest lines
+    # target guard, README, its root's documentation (its examples run as
+    # doctests), licence, files, version, minimum Rust, manifest lines
     meta, target = "", None
     if a.lib:
         target = target_triple(e, a.extra_flags)
         with open(rs) as f:
             code = f.read()
-        if a.package_readme_path:
-            code = described(code, a.package_meta, a.package_readme_path)
-            meta += f'readme = "{a.package_readme_path}"\n'
-        elif a.package_readme:
-            code = readme(a.package_readme, out, code, "--package-readme")
-            meta += 'readme = "README.md"\n'
+        code, line = front(code, out, a.package_readme, a.package_readme_path, a.package_docs, "package")
+        meta += line
         if target == "x86_64-unknown-linux-gnu":
             guard = (
                 "// Translated for x86_64-unknown-linux-gnu (LP64 little-endian guest ABI);\n"

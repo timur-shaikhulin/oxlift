@@ -329,7 +329,7 @@ The SQLite crates and every test:
 | `oxlift` | the command |
 | `core/` | the shared part: settings, the gates, a library's crates and its repository's parts, setup |
 | `lang/c/` | the C module: the driver, the runtime `crt` (checked memory and the C library in safe Rust), the core rules, the C tests, the LLVM branch's patch |
-| `libs/sqlite/` | SQLite: its data (versions, options, rules), its suites and their tests, the templates of its crates' READMEs |
+| `libs/sqlite/` | SQLite: its data (versions, options, rules), its suites and their tests, the documentation of its crates' roots |
 | `libs/tinyhash/` | a second, tiny library: its data, its C and its test |
 | `examples/` | small C programs beside their Rust, and a guide to reading it |
 | `docs/` | how it works, how it is developed and measured, and the website (`docs/site`) |

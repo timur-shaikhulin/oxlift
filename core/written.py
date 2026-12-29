@@ -7,7 +7,9 @@ generated crates/ and platform/.
 
 1. Markdown: every relative link of README.md, docs/**/*.md and
    examples/**/*.md leads to a file of the repository; no heading is
-   empty; no line ends in spaces.
+   empty; no line ends in spaces. A block "until the release"
+   (core/factory.py) is well formed, and the text the release puts there
+   is checked the same way.
 2. The source's version: where the text names the library with a version
    ("SQLite 3.55.0"), it is oxlift.toml's.
 3. The examples: examples/ is a Cargo package over crates/ (by path):
@@ -21,6 +23,9 @@ import re
 import subprocess
 import sys
 import tomllib
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from factory import at_release  # noqa: E402
 
 TITLES = {"sqlite": "SQLite"}     # a library's name in prose, by [source] name
 
@@ -38,10 +43,28 @@ def markdown(root):
     return sorted(out)
 
 
-def check_markdown(root, bad):
+def texts(root, bad=None):
+    """Each Markdown file's text, by the name a message gives it and its path;
+    one with a block "until the release" also as the release makes it."""
     for path in markdown(root):
         rel = os.path.relpath(path, root)
-        text = open(path, encoding="utf-8").read()
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        yield rel, path, text
+        try:
+            later = at_release(text, rel)
+        except ValueError as e:
+            if bad is not None:
+                bad.append(str(e))
+            continue
+        if later != text:
+            if bad is not None and rel != "README.md" and rel.split(os.sep)[0] != "docs":
+                bad.append(f"{rel}: a block \"until the release\" is for README.md and docs/: no release changes it here")
+            yield rel + " (at the release)", path, later
+
+
+def check_markdown(root, bad):
+    for rel, path, text in texts(root, bad):
         fenced = False
         for n, line in enumerate(text.split("\n"), 1):
             if line.lstrip().startswith("```"):
@@ -66,11 +89,10 @@ def check_version(root, bad):
     with open(os.path.join(root, "oxlift.toml"), "rb") as f:
         src = tomllib.load(f)["source"]
     title = TITLES.get(src["name"], src["name"])
-    for path in markdown(root):
+    for rel, path, text in texts(root):
         if os.path.basename(path) == "CHANGELOG.md":
             continue
-        rel = os.path.relpath(path, root)
-        for n, line in enumerate(open(path, encoding="utf-8").read().split("\n"), 1):
+        for n, line in enumerate(text.split("\n"), 1):
             for m in re.finditer(re.escape(title) + r" (\d+\.\d+(?:\.\d+)?)\b", line):
                 if m.group(1) != src["version"]:
                     bad.append(f"{rel}:{n}: {title} {m.group(1)}, and oxlift.toml translates {src['version']}")

@@ -46,19 +46,26 @@ LIB_CRATE2=ox-rusqlite                          # Level 2: rusqlite's API
 LIB_UPSTREAM_VERSION=$(sed -n 's/^#define SQLITE_VERSION *"\(.*\)"/\1/p' "$LIB_HEADER" 2>/dev/null || true)
 LIB_CRATE_VERSION=$OXLIFT_CRATES_VERSION+sqlite.$LIB_UPSTREAM_VERSION
 LIB_REPO_URL=https://github.com/timur-shaikhulin/ox-sqlite
-LIB_META=("description = \"SQLite $LIB_UPSTREAM_VERSION translated to safe Rust by oxlift, with SQLite's own API\""
-  "repository = \"$LIB_REPO_URL\"" 'keywords = ["sqlite", "database", "sql", "safe", "translation"]'
-  'categories = ["database"]')
-LIB_META2=("description = \"rusqlite's API over SQLite $LIB_UPSTREAM_VERSION translated to safe Rust by oxlift\""
-  "repository = \"$LIB_REPO_URL\"" 'keywords = ["sqlite", "database", "sql", "safe", "rusqlite"]'
+LIB_HOMEPAGE=https://oxlift.dev
+# (what a search on crates.io finds them by; crates.io takes at most five
+# keywords of 20 characters: core/publish_check.py)
+LIB_META=("description = \"SQLite $LIB_UPSTREAM_VERSION in pure Rust, with SQLite's own API: SQLite's code, translated from C by a program. No C compiler, no unsafe code in the crate\""
+  "homepage = \"$LIB_HOMEPAGE\"" "repository = \"$LIB_REPO_URL\""
+  'keywords = ["sqlite", "database", "sql", "pure-rust", "no-unsafe"]'
+  'categories = ["database-implementations", "database"]')
+LIB_META2=("description = \"rusqlite ${RUSQLITE_VERSION%.*}'s API over SQLite $LIB_UPSTREAM_VERSION in pure Rust: SQLite's code, translated from C by a program. No C compiler, no unsafe code in the crate\""
+  "homepage = \"$LIB_HOMEPAGE\"" "repository = \"$LIB_REPO_URL\""
+  'keywords = ["sqlite", "rusqlite", "database", "pure-rust", "no-unsafe"]'
   'categories = ["database"]')
 LIB_TESTS=$LIB_DIR/tests/crate/sqlite3           # the crates' tests and examples
 LIB_TESTS2=$LIB_DIR/tests/crate/rusqlite
 LIB_EXAMPLES=$LIB_DIR/tests/crate/examples/ox-sqlite
 LIB_EXAMPLES2=$LIB_DIR/tests/crate/examples/ox-rusqlite
 LIB_LOCKS=$LIB_DIR/tests/crate/sqlite3           # the reports' locks (core/reports)
-LIB_README=$LIB_DIR/templates/crate/ox-sqlite.md
-LIB_README2=$LIB_DIR/templates/crate/ox-rusqlite.md
+# The documentation of each crate's root, its page on docs.rs (core/repo.py
+# fills the @NAME@ fields)
+LIB_DOCS=$LIB_DIR/templates/crate/ox-sqlite.md
+LIB_DOCS2=$LIB_DIR/templates/crate/ox-rusqlite.md
 # In the library's repository (crates/PKG, core/library.sh) each crate's
 # README is the repository's own, written by hand: where it is, from the
 # package's folder
