@@ -122,7 +122,7 @@ paths it reads (`inputs`) and, for a build, the folder its dependants read
 | --- | --- |
 | `safe_shell` | the SQLite shell's scripts give the C build's output and exit code |
 | `safe_fuzz` | fuzzcheck's 46,391 cases give the C build's output |
-| `safe_slt` | sqllogictest: 622 files, optimizer on and off, 11,879,758 queries, as on the C build |
+| `safe_slt` | sqllogictest: 622 files, 5.9 million statements and queries, each with the optimizer on and off, as on the C build |
 | `safe_slt_api` | sqllogictest again, through ox-rusqlite's public API |
 | `safe_speed` | speedtest1 gives the C build's output (its times: `./oxlift bench`) |
 | `crate` | ox-sqlite and ox-rusqlite build with no C and no path dependency (but ox-rusqlite's on ox-sqlite), have no `unsafe` and only their allowed dependencies, refuse other targets, package, and pass their tests, their examples and the example of their documentation on the pinned and the minimum Rust; on the pinned one the crates, their tests and their examples build without a warning (`-Dwarnings`); their documentation builds without a warning, with the library's text (`LIB_DOCS`) as its front page |

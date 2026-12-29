@@ -116,6 +116,16 @@ def release_texts(d):
     return out
 
 
+def is_a_release(d):
+    """Is this the commit of a release: the crates' version is closed in the
+    changelog, and nothing after it?"""
+    with open(os.path.join(d, "oxlift.toml"), "rb") as f:
+        version = tomllib.load(f).get("crates", {}).get("version")
+    _, text, m = changelog(d)
+    closed = version and re.search(r"^## " + re.escape(version) + r" \(", text, re.M)
+    return bool(closed) and not m.group(1).strip()
+
+
 def main(a):
     if len(a) < 3:
         sys.exit(__doc__)

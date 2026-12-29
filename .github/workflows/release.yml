@@ -107,6 +107,8 @@ jobs:
           git checkout -q -b release/next
           git add -A oxlift.toml crates platform reports CHANGELOG.md README.md docs
           git commit -q -m "Release $v" -m "The crates' version, the changelog's unreleased part closed under it, and the texts that change with a release. Merging this is the release: the publication then waits for the owner's approval."
+          # (a changed file the line above does not name would stay out of the release without a word)
+          left=$(git status --porcelain); [ -z "$left" ] || { echo "::error::the release changed files it does not commit: $left"; exit 1; }
           git bundle create /tmp/release.bundle HEAD~1..release/next
           echo "version=$v" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4

@@ -12,7 +12,8 @@ so that a crate finds the other one that is not on crates.io yet, and there:
    and built from its package, against the other one's package.
 2. Each package: the README the manifest names, to the letter; the licences
    and the notices; nothing but Rust under src/ and tests/ beside them; no
-   private file (core/confidential.py); under crates.io's 10 MB.
+   private file (core/confidential.py); under crates.io's 10 MB. The links
+   of the README lead somewhere on crates.io (core/written.py).
 3. Each manifest: what crates.io refuses and a dry run does not look at (a
    description too long, more than 5 keywords or one of more than 20
    characters, a category it does not have), and that nothing a reader looks
@@ -23,7 +24,8 @@ so that a crate finds the other one that is not on crates.io yet, and there:
    nightly, and it is said); a warning is an error here.
 
 If README.md or docs/ still have a block "until the release" (core/factory.py)
-that is said: the commit is not the one a release publishes.
+that is said: the commit is not the one a release publishes. In the commit of
+a release, whose changelog has the crates' version closed, it is a fault.
 It takes the network (crates.io's index), some minutes and about 3 GB of
 memory. CARGO_BUILD_JOBS limits its builds. Python's standard library only."""
 import json
@@ -40,7 +42,8 @@ import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "core"))
-from factory import release_texts  # noqa: E402
+from factory import is_a_release, release_texts  # noqa: E402
+from written import published_links  # noqa: E402
 
 LIMIT = 10 * 1024 * 1024        # crates.io's, for a package
 # what a package has beside its Rust: Cargo's own files, the licences, the notices
@@ -137,8 +140,12 @@ def main(argv):
         if run(["git", "-C", d, "status", "--porcelain"], d)[1].strip():
             print("note: the checkout has changes that are not committed: they are not looked at")
         try:
-            for p in release_texts(ws):
-                print(f"note: {os.path.relpath(p, ws)} still says what is true until the release: not the commit a release publishes")
+            until = [f"{os.path.relpath(p, ws)} still says what is true until the release" for p in release_texts(ws)]
+            if is_a_release(ws):
+                say("the texts say what is true from the release on", until)
+            else:
+                print("note: not the commit of a release: the changelog's unreleased part is not closed under the crates' version")
+                print("".join(f"note: {u}\n" for u in until), end="")
         except ValueError as e:
             say("the texts that change with the release", [str(e)])
 
@@ -189,6 +196,9 @@ def main(argv):
             faults = package_faults(names, readme, [n for n in os.listdir(os.path.join(ws, "crates", c)) if n.startswith("NOTICE")])
             if readme in names and open(source, "rb").read() != open(os.path.join(folders[c], readme), "rb").read():
                 faults.append(f"{readme} is not {p['readme']}")
+            if readme in names:
+                with open(os.path.join(folders[c], readme), encoding="utf-8") as f:
+                    faults += [f"{readme}:{b}" for b in published_links(ws, os.path.join(ws, "crates", c), f.read())]
             size = os.path.getsize(file)
             if size >= LIMIT:
                 faults.append(f"{size} bytes, crates.io takes {LIMIT}")

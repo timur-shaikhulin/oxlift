@@ -165,7 +165,10 @@ A reader sees the first text, since the second is a comment. The release's
 pull request leaves the second one alone (`core/factory.py release`).
 Each mark is a line of its own; what is nearly a block, or not closed, fails
 in `core/written.py` and stops the release. crates.io shows a crate's README
-as it was in the commit the crate was published from. The documentation of a
+as it was in the commit the crate was published from, and takes its relative
+links from the crate's folder, so the READMEs use full addresses
+(`https://github.com/.../blob/main/...`); a release with another one, or with
+a block left, fails in `core/written.py`. The documentation of a
 crate's root, its page on docs.rs, is not written there: the translator makes
 it from the library's text here (`LIB_DOCS`, `libs/NAME/templates/`).
 

@@ -162,6 +162,49 @@ class Repository(unittest.TestCase):
         self.assertIn("docs/ox-b.md:1: the block", got)
 
 
+    def crate(self):
+        """The crate ox-a, whose README is the repository's."""
+        self.put("oxlift.toml", '[source]\nname = "a"\nversion = "1.0"\n[crates]\nversion = "0.1.0"\n')
+        self.put("crates/ox-a/Cargo.toml", '[package]\nname = "ox-a"\nrepository = "https://host/o/a"\nreadme = "../../README.md"\n')
+        self.put("docs/limits.md", "# Limits\n")
+        self.put("docs/deep/more.md", "No block.\n")
+
+    def of_release(self):
+        bad = []
+        notes = written.check_release(self.d, bad)
+        return bad, notes
+
+    def test_a_block_left_is_a_fault_in_the_commit_of_a_release_only(self):
+        self.crate()
+        bad, notes = self.of_release()
+        self.assertEqual((bad, len(notes)), ([], 2))        # (README.md and docs/ox-b.md)
+        self.assertEqual(self.release().returncode, 0)
+        self.assertEqual(self.of_release(), ([], []))
+        self.put("README.md", BLOCK)                        # the release's commit without its texts
+        self.assertEqual(self.of_release(), (["README.md: still says what is true until the release"], []))
+        self.put("CHANGELOG.md", self.get("CHANGELOG.md").replace("## Unreleased\n", "## Unreleased\n\n- more\n"))
+        self.assertEqual(self.of_release()[0], [])          # (a text for the next one)
+
+    def test_a_readmes_links_as_crates_io_takes_them(self):
+        self.crate()
+        full = "https://host/o/a/blob/main/docs/limits.md#limits"
+        self.put("README.md", f'[a](docs/limits.md) [b]({full}) [c](#here) [d](https://host/x)\n'
+                              '<img src="docs/limits.md"> <source srcset="docs/limits.md 2x">\n[e]: docs/limits.md\n```\n[f](docs/f.md)\n```\n')
+        self.assertEqual(self.faults(), [])
+        self.assertEqual(len(self.of_release()[1]), 1 + 4)  # (the block of docs/ox-b.md; a, img, source, e)
+        self.assertEqual(self.release().returncode, 0)
+        bad, notes = self.of_release()
+        self.assertEqual((len(bad), notes), (4, []))
+        self.assertIn("README.md:1: the link docs/limits.md leads to crates/ox-a/docs/limits.md on crates.io", bad[0])
+        self.put("README.md", f"[b]({full})\n")
+        self.assertEqual(self.of_release(), ([], []))
+
+    def test_a_full_address_into_the_repository_is_looked_up(self):
+        self.crate()
+        self.put("README.md", "[a](https://host/o/a/blob/main/docs/none.md)\n[b](https://host/o/a/issues/1)\n[c](https://host/o/ab/blob/main/none.md)\n")
+        self.assertEqual(self.faults(), ["README.md:1: the link https://host/o/a/blob/main/docs/none.md leads nowhere"])
+
+
 class Publication(unittest.TestCase):
     GOOD = {"description": "d", "license": "MIT", "repository": "r", "homepage": "h", "readme": "README.md",
             "keywords": ["pure-rust", "sql"], "categories": ["database"]}
