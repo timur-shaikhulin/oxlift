@@ -1398,7 +1398,7 @@ fn a_value_too_big_is_an_error() {
             Ok(ToSqlOutput::Borrowed(if self.1 { ValueRef::Text(&self.0) } else { ValueRef::Blob(&self.0) }))
         }
     }
-    let code = |e: ox_rusqlite::Error| (e.sqlite_error().expect("SQLite's error").extended_code, e.to_string());
+    let code = |e: ox_rusqlite::Error| (e.sqlite_error().expect("SQLite's error").extended_code.get(), e.to_string());
     let db = Connection::open_in_memory().unwrap();
     for text in [false, true] {
         // (zero pages, never read)
@@ -1416,6 +1416,10 @@ fn a_value_too_big_is_an_error() {
         let e = db.query_row("SELECT length(big())", [], |r| r.get::<_, i64>(0)).unwrap_err();
         assert_eq!(code(e), (18, "string or blob too big".to_string()));
     }
+    // (SQL too: the text is Rust's, of the length that is no `i32`)
+    let sql = String::from_utf8(vec![0; 1 << 31]).unwrap();
+    let e = db.prepare(&sql).unwrap_err();
+    assert_eq!(code(e), (18, i32::try_from(sql.len()).unwrap_err().to_string()));
 }
 
 /// A panic in a hook is caught and the statement goes on, as in rusqlite

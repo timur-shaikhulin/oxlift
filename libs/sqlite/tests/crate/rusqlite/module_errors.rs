@@ -95,7 +95,7 @@ fn table(supports: bool) -> Result<Connection> {
 
 fn code(e: &Error) -> (i32, &str) {
     match e {
-        Error::SqliteFailure(e, m) => (e.extended_code, m.as_deref().unwrap_or_default()),
+        Error::SqliteFailure(e, m) => (e.extended_code.get(), m.as_deref().unwrap_or_default()),
         e => panic!("{e:?}"),
     }
 }
@@ -216,9 +216,15 @@ fn the_text_of_a_plan() -> Result<()> {
 
 /// A table whose method of this name fails with this text.
 struct Fails(&'static str, &'static str);
+/// (or with an error that has no code)
+const NO_CODE: &str = "no code";
 impl Fails {
     fn at(&self, method: &str) -> Result<()> {
-        if self.0 == method { Err(Error::ModuleError(self.1.to_owned())) } else { Ok(()) }
+        match self.1 {
+            _ if self.0 != method => Ok(()),
+            NO_CODE => fail(ffi::SQLITE_OK),
+            text => Err(Error::ModuleError(text.to_owned())),
+        }
     }
 }
 impl VTab for Fails {
@@ -269,6 +275,23 @@ fn the_text_of_an_error() -> Result<()> {
             let e = c.execute_batch("CREATE VIRTUAL TABLE v USING fails; SELECT sum(a) FROM v").unwrap_err();
             assert_eq!(code(&e), (1, expected), "{method} {text:?}");
         }
+    }
+    Ok(())
+}
+
+/// An error whose code says that there is none cannot be made: the method
+/// panics, which is the statement's error, and SQLite goes on with no table or
+/// cursor it was not given.
+#[test]
+fn an_error_without_a_code() -> Result<()> {
+    for method in ["connect", "best_index", "open", "filter", "next", "column"] {
+        let c = Connection::open_in_memory()?;
+        c.create_module(c"fails", const { &Module::<Fails>::read_only_module() }, Some((method, NO_CODE)))?;
+        for _ in 0..2 {
+            let e = c.execute_batch("CREATE VIRTUAL TABLE IF NOT EXISTS v USING fails; SELECT sum(a) FROM v").unwrap_err();
+            assert_eq!(code(&e), (1, "unwinding panic"), "{method}");
+        }
+        assert_eq!(c.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))?, 1);
     }
     Ok(())
 }

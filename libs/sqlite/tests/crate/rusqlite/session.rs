@@ -288,7 +288,7 @@ fn the_values_of_a_change() -> Result<()> {
     c.execute_batch("UPDATE t SET x = 'new' WHERE id = 1; DELETE FROM t WHERE id = 2")?;
     let all = s.changeset()?;
     let code = |r: Result<ValueRef<'_>>| match r {
-        Err(Error::SqliteFailure(e, _)) => e.extended_code,
+        Err(Error::SqliteFailure(e, _)) => e.extended_code.get(),
         r => panic!("{r:?}"),
     };
     let (mut seen, mut changes) = (Vec::new(), all.iter()?);

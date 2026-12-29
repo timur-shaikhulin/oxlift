@@ -13060,10 +13060,10 @@ index 0000000000..9905cd351a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..4b752e8db0
+index 0000000000..03b9c091ff
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,12267 @@
+@@ -0,0 +1,12302 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -13160,21 +13160,26 @@ index 0000000000..4b752e8db0
 +    pub struct Error {
 +        /// Its kind.
 +        pub code: ErrorCode,
-+        /// The code itself, extended.
-+        pub extended_code: i32,
++        /// The code itself, extended: never `SQLITE_OK`.
++        pub extended_code: std::num::NonZeroI32,
 +    }
 +
 +    impl Error {
 +        /// The error of result code `result_code`.
++        ///
++        /// # Panics
++        ///
++        /// If `result_code` is 0, `SQLITE_OK`, which is no error.
 +        #[must_use]
 +        pub fn new(result_code: i32) -> Error {
-+            Error { code: crate::l1::error_code(result_code), extended_code: result_code }
++            let extended_code = std::num::NonZeroI32::new(result_code).expect("Non-zero error code");
++            Error { code: crate::l1::error_code(result_code), extended_code }
 +        }
 +    }
 +
 +    impl std::fmt::Display for Error {
 +        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-+            write!(f, "Error code {}: {}", self.extended_code, crate::code_to_string(self.extended_code))
++            write!(f, "Error code {}: {}", self.extended_code, crate::code_to_string(self.extended_code.get()))
 +        }
 +    }
 +
@@ -13303,6 +13308,11 @@ index 0000000000..4b752e8db0
 +    },
 +    /// No database has this index.
 +    InvalidDatabaseIndex(usize),
++    /// A pointer was bound by reference. This crate never returns it: it takes
++    /// an `Array` (`vtab::array`) by reference too. It is here for a `match`
++    /// written for rusqlite.
++    #[cfg(feature = "array")]
++    PointerMustBePassedByValue,
 +}
 +
 +impl PartialEq for Error {
@@ -13337,6 +13347,8 @@ index 0000000000..4b752e8db0
 +                SqlInputError { error: e2, msg: m2, sql: s2, offset: o2 },
 +            ) => e1 == e2 && m1 == m2 && s1 == s2 && o1 == o2,
 +            (InvalidDatabaseIndex(i1), InvalidDatabaseIndex(i2)) => i1 == i2,
++            #[cfg(feature = "array")]
++            (PointerMustBePassedByValue, PointerMustBePassedByValue) => true,
 +            (..) => false,
 +        }
 +    }
@@ -13363,6 +13375,20 @@ index 0000000000..4b752e8db0
 +            FromSqlError::Other(source) => Error::FromSqlConversionFailure(UNKNOWN_COLUMN, Type::Null, source),
 +            _ => Error::FromSqlConversionFailure(UNKNOWN_COLUMN, Type::Null, Box::new(err)),
 +        }
++    }
++}
++
++/// (an error of this crate that the other wraps comes back as it was)
++impl From<std::io::Error> for Error {
++    fn from(err: std::io::Error) -> Error {
++        err.downcast().unwrap_or_else(|e| error_from_code(l1::deser::IOERR, Some(e.to_string())))
++    }
++}
++
++#[cfg(feature = "serde_json")]
++impl From<serde_json::Error> for Error {
++    fn from(err: serde_json::Error) -> Error {
++        Error::ToSqlConversionFailure(err.into())
 +    }
 +}
 +
@@ -13418,6 +13444,8 @@ index 0000000000..4b752e8db0
 +            Error::BlobSizeError => "Blob size is insufficient".fmt(f),
 +            Error::SqlInputError { msg, offset, sql, .. } => write!(f, "{msg} in {sql} at offset {offset}"),
 +            Error::InvalidDatabaseIndex(i) => write!(f, "Invalid database index: {i}"),
++            #[cfg(feature = "array")]
++            Error::PointerMustBePassedByValue => write!(f, "Pointer must be passed by value"),
 +        }
 +    }
 +}
@@ -13450,7 +13478,7 @@ index 0000000000..4b752e8db0
 +    /// `SQLITE_ERROR`.
 +    fn library_code(&self) -> i32 {
 +        match self {
-+            Error::SqliteFailure(error, _) | Error::SqlInputError { error, .. } => error.extended_code,
++            Error::SqliteFailure(error, _) | Error::SqlInputError { error, .. } => error.extended_code.get(),
 +            _ => l1::ERROR,
 +        }
 +    }
@@ -13464,13 +13492,20 @@ index 0000000000..4b752e8db0
 +    /// Its extended code, if it is the library's error.
 +    #[must_use]
 +    pub fn sqlite_extended_error_code(&self) -> Option<c_int> {
-+        self.sqlite_error().map(|e| e.extended_code)
++        self.sqlite_error().map(|e| e.extended_code.get())
 +    }
 +}
 +
-+/// The error of a code, with no message.
++/// The library's error of `code`. (No call of the library fails with
++/// `SQLITE_OK`. If one did, that would be `SQLITE_ERROR` here, and not the
++/// panic of `ffi::Error::new`, maybe while the library is held.)
++fn library_error(code: i32) -> ffi::Error {
++    ffi::Error::new(if code == l1::OK { l1::ERROR } else { code })
++}
++
++/// The error of a code, with its message.
 +fn error_from_code(code: i32, message: Option<String>) -> Error {
-+    Error::SqliteFailure(ffi::Error::new(code), message)
++    Error::SqliteFailure(library_error(code), message)
 +}
 +
 +/// Options of a result (rusqlite's `OptionalExtension`).
@@ -14179,7 +14214,7 @@ index 0000000000..4b752e8db0
 +                    Json::Null => Ok(ToSqlOutput::Borrowed(ValueRef::Null)),
 +                    Json::Number(n) if n.is_i64() => Ok(ToSqlOutput::from(n.as_i64().unwrap())),
 +                    Json::Number(n) if n.is_f64() => Ok(ToSqlOutput::from(n.as_f64().unwrap())),
-+                    _ => serde_json::to_string(self).map(ToSqlOutput::from).map_err(|err| Error::ToSqlConversionFailure(err.into())),
++                    _ => Ok(ToSqlOutput::from(serde_json::to_string(self)?)),
 +                }
 +            }
 +        }
@@ -15350,7 +15385,7 @@ index 0000000000..4b752e8db0
 +    if r != l1::OK {
 +        let p = given.map_or_else(|| path.to_string_lossy(), Path::to_string_lossy);
 +        let message = match message {
-+            Some(m) if ffi::Error::new(r).code == ErrorCode::CannotOpen => format!("{m}: {p}"),
++            Some(m) if library_error(r).code == ErrorCode::CannotOpen => format!("{m}: {p}"),
 +            Some(m) if r != l1::NOMEM => m,
 +            _ => p.into_owned(),
 +        };
@@ -17275,8 +17310,8 @@ index 0000000000..4b752e8db0
 +
 +    /// The first statement of `sql` (none: blanks or comments) and the rest.
 +    fn prepare_part<'s>(&self, sql: &'s [u8], flags: u32) -> Result<(Option<Statement<'_>>, &'s [u8])> {
-+        if i32::try_from(sql.len()).is_err() {
-+            return Err(error_from_code(l1::TOOBIG, None));
++        if let Err(e) = i32::try_from(sql.len()) {
++            return Err(error_from_code(l1::TOOBIG, Some(e.to_string())));
 +        }
 +        let part = self.first_part(sql);
 +        let prepare = |l: &mut Lib, stmt: &mut _, tail: &mut &'s [u8]| {
@@ -17343,7 +17378,7 @@ index 0000000000..4b752e8db0
 +        });
 +        let mut l = self.lib.borrow_mut();
 +        if r != l1::OK {
-+            let error = ffi::Error::new(r);
++            let error = library_error(r);
 +            let msg = error_message(&mut l, self.db, r);
 +            if error.code == ErrorCode::Unknown {
 +                let offset = l1::error_offset(&mut l, self.db);
@@ -18601,8 +18636,8 @@ index 0000000000..4b752e8db0
 +        // after the step: the code says so)
 +        #[cfg(feature = "unlock_notify")]
 +        if let Some(Error::SqliteFailure(e, _)) = &mut error {
-+            if e.extended_code == l1::notify::LOCKED_SHAREDCACHE {
-+                *e = ffi::Error::new(end);
++            if e.extended_code.get() == l1::notify::LOCKED_SHAREDCACHE {
++                *e = library_error(end);
 +            }
 +        }
 +        error.map_or(Ok(end), Err)
@@ -19587,7 +19622,7 @@ index 0000000000..4b752e8db0
 +    /// and message, else a function constraint with the error's text).
 +    fn report_error(l: &mut Lib, ctx: l1::Ctx, err: &Error) {
 +        if let Error::SqliteFailure(e, s) = err {
-+            l1::result_error_code(l, ctx, e.extended_code);
++            l1::result_error_code(l, ctx, e.extended_code.get());
 +            if let Some(s) = s.as_ref().filter(|s| !s.contains('\0')) {
 +                l1::result_error(l, ctx, s.as_bytes());
 +            }
@@ -20624,7 +20659,7 @@ index 0000000000..4b752e8db0
 +                    wal.lib.set_begun(true);
 +                    match catch_unwind(AssertUnwindSafe(|| g(&mut wal, pages))) {
 +                        Ok(Ok(())) => l1::OK,
-+                        Ok(Err(Error::SqliteFailure(e, _))) => e.extended_code,
++                        Ok(Err(Error::SqliteFailure(e, _))) => e.extended_code.get(),
 +                        Ok(Err(_)) => l1::ERROR,
 +                        Err(_) => l1::OK,
 +                    }
@@ -21880,7 +21915,7 @@ index 0000000000..4b752e8db0
 +            }
 +            v.resize(sz, 0u8);
 +            reader.read_exact(&mut v).map_err(|e| {
-+                Error::SqliteFailure(ffi::Error { code: ErrorCode::CannotOpen, extended_code: l1::deser::IOERR }, Some(format!("{e}")))
++                Error::SqliteFailure(ffi::Error { code: ErrorCode::CannotOpen, ..library_error(l1::deser::IOERR) }, Some(format!("{e}")))
 +            })?;
 +            self.deserialize(schema, OwnedData(v), read_only)
 +        }
@@ -23510,7 +23545,7 @@ index 0000000000..4b752e8db0
 +            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ax(conn.lent()))).unwrap_or(Err(Error::UnwindingPanic));
 +            if let Err(e) = r {
 +                let (code, msg) = match e {
-+                    Error::SqliteFailure(f, m) => (f.extended_code, m.unwrap_or_else(|| Error::SqliteFailure(f, None).to_string())),
++                    Error::SqliteFailure(f, m) => (f.extended_code.get(), m.unwrap_or_else(|| Error::SqliteFailure(f, None).to_string())),
 +                    e => (l1::ERROR, e.to_string()),
 +                };
 +                return Err(error_from_code(code, Some(format!("automatic extension loading failed: {msg}"))));
@@ -24476,7 +24511,7 @@ index 0000000000..4b752e8db0
 +    /// An error as the table's message, and its code.
 +    fn vtab_error(l: &mut Lib, vt: Option<Handle<capi::sqlite3_vtab>>, err: Error) -> i32 {
 +        let (code, msg) = match err {
-+            Error::SqliteFailure(e, s) => (e.extended_code, s),
++            Error::SqliteFailure(e, s) => (e.extended_code.get(), s),
 +            e => (l1::ERROR, Some(e.to_string())),
 +        };
 +        if let (Some(vt), Some(msg)) = (vt, msg) {
@@ -24498,7 +24533,7 @@ index 0000000000..4b752e8db0
 +    /// makes it a plain error, but for the two the library has a text for).
 +    fn column_error(l: &mut Lib, ctx: l1::Ctx, err: &Error) -> i32 {
 +        let (code, msg) = match err {
-+            Error::SqliteFailure(e, s) => (e.extended_code, s.clone()),
++            Error::SqliteFailure(e, s) => (e.extended_code.get(), s.clone()),
 +            e => (l1::ERROR, Some(e.to_string())),
 +        };
 +        // (the code alone leaves a value the method has set in the place of
@@ -24545,7 +24580,7 @@ index 0000000000..4b752e8db0
 +                }
 +                Err(e) => {
 +                    let (code, msg) = match e {
-+                        Error::SqliteFailure(e, s) => (e.extended_code, s),
++                        Error::SqliteFailure(e, s) => (e.extended_code.get(), s),
 +                        e => (l1::ERROR, Some(e.to_string())),
 +                    };
 +                    *err = msg.map(|m| error_text(&m));

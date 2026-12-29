@@ -12,8 +12,8 @@ const NOMEM: i32 = 7;
 
 fn code(e: &Error) -> i32 {
     match e {
-        Error::SqliteFailure(e, _) => e.extended_code,
-        Error::SqlInputError { error, .. } => error.extended_code,
+        Error::SqliteFailure(e, _) => e.extended_code.get(),
+        Error::SqlInputError { error, .. } => error.extended_code.get(),
         _ => -1,
     }
 }
