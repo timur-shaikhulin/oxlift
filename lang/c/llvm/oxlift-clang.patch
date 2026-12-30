@@ -13061,10 +13061,10 @@ index 0000000000..9905cd351a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..87afd15171
+index 0000000000..f9e3c76d18
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,12498 @@
+@@ -0,0 +1,12520 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -14004,6 +14004,17 @@ index 0000000000..87afd15171
 +    /// Text that may not be UTF-8 is assigned by [`ValueRef::Text`]'s `to_sql`.
 +    pub struct Assign<'v>(Target<'v>);
 +
++    /// A library to lend for a call, whatever its own lifetime is.
++    trait Lender {
++        fn lent(&mut self) -> capi::Relent<'_>;
++    }
++
++    impl Lender for Lib<'_> {
++        fn lent(&mut self) -> capi::Relent<'_> {
++            self.relend()
++        }
++    }
++
 +    /// (user code runs while there is an `Assign`. A parameter's locks the
 +    /// library only in the method that binds, so that this code can use the
 +    /// connection; in a callback the library is lent and no connection of it
@@ -14012,7 +14023,7 @@ index 0000000000..87afd15171
 +        /// parameter `.1` of a statement
 +        Parameter(&'v Statement<'v>, i32),
 +        /// the result of a call with these arguments
-+        Result(capi::Relent<'v>, l1::Ctx, &'v [l1::Val]),
++        Result(&'v mut (dyn Lender + 'v), l1::Ctx, &'v [l1::Val]),
 +        /// the end of a pragma's SQL
 +        Pragma(&'v mut String),
 +    }
@@ -14027,8 +14038,9 @@ index 0000000000..87afd15171
 +            Assign(Target::Parameter(stmt, i))
 +        }
 +
++        #[inline]
 +        pub(crate) fn result(l: &'v mut Lib<'_>, ctx: l1::Ctx, args: &'v [l1::Val]) -> Assign<'v> {
-+            Assign(Target::Result(l.relend(), ctx, args))
++            Assign(Target::Result(l, ctx, args))
 +        }
 +
 +        pub(crate) fn pragma(sql: &'v mut String) -> Assign<'v> {
@@ -14043,20 +14055,24 @@ index 0000000000..87afd15171
 +            }
 +            Err(match self.0 {
 +                Target::Parameter(stmt, _) => stmt.conn.error(code),
-+                Target::Result(mut l, ctx, _) => match l1::context_db_handle(&mut l, ctx) {
-+                    Some(db) => error_of(&mut l, db, code),
-+                    None => error_from_code(code, None),
-+                },
++                Target::Result(l, ctx, _) => {
++                    let l = &mut l.lent();
++                    match l1::context_db_handle(l, ctx) {
++                        Some(db) => error_of(l, db, code),
++                        None => error_from_code(code, None),
++                    }
++                }
 +                Target::Pragma(_) => error_from_code(code, None),
 +            })
 +        }
 +
 +        /// NULL (a pragma does not take it).
++        #[inline]
 +        pub fn assign_null(self) -> Result<()> {
 +            match self.0 {
 +                Target::Parameter(stmt, i) => stmt.bind(i, |l, stmt, i| l1::bind_null(l, stmt, i)),
-+                Target::Result(mut l, ctx, _) => {
-+                    l1::result_null(&mut l, ctx);
++                Target::Result(l, ctx, _) => {
++                    l1::result_null(&mut l.lent(), ctx);
 +                    Ok(())
 +                }
 +                Target::Pragma(_) => unsupported(" \"NULL\""),
@@ -14064,11 +14080,12 @@ index 0000000000..87afd15171
 +        }
 +
 +        /// An integer.
++        #[inline]
 +        pub fn assign_int(self, i: i64) -> Result<()> {
 +            match self.0 {
 +                Target::Parameter(stmt, n) => stmt.bind(n, |l, stmt, n| l1::bind_int64(l, stmt, n, i)),
-+                Target::Result(mut l, ctx, _) => {
-+                    l1::result_int64(&mut l, ctx, i);
++                Target::Result(l, ctx, _) => {
++                    l1::result_int64(&mut l.lent(), ctx, i);
 +                    Ok(())
 +                }
 +                Target::Pragma(sql) => {
@@ -14079,11 +14096,12 @@ index 0000000000..87afd15171
 +        }
 +
 +        /// A floating point number.
++        #[inline]
 +        pub fn assign_real(self, r: f64) -> Result<()> {
 +            match self.0 {
 +                Target::Parameter(stmt, i) => stmt.bind(i, |l, stmt, i| l1::bind_double(l, stmt, i, r)),
-+                Target::Result(mut l, ctx, _) => {
-+                    l1::result_double(&mut l, ctx, r);
++                Target::Result(l, ctx, _) => {
++                    l1::result_double(&mut l.lent(), ctx, r);
 +                    Ok(())
 +                }
 +                Target::Pragma(sql) => {
@@ -14111,8 +14129,8 @@ index 0000000000..87afd15171
 +                    l.make_room(s.len().saturating_mul(2));
 +                    l1::bind_text(l, stmt, i, s)
 +                }),
-+                Target::Result(mut l, ctx, _) => {
-+                    l1::result_text(&mut l, ctx, s);
++                Target::Result(l, ctx, _) => {
++                    l1::result_text(&mut l.lent(), ctx, s);
 +                    Ok(())
 +                }
 +                Target::Pragma(sql) => {
@@ -14133,8 +14151,8 @@ index 0000000000..87afd15171
 +                    l1::bind_blob(l, stmt, i, b)
 +                }),
 +                Target::Result(..) if b.is_empty() => self.assign_zeroblob(0),
-+                Target::Result(mut l, ctx, _) => {
-+                    l1::result_blob(&mut l, ctx, b);
++                Target::Result(l, ctx, _) => {
++                    l1::result_blob(&mut l.lent(), ctx, b);
 +                    Ok(())
 +                }
 +                Target::Pragma(_) => unsupported(" \"BLOB\""),
@@ -14149,7 +14167,7 @@ index 0000000000..87afd15171
 +                    stmt.bind_unless(i, &[l1::TOOBIG], |l, stmt, i| l1::bind_zeroblob64(l, stmt, i, len))
 +                }
 +                Target::Result(ref mut l, ctx, _) => {
-+                    let r = l1::result_zeroblob64(l, ctx, len);
++                    let r = l1::result_zeroblob64(&mut l.lent(), ctx, len);
 +                    self.decode_result(r)
 +                }
 +                Target::Pragma(_) => unsupported(" \"BLOB\""),
@@ -14162,9 +14180,9 @@ index 0000000000..87afd15171
 +        pub fn assign_arg(self, idx: usize) -> Result<()> {
 +            match self.0 {
 +                Target::Parameter(..) => unsupported(""),
-+                Target::Result(mut l, ctx, args) => match args.get(idx) {
++                Target::Result(l, ctx, args) => match args.get(idx) {
 +                    Some(&v) => {
-+                        l1::result_value(&mut l, ctx, v);
++                        l1::result_value(&mut l.lent(), ctx, v);
 +                        Ok(())
 +                    }
 +                    None => Err(error_from_code(l1::MISUSE, Some(format!("there is no argument {idx} to return")))),
@@ -14178,9 +14196,9 @@ index 0000000000..87afd15171
 +        pub(crate) fn assign_array(self, a: vtab::array::Array) -> Result<()> {
 +            match self.0 {
 +                Target::Parameter(stmt, i) => stmt.bind_array(i, a),
-+                Target::Result(mut l, ctx, _) => {
++                Target::Result(l, ctx, _) => {
 +                    let copy = Arc::new(Rc::unwrap_or_clone(a));
-+                    l1::result_pointer(&mut l, ctx, Some(Box::new(copy)), Some(vtab::array::ARRAY_TYPE));
++                    l1::result_pointer(&mut l.lent(), ctx, Some(Box::new(copy)), Some(vtab::array::ARRAY_TYPE));
 +                    Ok(())
 +                }
 +                Target::Pragma(_) => unsupported(" \"PTR\""),
@@ -14193,13 +14211,13 @@ index 0000000000..87afd15171
 +        pub fn write_text<F: FnOnce(&mut dyn std::io::Write) -> Result<()>>(mut self, cb: F) -> Result<()> {
 +            let db = match &mut self.0 {
 +                Target::Parameter(stmt, _) => Some(stmt.conn.db),
-+                Target::Result(l, ctx, _) => l1::context_db_handle(l, *ctx),
++                Target::Result(l, ctx, _) => l1::context_db_handle(&mut l.lent(), *ctx),
 +                Target::Pragma(_) => None,
 +            };
 +            let limit = |l: &mut Lib| db.map(|db| l1::limit(l, db, l1::limit::SQLITE_LIMIT_LENGTH, -1));
 +            let most = match &mut self.0 {
 +                Target::Parameter(stmt, _) => limit(&mut stmt.conn.lib.borrow_mut()),
-+                Target::Result(l, ..) => limit(l),
++                Target::Result(l, ..) => limit(&mut l.lent()),
 +                Target::Pragma(_) => None,
 +            };
 +            // (no text of the library is longer than C's `int` counts)
@@ -14678,6 +14696,7 @@ index 0000000000..87afd15171
 +    macro_rules! int_to_sql {
 +        ($($t:ty),*) => {$(
 +            impl ToSql for $t {
++                #[inline]
 +                fn to_sql(&self, a: Assign<'_>) -> Result<()> {
 +                    a.assign_int(i64::from(*self))
 +                }
@@ -14689,6 +14708,7 @@ index 0000000000..87afd15171
 +    macro_rules! int_to_sql_fallible {
 +        ($($t:ty),*) => {$(
 +            impl ToSql for $t {
++                #[inline]
 +                fn to_sql(&self, a: Assign<'_>) -> Result<()> {
 +                    a.assign_int(i64::try_from(*self).map_err(|err| Error::ToSqlConversionFailure(err.into()))?)
 +                }
@@ -14698,11 +14718,13 @@ index 0000000000..87afd15171
 +    int_to_sql_fallible!(isize, u64, usize);
 +
 +    impl ToSql for f32 {
++        #[inline]
 +        fn to_sql(&self, a: Assign<'_>) -> Result<()> {
 +            a.assign_real(f64::from(*self))
 +        }
 +    }
 +    impl ToSql for f64 {
++        #[inline]
 +        fn to_sql(&self, a: Assign<'_>) -> Result<()> {
 +            a.assign_real(*self)
 +        }
