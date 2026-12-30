@@ -666,9 +666,9 @@ fn a_virtual_table_with_the_traits() -> Result<()> {
     struct Cur { n: i64, i: i64, only: Option<i64> }
     impl VTab for Upto {
         type Aux = ();
-        type Cursor = Cur;
-        fn connect(_db: &mut VTabConnection<'_>, _aux: Option<&()>, _m: &[u8], _d: &[u8], _t: &[u8], args: &[&[u8]]) -> Result<(Cow<'static, CStr>, Self)> {
-            let n = std::str::from_utf8(args.first().copied().unwrap_or(b"3")).unwrap().trim().parse().unwrap_or(3);
+        type Cursor<'a> = Cur;
+        fn connect(_db: &mut VTabConnection<'_>, _aux: Option<&()>, _m: &str, _d: &str, _t: &str, args: &[&str]) -> Result<(Cow<'static, CStr>, Self)> {
+            let n = args.first().copied().unwrap_or("3").trim().parse().unwrap_or(3);
             Ok((Cow::Borrowed(c"CREATE TABLE x(value INTEGER)"), Upto(n)))
         }
         fn best_index(&self, info: &mut IndexInfo) -> Result<bool> {
@@ -684,7 +684,7 @@ fn a_virtual_table_with_the_traits() -> Result<()> {
             }
             Ok(true)
         }
-        fn open(&mut self) -> Result<Cur> {
+        fn open(&self) -> Result<Cur> {
             Ok(Cur { n: self.0, i: 0, only: None })
         }
     }
@@ -692,7 +692,7 @@ fn a_virtual_table_with_the_traits() -> Result<()> {
         const KIND: VTabKind = VTabKind::Default;
     }
     impl VTabCursor for Cur {
-        fn filter(&mut self, idx_num: i32, _s: Option<&str>, args: &Filters<'_>) -> Result<()> {
+        fn filter(&mut self, idx_num: i32, _s: Option<&CStr>, args: &Filters<'_>) -> Result<()> {
             self.only = if idx_num == 1 { Some(args.get::<i64>(0)?) } else { None };
             self.i = self.only.unwrap_or(1);
             Ok(())
@@ -754,8 +754,8 @@ fn a_writable_virtual_table_with_transactions() -> Result<()> {
     }
     impl VTab for Kv {
         type Aux = ();
-        type Cursor = Cur;
-        fn connect(_: &mut VTabConnection<'_>, _: Option<&()>, _: &[u8], _: &[u8], _: &[u8], _: &[&[u8]]) -> Result<(Cow<'static, CStr>, Self)> {
+        type Cursor<'a> = Cur;
+        fn connect(_: &mut VTabConnection<'_>, _: Option<&()>, _: &str, _: &str, _: &str, _: &[&str]) -> Result<(Cow<'static, CStr>, Self)> {
             Ok((Cow::Borrowed(c"CREATE TABLE x(value INTEGER, note TEXT)"), Kv(Arc::default())))
         }
         fn best_index(&self, info: &mut IndexInfo) -> Result<bool> {
@@ -779,14 +779,14 @@ fn a_writable_virtual_table_with_transactions() -> Result<()> {
                     log(format!("rhs {:?}", v));
                 }
                 info.set_idx_num(if whole { 2 } else { 1 });
-                info.set_idx_str(if whole { "in" } else { "eq" });
+                info.set_idx_str(if whole { "in" } else { "eq" })?;
                 info.set_estimated_cost(1.0);
             } else {
                 info.set_estimated_cost(100.0);
             }
             Ok(true)
         }
-        fn open(&mut self) -> Result<Cur> {
+        fn open(&self) -> Result<Cur> {
             Ok(Cur { rows: self.0.clone(), at: Vec::new(), i: 0 })
         }
     }
@@ -841,7 +841,7 @@ fn a_writable_virtual_table_with_transactions() -> Result<()> {
         }
     }
     impl VTabCursor for Cur {
-        fn filter(&mut self, idx_num: c_int, idx_str: Option<&str>, args: &Filters<'_>) -> Result<()> {
+        fn filter(&mut self, idx_num: c_int, idx_str: Option<&CStr>, args: &Filters<'_>) -> Result<()> {
             let rows = self.rows.lock().unwrap().clone();
             let want: Option<Vec<i64>> = match idx_num {
                 1 => {
@@ -940,14 +940,14 @@ fn an_eponymous_virtual_table() -> Result<()> {
     struct Cur(i64);
     impl VTab for Two {
         type Aux = ();
-        type Cursor = Cur;
-        fn connect(_: &mut VTabConnection<'_>, _: Option<&()>, _: &[u8], _: &[u8], _: &[u8], _: &[&[u8]]) -> Result<(Cow<'static, CStr>, Self)> {
+        type Cursor<'a> = Cur;
+        fn connect(_: &mut VTabConnection<'_>, _: Option<&()>, _: &str, _: &str, _: &str, _: &[&str]) -> Result<(Cow<'static, CStr>, Self)> {
             Ok((Cow::Borrowed(c"CREATE TABLE x(v)"), Two))
         }
         fn best_index(&self, _: &mut IndexInfo) -> Result<bool> {
             Ok(true)
         }
-        fn open(&mut self) -> Result<Cur> {
+        fn open(&self) -> Result<Cur> {
             Ok(Cur(0))
         }
     }
@@ -956,7 +956,7 @@ fn an_eponymous_virtual_table() -> Result<()> {
         const KIND: VTabKind = VTabKind::Eponymous;
     }
     impl VTabCursor for Cur {
-        fn filter(&mut self, _: c_int, _: Option<&str>, _: &Filters<'_>) -> Result<()> {
+        fn filter(&mut self, _: c_int, _: Option<&CStr>, _: &Filters<'_>) -> Result<()> {
             self.0 = 1;
             Ok(())
         }
@@ -1322,15 +1322,15 @@ fn vtab_unwind_safety_and_error_reuse() -> Result<()> {
     struct BoomCur { drop_panics: bool, eof_panics: bool }
     impl VTab for BoomTab {
         type Aux = ();
-        type Cursor = BoomCur;
-        fn connect(_: &mut VTabConnection<'_>, _: Option<&()>, _: &[u8], _: &[u8], _: &[u8], args: &[&[u8]]) -> Result<(Cow<'static, CStr>, Self)> {
+        type Cursor<'a> = BoomCur;
+        fn connect(_: &mut VTabConnection<'_>, _: Option<&()>, _: &str, _: &str, _: &str, args: &[&str]) -> Result<(Cow<'static, CStr>, Self)> {
             let _ = args;
             Ok((Cow::Borrowed(c"CREATE TABLE x(a)"), BoomTab))
         }
         fn best_index(&self, _: &mut IndexInfo) -> Result<bool> {
             Ok(true)
         }
-        fn open(&mut self) -> Result<Self::Cursor> {
+        fn open(&self) -> Result<Self::Cursor<'_>> {
             Ok(BoomCur { drop_panics: true, eof_panics: false })
         }
     }
@@ -1341,7 +1341,7 @@ fn vtab_unwind_safety_and_error_reuse() -> Result<()> {
         }
     }
     impl VTabCursor for BoomCur {
-        fn filter(&mut self, _: std::ffi::c_int, _: Option<&str>, args: &Filters<'_>) -> Result<()> {
+        fn filter(&mut self, _: std::ffi::c_int, _: Option<&CStr>, args: &Filters<'_>) -> Result<()> {
             self.eof_panics = !args.is_empty();
             Ok(())
         }
@@ -1511,14 +1511,19 @@ fn a_panic_in_a_virtual_table_is_an_error() -> Result<()> {
     static AT: Mutex<&str> = Mutex::new("");
     fn at(method: &str) {
         let hit = *AT.lock().unwrap() == method;
+        if hit {
+            HITS.fetch_add(1, Ordering::Relaxed);
+        }
         assert!(!hit, "{method}");
     }
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static HITS: AtomicUsize = AtomicUsize::new(0);
     struct Tab;
     struct Cur(i64);
     impl VTab for Tab {
         type Aux = ();
-        type Cursor = Cur;
-        fn connect(_: &mut VTabConnection<'_>, _: Option<&()>, _: &[u8], _: &[u8], _: &[u8], _: &[&[u8]]) -> Result<(Cow<'static, CStr>, Self)> {
+        type Cursor<'a> = Cur;
+        fn connect(_: &mut VTabConnection<'_>, _: Option<&()>, _: &str, _: &str, _: &str, _: &[&str]) -> Result<(Cow<'static, CStr>, Self)> {
             at("connect");
             Ok((Cow::Borrowed(c"CREATE TABLE x(a)"), Tab))
         }
@@ -1526,13 +1531,13 @@ fn a_panic_in_a_virtual_table_is_an_error() -> Result<()> {
             at("best_index");
             Ok(true)
         }
-        fn open(&mut self) -> Result<Cur> {
+        fn open(&self) -> Result<Cur> {
             at("open");
             Ok(Cur(1))
         }
     }
     impl VTabCursor for Cur {
-        fn filter(&mut self, _: c_int, _: Option<&str>, _: &Filters<'_>) -> Result<()> {
+        fn filter(&mut self, _: c_int, _: Option<&CStr>, _: &Filters<'_>) -> Result<()> {
             at("filter");
             Ok(())
         }
@@ -1542,6 +1547,7 @@ fn a_panic_in_a_virtual_table_is_an_error() -> Result<()> {
             Ok(())
         }
         fn eof(&self) -> bool {
+            at("eof");
             self.0 > 2
         }
         fn column(&self, ctx: &mut Context<'_>, _: c_int) -> Result<()> {
@@ -1555,6 +1561,17 @@ fn a_panic_in_a_virtual_table_is_an_error() -> Result<()> {
     }
     impl CreateVTab for Tab {
         const KIND: VTabKind = VTabKind::Default;
+        fn create(
+            db: &mut VTabConnection<'_>,
+            aux: Option<&()>,
+            module: &str,
+            database: &str,
+            table: &str,
+            args: &[&str],
+        ) -> Result<(Cow<'static, CStr>, Self)> {
+            at("create");
+            Self::connect(db, aux, module, database, table, args)
+        }
         fn destroy(&self) -> Result<()> {
             at("destroy");
             Ok(())
@@ -1583,6 +1600,14 @@ fn a_panic_in_a_virtual_table_is_an_error() -> Result<()> {
             at("sync");
             Ok(())
         }
+        fn commit(&mut self) -> Result<()> {
+            at("commit");
+            Ok(())
+        }
+        fn rollback(&mut self) -> Result<()> {
+            at("rollback");
+            Ok(())
+        }
     }
 
     const MODULE: Module<Tab> = Module::update_module_with_tx();
@@ -1591,6 +1616,7 @@ fn a_panic_in_a_virtual_table_is_an_error() -> Result<()> {
     db.execute_batch("CREATE VIRTUAL TABLE v USING tab()")?;
     let sum = || db.query_row("SELECT sum(a + rowid) FROM v", [], |r| r.get::<_, i64>(0));
     for (method, sql) in [
+        ("create", "CREATE VIRTUAL TABLE w USING tab()"),
         ("connect", "CREATE VIRTUAL TABLE w USING tab()"),
         ("best_index", "SELECT a FROM v"),
         ("open", "SELECT a FROM v"),
@@ -1617,6 +1643,23 @@ fn a_panic_in_a_virtual_table_is_an_error() -> Result<()> {
         // (SQLite does not take the message of a table it could not drop)
         let message = if method == "destroy" { "SQL logic error" } else { "unwinding panic" };
         assert_eq!(e.to_string(), message, "{method}");
+        assert_eq!(sum()?, 6, "{method}");
+    }
+    // where there is no error to give: a cursor is at its end, and SQLite does
+    // not ask how a commit or a rollback of a table went
+    for (method, sql, changed) in [
+        ("eof", "SELECT a FROM v", 0),
+        ("commit", "INSERT INTO v VALUES (1)", 1),
+        ("rollback", "BEGIN; INSERT INTO v VALUES (1); ROLLBACK", 1),
+    ] {
+        *AT.lock().unwrap() = method;
+        HITS.store(0, Ordering::Relaxed);
+        let before = db.total_changes();
+        let r = db.execute_batch(sql);
+        *AT.lock().unwrap() = "";
+        assert_eq!(r, Ok(()), "{method}");
+        assert!(HITS.load(Ordering::Relaxed) > 0, "{method}");
+        assert_eq!(db.total_changes() - before, changed, "{method}");
         assert_eq!(sum()?, 6, "{method}");
     }
     db.execute_batch("DROP TABLE v")

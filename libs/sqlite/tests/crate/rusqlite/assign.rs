@@ -94,27 +94,27 @@ impl WindowAggregate<i64, Summed> for Sum {
 struct One(By);
 struct OneRow(By, bool);
 impl VTab for One {
-    type Aux = By;
-    type Cursor = OneRow;
+    type Aux = AssertUnwindSafe<By>;
+    type Cursor<'a> = OneRow;
     fn connect(
         _: &mut VTabConnection<'_>,
-        aux: Option<&By>,
-        _: &[u8],
-        _: &[u8],
-        _: &[u8],
-        _: &[&[u8]],
+        aux: Option<&Self::Aux>,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &[&str],
     ) -> Result<(Cow<'static, CStr>, Self)> {
-        Ok((Cow::Borrowed(c"CREATE TABLE x(a)"), One(aux.unwrap().clone())))
+        Ok((Cow::Borrowed(c"CREATE TABLE x(a)"), One(aux.unwrap().0.clone())))
     }
     fn best_index(&self, _: &mut IndexInfo) -> Result<bool> {
         Ok(true)
     }
-    fn open(&mut self) -> Result<OneRow> {
+    fn open(&self) -> Result<OneRow> {
         Ok(OneRow(self.0.clone(), false))
     }
 }
 impl VTabCursor for OneRow {
-    fn filter(&mut self, _: std::ffi::c_int, _: Option<&str>, _: &Filters<'_>) -> Result<()> {
+    fn filter(&mut self, _: std::ffi::c_int, _: Option<&CStr>, _: &Filters<'_>) -> Result<()> {
         self.1 = false;
         Ok(())
     }
@@ -137,7 +137,7 @@ impl VTabCursor for OneRow {
 fn in_a_table(x: By) -> Result<Value> {
     const MODULE: Module<One> = Module::eponymous_only_module();
     let c = conn();
-    c.create_module("one", &MODULE, Some(x))?;
+    c.create_module("one", &MODULE, Some(AssertUnwindSafe(x)))?;
     let r = c.query_row("SELECT a FROM one", [], |r| r.get(0));
     assert_eq!(bound(&c, 1)?, Value::Integer(1), "the connection after {r:?}");
     r

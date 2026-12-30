@@ -84,8 +84,8 @@ struct Cursor(#[expect(dead_code)] Option<Owned>, bool);
 
 impl<const TABLE: bool> VTab for Table<TABLE> {
     type Aux = Once;
-    type Cursor = Cursor;
-    fn connect(_: &mut VTabConnection<'_>, aux: Option<&Once>, _: &[u8], _: &[u8], _: &[u8], _: &[&[u8]]) -> Result<(Cow<'static, CStr>, Self)> {
+    type Cursor<'a> = Cursor;
+    fn connect(_: &mut VTabConnection<'_>, aux: Option<&Once>, _: &str, _: &str, _: &str, _: &[&str]) -> Result<(Cow<'static, CStr>, Self)> {
         let aux = aux.unwrap();
         let own = if TABLE { aux.lock().unwrap().take() } else { None };
         Ok((c"CREATE TABLE v(x)".into(), Table(own, aux.clone())))
@@ -93,7 +93,7 @@ impl<const TABLE: bool> VTab for Table<TABLE> {
     fn best_index(&self, _: &mut IndexInfo) -> Result<bool> {
         Ok(true)
     }
-    fn open(&mut self) -> Result<Cursor> {
+    fn open(&self) -> Result<Cursor> {
         assert_eq!(self.0.is_some(), TABLE);
         Ok(Cursor(self.1.lock().unwrap().take(), false))
     }
@@ -104,7 +104,7 @@ impl<const TABLE: bool> CreateVTab for Table<TABLE> {
 }
 
 impl VTabCursor for Cursor {
-    fn filter(&mut self, _: c_int, _: Option<&str>, _: &Filters<'_>) -> Result<()> {
+    fn filter(&mut self, _: c_int, _: Option<&CStr>, _: &Filters<'_>) -> Result<()> {
         self.1 = false;
         Ok(())
     }

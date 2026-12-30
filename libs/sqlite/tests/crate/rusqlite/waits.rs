@@ -332,21 +332,21 @@ mod a_table_synced_once {
 
     impl VTab for Log {
         type Aux = Sender<&'static str>;
-        type Cursor = Nothing;
+        type Cursor<'a> = Nothing;
         fn connect(
             _: &mut VTabConnection<'_>,
             aux: Option<&Self::Aux>,
-            _: &[u8],
-            _: &[u8],
-            _: &[u8],
-            _: &[&[u8]],
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &[&str],
         ) -> Result<(Cow<'static, CStr>, Self)> {
             Ok((c"CREATE TABLE v(x)".into(), Log(aux.unwrap().clone())))
         }
         fn best_index(&self, _: &mut IndexInfo) -> Result<bool> {
             Ok(true)
         }
-        fn open(&mut self) -> Result<Nothing> {
+        fn open(&self) -> Result<Nothing> {
             Ok(Nothing)
         }
     }
@@ -384,7 +384,7 @@ mod a_table_synced_once {
 
     // (it has no rows)
     impl VTabCursor for Nothing {
-        fn filter(&mut self, _: c_int, _: Option<&str>, _: &Filters<'_>) -> Result<()> {
+        fn filter(&mut self, _: c_int, _: Option<&CStr>, _: &Filters<'_>) -> Result<()> {
             Ok(())
         }
         fn next(&mut self) -> Result<()> {
