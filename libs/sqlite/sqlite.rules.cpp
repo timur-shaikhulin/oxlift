@@ -485,6 +485,7 @@ OXLIFT_LIBRARY(sqlite) {
   fact(Rule::ApiLevel2, {"sqlite3_result_error_code"}, "result_error_code", "returns an error code", rusqliteCb);
   fact(Rule::ApiLevel2, {"sqlite3_result_subtype"}, "result_subtype", "the result's subtype", rusqliteCb);
   fact(Rule::ApiLevel2, {"sqlite3_result_value"}, "result_value", "returns an argument", rusqliteCb);
+  fact(Rule::ApiLevel2, {"sqlite3_context_db_handle"}, "context_db_handle", "the connection of a call", rusqliteCb);
   fact(Rule::ApiLevel2, {"sqlite3_aggregate_context"}, "aggregate_context", "an aggregate's memory", rusqliteCb);
   fact(Rule::ApiLevel2, {"sqlite3_get_auxdata"}, "get_auxdata", "an argument's auxiliary data", rusqliteCb);
   fact(Rule::ApiLevel2, {"sqlite3_set_auxdata"}, "set_auxdata", "sets it", rusqliteCb);

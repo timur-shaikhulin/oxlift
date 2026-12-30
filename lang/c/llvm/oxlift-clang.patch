@@ -10257,10 +10257,10 @@ index 0000000000..6b0ec4c6c8
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/EmitLevel2.cpp b/clang/lib/CIR/Rust/EmitLevel2.cpp
 new file mode 100644
-index 0000000000..5d54bea880
+index 0000000000..9f7c4f3f72
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/EmitLevel2.cpp
-@@ -0,0 +1,628 @@
+@@ -0,0 +1,629 @@
 +//===- EmitLevel2.cpp - Level 2: the crate root, rusqlite's shape ---------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -10393,6 +10393,7 @@ index 0000000000..5d54bea880
 +    {"result_error_code", "", "Ctx, i32", ""},
 +    {"result_subtype", "", "Ctx, u32", ""},
 +    {"result_value", "", "Ctx, Val", ""},
++    {"context_db_handle", "", "Ctx", "Option<Db>"},
 +    {"aggregate_context", "", "Ctx, i32", "Option<&mut [u8]>"},
 +    {"get_auxdata", "", "Ctx, i32", "Option<&mut (dyn std::any::Any + Send)>"},
 +    {"set_auxdata", "", "Ctx, i32, Option<Box<dyn std::any::Any + Send>>", ""},
@@ -13060,10 +13061,10 @@ index 0000000000..9905cd351a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..03b9c091ff
+index 0000000000..bf59115512
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,12302 @@
+@@ -0,0 +1,12481 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -13989,88 +13990,298 @@ index 0000000000..03b9c091ff
 +        }
 +    }
 +
-+    /// What a parameter gives the library.
-+    #[derive(Clone, Debug, PartialEq)]
-+    #[non_exhaustive]
-+    pub enum ToSqlOutput<'a> {
-+        /// A borrowed value.
-+        Borrowed(ValueRef<'a>),
-+        /// An owned value.
-+        Owned(Value),
-+        /// A blob of this many zeros.
-+        ZeroBlob(u64),
-+        /// The argument of this index of the SQL function giving the result
-+        /// (`functions::SqlFnArg`).
-+        Arg(usize),
-+        /// An `array::Array` parameter: the statement binds a copy
-+        /// of its values (rusqlite passes a pointer to its `Rc`).
-+        #[cfg(feature = "array")]
-+        #[doc(hidden)]
-+        Array(Rc<Vec<Value>>),
++    /// Where a value goes: a statement's parameter, the result of an SQL
++    /// function or of a virtual table's column, or a pragma's value. A
++    /// [`ToSql`] is given one and assigns its value by one of the methods,
++    /// which take the `Assign`: there is one value at most.
++    ///
++    /// If nothing is assigned a parameter keeps the value it had, a result is
++    /// NULL, and a pragma without its value is an error of its syntax.
++    ///
++    /// rusqlite's `Assign` has `unsafe` methods too, which take a pointer or
++    /// a C destructor: `assign_text`, `assign_raw_text`, `assign_text_slice`,
++    /// `assign_blob`, `assign_raw_blob` and `assign_ptr`. They are not here.
++    /// Text that may not be UTF-8 is assigned by [`ValueRef::Text`]'s `to_sql`.
++    pub struct Assign<'v>(Target<'v>);
++
++    /// (user code runs while there is an `Assign`. A parameter's locks the
++    /// library only in the method that binds, so that this code can use the
++    /// connection; in a callback the library is lent and no connection of it
++    /// can be used)
++    enum Target<'v> {
++        /// parameter `.1` of a statement
++        Parameter(&'v Statement<'v>, i32),
++        /// the result of a call with these arguments
++        Result(capi::Relent<'v>, l1::Ctx, &'v [l1::Val]),
++        /// the end of a pragma's SQL
++        Pragma(&'v mut String),
 +    }
 +
-+    impl<'a, T: ?Sized> From<&'a T> for ToSqlOutput<'a>
-+    where
-+        &'a T: Into<ValueRef<'a>>,
-+    {
-+        fn from(t: &'a T) -> Self {
-+            ToSqlOutput::Borrowed(t.into())
++    /// The error of a value a target does not take.
++    fn unsupported(value: &str) -> Result<()> {
++        Err(error_from_code(l1::MISUSE, Some(format!("Unsupported value{value}"))))
++    }
++
++    impl<'v> Assign<'v> {
++        pub(crate) fn parameter(stmt: &'v Statement<'_>, i: i32) -> Assign<'v> {
++            Assign(Target::Parameter(stmt, i))
 +        }
-+    }
 +
-+    macro_rules! to_sql_output_from_value {
-+        ($($t:ty),*) => {$(
-+            impl From<$t> for ToSqlOutput<'_> {
-+                fn from(t: $t) -> Self {
-+                    ToSqlOutput::Owned(t.into())
-+                }
++        pub(crate) fn result(l: &'v mut Lib<'_>, ctx: l1::Ctx, args: &'v [l1::Val]) -> Assign<'v> {
++            Assign(Target::Result(l.relend(), ctx, args))
++        }
++
++        pub(crate) fn pragma(sql: &'v mut String) -> Assign<'v> {
++            Assign(Target::Pragma(sql))
++        }
++
++        /// `Ok` for `SQLITE_OK`, else the error of `code`, with the library's
++        /// message for it.
++        pub fn decode_result(self, code: std::ffi::c_int) -> Result<()> {
++            if code == l1::OK {
++                return Ok(());
 +            }
-+        )*};
-+    }
-+    to_sql_output_from_value!(String, Null, bool, i8, i16, i32, i64, isize, u8, u16, u32, f32, f64, Vec<u8>);
-+
-+    impl ToSql for ToSqlOutput<'_> {
-+        fn to_sql(&self) -> Result<ToSqlOutput<'_>> {
-+            Ok(match *self {
-+                ToSqlOutput::Borrowed(v) => ToSqlOutput::Borrowed(v),
-+                ToSqlOutput::Owned(ref v) => ToSqlOutput::Borrowed(ValueRef::from(v)),
-+                ToSqlOutput::ZeroBlob(i) => ToSqlOutput::ZeroBlob(i),
-+                ToSqlOutput::Arg(i) => ToSqlOutput::Arg(i),
-+                #[cfg(feature = "array")]
-+                ToSqlOutput::Array(ref a) => ToSqlOutput::Array(a.clone()),
++            Err(match self.0 {
++                Target::Parameter(stmt, _) => stmt.conn.error(code),
++                Target::Result(mut l, ctx, _) => match l1::context_db_handle(&mut l, ctx) {
++                    Some(db) => error_of(&mut l, db, code),
++                    None => error_from_code(code, None),
++                },
++                Target::Pragma(_) => error_from_code(code, None),
 +            })
 +        }
++
++        /// NULL (a pragma does not take it).
++        pub fn assign_null(self) -> Result<()> {
++            match self.0 {
++                Target::Parameter(stmt, i) => stmt.bind(i, |l, stmt, i| l1::bind_null(l, stmt, i)),
++                Target::Result(mut l, ctx, _) => {
++                    l1::result_null(&mut l, ctx);
++                    Ok(())
++                }
++                Target::Pragma(_) => unsupported(" \"NULL\""),
++            }
++        }
++
++        /// An integer.
++        pub fn assign_int(self, i: i64) -> Result<()> {
++            match self.0 {
++                Target::Parameter(stmt, n) => stmt.bind(n, |l, stmt, n| l1::bind_int64(l, stmt, n, i)),
++                Target::Result(mut l, ctx, _) => {
++                    l1::result_int64(&mut l, ctx, i);
++                    Ok(())
++                }
++                Target::Pragma(sql) => {
++                    sql.push_str(&i.to_string());
++                    Ok(())
++                }
++            }
++        }
++
++        /// A floating point number.
++        pub fn assign_real(self, r: f64) -> Result<()> {
++            match self.0 {
++                Target::Parameter(stmt, i) => stmt.bind(i, |l, stmt, i| l1::bind_double(l, stmt, i, r)),
++                Target::Result(mut l, ctx, _) => {
++                    l1::result_double(&mut l, ctx, r);
++                    Ok(())
++                }
++                Target::Pragma(sql) => {
++                    sql.push_str(&r.to_string());
++                    Ok(())
++                }
++            }
++        }
++
++        /// The empty text.
++        pub fn assign_empty_text(self) -> Result<()> {
++            self.assign_bytes_of_text(b"")
++        }
++
++        /// A copy of text.
++        pub fn assign_transient_text<T: AsRef<str>>(self, s: T) -> Result<()> {
++            self.assign_bytes_of_text(s.as_ref().as_bytes())
++        }
++
++        /// A copy of text by its bytes, which only a pragma checks to be UTF-8.
++        pub(crate) fn assign_bytes_of_text(self, s: &[u8]) -> Result<()> {
++            match self.0 {
++                Target::Parameter(stmt, i) => stmt.bind(i, |l, stmt, i| {
++                    // (the library has it twice, or more, when it is stored)
++                    l.make_room(s.len().saturating_mul(2));
++                    l1::bind_text(l, stmt, i, s)
++                }),
++                Target::Result(mut l, ctx, _) => {
++                    l1::result_text(&mut l, ctx, s);
++                    Ok(())
++                }
++                Target::Pragma(sql) => {
++                    CString::new(s)?;
++                    wrap_and_escape(sql, str::from_utf8(s)?, '\'');
++                    Ok(())
++                }
++            }
++        }
++
++        /// A copy of a blob (a pragma does not take one).
++        pub fn assign_transient_blob<T: AsRef<[u8]>>(self, b: T) -> Result<()> {
++            let b = b.as_ref();
++            match self.0 {
++                Target::Parameter(stmt, i) => stmt.bind(i, |l, stmt, i| {
++                    // (as of text)
++                    l.make_room(b.len().saturating_mul(2));
++                    l1::bind_blob(l, stmt, i, b)
++                }),
++                Target::Result(..) if b.is_empty() => self.assign_zeroblob(0),
++                Target::Result(mut l, ctx, _) => {
++                    l1::result_blob(&mut l, ctx, b);
++                    Ok(())
++                }
++                Target::Pragma(_) => unsupported(" \"BLOB\""),
++            }
++        }
++
++        /// A blob of `len` zeros (a pragma does not take one).
++        pub fn assign_zeroblob(mut self, len: u64) -> Result<()> {
++            match self.0 {
++                Target::Parameter(stmt, i) => {
++                    // (one too long is refused before the old value goes)
++                    stmt.bind_unless(i, &[l1::TOOBIG], |l, stmt, i| l1::bind_zeroblob64(l, stmt, i, len))
++                }
++                Target::Result(ref mut l, ctx, _) => {
++                    let r = l1::result_zeroblob64(l, ctx, len);
++                    self.decode_result(r)
++                }
++                Target::Pragma(_) => unsupported(" \"BLOB\""),
++            }
++        }
++
++        /// The argument `idx` of the SQL function whose result this is
++        /// (`functions::SqlFnArg`). Anything else has no arguments; an
++        /// aggregate function's result has none either.
++        pub fn assign_arg(self, idx: usize) -> Result<()> {
++            match self.0 {
++                Target::Parameter(..) => unsupported(""),
++                Target::Result(mut l, ctx, args) => match args.get(idx) {
++                    Some(&v) => {
++                        l1::result_value(&mut l, ctx, v);
++                        Ok(())
++                    }
++                    None => Err(error_from_code(l1::MISUSE, Some(format!("there is no argument {idx} to return")))),
++                },
++                Target::Pragma(_) => unsupported(" \"ARG\""),
++            }
++        }
++
++        /// The values of `rarray`: a copy, where rusqlite gives a pointer.
++        #[cfg(feature = "array")]
++        pub(crate) fn assign_array(self, a: vtab::array::Array) -> Result<()> {
++            match self.0 {
++                Target::Parameter(stmt, i) => stmt.bind_array(i, a),
++                Target::Result(mut l, ctx, _) => {
++                    let copy = Arc::new(Rc::unwrap_or_clone(a));
++                    l1::result_pointer(&mut l, ctx, Some(Box::new(copy)), Some(vtab::array::ARRAY_TYPE));
++                    Ok(())
++                }
++                Target::Pragma(_) => unsupported(" \"PTR\""),
++            }
++        }
++
++        /// The text `cb` writes. A NUL in it is an error, and so is more than
++        /// the connection takes (`SQLITE_LIMIT_LENGTH`); it is not checked to
++        /// be UTF-8, but for a pragma.
++        pub fn write_text<F: FnOnce(&mut dyn std::io::Write) -> Result<()>>(mut self, cb: F) -> Result<()> {
++            let db = match &mut self.0 {
++                Target::Parameter(stmt, _) => Some(stmt.conn.db),
++                Target::Result(l, ctx, _) => l1::context_db_handle(l, *ctx),
++                Target::Pragma(_) => None,
++            };
++            let limit = |l: &mut Lib| db.map(|db| l1::limit(l, db, l1::limit::SQLITE_LIMIT_LENGTH, -1));
++            let most = match &mut self.0 {
++                Target::Parameter(stmt, _) => limit(&mut stmt.conn.lib.borrow_mut()),
++                Target::Result(l, ..) => limit(l),
++                Target::Pragma(_) => None,
++            };
++            // (no text of the library is longer than C's `int` counts)
++            let most = most.filter(|n| *n > 0).unwrap_or(i32::MAX) as usize;
++            let mut w = TextWriter { text: Vec::new(), most, too_big: false };
++            cb(&mut w)?;
++            // (`cb` may have gone on after a piece was refused)
++            if w.too_big { Err(too_big()) } else { self.assign_bytes_of_text(&w.text) }
++        }
 +    }
 +
-+    /// A type that can be a parameter.
++    fn too_big() -> Error {
++        error_from_code(l1::TOOBIG, Some("string or blob too big".to_owned()))
++    }
++
++    /// What `Assign::write_text` writes to.
++    struct TextWriter {
++        text: Vec<u8>,
++        most: usize,
++        too_big: bool,
++    }
++
++    impl std::io::Write for TextWriter {
++        fn write(&mut self, piece: &[u8]) -> std::io::Result<usize> {
++            if let Some(pos) = piece.iter().position(|&b| b == 0) {
++                let e = error_from_code(l1::MISUSE, Some(format!("data provided contains an interior nul byte at pos {pos}")));
++                return Err(std::io::Error::other(e));
++            }
++            self.too_big |= piece.len() > self.most - self.text.len();
++            if self.too_big {
++                return Err(std::io::Error::other(too_big()));
++            }
++            self.text.extend_from_slice(piece);
++            Ok(piece.len())
++        }
++
++        fn flush(&mut self) -> std::io::Result<()> {
++            Ok(())
++        }
++    }
++
++    /// A type that can be a parameter, a function's result, a pragma's value.
 +    pub trait ToSql {
-+        /// Its value for the library.
-+        fn to_sql(&self) -> Result<ToSqlOutput<'_>>;
++        /// Assigns its value to `a`, by one of [`Assign`]'s methods.
++        fn to_sql(&self, a: Assign<'_>) -> Result<()>;
++
++        /// The same by value. It is called for a value that is given away: in
++        /// an array, a tuple or an iterator of parameters, to
++        /// `Statement::raw_bind_parameter`, as a pragma's value, by a function
++        /// as its result. `params!`, `named_params!` and slices of names and
++        /// values, `&T`, `Box<T>` and `Some(T)` call `to_sql`.
++        fn into_sql(self, a: Assign<'_>) -> Result<()>
++        where
++            Self: Sized,
++        {
++            self.to_sql(a)
++        }
 +    }
 +
 +    impl<T: ToSql + ToOwned + ?Sized> ToSql for Cow<'_, T> {
-+        fn to_sql(&self) -> Result<ToSqlOutput<'_>> {
-+            self.as_ref().to_sql()
++        fn to_sql(&self, a: Assign<'_>) -> Result<()> {
++            self.as_ref().to_sql(a)
 +        }
 +    }
 +    impl<T: ToSql + ?Sized> ToSql for Box<T> {
-+        fn to_sql(&self) -> Result<ToSqlOutput<'_>> {
-+            self.as_ref().to_sql()
++        fn to_sql(&self, a: Assign<'_>) -> Result<()> {
++            self.as_ref().to_sql(a)
 +        }
 +    }
 +    impl<T: ToSql + ?Sized> ToSql for Rc<T> {
-+        fn to_sql(&self) -> Result<ToSqlOutput<'_>> {
-+            self.as_ref().to_sql()
++        fn to_sql(&self, a: Assign<'_>) -> Result<()> {
++            self.as_ref().to_sql(a)
 +        }
 +    }
 +    impl<T: ToSql + ?Sized> ToSql for Arc<T> {
-+        fn to_sql(&self) -> Result<ToSqlOutput<'_>> {
-+            self.as_ref().to_sql()
++        fn to_sql(&self, a: Assign<'_>) -> Result<()> {
++            self.as_ref().to_sql(a)
 +        }
 +    }
 +    impl<T: ToSql + ?Sized> ToSql for &T {
-+        fn to_sql(&self) -> Result<ToSqlOutput<'_>> {
-+            (*self).to_sql()
++        fn to_sql(&self, a: Assign<'_>) -> Result<()> {
++            (*self).to_sql(a)
 +        }
 +    }
 +
@@ -14086,14 +14297,9 @@ index 0000000000..03b9c091ff
 +                    <$nz>::new(i).ok_or(FromSqlError::OutOfRange(0))
 +                }
 +            }
-+            impl From<$nz> for ToSqlOutput<'_> {
-+                fn from(t: $nz) -> Self {
-+                    ToSqlOutput::Owned(t.get().into())
-+                }
-+            }
 +            impl ToSql for $nz {
-+                fn to_sql(&self) -> Result<ToSqlOutput<'_>> {
-+                    Ok(ToSqlOutput::from(*self))
++                fn to_sql(&self, a: Assign<'_>) -> Result<()> {
++                    self.get().to_sql(a)
 +                }
 +            }
 +        )*};
@@ -14113,10 +14319,8 @@ index 0000000000..03b9c091ff
 +                }
 +            }
 +            impl ToSql for $nz {
-+                fn to_sql(&self) -> Result<ToSqlOutput<'_>> {
-+                    Ok(ToSqlOutput::Owned(Value::Integer(
-+                        i64::try_from(self.get()).map_err(|err| Error::ToSqlConversionFailure(err.into()))?,
-+                    )))
++                fn to_sql(&self, a: Assign<'_>) -> Result<()> {
++                    self.get().to_sql(a)
 +                }
 +            }
 +        )*};
@@ -14134,14 +14338,9 @@ index 0000000000..03b9c091ff
 +                Value::Blob(i128::to_be_bytes(i ^ (1_i128 << 127)).to_vec())
 +            }
 +        }
-+        impl From<i128> for ToSqlOutput<'_> {
-+            fn from(t: i128) -> Self {
-+                ToSqlOutput::Owned(t.into())
-+            }
-+        }
 +        impl ToSql for i128 {
-+            fn to_sql(&self) -> Result<ToSqlOutput<'_>> {
-+                Ok(ToSqlOutput::from(*self))
++            fn to_sql(&self, a: Assign<'_>) -> Result<()> {
++                a.assign_transient_blob(i128::to_be_bytes(self ^ (1_i128 << 127)))
 +            }
 +        }
 +        impl FromSql for i128 {
@@ -14162,14 +14361,9 @@ index 0000000000..03b9c091ff
 +                Value::Blob(id.as_bytes().to_vec())
 +            }
 +        }
-+        impl From<uuid::Uuid> for ToSqlOutput<'_> {
-+            fn from(t: uuid::Uuid) -> Self {
-+                ToSqlOutput::Owned(t.into())
-+            }
-+        }
 +        impl ToSql for uuid::Uuid {
-+            fn to_sql(&self) -> Result<ToSqlOutput<'_>> {
-+                Ok(ToSqlOutput::from(*self))
++            fn to_sql(&self, a: Assign<'_>) -> Result<()> {
++                a.assign_transient_blob(self.as_bytes())
 +            }
 +        }
 +        impl FromSql for uuid::Uuid {
@@ -14186,8 +14380,8 @@ index 0000000000..03b9c091ff
 +        use super::*;
 +        use url::Url;
 +        impl ToSql for Url {
-+            fn to_sql(&self) -> Result<ToSqlOutput<'_>> {
-+                Ok(ToSqlOutput::from(self.as_str()))
++            fn to_sql(&self, a: Assign<'_>) -> Result<()> {
++                a.assign_transient_text(self)
 +            }
 +        }
 +        impl FromSql for Url {
@@ -14209,12 +14403,12 @@ index 0000000000..03b9c091ff
 +        use super::*;
 +        use serde_json::{Number, Value as Json};
 +        impl ToSql for Json {
-+            fn to_sql(&self) -> Result<ToSqlOutput<'_>> {
++            fn to_sql(&self, a: Assign<'_>) -> Result<()> {
 +                match self {
-+                    Json::Null => Ok(ToSqlOutput::Borrowed(ValueRef::Null)),
-+                    Json::Number(n) if n.is_i64() => Ok(ToSqlOutput::from(n.as_i64().unwrap())),
-+                    Json::Number(n) if n.is_f64() => Ok(ToSqlOutput::from(n.as_f64().unwrap())),
-+                    _ => Ok(ToSqlOutput::from(serde_json::to_string(self)?)),
++                    Json::Null => a.assign_null(),
++                    Json::Number(n) if n.is_i64() => a.assign_int(n.as_i64().unwrap()),
++                    Json::Number(n) if n.is_f64() => a.assign_real(n.as_f64().unwrap()),
++                    _ => a.assign_transient_text(serde_json::to_string(self)?),
 +                }
 +            }
 +        }
@@ -14243,8 +14437,8 @@ index 0000000000..03b9c091ff
 +        use super::*;
 +        use chrono::{DateTime, FixedOffset, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone as _, Utc};
 +        impl ToSql for NaiveDate {
-+            fn to_sql(&self) -> Result<ToSqlOutput<'_>> {
-+                Ok(ToSqlOutput::from(self.format("%F").to_string()))
++            fn to_sql(&self, a: Assign<'_>) -> Result<()> {
++                a.assign_transient_text(self.format("%F").to_string())
 +            }
 +        }
 +        impl FromSql for NaiveDate {
@@ -14253,8 +14447,8 @@ index 0000000000..03b9c091ff
 +            }
 +        }
 +        impl ToSql for NaiveTime {
-+            fn to_sql(&self) -> Result<ToSqlOutput<'_>> {
-+                Ok(ToSqlOutput::from(self.format("%T%.f").to_string()))
++            fn to_sql(&self, a: Assign<'_>) -> Result<()> {
++                a.assign_transient_text(self.format("%T%.f").to_string())
 +            }
 +        }
 +        impl FromSql for NaiveTime {
@@ -14270,8 +14464,8 @@ index 0000000000..03b9c091ff
 +            }
 +        }
 +        impl ToSql for NaiveDateTime {
-+            fn to_sql(&self) -> Result<ToSqlOutput<'_>> {
-+                Ok(ToSqlOutput::from(self.format("%F %T%.f").to_string()))
++            fn to_sql(&self, a: Assign<'_>) -> Result<()> {
++                a.assign_transient_text(self.format("%F %T%.f").to_string())
 +            }
 +        }
 +        impl FromSql for NaiveDateTime {
@@ -14283,18 +14477,18 @@ index 0000000000..03b9c091ff
 +            }
 +        }
 +        impl ToSql for DateTime<Utc> {
-+            fn to_sql(&self) -> Result<ToSqlOutput<'_>> {
-+                Ok(ToSqlOutput::from(self.format("%F %T%.f%:z").to_string()))
++            fn to_sql(&self, a: Assign<'_>) -> Result<()> {
++                a.assign_transient_text(self.format("%F %T%.f%:z").to_string())
 +            }
 +        }
 +        impl ToSql for DateTime<Local> {
-+            fn to_sql(&self) -> Result<ToSqlOutput<'_>> {
-+                Ok(ToSqlOutput::from(self.with_timezone(&Utc).format("%F %T%.f%:z").to_string()))
++            fn to_sql(&self, a: Assign<'_>) -> Result<()> {
++                a.assign_transient_text(self.with_timezone(&Utc).format("%F %T%.f%:z").to_string())
 +            }
 +        }
 +        impl ToSql for DateTime<FixedOffset> {
-+            fn to_sql(&self) -> Result<ToSqlOutput<'_>> {
-+                Ok(ToSqlOutput::from(self.format("%F %T%.f%:z").to_string()))
++            fn to_sql(&self, a: Assign<'_>) -> Result<()> {
++                a.assign_transient_text(self.format("%F %T%.f%:z").to_string())
 +            }
 +        }
 +        impl FromSql for DateTime<Utc> {
@@ -14334,6 +14528,7 @@ index 0000000000..03b9c091ff
 +        use super::*;
 +        use time::format_description::FormatItem;
 +        use time::macros::format_description;
++        use time::parsing::Parsed;
 +        use time::{Date, OffsetDateTime, PrimitiveDateTime, Time, UtcDateTime};
 +        const OFFSET_DATE_TIME_ENCODING: &[FormatItem<'_>] = format_description!(
 +            version = 2,
@@ -14362,9 +14557,9 @@ index 0000000000..03b9c091ff
 +            "[year]-[month]-[day] [hour]:[minute]:[second]:[subsecond] [offset_hour sign:mandatory]:[offset_minute]"
 +        );
 +        impl ToSql for OffsetDateTime {
-+            fn to_sql(&self) -> Result<ToSqlOutput<'_>> {
++            fn to_sql(&self, a: Assign<'_>) -> Result<()> {
 +                let s = self.format(&OFFSET_DATE_TIME_ENCODING).map_err(|err| Error::ToSqlConversionFailure(err.into()))?;
-+                Ok(ToSqlOutput::from(s))
++                a.assign_transient_text(s)
 +            }
 +        }
 +        impl FromSql for OffsetDateTime {
@@ -14372,23 +14567,25 @@ index 0000000000..03b9c091ff
 +                if value.data_type() == Type::Integer {
 +                    return value.as_i64().and_then(|i| OffsetDateTime::from_unix_timestamp(i).map_err(FromSqlError::other));
 +                }
-+                value.as_str().and_then(|s| {
-+                    if let Some(b' ') = s.as_bytes().get(23) {
-+                        return Self::parse(s, &LEGACY_DATE_TIME_FORMAT).map_err(FromSqlError::other);
-+                    }
-+                    if s.as_bytes().get(8..).is_some_and(|tail| tail.contains(&b'+') || tail.contains(&b'-')) {
-+                        return Self::parse(s, &OFFSET_DATE_TIME_FORMAT).map_err(FromSqlError::other);
-+                    }
-+                    PrimitiveDateTime::parse(s, &UTC_DATE_TIME_FORMAT)
-+                        .map(PrimitiveDateTime::assume_utc)
-+                        .map_err(FromSqlError::other)
-+                })
++                if value.data_type() != Type::Text {
++                    return Err(FromSqlError::InvalidType);
++                }
++                let s = value.as_bytes()?;
++                if let Some(b' ') = s.get(23) {
++                    return Self::parse_with_defaults(s, &LEGACY_DATE_TIME_FORMAT, Parsed::new()).map_err(FromSqlError::other);
++                }
++                if s.get(8..).is_some_and(|tail| tail.contains(&b'+') || tail.contains(&b'-')) {
++                    return Self::parse_with_defaults(s, &OFFSET_DATE_TIME_FORMAT, Parsed::new()).map_err(FromSqlError::other);
++                }
++                PrimitiveDateTime::parse_with_defaults(s, &UTC_DATE_TIME_FORMAT, Parsed::new())
++                    .map(PrimitiveDateTime::assume_utc)
++                    .map_err(FromSqlError::other)
 +            }
 +        }
 +        impl ToSql for Date {
-+            fn to_sql(&self) -> Result<ToSqlOutput<'_>> {
++            fn to_sql(&self, a: Assign<'_>) -> Result<()> {
 +                let s = self.format(&DATE_FORMAT).map_err(|err| Error::ToSqlConversionFailure(err.into()))?;
-+                Ok(ToSqlOutput::from(s))
++                a.assign_transient_text(s)
 +            }
 +        }
 +        impl FromSql for Date {
@@ -14397,9 +14594,9 @@ index 0000000000..03b9c091ff
 +            }
 +        }
 +        impl ToSql for Time {
-+            fn to_sql(&self) -> Result<ToSqlOutput<'_>> {
++            fn to_sql(&self, a: Assign<'_>) -> Result<()> {
 +                let s = self.format(&TIME_ENCODING).map_err(|err| Error::ToSqlConversionFailure(err.into()))?;
-+                Ok(ToSqlOutput::from(s))
++                a.assign_transient_text(s)
 +            }
 +        }
 +        impl FromSql for Time {
@@ -14408,15 +14605,15 @@ index 0000000000..03b9c091ff
 +            }
 +        }
 +        impl ToSql for PrimitiveDateTime {
-+            fn to_sql(&self) -> Result<ToSqlOutput<'_>> {
++            fn to_sql(&self, a: Assign<'_>) -> Result<()> {
 +                let s = self.format(&PRIMITIVE_DATE_TIME_ENCODING).map_err(|err| Error::ToSqlConversionFailure(err.into()))?;
-+                Ok(ToSqlOutput::from(s))
++                a.assign_transient_text(s)
 +            }
 +        }
 +        impl ToSql for UtcDateTime {
-+            fn to_sql(&self) -> Result<ToSqlOutput<'_>> {
++            fn to_sql(&self, a: Assign<'_>) -> Result<()> {
 +                let s = self.format(&UTC_DATE_TIME_FORMAT).map_err(|err| Error::ToSqlConversionFailure(err.into()))?;
-+                Ok(ToSqlOutput::from(s))
++                a.assign_transient_text(s)
 +            }
 +        }
 +        impl FromSql for PrimitiveDateTime {
@@ -14440,8 +14637,8 @@ index 0000000000..03b9c091ff
 +        macro_rules! display_parse {
 +            ($($t:ty),*) => {$(
 +                impl ToSql for $t {
-+                    fn to_sql(&self) -> Result<ToSqlOutput<'_>> {
-+                        Ok(ToSqlOutput::from(self.to_string()))
++                    fn to_sql(&self, a: Assign<'_>) -> Result<()> {
++                        a.assign_transient_text(self.to_string())
 +                    }
 +                }
 +            )*};
@@ -14472,70 +14669,102 @@ index 0000000000..03b9c091ff
 +        }
 +    }
 +
-+    macro_rules! to_sql_self {
++    impl ToSql for Null {
++        fn to_sql(&self, a: Assign<'_>) -> Result<()> {
++            a.assign_null()
++        }
++    }
++
++    macro_rules! int_to_sql {
 +        ($($t:ty),*) => {$(
 +            impl ToSql for $t {
-+                fn to_sql(&self) -> Result<ToSqlOutput<'_>> {
-+                    Ok(ToSqlOutput::from(*self))
++                fn to_sql(&self, a: Assign<'_>) -> Result<()> {
++                    a.assign_int(i64::from(*self))
 +                }
 +            }
 +        )*};
 +    }
-+    to_sql_self!(Null, bool, i8, i16, i32, i64, isize, u8, u16, u32, f32, f64);
++    int_to_sql!(bool, i8, i16, i32, i64, u8, u16, u32);
 +
-+    macro_rules! to_sql_self_fallible {
++    macro_rules! int_to_sql_fallible {
 +        ($($t:ty),*) => {$(
 +            impl ToSql for $t {
-+                fn to_sql(&self) -> Result<ToSqlOutput<'_>> {
-+                    Ok(ToSqlOutput::Owned(Value::Integer(
-+                        i64::try_from(*self).map_err(|err| Error::ToSqlConversionFailure(err.into()))?,
-+                    )))
++                fn to_sql(&self, a: Assign<'_>) -> Result<()> {
++                    a.assign_int(i64::try_from(*self).map_err(|err| Error::ToSqlConversionFailure(err.into()))?)
 +                }
 +            }
 +        )*};
 +    }
-+    to_sql_self_fallible!(u64, usize);
++    int_to_sql_fallible!(isize, u64, usize);
 +
++    impl ToSql for f32 {
++        fn to_sql(&self, a: Assign<'_>) -> Result<()> {
++            a.assign_real(f64::from(*self))
++        }
++    }
++    impl ToSql for f64 {
++        fn to_sql(&self, a: Assign<'_>) -> Result<()> {
++            a.assign_real(*self)
++        }
++    }
 +    impl ToSql for String {
-+        fn to_sql(&self) -> Result<ToSqlOutput<'_>> {
-+            Ok(ToSqlOutput::from(self.as_str()))
++        fn to_sql(&self, a: Assign<'_>) -> Result<()> {
++            a.assign_transient_text(self)
 +        }
 +    }
 +    impl ToSql for str {
-+        fn to_sql(&self) -> Result<ToSqlOutput<'_>> {
-+            Ok(ToSqlOutput::from(self))
++        fn to_sql(&self, a: Assign<'_>) -> Result<()> {
++            a.assign_transient_text(self)
++        }
++    }
++    /// Its text, without the NUL at its end.
++    impl ToSql for CString {
++        fn to_sql(&self, a: Assign<'_>) -> Result<()> {
++            a.assign_bytes_of_text(self.to_bytes())
++        }
++    }
++    /// Its text, without the NUL at its end.
++    impl ToSql for &'static CStr {
++        fn to_sql(&self, a: Assign<'_>) -> Result<()> {
++            a.assign_bytes_of_text(self.to_bytes())
 +        }
 +    }
 +    impl ToSql for Vec<u8> {
-+        fn to_sql(&self) -> Result<ToSqlOutput<'_>> {
-+            Ok(ToSqlOutput::from(self.as_slice()))
++        fn to_sql(&self, a: Assign<'_>) -> Result<()> {
++            a.assign_transient_blob(self)
 +        }
 +    }
 +    impl<const N: usize> ToSql for [u8; N] {
-+        fn to_sql(&self) -> Result<ToSqlOutput<'_>> {
-+            Ok(ToSqlOutput::from(&self[..]))
++        fn to_sql(&self, a: Assign<'_>) -> Result<()> {
++            a.assign_transient_blob(self)
 +        }
 +    }
 +    impl ToSql for [u8] {
-+        fn to_sql(&self) -> Result<ToSqlOutput<'_>> {
-+            Ok(ToSqlOutput::from(self))
++        fn to_sql(&self, a: Assign<'_>) -> Result<()> {
++            a.assign_transient_blob(self)
 +        }
 +    }
 +    impl ToSql for Value {
-+        fn to_sql(&self) -> Result<ToSqlOutput<'_>> {
-+            Ok(ToSqlOutput::from(self))
++        fn to_sql(&self, a: Assign<'_>) -> Result<()> {
++            ValueRef::from(self).to_sql(a)
 +        }
 +    }
 +    impl ToSql for ValueRef<'_> {
-+        fn to_sql(&self) -> Result<ToSqlOutput<'_>> {
-+            Ok(ToSqlOutput::Borrowed(*self))
++        fn to_sql(&self, a: Assign<'_>) -> Result<()> {
++            match *self {
++                ValueRef::Null => a.assign_null(),
++                ValueRef::Integer(i) => a.assign_int(i),
++                ValueRef::Real(r) => a.assign_real(r),
++                ValueRef::Text(s) => a.assign_bytes_of_text(s),
++                ValueRef::Blob(b) => a.assign_transient_blob(b),
++            }
 +        }
 +    }
 +    impl<T: ToSql> ToSql for Option<T> {
-+        fn to_sql(&self) -> Result<ToSqlOutput<'_>> {
-+            match *self {
-+                None => Ok(ToSqlOutput::from(Null)),
-+                Some(ref t) => t.to_sql(),
++        fn to_sql(&self, a: Assign<'_>) -> Result<()> {
++            match self {
++                None => a.assign_null(),
++                Some(t) => t.to_sql(a),
 +            }
 +        }
 +    }
@@ -14763,7 +14992,7 @@ index 0000000000..03b9c091ff
 +}
 +
 +pub use types::ToSql;
-+use types::{FromSql, FromSqlError, ToSqlOutput, Value, ValueRef};
++use types::{Assign, FromSql, FromSqlError, Value, ValueRef};
 +
 +// ---- names and flags
 +
@@ -18313,7 +18542,7 @@ index 0000000000..03b9c091ff
 +    /// Binds one parameter.
 +    pub fn raw_bind_parameter<I: BindIndex, T: ToSql>(&mut self, one_based_index: I, param: T) -> Result<()> {
 +        let i = one_based_index.idx(self)?;
-+        self.bind_parameter(&param, i)
++        self.bind_parameter(param, i)
 +    }
 +
 +    /// Runs it with the parameters bound.
@@ -18755,55 +18984,37 @@ index 0000000000..03b9c091ff
 +        Some((v, t))
 +    }
 +
-+    fn bind_parameter<P: ?Sized + ToSql>(&self, param: &P, ndx: usize) -> Result<()> {
-+        let value = param.to_sql()?;
++    fn bind_parameter<P: ToSql>(&self, param: P, ndx: usize) -> Result<()> {
 +        // (an index the library's type cannot hold is out of range, as 0 is)
-+        let i = i32::try_from(ndx).unwrap_or(0);
++        param.into_sql(Assign::parameter(self, i32::try_from(ndx).unwrap_or(0)))
++    }
++
++    /// Binds parameter `i` by `call`, which gives the library's code.
++    fn bind(&self, i: i32, call: impl FnOnce(&mut Lib, l1::Stmt, i32) -> i32) -> Result<()> {
++        self.bind_unless(i, &[], call)
++    }
++
++    /// The same, where the parameter keeps its value by the codes `kept` too.
++    /// (It does by MISUSE and RANGE; by any other code, an error too, the
++    /// library has let the value go)
++    #[cfg_attr(not(feature = "array"), allow(unused_variables))]
++    fn bind_unless(&self, i: i32, kept: &[i32], call: impl FnOnce(&mut Lib, l1::Stmt, i32) -> i32) -> Result<()> {
++        let r = call(&mut self.conn.lib.borrow_mut(), self.stmt, i);
 +        #[cfg(feature = "array")]
-+        let copy = {
-+            let mut arrays = self.arrays.borrow_mut();
-+            let copy = match &value {
-+                ToSqlOutput::Array(a) => arrays.iter().find(|(_, b, _)| Rc::ptr_eq(a, b)).map(|(_, _, c)| c.clone()),
-+                _ => None,
-+            };
-+            arrays.retain(|(j, ..)| *j != i);
-+            copy
-+        };
-+        let r = {
-+            let mut l = self.conn.lib.borrow_mut();
-+            let v = match value {
-+                ToSqlOutput::Borrowed(v) => v,
-+                ToSqlOutput::Owned(ref v) => ValueRef::from(v),
-+                ToSqlOutput::ZeroBlob(n) => {
-+                    let r = l1::bind_zeroblob64(&mut l, self.stmt, i, n);
-+                    drop(l);
-+                    return self.conn.decode(r);
-+                }
-+                ToSqlOutput::Arg(_) => {
-+                    return Err(error_from_code(l1::MISUSE, Some(format!("Unsupported value \"{value:?}\""))));
-+                }
-+                #[cfg(feature = "array")]
-+                ToSqlOutput::Array(ref a) => {
-+                    let copy = copy.unwrap_or_else(|| Arc::new(a.as_ref().clone()));
-+                    let r = l1::bind_pointer(&mut l, self.stmt, i, Some(Box::new(copy.clone())), Some(vtab::array::ARRAY_TYPE));
-+                    drop(l);
-+                    self.arrays.borrow_mut().push((i, a.clone(), copy));
-+                    return self.conn.decode(r);
-+                }
-+            };
-+            // (the library has it twice, or more, when it is stored)
-+            if let ValueRef::Text(b) | ValueRef::Blob(b) = v {
-+                l.make_room(b.len().saturating_mul(2));
-+            }
-+            match v {
-+                ValueRef::Null => l1::bind_null(&mut l, self.stmt, i),
-+                ValueRef::Integer(n) => l1::bind_int64(&mut l, self.stmt, i, n),
-+                ValueRef::Real(f) => l1::bind_double(&mut l, self.stmt, i, f),
-+                ValueRef::Text(s) => l1::bind_text(&mut l, self.stmt, i, s),
-+                ValueRef::Blob(b) => l1::bind_blob(&mut l, self.stmt, i, b),
-+            }
-+        };
++        if r != l1::MISUSE && r != l1::RANGE && !kept.contains(&r) {
++            self.arrays.borrow_mut().retain(|(j, ..)| *j != i);
++        }
 +        self.conn.decode(r)
++    }
++
++    /// Binds a copy of `a` as parameter `i`, and holds `a` with it.
++    #[cfg(feature = "array")]
++    fn bind_array(&self, i: i32, a: vtab::array::Array) -> Result<()> {
++        let held = self.arrays.borrow().iter().find(|(_, b, _)| Rc::ptr_eq(&a, b)).map(|(_, _, copy)| copy.clone());
++        let copy = held.unwrap_or_else(|| Arc::new(a.as_ref().clone()));
++        self.bind(i, |l, stmt, i| l1::bind_pointer(l, stmt, i, Some(Box::new(copy.clone())), Some(vtab::array::ARRAY_TYPE)))?;
++        self.arrays.borrow_mut().push((i, a, copy));
++        Ok(())
 +    }
 +
 +    fn ensure_parameter_count(&self, n: usize) -> Result<()> {
@@ -18824,7 +19035,7 @@ index 0000000000..03b9c091ff
 +            if n > expected {
 +                break;
 +            }
-+            self.bind_parameter(&p, n)?;
++            self.bind_parameter(p, n)?;
 +        }
 +        if n == expected { Ok(()) } else { Err(Error::InvalidParameterCount(n, expected)) }
 +    }
@@ -18832,8 +19043,7 @@ index 0000000000..03b9c091ff
 +    fn bind_parameters_named<S: BindIndex, T: ToSql>(&mut self, params: &[(S, T)]) -> Result<()> {
 +        for (name, value) in params {
 +            let i = name.idx(self)?;
-+            let ts: &dyn ToSql = &value;
-+            self.bind_parameter(ts, i)?;
++            self.bind_parameter(value, i)?;
 +        }
 +        Ok(())
 +    }
@@ -18901,7 +19111,7 @@ index 0000000000..03b9c091ff
 +                stmt.ensure_parameter_count($count)?;
 +                $({
 +                    debug_assert!($field < $count);
-+                    stmt.bind_parameter(&self.$field, $field + 1)?;
++                    stmt.bind_parameter(self.$field, $field + 1)?;
 +                })+
 +                Ok(())
 +            }
@@ -18932,14 +19142,14 @@ index 0000000000..03b9c091ff
 +                stmt.bind_parameters(self)
 +            }
 +        }
-+        impl<S: BindIndex, T: ToSql + ?Sized> Params for &[(S, &T); $N] {
++        impl<S: BindIndex, T: ToSql> Params for &[(S, T); $N] {
 +            fn __bind_in(self, stmt: &mut Statement<'_>) -> Result<()> {
 +                stmt.bind_parameters_named(self)
 +            }
 +        }
 +        impl<T: ToSql> Params for [T; $N] {
 +            fn __bind_in(self, stmt: &mut Statement<'_>) -> Result<()> {
-+                stmt.bind_parameters(&self)
++                stmt.bind_parameters(self)
 +            }
 +        }
 +    )+};
@@ -19550,19 +19760,33 @@ index 0000000000..03b9c091ff
 +
 +    /// What a function returns.
 +    pub trait SqlFnOutput {
-+        /// Its value for the library, and its subtype.
-+        fn to_sql(&self) -> Result<(ToSqlOutput<'_>, SubType)>;
++        /// Assigns its value to `a`: its subtype.
++        fn to_sql(&self, a: Assign<'_>) -> Result<SubType>;
++
++        /// The same by value: what is called for a function's result.
++        fn into_sql(self, a: Assign<'_>) -> Result<SubType>
++        where
++            Self: Sized,
++        {
++            self.to_sql(a)
++        }
 +    }
 +
 +    impl<T: ToSql> SqlFnOutput for T {
-+        fn to_sql(&self) -> Result<(ToSqlOutput<'_>, SubType)> {
-+            ToSql::to_sql(self).map(|o| (o, None))
++        fn to_sql(&self, a: Assign<'_>) -> Result<SubType> {
++            ToSql::to_sql(self, a).map(|()| None)
++        }
++        fn into_sql(self, a: Assign<'_>) -> Result<SubType> {
++            ToSql::into_sql(self, a).map(|()| None)
 +        }
 +    }
 +
 +    impl<T: ToSql> SqlFnOutput for (T, SubType) {
-+        fn to_sql(&self) -> Result<(ToSqlOutput<'_>, SubType)> {
-+            ToSql::to_sql(&self.0).map(|o| (o, self.1))
++        fn to_sql(&self, a: Assign<'_>) -> Result<SubType> {
++            ToSql::to_sql(&self.0, a).map(|()| self.1)
++        }
++        fn into_sql(self, a: Assign<'_>) -> Result<SubType> {
++            ToSql::into_sql(self.0, a).map(|()| self.1)
 +        }
 +    }
 +
@@ -19572,49 +19796,20 @@ index 0000000000..03b9c091ff
 +    }
 +
 +    impl ToSql for SqlFnArg {
-+        fn to_sql(&self) -> Result<ToSqlOutput<'_>> {
-+            Ok(ToSqlOutput::Arg(self.idx))
-+        }
-+    }
-+
-+    pub(crate) fn set_result(l: &mut Lib, ctx: l1::Ctx, args: &[l1::Val], out: &ToSqlOutput<'_>) {
-+        let v = match out {
-+            ToSqlOutput::Borrowed(v) => *v,
-+            ToSqlOutput::Owned(v) => ValueRef::from(v),
-+            ToSqlOutput::ZeroBlob(n) => {
-+                l1::result_zeroblob64(l, ctx, *n);
-+                return;
-+            }
-+            ToSqlOutput::Arg(i) => return l1::result_value(l, ctx, args[*i]),
-+            #[cfg(feature = "array")]
-+            ToSqlOutput::Array(a) => {
-+                l1::result_pointer(l, ctx, Some(Box::new(Arc::new(a.as_ref().clone()))), Some(vtab::array::ARRAY_TYPE));
-+                return;
-+            }
-+        };
-+        match v {
-+            ValueRef::Null => l1::result_null(l, ctx),
-+            ValueRef::Integer(i) => l1::result_int64(l, ctx, i),
-+            ValueRef::Real(r) => l1::result_double(l, ctx, r),
-+            ValueRef::Text(s) => l1::result_text(l, ctx, s),
-+            ValueRef::Blob(b) if b.is_empty() => {
-+                l1::result_zeroblob64(l, ctx, 0);
-+            }
-+            ValueRef::Blob(b) => l1::result_blob(l, ctx, b),
++        fn to_sql(&self, a: Assign<'_>) -> Result<()> {
++            a.assign_arg(self.idx)
 +        }
 +    }
 +
 +    fn sql_result<T: SqlFnOutput>(l: &mut Lib, ctx: l1::Ctx, args: &[l1::Val], r: Result<T>) {
-+        let res = r.and_then(|r| {
-+            let (value, sub) = r.to_sql()?;
-+            set_result(l, ctx, args, &value);
-+            if let Some(s) = sub {
-+                l1::result_subtype(l, ctx, s);
-+            }
-+            Ok(())
++        // (the program's code: a panic in it must not go through the engine)
++        let r = r.and_then(|r| {
++            catch_unwind(AssertUnwindSafe(|| r.into_sql(Assign::result(l, ctx, args)))).unwrap_or(Err(Error::UnwindingPanic))
 +        });
-+        if let Err(e) = res {
-+            report_error(l, ctx, &e);
++        match r {
++            Ok(None) => {}
++            Ok(Some(sub)) => l1::result_subtype(l, ctx, sub),
++            Err(e) => report_error(l, ctx, &e),
 +        }
 +    }
 +
@@ -19628,7 +19823,8 @@ index 0000000000..03b9c091ff
 +            }
 +        } else {
 +            l1::result_error_code(l, ctx, l1::CONSTRAINT_FUNCTION);
-+            let s = err.to_string();
++            // (it may hold an error of the program's, whose text is its code)
++            let s = catch_unwind(AssertUnwindSafe(|| err.to_string())).unwrap_or_else(|_| Error::UnwindingPanic.to_string());
 +            if !s.contains('\0') {
 +                l1::result_error(l, ctx, s.as_bytes());
 +            }
@@ -21233,25 +21429,6 @@ index 0000000000..03b9c091ff
 +        }
 +    }
 +
-+    fn push_value(buf: &mut String, value: &dyn ToSql) -> Result<()> {
-+        let value = value.to_sql()?;
-+        let v = match value {
-+            ToSqlOutput::Borrowed(v) => v,
-+            ToSqlOutput::Owned(ref v) => ValueRef::from(v),
-+            _ => return Err(error_from_code(l1::MISUSE, Some(format!("Unsupported value \"{value:?}\"")))),
-+        };
-+        match v {
-+            ValueRef::Integer(i) => buf.push_str(&i.to_string()),
-+            ValueRef::Real(r) => buf.push_str(&r.to_string()),
-+            ValueRef::Text(s) => {
-+                CString::new(s)?;
-+                wrap_and_escape(buf, std::str::from_utf8(s)?, '\'');
-+            }
-+            _ => return Err(error_from_code(l1::MISUSE, Some(format!("Unsupported value \"{v:?}\"")))),
-+        }
-+        Ok(())
-+    }
-+
 +    /// A pragma's value (its first column).
 +    pub fn pragma_query_one<T: FromSql>(&self, schema_name: Option<&str>, pragma_name: &str) -> Result<T> {
 +        let sql = self.pragma_sql(schema_name, pragma_name)?;
@@ -21289,7 +21466,7 @@ index 0000000000..03b9c091ff
 +    {
 +        let mut sql = self.pragma_sql(schema_name, pragma_name)?;
 +        sql.push('(');
-+        Connection::push_value(&mut sql, &pragma_value)?;
++        pragma_value.into_sql(Assign::pragma(&mut sql))?;
 +        sql.push(')');
 +        let mut stmt = self.prepare(&sql)?;
 +        let mut rows = stmt.query([])?;
@@ -21303,7 +21480,7 @@ index 0000000000..03b9c091ff
 +    pub fn pragma_update<V: ToSql>(&self, schema_name: Option<&str>, pragma_name: &str, pragma_value: V) -> Result<()> {
 +        let mut sql = self.pragma_sql(schema_name, pragma_name)?;
 +        sql.push('=');
-+        Connection::push_value(&mut sql, &pragma_value)?;
++        pragma_value.into_sql(Assign::pragma(&mut sql))?;
 +        self.execute_batch(&sql)
 +    }
 +
@@ -21315,7 +21492,7 @@ index 0000000000..03b9c091ff
 +    {
 +        let mut sql = self.pragma_sql(schema_name, pragma_name)?;
 +        sql.push('=');
-+        Connection::push_value(&mut sql, &pragma_value)?;
++        pragma_value.into_sql(Assign::pragma(&mut sql))?;
 +        self.query_row(&sql, [], f)
 +    }
 +}
@@ -21536,8 +21713,8 @@ index 0000000000..03b9c091ff
 +    pub struct ZeroBlob(pub u64);
 +
 +    impl ToSql for ZeroBlob {
-+        fn to_sql(&self) -> Result<ToSqlOutput<'_>> {
-+            Ok(ToSqlOutput::ZeroBlob(self.0))
++        fn to_sql(&self, a: Assign<'_>) -> Result<()> {
++            a.assign_zeroblob(self.0)
 +        }
 +    }
 +
@@ -23811,9 +23988,7 @@ index 0000000000..03b9c091ff
 +    impl Context<'_> {
 +        /// The value.
 +        pub fn set_result<T: ToSql>(&mut self, value: T) -> Result<()> {
-+            let t = value.to_sql()?;
-+            functions::set_result(&mut self.lib, self.ctx, &[], &t);
-+            Ok(())
++            value.into_sql(Assign::result(&mut self.lib, self.ctx, &[]))
 +        }
 +
 +        /// Whether the column is read for an UPDATE that does not change it.
@@ -24845,9 +25020,14 @@ index 0000000000..03b9c091ff
 +        /// binds a copy of them: the library holds no `Rc`.
 +        pub type Array = Rc<Vec<Value>>;
 +
++        /// (by reference too, which in rusqlite 0.44 compiles and is
++        /// `Error::PointerMustBePassedByValue`)
 +        impl ToSql for Array {
-+            fn to_sql(&self) -> Result<ToSqlOutput<'_>> {
-+                Ok(ToSqlOutput::Array(self.clone()))
++            fn to_sql(&self, a: Assign<'_>) -> Result<()> {
++                a.assign_array(self.clone())
++            }
++            fn into_sql(self, a: Assign<'_>) -> Result<()> {
++                a.assign_array(self)
 +            }
 +        }
 +
