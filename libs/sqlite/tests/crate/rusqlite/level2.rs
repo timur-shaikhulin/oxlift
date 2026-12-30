@@ -1385,17 +1385,39 @@ fn offset_datetime_non_ascii_byte_boundary() -> Result<()> {
     Ok(())
 }
 
+/// Text that is not UTF-8 is text that is no time (of the other types of
+/// `time` it is an error of its encoding), and a blob is no text.
+#[cfg(feature = "time")]
+#[test]
+fn offset_datetime_of_text_that_is_not_utf8() -> Result<()> {
+    let db = conn();
+    for hex in ["ff", "323032362d30312d303120ff303a30303a3030", "323032362d30312d30312031303a30303a30302bff"] {
+        let sql = format!("SELECT CAST(x'{hex}' AS TEXT)");
+        let res: Result<::time::OffsetDateTime> = db.query_row(&sql, [], |r| r.get(0));
+        assert!(matches!(res, Err(Error::FromSqlConversionFailure(0, Type::Text, _))), "{hex}: {res:?}");
+        let res: Result<::time::PrimitiveDateTime> = db.query_row(&sql, [], |r| r.get(0));
+        assert!(matches!(res, Err(Error::Utf8Error(0, _))), "{hex}: {res:?}");
+    }
+    let res: Result<::time::OffsetDateTime> = db.query_row("SELECT x'323032362d30312d3031'", [], |r| r.get(0));
+    assert!(matches!(res, Err(Error::InvalidColumnType(0, _, Type::Blob))), "{res:?}");
+    for (text, unix) in [("2026-01-02 03:04:05+01:00", 1767319445), ("2026-01-02T03:04", 1767323040), ("2026-01-02 03:04:05.000 +01:00", 1767319445)] {
+        let t: ::time::OffsetDateTime = db.query_row("SELECT ?1", [text], |r| r.get(0))?;
+        assert_eq!(t.unix_timestamp(), unix, "{text}");
+    }
+    Ok(())
+}
+
 /// A value longer than SQLite takes (and than C's int counts) is SQLite's
 /// error, bound or a function's result: not a panic, and the parameter is
 /// NULL (ox-sqlite issues 34 and 35).
 #[test]
 fn a_value_too_big_is_an_error() {
     use ox_rusqlite::functions::FunctionFlags;
-    use ox_rusqlite::types::{ToSql, ToSqlOutput};
+    use ox_rusqlite::types::{Assign, ToSql};
     struct Big(Vec<u8>, bool);
     impl ToSql for Big {
-        fn to_sql(&self) -> ox_rusqlite::Result<ToSqlOutput<'_>> {
-            Ok(ToSqlOutput::Borrowed(if self.1 { ValueRef::Text(&self.0) } else { ValueRef::Blob(&self.0) }))
+        fn to_sql(&self, a: Assign<'_>) -> ox_rusqlite::Result<()> {
+            if self.1 { ValueRef::Text(&self.0) } else { ValueRef::Blob(&self.0) }.to_sql(a)
         }
     }
     let code = |e: ox_rusqlite::Error| (e.sqlite_error().expect("SQLite's error").extended_code.get(), e.to_string());
