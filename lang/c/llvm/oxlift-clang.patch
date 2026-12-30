@@ -13061,10 +13061,10 @@ index 0000000000..9905cd351a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..bf59115512
+index 0000000000..87afd15171
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,12481 @@
+@@ -0,0 +1,12498 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -23722,9 +23722,11 @@ index 0000000000..bf59115512
 +            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ax(conn.lent()))).unwrap_or(Err(Error::UnwindingPanic));
 +            if let Err(e) = r {
 +                let (code, msg) = match e {
-+                    Error::SqliteFailure(f, m) => (f.extended_code.get(), m.unwrap_or_else(|| Error::SqliteFailure(f, None).to_string())),
++                    Error::SqliteFailure(f, m) => (f.extended_code.get(), m.unwrap_or_default()),
 +                    e => (l1::ERROR, e.to_string()),
 +                };
++                // (as in rusqlite, where one with a NUL is lost)
++                let msg = if msg.contains('\0') { "" } else { &msg };
 +                return Err(error_from_code(code, Some(format!("automatic extension loading failed: {msg}"))));
 +            }
 +        }
@@ -23743,7 +23745,7 @@ index 0000000000..bf59115512
 +    use crate::capi::Handle;
 +    use std::ffi::c_int;
 +    use std::marker::PhantomData;
-+    use std::panic::{catch_unwind, AssertUnwindSafe};
++    use std::panic::{catch_unwind, AssertUnwindSafe, RefUnwindSafe};
 +    use std::sync::Mutex;
 +
 +    /// What kind of virtual table.
@@ -23773,7 +23775,7 @@ index 0000000000..bf59115512
 +        phantom: PhantomData<fn() -> T>,
 +    }
 +
-+    type CreateFn<T> = fn(&mut VTabConnection<'_>, Option<&<T as VTab>::Aux>, &[u8], &[u8], &[u8], &[&[u8]]) -> Result<(Cow<'static, CStr>, T)>;
++    type CreateFn<T> = fn(&mut VTabConnection<'_>, Option<&<T as VTab>::Aux>, &str, &str, &str, &[&str]) -> Result<(Cow<'static, CStr>, T)>;
 +    // a change: its arguments' values, the connection; the new rowid of an INSERT
 +    type UpdateFn<T> = fn(&mut T, &types::LentLib<'_>, l1::Db, &[l1::Val]) -> Result<Option<i64>>;
 +    // begin, sync, commit, rollback
@@ -23894,22 +23896,27 @@ index 0000000000..bf59115512
 +    /// A virtual table.
 +    pub trait VTab: Sized + Send + 'static {
 +        /// The module's data.
-+        type Aux: Send + Sync + 'static;
-+        /// Its cursor.
-+        type Cursor: VTabCursor;
-+        /// The table of an existing schema: its declaration and itself.
++        type Aux: Send + Sync + 'static + RefUnwindSafe;
++        /// Its cursor. It owns what it reads (an `Arc` it shares with the
++        /// table, say): one that borrows the table, which rusqlite's `unsafe`
++        /// trait allows, does not compile here.
++        type Cursor<'a>: VTabCursor
++        where
++            Self: 'a;
++        /// The table of an existing schema: its declaration and itself. A
++        /// name or an argument that is not UTF-8 is an error before the call.
 +        fn connect(
 +            db: &mut VTabConnection<'_>,
 +            aux: Option<&Self::Aux>,
-+            module_name: &[u8],
-+            database_name: &[u8],
-+            table_name: &[u8],
-+            args: &[&[u8]],
++            module_name: &str,
++            database_name: &str,
++            table_name: &str,
++            args: &[&str],
 +        ) -> Result<(Cow<'static, CStr>, Self)>;
 +        /// The query plan (`false`: the plan is not usable).
 +        fn best_index(&self, info: &mut IndexInfo) -> Result<bool>;
 +        /// A new cursor.
-+        fn open(&mut self) -> Result<Self::Cursor>;
++        fn open<'a>(&'a self) -> Result<Self::Cursor<'a>>;
 +    }
 +
 +    /// A virtual table CREATE VIRTUAL TABLE makes.
@@ -23920,10 +23927,10 @@ index 0000000000..bf59115512
 +        fn create(
 +            db: &mut VTabConnection<'_>,
 +            aux: Option<&Self::Aux>,
-+            module_name: &[u8],
-+            database_name: &[u8],
-+            table_name: &[u8],
-+            args: &[&[u8]],
++            module_name: &str,
++            database_name: &str,
++            table_name: &str,
++            args: &[&str],
 +        ) -> Result<(Cow<'static, CStr>, Self)> {
 +            Self::connect(db, aux, module_name, database_name, table_name, args)
 +        }
@@ -23968,7 +23975,7 @@ index 0000000000..bf59115512
 +    /// A cursor over a virtual table.
 +    pub trait VTabCursor: Sized + Send + 'static {
 +        /// Starts a search.
-+        fn filter(&mut self, idx_num: c_int, idx_str: Option<&str>, args: &Filters<'_>) -> Result<()>;
++        fn filter(&mut self, idx_num: c_int, idx_str: Option<&CStr>, args: &Filters<'_>) -> Result<()>;
 +        /// The next row.
 +        fn next(&mut self) -> Result<()>;
 +        /// Whether past the last row.
@@ -23981,20 +23988,20 @@ index 0000000000..bf59115512
 +
 +    /// A column's value, set by a cursor.
 +    pub struct Context<'a> {
-+        lib: capi::Relent<'a>,
++        lib: RefCell<capi::Relent<'a>>,
 +        ctx: l1::Ctx,
 +    }
 +
 +    impl Context<'_> {
 +        /// The value.
 +        pub fn set_result<T: ToSql>(&mut self, value: T) -> Result<()> {
-+            value.into_sql(Assign::result(&mut self.lib, self.ctx, &[]))
++            value.into_sql(Assign::result(self.lib.get_mut(), self.ctx, &[]))
 +        }
 +
 +        /// Whether the column is read for an UPDATE that does not change it.
 +        #[must_use]
-+        pub fn no_change(&mut self) -> bool {
-+            l1::vtab_nochange(&mut self.lib, self.ctx) != 0
++        pub fn no_change(&self) -> bool {
++            l1::vtab_nochange(&mut self.lib.borrow_mut(), self.ctx) != 0
 +        }
 +    }
 +
@@ -24264,7 +24271,7 @@ index 0000000000..bf59115512
 +        // the answer
 +        in_handled: Vec<Option<bool>>,
 +        idx_num: c_int,
-+        idx_str: Option<CString>,
++        idx_str: Option<Cow<'static, CStr>>,
 +        idx_flags: c_int,
 +        order_by_consumed: bool,
 +        estimated_cost: f64,
@@ -24343,8 +24350,8 @@ index 0000000000..bf59115512
 +            }
 +        }
 +
-+        /// Writes the answer into `h`.
-+        fn write(self, l: &mut Lib, h: Handle<capi::sqlite3_index_info>) {
++        /// Writes the answer into `h`; the library's code.
++        fn write(self, l: &mut Lib, h: Handle<capi::sqlite3_index_info>) -> i32 {
 +            let a = l.view(h).aConstraintUsage();
 +            for (i, u) in self.usages.iter().enumerate() {
 +                let c: Handle<capi::sqlite3_index_constraint_usage> = l.element(a.expect("the constraints' usage"), i);
@@ -24358,14 +24365,12 @@ index 0000000000..bf59115512
 +                }
 +            }
 +            if let Some(s) = self.idx_str {
-+                let b = s.as_bytes_with_nul();
-+                let p = l1::malloc64(l, b.len() as u64);
-+                if let Some(p) = p {
-+                    l.alloc_bytes(p, b.len()).copy_from_slice(b);
-+                }
++                let b = s.to_bytes_with_nul();
++                let Some(p) = l1::malloc64(l, b.len() as u64) else { return l1::NOMEM };
++                l.alloc_bytes(p, b.len()).copy_from_slice(b);
 +                let mut v = l.view_mut(h);
-+                v.set_idxStr(p.map(|p| p.cast()));
-+                v.set_needToFreeIdxStr(i32::from(p.is_some()));
++                v.set_idxStr(Some(p.cast()));
++                v.set_needToFreeIdxStr(1);
 +            }
 +            let mut v = l.view_mut(h);
 +            v.set_idxNum(self.idx_num);
@@ -24373,6 +24378,7 @@ index 0000000000..bf59115512
 +            v.set_orderByConsumed(i32::from(self.order_by_consumed));
 +            v.set_estimatedCost(self.estimated_cost);
 +            v.set_estimatedRows(self.estimated_rows);
++            l1::OK
 +        }
 +
 +        /// The query's constraints, each with how the table uses it.
@@ -24408,16 +24414,21 @@ index 0000000000..bf59115512
 +            self.idx_num = idx_num;
 +        }
 +
-+        /// The plan's text (a copy in the library's memory; a NUL in it
-+        /// becomes `␀`, as in rusqlite).
-+        pub fn set_idx_str(&mut self, idx_str: &str) {
-+            self.idx_str = Some(CString::new(idx_str.replace('\0', "␀")).unwrap_or_default());
++        /// The plan's text. An empty one is none: `filter` gets `None`. One
++        /// with a NUL is an error, and an earlier text of this method is gone.
++        pub fn set_idx_str(&mut self, idx_str: &str) -> Result<()> {
++            self.idx_str.take_if(|s| matches!(s, Cow::Owned(_)));
++            let text = CString::new(idx_str).map_err(|e| {
++                let msg = format!("data provided contains an interior nul byte at pos {}", e.nul_position());
++                error_from_code(l1::MISUSE, Some(msg))
++            })?;
++            self.idx_str = (!text.is_empty()).then_some(Cow::Owned(text));
++            Ok(())
 +        }
 +
-+        /// The plan's text (a copy in the library's memory). `filter` gets it
-+        /// as a `&str`: what is not UTF-8 in it becomes `U+FFFD`.
++        /// The plan's text, which `filter` gets as it is, an empty one too.
 +        pub fn set_idx_cstr(&mut self, idx_str: &'static CStr) {
-+            self.idx_str = Some(idx_str.to_owned());
++            self.idx_str = Some(Cow::Borrowed(idx_str));
 +        }
 +
 +        /// The plan's flags.
@@ -24652,8 +24663,8 @@ index 0000000000..bf59115512
 +    }
 +
 +    /// A `name=value` module argument, the value unquoted.
-+    pub fn parameter(c_slice: &[u8]) -> Result<(&str, Cow<'_, str>)> {
-+        let arg = std::str::from_utf8(c_slice)?.trim();
++    pub fn parameter(arg: &str) -> Result<(&str, Cow<'_, str>)> {
++        let arg = arg.trim();
 +        match arg.split_once('=') {
 +            Some((key, value)) => Ok((key.trim(), dequote(value.trim()))),
 +            _ => Err(Error::ModuleError(format!("illegal argument: '{arg}'"))),
@@ -24663,8 +24674,15 @@ index 0000000000..bf59115512
 +    /// A module's tables and cursors, by their handles.
 +    struct State<T: VTab> {
 +        tables: OwnMap<Handle<capi::sqlite3_vtab>, T>,
-+        cursors: OwnMap<Handle<capi::sqlite3_vtab_cursor>, T::Cursor>,
++        cursors: OwnMap<Handle<capi::sqlite3_vtab_cursor>, T::Cursor<'static>>,
 +        aux: Option<T::Aux>,
++    }
++
++    /// A cursor to keep. It is `'static` for each `'a`, so it is of one type
++    /// whatever `'a` is, which only `Any` can tell the compiler.
++    fn kept<'a, T: VTab>(c: T::Cursor<'a>) -> Option<T::Cursor<'static>> {
++        let mut c = Some(c);
++        (&mut c as &mut dyn std::any::Any).downcast_mut::<Option<T::Cursor<'static>>>()?.take()
 +    }
 +
 +    /// Whether a cursor is at its end: a panic in `eof` says so too.
@@ -24677,10 +24695,10 @@ index 0000000000..bf59115512
 +        catch_unwind(AssertUnwindSafe(f)).unwrap_or(Err(Error::UnwindingPanic))
 +    }
 +
-+    /// An error's text for the library: a NUL in it becomes `␀`, as in
-+    /// rusqlite.
-+    fn error_text(msg: &str) -> CString {
-+        CString::new(msg.replace('\0', "␀")).unwrap_or_default()
++    /// An error's text for the library, which has its own for one that is
++    /// empty or has a NUL, as in rusqlite.
++    fn error_text(msg: String) -> Option<CString> {
++        CString::new(msg).ok().filter(|m| !m.is_empty())
 +    }
 +
 +    /// An error as the table's message, and its code.
@@ -24694,11 +24712,12 @@ index 0000000000..bf59115512
 +                l1::free(l, Some(prev.cast()));
 +                l.view_mut(vt).set_zErrMsg(None);
 +            }
-+            let b = error_text(&msg);
-+            let b = b.as_bytes_with_nul();
-+            if let Some(p) = l1::malloc64(l, b.len() as u64) {
-+                l.alloc_bytes(p, b.len()).copy_from_slice(b);
-+                l.view_mut(vt).set_zErrMsg(Some(p.cast()));
++            if let Some(b) = error_text(msg) {
++                let b = b.as_bytes_with_nul();
++                if let Some(p) = l1::malloc64(l, b.len() as u64) {
++                    l.alloc_bytes(p, b.len()).copy_from_slice(b);
++                    l.view_mut(vt).set_zErrMsg(Some(p.cast()));
++                }
 +            }
 +        }
 +        code
@@ -24733,15 +24752,13 @@ index 0000000000..bf59115512
 +    fn constructor<T: VTab>(st: Arc<Mutex<State<T>>>, make: CreateFn<T>) -> ConnectFn {
 +        Arc::new(move |l: &mut Lib, db: Option<l1::Db>, argv: &[Option<&CStr>], vt: &mut Option<Handle<capi::sqlite3_vtab>>, err: &mut Option<CString>| -> i32 {
 +            let Some(db) = db else { return l1::MISUSE };
-+            let args: Vec<&[u8]> = argv.iter().map(|a| a.map_or(&b""[..], |s| s.to_bytes())).collect();
-+            let (module, database, table, rest) = (args.first().copied().unwrap_or_default(), args.get(1).copied().unwrap_or_default(),
-+                args.get(2).copied().unwrap_or_default(), args.get(3..).unwrap_or_default());
++            let args: Result<Vec<&str>> = argv.iter().map(|a| Ok(a.unwrap_or_default().to_str()?)).collect();
 +            let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
-+            let r = {
++            let r = args.and_then(|args| {
 +                let mut c = VTabConnection { lib: l.relend(), db };
 +                let aux = g.aux.as_ref();
-+                call(|| make(&mut c, aux, module, database, table, rest))
-+            };
++                call(|| make(&mut c, aux, args[0], args[1], args[2], &args[3..]))
++            });
 +            match r {
 +                Ok((sql, table)) => {
 +                    let rc = l1::declare_vtab(l, db, &sql);
@@ -24758,7 +24775,10 @@ index 0000000000..bf59115512
 +                        Error::SqliteFailure(e, s) => (e.extended_code.get(), s),
 +                        e => (l1::ERROR, Some(e.to_string())),
 +                    };
-+                    *err = msg.map(|m| error_text(&m));
++                    // (the library cannot use one longer than the connection
++                    // takes; it counts the NUL too)
++                    let most = l1::limit(l, db, l1::limit::SQLITE_LIMIT_LENGTH, -1);
++                    *err = msg.and_then(error_text).filter(|m| i32::try_from(m.count_bytes()).is_ok_and(|n| n < most));
 +                    code
 +                }
 +            }
@@ -24880,10 +24900,7 @@ index 0000000000..bf59115512
 +                    let Some(t) = g.tables.get(&vt) else { return l1::MISUSE };
 +                    let mut info = IndexInfo::read(l, h);
 +                    match call(|| t.best_index(&mut info)) {
-+                        Ok(true) => {
-+                            info.write(l, h);
-+                            l1::OK
-+                        }
++                        Ok(true) => info.write(l, h),
 +                        Ok(false) => l1::CONSTRAINT,
 +                        Err(e) => vtab_error(l, Some(vt), e),
 +                    }
@@ -24893,11 +24910,12 @@ index 0000000000..bf59115512
 +                xOpen: Some(Arc::new(move |l: &mut Lib, vt: Option<Handle<capi::sqlite3_vtab>>, cur: &mut Option<Handle<capi::sqlite3_vtab_cursor>>| {
 +                    let Some(vt) = vt else { return l1::MISUSE };
 +                    let mut g = st_open.lock().unwrap_or_else(|e| e.into_inner());
-+                    let Some(t) = g.tables.get_mut(&vt) else { return l1::MISUSE };
-+                    match call(|| t.open()) {
++                    let State { tables, cursors, .. } = &mut *g;
++                    let Some(t) = tables.get(&vt) else { return l1::MISUSE };
++                    match call(|| Ok(kept::<T>(t.open()?).expect("a cursor of one type"))) {
 +                        Ok(c) => {
 +                            let Some(h) = l.alloc_record::<capi::sqlite3_vtab_cursor>() else { return l1::NOMEM };
-+                            g.cursors.insert(h, c);
++                            cursors.insert(h, c);
 +                            *cur = Some(h);
 +                            l1::OK
 +                        }
@@ -24913,7 +24931,6 @@ index 0000000000..bf59115512
 +                })),
 +                xFilter: Some(Arc::new(move |l: &mut Lib, cur: Option<Handle<capi::sqlite3_vtab_cursor>>, idx_num: i32, idx_str: Option<&CStr>, argv: &[l1::Val]| {
 +                    let Some(cur) = cur else { return l1::MISUSE };
-+                    let idx_str = idx_str.map(CStr::to_string_lossy);
 +                    let mut g = st_filter.lock().unwrap_or_else(|e| e.into_inner());
 +                    let Some(c) = g.cursors.get_mut(&cur) else { return l1::MISUSE };
 +                    let r = {
@@ -24924,7 +24941,7 @@ index 0000000000..bf59115512
 +                            lib: lib.clone(),
 +                            args: argv,
 +                        };
-+                        call(|| c.filter(idx_num, idx_str.as_deref(), &f))
++                        call(|| c.filter(idx_num, idx_str, &f))
 +                    };
 +                    match r {
 +                        Ok(()) => l1::OK,
@@ -24968,7 +24985,7 @@ index 0000000000..bf59115512
 +                    let g = st_col.lock().unwrap_or_else(|e| e.into_inner());
 +                    let Some(c) = g.cursors.get(&cur) else { return l1::MISUSE };
 +                    let r = {
-+                        let mut cx = Context { lib: l.relend(), ctx };
++                        let mut cx = Context { lib: RefCell::new(l.relend()), ctx };
 +                        call(|| c.column(&mut cx, i))
 +                    };
 +                    match r {
@@ -25044,15 +25061,15 @@ index 0000000000..bf59115512
 +
 +        impl VTab for ArrayTab {
 +            type Aux = ();
-+            type Cursor = ArrayTabCursor;
++            type Cursor<'a> = ArrayTabCursor;
 +
 +            fn connect(
 +                _: &mut VTabConnection<'_>,
 +                _aux: Option<&()>,
-+                _module_name: &[u8],
-+                _database_name: &[u8],
-+                _table_name: &[u8],
-+                _args: &[&[u8]],
++                _module_name: &str,
++                _database_name: &str,
++                _table_name: &str,
++                _args: &[&str],
 +            ) -> Result<(Cow<'static, CStr>, Self)> {
 +                Ok((Cow::Borrowed(c"CREATE TABLE x(value,pointer hidden)"), ArrayTab))
 +            }
@@ -25086,7 +25103,7 @@ index 0000000000..bf59115512
 +                Ok(true)
 +            }
 +
-+            fn open(&mut self) -> Result<ArrayTabCursor> {
++            fn open(&self) -> Result<ArrayTabCursor> {
 +                Ok(ArrayTabCursor::default())
 +            }
 +        }
@@ -25098,7 +25115,7 @@ index 0000000000..bf59115512
 +        }
 +
 +        impl VTabCursor for ArrayTabCursor {
-+            fn filter(&mut self, idx_num: c_int, _idx_str: Option<&str>, args: &Filters<'_>) -> Result<()> {
++            fn filter(&mut self, idx_num: c_int, _idx_str: Option<&CStr>, args: &Filters<'_>) -> Result<()> {
 +                self.values = if idx_num > 0 { args.array(0) } else { None };
 +                self.row_id = 1;
 +                Ok(())
@@ -25168,19 +25185,19 @@ index 0000000000..bf59115512
 +
 +        impl VTab for SeriesTab {
 +            type Aux = ();
-+            type Cursor = SeriesTabCursor;
++            type Cursor<'a> = SeriesTabCursor;
 +
 +            fn connect(
 +                db: &mut VTabConnection<'_>,
 +                aux: Option<&()>,
-+                module_name: &[u8],
-+                _database_name: &[u8],
-+                table_name: &[u8],
-+                _args: &[&[u8]],
++                module_name: &str,
++                _database_name: &str,
++                table_name: &str,
++                _args: &[&str],
 +            ) -> Result<(Cow<'static, CStr>, Self)> {
 +                debug_assert_eq!(aux, None);
-+                debug_assert_eq!(module_name, MODULE_NAME.to_bytes());
-+                debug_assert_eq!(table_name, MODULE_NAME.to_bytes());
++                debug_assert_eq!(Ok(module_name), MODULE_NAME.to_str());
++                debug_assert_eq!(Ok(table_name), MODULE_NAME.to_str());
 +                db.config(VTabConfig::Innocuous)?;
 +                Ok((Cow::Borrowed(c"CREATE TABLE x(value,start hidden,stop hidden,step hidden)"), SeriesTab))
 +            }
@@ -25237,7 +25254,7 @@ index 0000000000..bf59115512
 +                Ok(true)
 +            }
 +
-+            fn open(&mut self) -> Result<SeriesTabCursor> {
++            fn open(&self) -> Result<SeriesTabCursor> {
 +                Ok(SeriesTabCursor::default())
 +            }
 +        }
@@ -25253,7 +25270,7 @@ index 0000000000..bf59115512
 +        }
 +
 +        impl VTabCursor for SeriesTabCursor {
-+            fn filter(&mut self, idx_num: c_int, _idx_str: Option<&str>, args: &Filters<'_>) -> Result<()> {
++            fn filter(&mut self, idx_num: c_int, _idx_str: Option<&CStr>, args: &Filters<'_>) -> Result<()> {
 +                let mut idx_num = QueryPlanFlags::from_bits_truncate(idx_num);
 +                let mut i = 0;
 +                if idx_num.contains(QueryPlanFlags::START) {
@@ -25373,15 +25390,15 @@ index 0000000000..bf59115512
 +
 +        impl VTab for CsvTab {
 +            type Aux = ();
-+            type Cursor = CsvTabCursor;
++            type Cursor<'a> = CsvTabCursor;
 +
 +            fn connect(
 +                db: &mut VTabConnection<'_>,
 +                _aux: Option<&()>,
-+                _module_name: &[u8],
-+                _database_name: &[u8],
-+                _table_name: &[u8],
-+                args: &[&[u8]],
++                _module_name: &str,
++                _database_name: &str,
++                _table_name: &str,
++                args: &[&str],
 +            ) -> Result<(Cow<'static, CStr>, Self)> {
 +                if args.is_empty() {
 +                    return Err(Error::ModuleError("no CSV file specified".to_owned()));
@@ -25389,8 +25406,8 @@ index 0000000000..bf59115512
 +                let mut vtab = CsvTab { filename: String::new(), has_headers: false, delimiter: b',', quote: b'"', offset_first_row: csv::Position::new() };
 +                let mut schema = None;
 +                let mut n_col = None;
-+                for c_slice in args {
-+                    let (param, value) = parameter(c_slice)?;
++                for arg in args {
++                    let (param, value) = parameter(arg)?;
 +                    let value = value.as_ref();
 +                    match param {
 +                        "filename" => {
@@ -25485,7 +25502,7 @@ index 0000000000..bf59115512
 +                Ok(true)
 +            }
 +
-+            fn open(&mut self) -> Result<CsvTabCursor> {
++            fn open(&self) -> Result<CsvTabCursor> {
 +                Ok(CsvTabCursor {
 +                    reader: reader(&self.filename, self.has_headers, self.delimiter, self.quote).map_err(csv_error)?,
 +                    offset_first_row: self.offset_first_row.clone(),
@@ -25509,7 +25526,7 @@ index 0000000000..bf59115512
 +        }
 +
 +        impl VTabCursor for CsvTabCursor {
-+            fn filter(&mut self, _idx_num: c_int, _idx_str: Option<&str>, _args: &Filters<'_>) -> Result<()> {
++            fn filter(&mut self, _idx_num: c_int, _idx_str: Option<&CStr>, _args: &Filters<'_>) -> Result<()> {
 +                self.reader.seek(self.offset_first_row.clone()).map_err(csv_error)?;
 +                self.row_number = 0;
 +                self.next()
