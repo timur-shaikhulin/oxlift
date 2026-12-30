@@ -1400,8 +1400,8 @@ fn offset_datetime_of_text_that_is_not_utf8() -> Result<()> {
     }
     let res: Result<::time::OffsetDateTime> = db.query_row("SELECT x'323032362d30312d3031'", [], |r| r.get(0));
     assert!(matches!(res, Err(Error::InvalidColumnType(0, _, Type::Blob))), "{res:?}");
-    for (text, unix) in [("2026-01-02 03:04:05+01:00", 1767319445), ("2026-01-02T03:04", 1767323040), ("2026-01-02 03:04:05.000 +01:00", 1767319445)] {
-        let t: ::time::OffsetDateTime = db.query_row("SELECT ?1", [text], |r| r.get(0))?;
+    for (text, unix) in [("2026-01-02 03:04:05+01:00", 1767319445), ("2026-01-02T03:04", 1767323040), ("2026-01-02 03:04:05:000 +01:00", 1767319445)] {
+        let t: ::time::OffsetDateTime = db.query_row("SELECT ?1", [text], |r| r.get(0)).unwrap_or_else(|e| panic!("{text}: {e}"));
         assert_eq!(t.unix_timestamp(), unix, "{text}");
     }
     Ok(())
