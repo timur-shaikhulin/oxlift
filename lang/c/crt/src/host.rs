@@ -441,13 +441,19 @@ mod against_the_system {
                 }
                 end();
             }
-            while std::os::unix::process::parent_id() == parent {
+            // (a child gets another parent a moment before the system says that
+            // the last one has ended. Until then the copy relies on its locks,
+            // which it may have given back: to read, not to write)
+            let ended = || match std::fs::read_to_string(format!("/proc/{parent}/stat")) {
+                Ok(l) => l.rsplit_once(") ").is_some_and(|(_, l)| l.starts_with(['Z', 'X'])),
+                Err(e) => e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(nix::libc::ESRCH),
+            };
+            while std::os::unix::process::parent_id() == parent || !ended() {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             let mut said = String::new();
             for _ in 0..2 {
-                // (a child gets another parent a moment before the system says
-                // that the last one has ended: it is refused until then)
+                // (refused for a moment, if what the last one had open still goes)
                 let since = std::time::Instant::now();
                 let mut has = read(m);
                 while !has && since.elapsed().as_secs() < 5 {

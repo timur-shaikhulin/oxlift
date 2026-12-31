@@ -3663,14 +3663,17 @@ pub(super) mod shared {
         {
             return false;
         }
+        // (it may go while it is asked about: a file of /proc that is open then
+        // says that there is no such process)
+        let none = |e: std::io::Error| e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(abi::ESRCH);
         match std::fs::read_to_string(format!("/proc/{process}/stat")) {
             // (`123 (name) Z ...`: ended, but its parent has not asked yet. So
             // it is said of a process, too, whose first thread has ended)
             Ok(l) => {
                 l.rsplit_once(") ").is_some_and(|(_, l)| l.starts_with(['Z', 'X']))
-                    && std::fs::read_dir(format!("/proc/{process}/task")).is_ok_and(|all| all.count() < 2)
+                    && std::fs::read_dir(format!("/proc/{process}/task")).map_or_else(none, |all| all.count() < 2)
             }
-            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+            Err(e) => none(e),
         }
     }
 
