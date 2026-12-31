@@ -7519,10 +7519,10 @@ index 0000000000..11e18b0bdb
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/EmitCapi.cpp b/clang/lib/CIR/Rust/EmitCapi.cpp
 new file mode 100644
-index 0000000000..6b0ec4c6c8
+index 0000000000..8616735601
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/EmitCapi.cpp
-@@ -0,0 +1,2732 @@
+@@ -0,0 +1,2750 @@
 +//===- EmitCapi.cpp - Level 1: the C API in safe Rust -------------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -10172,10 +10172,23 @@ index 0000000000..6b0ec4c6c8
 +         "\n"
 +         "    /// A library lent on (`Library::relend`).\n"
 +         "    pub struct Relent<'a> { lib: Library<'a> }\n"
-+         "    impl<'a> std::ops::Deref for Relent<'a> { type Target = Library<'a>; fn deref(&self) -> &Library<'a> { &self.lib } }\n"
-+         "    impl<'a> std::ops::DerefMut for Relent<'a> { fn deref_mut(&mut self) -> &mut Library<'a> { &mut self.lib } }\n\n"
++         "    impl<'a> std::ops::Deref for Relent<'a> { type Target = Library<'a>; #[inline] fn deref(&self) -> &Library<'a> { &self.lib } }\n"
++         "    impl<'a> std::ops::DerefMut for Relent<'a> { #[inline] fn deref_mut(&mut self) -> &mut Library<'a> { &mut self.lib } }\n\n"
++         "    /// What a library is lent on by, its memory and its state: half as\n"
++         "    /// large as a `Relent`, for a value that is passed on by value.\n"
++         "    #[doc(hidden)]\n"
++         "    pub struct Loan<'a> { mem: &'a mut [u8], m: &'a mut Runtime }\n"
++         "    impl Loan<'_> {\n"
++         "        /// The library.\n"
++         "        #[inline]\n"
++         "        pub fn library(&mut self) -> Relent<'_> { Relent { lib: Library::lent(self.mem, self.m) } }\n\n"
++         "        /// The same for less long.\n"
++         "        #[inline]\n"
++         "        pub fn loan(&mut self) -> Loan<'_> { Loan { mem: self.mem, m: self.m } }\n"
++         "    }\n\n"
 +         "    impl Drop for Library<'_> {\n"
 +         "        /// Its own memory serves the next library (`Runtime::retire`).\n"
++         "        #[inline]\n"
 +         "        fn drop(&mut self) { if let Buf::Own(v) = &mut self.buf { let v = std::mem::take(v); self.m.retire(v); } }\n"
 +         "    }\n\n"
 +         "    impl Default for Library<'static> { fn default() -> Self { Library::try_new().unwrap_or_else(|| panic!(\"{}\", crt::NO_MEMORY)) } }\n\n"
@@ -10244,10 +10257,15 @@ index 0000000000..6b0ec4c6c8
 +         "        /// This library lent on: a library over its memory and state for as long\n"
 +         "        /// as it is borrowed (what a closure keeps the library it is given\n"
 +         "        /// as, beside the call's arguments).\n"
-+         "        pub fn relend(&mut self) -> Relent<'_> {\n"
++         "        #[inline]\n"
++         "        pub fn relend(&mut self) -> Relent<'_> { let Loan { mem, m } = self.loan(); Relent { lib: Library::lent(mem, m) } }\n\n"
++         "        /// `relend`, for later.\n"
++         "        #[doc(hidden)]\n"
++         "        #[inline]\n"
++         "        pub fn loan(&mut self) -> Loan<'_> {\n"
 +         "            let Library { buf, m } = self;\n"
 +         "            let mem: &mut [u8] = match buf { Buf::Own(v) | Buf::Fixed(v) => &mut v[..], Buf::Lent(s) => &mut **s };\n"
-+         "            Relent { lib: Library { buf: Buf::Lent(mem), m: State::Lent(&mut **m) } }\n"
++         "            Loan { mem, m: &mut **m }\n"
 +         "        }\n\n" +
 +         accessors + join(methods, "\n") + "\n" + join(skipped, "\n") + "\n    }\n}\n"
 +         "// Level 1 is the crate's root\npub use capi::*;\n";
@@ -10257,10 +10275,10 @@ index 0000000000..6b0ec4c6c8
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/EmitLevel2.cpp b/clang/lib/CIR/Rust/EmitLevel2.cpp
 new file mode 100644
-index 0000000000..9f7c4f3f72
+index 0000000000..508dbacc4e
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/EmitLevel2.cpp
-@@ -0,0 +1,629 @@
+@@ -0,0 +1,631 @@
 +//===- EmitLevel2.cpp - Level 2: the crate root, rusqlite's shape ---------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -10789,7 +10807,9 @@ index 0000000000..9f7c4f3f72
 +      ret = std::regex_replace(ret, std::regex("&(?!')"), "&'l ");
 +      gen = gen.empty() ? "<'l>" : "<'l, " + gen.substr(1);
 +    }
-+    l1.push_back("    /// Role " + std::string(r.name) + ": `" + f->second + "`.\n    pub fn " + r.name + gen + "(" +
++    // (a result is set for each column of each row of a program's table)
++    std::string inl = StringRef(r.name).starts_with("result_") ? "    #[inline]\n" : "";
++    l1.push_back("    /// Role " + std::string(r.name) + ": `" + f->second + "`.\n" + inl + "    pub fn " + r.name + gen + "(" +
 +                 join(ps, ", ") + ")" + (ret.empty() ? "" : " -> " + ret) + " {\n" + join(scratch, "") + body + "    }");
 +  }
 +
@@ -13061,10 +13081,10 @@ index 0000000000..9905cd351a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..1a0155af6e
+index 0000000000..58c6169836
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,12613 @@
+@@ -0,0 +1,12606 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -14057,17 +14077,6 @@ index 0000000000..1a0155af6e
 +    /// Text that may not be UTF-8 is assigned by [`ValueRef::Text`]'s `to_sql`.
 +    pub struct Assign<'v>(Target<'v>);
 +
-+    /// A library to lend for a call, whatever its own lifetime is.
-+    trait Lender {
-+        fn lent(&mut self) -> capi::Relent<'_>;
-+    }
-+
-+    impl Lender for Lib<'_> {
-+        fn lent(&mut self) -> capi::Relent<'_> {
-+            self.relend()
-+        }
-+    }
-+
 +    /// (user code runs while there is an `Assign`. A parameter's locks the
 +    /// library only in the method that binds, so that this code can use the
 +    /// connection; in a callback the library is lent and no connection of it
@@ -14076,12 +14085,21 @@ index 0000000000..1a0155af6e
 +        /// parameter `.1` of a statement
 +        Parameter(&'v Statement<'v>, i32),
 +        /// the result of a call with these arguments
-+        Result(&'v mut (dyn Lender + 'v), l1::Ctx, &'v [l1::Val]),
++        Result(capi::Loan<'v>, l1::Ctx, &'v [l1::Val]),
 +        /// the end of a pragma's SQL
 +        Pragma(&'v mut String),
 +    }
 +
++    /// A pragma's number. (Apart from the methods that call it, so that these
++    /// are small enough to become part of a virtual table's `column`)
++    #[cold]
++    fn write_number(sql: &mut String, n: &dyn fmt::Display) -> Result<()> {
++        sql.push_str(&n.to_string());
++        Ok(())
++    }
++
 +    /// The error of a value a target does not take.
++    #[cold]
 +    fn unsupported(value: &str) -> Result<()> {
 +        Err(error_from_code(l1::MISUSE, Some(format!("Unsupported value{value}"))))
 +    }
@@ -14092,7 +14110,7 @@ index 0000000000..1a0155af6e
 +        }
 +
 +        #[inline]
-+        pub(crate) fn result(l: &'v mut Lib<'_>, ctx: l1::Ctx, args: &'v [l1::Val]) -> Assign<'v> {
++        pub(crate) fn result(l: capi::Loan<'v>, ctx: l1::Ctx, args: &'v [l1::Val]) -> Assign<'v> {
 +            Assign(Target::Result(l, ctx, args))
 +        }
 +
@@ -14108,8 +14126,8 @@ index 0000000000..1a0155af6e
 +            }
 +            Err(match self.0 {
 +                Target::Parameter(stmt, _) => stmt.conn.error(code),
-+                Target::Result(l, ctx, _) => {
-+                    let l = &mut l.lent();
++                Target::Result(mut l, ctx, _) => {
++                    let l = &mut l.library();
 +                    match l1::context_db_handle(l, ctx) {
 +                        Some(db) => error_of(l, db, code),
 +                        None => error_from_code(code, None),
@@ -14124,8 +14142,8 @@ index 0000000000..1a0155af6e
 +        pub fn assign_null(self) -> Result<()> {
 +            match self.0 {
 +                Target::Parameter(stmt, i) => stmt.bind(i, |l, stmt, i| l1::bind_null(l, stmt, i)),
-+                Target::Result(l, ctx, _) => {
-+                    l1::result_null(&mut l.lent(), ctx);
++                Target::Result(mut l, ctx, _) => {
++                    l1::result_null(&mut l.library(), ctx);
 +                    Ok(())
 +                }
 +                Target::Pragma(_) => unsupported(" \"NULL\""),
@@ -14137,14 +14155,11 @@ index 0000000000..1a0155af6e
 +        pub fn assign_int(self, i: i64) -> Result<()> {
 +            match self.0 {
 +                Target::Parameter(stmt, n) => stmt.bind(n, |l, stmt, n| l1::bind_int64(l, stmt, n, i)),
-+                Target::Result(l, ctx, _) => {
-+                    l1::result_int64(&mut l.lent(), ctx, i);
++                Target::Result(mut l, ctx, _) => {
++                    l1::result_int64(&mut l.library(), ctx, i);
 +                    Ok(())
 +                }
-+                Target::Pragma(sql) => {
-+                    sql.push_str(&i.to_string());
-+                    Ok(())
-+                }
++                Target::Pragma(sql) => write_number(sql, &i),
 +            }
 +        }
 +
@@ -14153,14 +14168,11 @@ index 0000000000..1a0155af6e
 +        pub fn assign_real(self, r: f64) -> Result<()> {
 +            match self.0 {
 +                Target::Parameter(stmt, i) => stmt.bind(i, |l, stmt, i| l1::bind_double(l, stmt, i, r)),
-+                Target::Result(l, ctx, _) => {
-+                    l1::result_double(&mut l.lent(), ctx, r);
++                Target::Result(mut l, ctx, _) => {
++                    l1::result_double(&mut l.library(), ctx, r);
 +                    Ok(())
 +                }
-+                Target::Pragma(sql) => {
-+                    sql.push_str(&r.to_string());
-+                    Ok(())
-+                }
++                Target::Pragma(sql) => write_number(sql, &r),
 +            }
 +        }
 +
@@ -14182,8 +14194,8 @@ index 0000000000..1a0155af6e
 +                    l.make_room(s.len().saturating_mul(2));
 +                    l1::bind_text(l, stmt, i, s)
 +                }),
-+                Target::Result(l, ctx, _) => {
-+                    l1::result_text(&mut l.lent(), ctx, s);
++                Target::Result(mut l, ctx, _) => {
++                    l1::result_text(&mut l.library(), ctx, s);
 +                    Ok(())
 +                }
 +                Target::Pragma(sql) => {
@@ -14204,8 +14216,8 @@ index 0000000000..1a0155af6e
 +                    l1::bind_blob(l, stmt, i, b)
 +                }),
 +                Target::Result(..) if b.is_empty() => self.assign_zeroblob(0),
-+                Target::Result(l, ctx, _) => {
-+                    l1::result_blob(&mut l.lent(), ctx, b);
++                Target::Result(mut l, ctx, _) => {
++                    l1::result_blob(&mut l.library(), ctx, b);
 +                    Ok(())
 +                }
 +                Target::Pragma(_) => unsupported(" \"BLOB\""),
@@ -14220,7 +14232,7 @@ index 0000000000..1a0155af6e
 +                    stmt.bind_unless(i, &[l1::TOOBIG], |l, stmt, i| l1::bind_zeroblob64(l, stmt, i, len))
 +                }
 +                Target::Result(ref mut l, ctx, _) => {
-+                    let r = l1::result_zeroblob64(&mut l.lent(), ctx, len);
++                    let r = l1::result_zeroblob64(&mut l.library(), ctx, len);
 +                    self.decode_result(r)
 +                }
 +                Target::Pragma(_) => unsupported(" \"BLOB\""),
@@ -14233,9 +14245,9 @@ index 0000000000..1a0155af6e
 +        pub fn assign_arg(self, idx: usize) -> Result<()> {
 +            match self.0 {
 +                Target::Parameter(..) => unsupported(""),
-+                Target::Result(l, ctx, args) => match args.get(idx) {
++                Target::Result(mut l, ctx, args) => match args.get(idx) {
 +                    Some(&v) => {
-+                        l1::result_value(&mut l.lent(), ctx, v);
++                        l1::result_value(&mut l.library(), ctx, v);
 +                        Ok(())
 +                    }
 +                    None => Err(error_from_code(l1::MISUSE, Some(format!("there is no argument {idx} to return")))),
@@ -14249,9 +14261,9 @@ index 0000000000..1a0155af6e
 +        pub(crate) fn assign_array(self, a: vtab::array::Array) -> Result<()> {
 +            match self.0 {
 +                Target::Parameter(stmt, i) => stmt.bind_array(i, a),
-+                Target::Result(l, ctx, _) => {
++                Target::Result(mut l, ctx, _) => {
 +                    let copy = Arc::new(Rc::unwrap_or_clone(a));
-+                    l1::result_pointer(&mut l.lent(), ctx, Some(Box::new(copy)), Some(vtab::array::ARRAY_TYPE));
++                    l1::result_pointer(&mut l.library(), ctx, Some(Box::new(copy)), Some(vtab::array::ARRAY_TYPE));
 +                    Ok(())
 +                }
 +                Target::Pragma(_) => unsupported(" \"PTR\""),
@@ -14269,13 +14281,13 @@ index 0000000000..1a0155af6e
 +        pub fn write_text<F: FnOnce(&mut dyn std::io::Write) -> Result<()>>(mut self, cb: F) -> Result<()> {
 +            let db = match &mut self.0 {
 +                Target::Parameter(stmt, _) => Some(stmt.conn.db),
-+                Target::Result(l, ctx, _) => l1::context_db_handle(&mut l.lent(), *ctx),
++                Target::Result(l, ctx, _) => l1::context_db_handle(&mut l.library(), *ctx),
 +                Target::Pragma(_) => None,
 +            };
 +            let limit = |l: &mut Lib| db.map(|db| l1::limit(l, db, l1::limit::SQLITE_LIMIT_LENGTH, -1));
 +            let most = match &mut self.0 {
 +                Target::Parameter(stmt, _) => limit(&mut stmt.conn.lib.borrow_mut()),
-+                Target::Result(l, ..) => limit(&mut l.lent()),
++                Target::Result(l, ..) => limit(&mut l.library()),
 +                Target::Pragma(_) => None,
 +            };
 +            // (no text of the library is longer than C's `int` counts)
@@ -14337,6 +14349,7 @@ index 0000000000..1a0155af6e
 +        /// `Statement::raw_bind_parameter`, as a pragma's value, by a function
 +        /// as its result. `params!`, `named_params!` and slices of names and
 +        /// values, `&T`, `Box<T>` and `Some(T)` call `to_sql`.
++        #[inline]
 +        fn into_sql(self, a: Assign<'_>) -> Result<()>
 +        where
 +            Self: Sized,
@@ -19916,11 +19929,11 @@ index 0000000000..1a0155af6e
 +
 +    /// What a method of the program's returns: a panic in it is an error.
 +    fn call<R>(f: impl FnOnce() -> Result<R>) -> Result<R> {
-+        guarded(f).unwrap_or(Err(Error::UnwindingPanic))
++        guarded(f).unwrap_or_else(|| Err(Error::UnwindingPanic))
 +    }
 +
 +    fn sql_result<T: SqlFnOutput>(l: &mut Lib, ctx: l1::Ctx, args: &[l1::Val], r: Result<T>) {
-+        match r.and_then(|r| call(|| r.into_sql(Assign::result(l, ctx, args)))) {
++        match r.and_then(|r| call(|| r.into_sql(Assign::result(l.loan(), ctx, args)))) {
 +            Ok(None) => {}
 +            Ok(Some(sub)) => l1::result_subtype(l, ctx, sub),
 +            Err(e) => report_error(l, ctx, e),
@@ -24095,20 +24108,20 @@ index 0000000000..1a0155af6e
 +
 +    /// A column's value, set by a cursor.
 +    pub struct Context<'a> {
-+        lib: RefCell<capi::Relent<'a>>,
++        lib: RefCell<capi::Loan<'a>>,
 +        ctx: l1::Ctx,
 +    }
 +
 +    impl Context<'_> {
 +        /// The value.
 +        pub fn set_result<T: ToSql>(&mut self, value: T) -> Result<()> {
-+            value.into_sql(Assign::result(self.lib.get_mut(), self.ctx, &[]))
++            value.into_sql(Assign::result(self.lib.get_mut().loan(), self.ctx, &[]))
 +        }
 +
 +        /// Whether the column is read for an UPDATE that does not change it.
 +        #[must_use]
 +        pub fn no_change(&self) -> bool {
-+            l1::vtab_nochange(&mut self.lib.borrow_mut(), self.ctx) != 0
++            l1::vtab_nochange(&mut self.lib.borrow_mut().library(), self.ctx) != 0
 +        }
 +    }
 +
@@ -24799,7 +24812,7 @@ index 0000000000..1a0155af6e
 +
 +    /// What a table's or cursor's method returns: a panic in it is an error.
 +    fn call<R>(f: impl FnOnce() -> Result<R>) -> Result<R> {
-+        guarded(f).unwrap_or(Err(Error::UnwindingPanic))
++        guarded(f).unwrap_or_else(|| Err(Error::UnwindingPanic))
 +    }
 +
 +    /// An error's text for the library, which has its own for one that is
@@ -25090,7 +25103,7 @@ index 0000000000..1a0155af6e
 +                    let g = st_col.lock().unwrap_or_else(|e| e.into_inner());
 +                    let Some(c) = g.cursors.get(&cur) else { return l1::MISUSE };
 +                    let r = {
-+                        let mut cx = Context { lib: RefCell::new(l.relend()), ctx };
++                        let mut cx = Context { lib: RefCell::new(l.loan()), ctx };
 +                        call(|| c.column(&mut cx, i))
 +                    };
 +                    match r {
