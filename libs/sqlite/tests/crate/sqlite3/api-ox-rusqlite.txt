@@ -119,6 +119,9 @@ impl impl Binary for IndexFlags
 impl impl Binary for OpenFlags
 impl impl Binary for PrepFlags
 impl impl Binary for TraceEventCodes
+impl impl BindIndex for &CStr
+impl impl BindIndex for &str
+impl impl BindIndex for usize
 impl impl BitAnd for FunctionFlags
 impl impl BitAnd for IndexFlags
 impl impl BitAnd for OpenFlags
@@ -366,7 +369,58 @@ impl impl FromIterator<IndexFlags> for IndexFlags
 impl impl FromIterator<OpenFlags> for OpenFlags
 impl impl FromIterator<PrepFlags> for PrepFlags
 impl impl FromIterator<TraceEventCodes> for TraceEventCodes
+impl impl FromSql for Arc<[u8]>
+impl impl FromSql for Arc<str>
+impl impl FromSql for Box<[u8]>
+impl impl FromSql for Box<str>
+impl impl FromSql for Cow<_>
+impl impl FromSql for Date
+impl impl FromSql for DateTime
+impl impl FromSql for DateTime<FixedOffset>
+impl impl FromSql for DateTime<Local>
+impl impl FromSql for DateTime<Utc>
+impl impl FromSql for NaiveDate
+impl impl FromSql for NaiveDateTime
+impl impl FromSql for NaiveTime
+impl impl FromSql for NonZeroI128
+impl impl FromSql for NonZeroI16
+impl impl FromSql for NonZeroI32
+impl impl FromSql for NonZeroI64
+impl impl FromSql for NonZeroI8
+impl impl FromSql for NonZeroIsize
+impl impl FromSql for NonZeroU16
+impl impl FromSql for NonZeroU32
+impl impl FromSql for NonZeroU64
+impl impl FromSql for NonZeroU8
+impl impl FromSql for NonZeroUsize
+impl impl FromSql for OffsetDateTime
+impl impl FromSql for Option<_>
+impl impl FromSql for PrimitiveDateTime
+impl impl FromSql for Rc<[u8]>
+impl impl FromSql for Rc<str>
+impl impl FromSql for String
+impl impl FromSql for Time
+impl impl FromSql for Timestamp
+impl impl FromSql for Url
+impl impl FromSql for UtcDateTime
+impl impl FromSql for Uuid
 impl impl FromSql for Value
+impl impl FromSql for Vec<u8>
+impl impl FromSql for [u8; N]
+impl impl FromSql for bool
+impl impl FromSql for f32
+impl impl FromSql for f64
+impl impl FromSql for i128
+impl impl FromSql for i16
+impl impl FromSql for i32
+impl impl FromSql for i64
+impl impl FromSql for i8
+impl impl FromSql for isize
+impl impl FromSql for u16
+impl impl FromSql for u32
+impl impl FromSql for u64
+impl impl FromSql for u8
+impl impl FromSql for usize
 impl impl Hash for FunctionFlags
 impl impl Hash for IndexFlags
 impl impl Hash for OpenFlags
@@ -391,6 +445,9 @@ impl impl LowerHex for IndexFlags
 impl impl LowerHex for OpenFlags
 impl impl LowerHex for PrepFlags
 impl impl LowerHex for TraceEventCodes
+impl impl Name for &CStr
+impl impl Name for &String
+impl impl Name for &str
 impl impl Not for FunctionFlags
 impl impl Not for IndexFlags
 impl impl Not for OpenFlags
@@ -401,7 +458,124 @@ impl impl Octal for IndexFlags
 impl impl Octal for OpenFlags
 impl impl Octal for PrepFlags
 impl impl Octal for TraceEventCodes
+impl impl OptionalExtension<_> for Result<_>
+impl impl Params for &[&_; 10]
+impl impl Params for &[&_; 11]
+impl impl Params for &[&_; 12]
+impl impl Params for &[&_; 13]
+impl impl Params for &[&_; 14]
+impl impl Params for &[&_; 15]
+impl impl Params for &[&_; 16]
+impl impl Params for &[&_; 17]
+impl impl Params for &[&_; 18]
+impl impl Params for &[&_; 19]
+impl impl Params for &[&_; 1]
+impl impl Params for &[&_; 20]
+impl impl Params for &[&_; 21]
+impl impl Params for &[&_; 22]
+impl impl Params for &[&_; 23]
+impl impl Params for &[&_; 24]
+impl impl Params for &[&_; 25]
+impl impl Params for &[&_; 26]
+impl impl Params for &[&_; 27]
+impl impl Params for &[&_; 28]
+impl impl Params for &[&_; 29]
+impl impl Params for &[&_; 2]
+impl impl Params for &[&_; 30]
+impl impl Params for &[&_; 31]
+impl impl Params for &[&_; 32]
+impl impl Params for &[&_; 3]
+impl impl Params for &[&_; 4]
+impl impl Params for &[&_; 5]
+impl impl Params for &[&_; 6]
+impl impl Params for &[&_; 7]
+impl impl Params for &[&_; 8]
+impl impl Params for &[&_; 9]
+impl impl Params for &[&dyn ToSql]
+impl impl Params for &[(_, _); 10]
+impl impl Params for &[(_, _); 11]
+impl impl Params for &[(_, _); 12]
+impl impl Params for &[(_, _); 13]
+impl impl Params for &[(_, _); 14]
+impl impl Params for &[(_, _); 15]
+impl impl Params for &[(_, _); 16]
+impl impl Params for &[(_, _); 17]
+impl impl Params for &[(_, _); 18]
+impl impl Params for &[(_, _); 19]
+impl impl Params for &[(_, _); 1]
+impl impl Params for &[(_, _); 20]
+impl impl Params for &[(_, _); 21]
+impl impl Params for &[(_, _); 22]
+impl impl Params for &[(_, _); 23]
+impl impl Params for &[(_, _); 24]
+impl impl Params for &[(_, _); 25]
+impl impl Params for &[(_, _); 26]
+impl impl Params for &[(_, _); 27]
+impl impl Params for &[(_, _); 28]
+impl impl Params for &[(_, _); 29]
+impl impl Params for &[(_, _); 2]
+impl impl Params for &[(_, _); 30]
+impl impl Params for &[(_, _); 31]
+impl impl Params for &[(_, _); 32]
+impl impl Params for &[(_, _); 3]
+impl impl Params for &[(_, _); 4]
+impl impl Params for &[(_, _); 5]
+impl impl Params for &[(_, _); 6]
+impl impl Params for &[(_, _); 7]
+impl impl Params for &[(_, _); 8]
+impl impl Params for &[(_, _); 9]
+impl impl Params for &[(_, _)]
+impl impl Params for ()
+impl impl Params for (_)
+impl impl Params for (_, _)
+impl impl Params for (_, _, _)
+impl impl Params for (_, _, _, _)
+impl impl Params for (_, _, _, _, _)
+impl impl Params for (_, _, _, _, _, _)
+impl impl Params for (_, _, _, _, _, _, _)
+impl impl Params for (_, _, _, _, _, _, _, _)
+impl impl Params for (_, _, _, _, _, _, _, _, _)
+impl impl Params for (_, _, _, _, _, _, _, _, _, _)
+impl impl Params for (_, _, _, _, _, _, _, _, _, _, _)
+impl impl Params for (_, _, _, _, _, _, _, _, _, _, _, _)
+impl impl Params for (_, _, _, _, _, _, _, _, _, _, _, _, _)
+impl impl Params for (_, _, _, _, _, _, _, _, _, _, _, _, _, _)
+impl impl Params for (_, _, _, _, _, _, _, _, _, _, _, _, _, _, _)
+impl impl Params for (_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _)
 impl impl Params for ParamsFromIter<_>
+impl impl Params for [&dyn ToSql + Send + Sync; 0]
+impl impl Params for [_; 10]
+impl impl Params for [_; 11]
+impl impl Params for [_; 12]
+impl impl Params for [_; 13]
+impl impl Params for [_; 14]
+impl impl Params for [_; 15]
+impl impl Params for [_; 16]
+impl impl Params for [_; 17]
+impl impl Params for [_; 18]
+impl impl Params for [_; 19]
+impl impl Params for [_; 1]
+impl impl Params for [_; 20]
+impl impl Params for [_; 21]
+impl impl Params for [_; 22]
+impl impl Params for [_; 23]
+impl impl Params for [_; 24]
+impl impl Params for [_; 25]
+impl impl Params for [_; 26]
+impl impl Params for [_; 27]
+impl impl Params for [_; 28]
+impl impl Params for [_; 29]
+impl impl Params for [_; 2]
+impl impl Params for [_; 30]
+impl impl Params for [_; 31]
+impl impl Params for [_; 32]
+impl impl Params for [_; 3]
+impl impl Params for [_; 4]
+impl impl Params for [_; 5]
+impl impl Params for [_; 6]
+impl impl Params for [_; 7]
+impl impl Params for [_; 8]
+impl impl Params for [_; 9]
 impl impl PartialEq for Action
 impl impl PartialEq for AuthAction
 impl impl PartialEq for AuthContext
@@ -437,6 +611,8 @@ impl impl PublicFlags for OpenFlags
 impl impl PublicFlags for PrepFlags
 impl impl PublicFlags for TraceEventCodes
 impl impl Read for Blob
+impl impl RowIndex for &str
+impl impl RowIndex for usize
 impl impl Seek for Blob
 impl impl Send for Action
 impl impl Send for AuthAction
@@ -500,6 +676,8 @@ impl impl Send for ValueIter
 impl impl Send for ValueRef
 impl impl Send for Wal
 impl impl Send for ZeroBlob
+impl impl SqlFnOutput for (_, SubType)
+impl impl SqlFnOutput for _
 impl impl Sub for FunctionFlags
 impl impl Sub for IndexFlags
 impl impl Sub for OpenFlags
@@ -564,11 +742,65 @@ impl impl Sync for Value
 impl impl Sync for ValueIter
 impl impl Sync for ValueRef
 impl impl Sync for ZeroBlob
+impl impl ToSql for &CStr
+impl impl ToSql for &_
+impl impl ToSql for Arc<_>
+impl impl ToSql for Array
+impl impl ToSql for Box<_>
+impl impl ToSql for CString
+impl impl ToSql for Cow<_>
+impl impl ToSql for Date
+impl impl ToSql for DateTime
+impl impl ToSql for DateTime<FixedOffset>
+impl impl ToSql for DateTime<Local>
+impl impl ToSql for DateTime<Utc>
+impl impl ToSql for NaiveDate
+impl impl ToSql for NaiveDateTime
+impl impl ToSql for NaiveTime
+impl impl ToSql for NonZeroI128
+impl impl ToSql for NonZeroI16
+impl impl ToSql for NonZeroI32
+impl impl ToSql for NonZeroI64
+impl impl ToSql for NonZeroI8
+impl impl ToSql for NonZeroIsize
+impl impl ToSql for NonZeroU16
+impl impl ToSql for NonZeroU32
+impl impl ToSql for NonZeroU64
+impl impl ToSql for NonZeroU8
+impl impl ToSql for NonZeroUsize
 impl impl ToSql for Null
+impl impl ToSql for OffsetDateTime
+impl impl ToSql for Option<_>
+impl impl ToSql for PrimitiveDateTime
+impl impl ToSql for Rc<_>
 impl impl ToSql for SqlFnArg
+impl impl ToSql for String
+impl impl ToSql for Time
+impl impl ToSql for Timestamp
+impl impl ToSql for Url
+impl impl ToSql for UtcDateTime
+impl impl ToSql for Uuid
 impl impl ToSql for Value
 impl impl ToSql for ValueRef
+impl impl ToSql for Vec<u8>
 impl impl ToSql for ZeroBlob
+impl impl ToSql for [u8; N]
+impl impl ToSql for [u8]
+impl impl ToSql for bool
+impl impl ToSql for f32
+impl impl ToSql for f64
+impl impl ToSql for i128
+impl impl ToSql for i16
+impl impl ToSql for i32
+impl impl ToSql for i64
+impl impl ToSql for i8
+impl impl ToSql for isize
+impl impl ToSql for str
+impl impl ToSql for u16
+impl impl ToSql for u32
+impl impl ToSql for u64
+impl impl ToSql for u8
+impl impl ToSql for usize
 impl impl TryFrom<&Row> for ()
 impl impl TryFrom<&Row> for (_)
 impl impl TryFrom<&Row> for (_, _)

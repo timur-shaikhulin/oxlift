@@ -10,6 +10,9 @@ ox-rusqlite	missing	functions::ConnectionRef	made only by `functions::Context::g
 ox-rusqlite	missing	impl Deref for ConnectionRef	what `ConnectionRef` is (above): made only by an `unsafe` function in rusqlite
 ox-rusqlite	extra	serialize::OwnedData::from_vec	the safe way to make an `OwnedData` of bytes: rusqlite's `from_raw_nonnull` takes a raw pointer (`unsafe`)
 ox-rusqlite	feature	pointer	passes a raw pointer through SQL values; reading it back (`get_pointer`) is `unsafe` in rusqlite
+ox-rusqlite	missing	impl ToSql for (*mut c_void, &CStr)	the `pointer` feature's: a raw pointer passed through SQL values, read back only by `unsafe` functions in rusqlite
+ox-rusqlite	missing	impl ToSql for (Box<_>, &CStr)	the `pointer` feature's: a raw pointer passed through SQL values, read back only by `unsafe` functions in rusqlite
+ox-rusqlite	missing	impl ToSql for (Rc<_>, &CStr)	the `pointer` feature's: a raw pointer passed through SQL values, read back only by `unsafe` functions in rusqlite
 ox-rusqlite	missing	Connection::load_extension_disable	loading C extensions: the safe engine runs no C, and enabling it is `unsafe` in rusqlite, so there is nothing to disable
 ox-rusqlite	missing	LoadExtensionGuard	made only by `LoadExtensionGuard::new`, `unsafe` in rusqlite: C extensions (above)
 ox-rusqlite	missing	auto_extension::RawAutoExtension	a C function over a raw handle; here `register_auto_extension` takes the `AutoExtension` itself

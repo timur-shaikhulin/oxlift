@@ -677,6 +677,14 @@ field ox_sqlite::sqlite3_vfs::xRandomness: Option<Arc<dyn Fn + Send + Sync>>
 field ox_sqlite::sqlite3_vfs::xSetSystemCall: Option<Arc<dyn Fn + Send + Sync>>
 field ox_sqlite::sqlite3_vfs::xSleep: Option<Arc<dyn Fn + Send + Sync>>
 field ox_sqlite::sqlite3_vfs::zName: Option<CString>
+impl impl AsText for &_
+impl impl AsText for CStr
+impl impl AsText for CString
+impl impl AsText for String
+impl impl AsText for Vec<u8>
+impl impl AsText for [u8; N]
+impl impl AsText for [u8]
+impl impl AsText for str
 impl impl BitAnd for ChangesetApplyFlags
 impl impl BitAnd for ChangesetStartFlags
 impl impl BitAnd for DeserializeFlags
@@ -1043,6 +1051,16 @@ impl impl Hash for TextEncoding
 impl impl Hash for TraceFlags
 impl impl Hash for TxnState
 impl impl Hash for VtabConfig
+impl impl Number for f32
+impl impl Number for f64
+impl impl Number for i16
+impl impl Number for i32
+impl impl Number for i64
+impl impl Number for i8
+impl impl Number for u16
+impl impl Number for u32
+impl impl Number for u64
+impl impl Number for u8
 impl impl PartialEq for BackupStep
 impl impl PartialEq for CarrayType
 impl impl PartialEq for ChangeOp
