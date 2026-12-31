@@ -100,7 +100,11 @@ jobs:
           v="${{ needs.plan.outputs.version }}"
           if [ "${{ needs.plan.outputs.raise }}" = true ]; then v=$(python3 $F next . "${{ inputs.bump }}"); fi
           python3 $F crates . "$v"
-          oxlift library -o .
+          # (the whole path: library.sh changes to its own folder first)
+          oxlift library -o "$GITHUB_WORKSPACE"
+          for f in crates/*/Cargo.toml; do
+            grep -q "^version = \"$v[+\"]" "$f" || { echo "::error::$f does not have the version $v"; exit 1; }
+          done
           python3 /opt/oxlift/src/core/reports.py restamp .
           python3 $F release . "$v" "$(date +%Y-%m-%d)"
           git config user.name "oxlift factory" && git config user.email "factory@oxlift.invalid"
