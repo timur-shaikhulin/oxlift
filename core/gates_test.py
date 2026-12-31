@@ -194,6 +194,19 @@ class Cache(unittest.TestCase):
             gates.ROOT = root
 
 
+class Scripts(unittest.TestCase):
+    def test_every_script_compiles(self):
+        # (platform_gates.py and others run only on GitHub's machines)
+        found = subprocess.run(["git", "ls-files", "-co", "--exclude-standard", "*.py"], cwd=gates.ROOT,
+                               capture_output=True, text=True, check=True).stdout.split()
+        self.assertIn("core/platform_gates.py", found)
+        for name in found:
+            path = os.path.join(gates.ROOT, name)
+            if os.path.exists(path):
+                with self.subTest(name), open(path, encoding="utf-8") as f:
+                    compile(f.read(), name, "exec")
+
+
 class Registry(unittest.TestCase):
     def test_tiers(self):
         names = {t: {j.name for j in gates.registry(t)} for t in ("smoke", "full")}
