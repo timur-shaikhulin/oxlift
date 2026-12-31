@@ -58,6 +58,26 @@ pub struct Objects {
     closing: Vec<Ptr>,
 }
 
+impl Drop for Objects {
+    fn drop(&mut self) {
+        for (_, s) in self.slots.drain(..) {
+            drop_given(s);
+        }
+    }
+}
+
+/// Drops what the program gave. A panic of its `Drop` ends here: it is not the
+/// engine's, which is in the middle of a call, and C's destructors do not fail.
+fn drop_given<T>(v: T) {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    if let Err(thrown) = catch_unwind(AssertUnwindSafe(|| drop(v))) {
+        // (what the panic threw may panic in its own `Drop`)
+        if let Err(another) = catch_unwind(AssertUnwindSafe(|| drop(thrown))) {
+            std::mem::forget(another);
+        }
+    }
+}
+
 /// Makes the keys of long names differ (`name_key`).
 static LONG_NAMES: AtomicU64 = AtomicU64::new(0);
 
@@ -161,7 +181,7 @@ impl Runtime {
         let s = std::mem::replace(&mut o.slots[k].1, Slot::Free);
         o.slots[k].0 = o.slots[k].0.wrapping_add(1);
         o.free.push(k as u32);
-        drop(s);
+        drop_given(s);
     }
 
     /// The value of an object (None: a closure that is running).
@@ -338,6 +358,7 @@ pub fn call_object<F: ?Sized + 'static, R>(m: &mut Runtime, f: Ptr, call: impl F
         if matches!(o.slots[k].1, Slot::Freed) {
             o.slots[k] = (o.slots[k].0.wrapping_add(1), Slot::Free);
             o.free.push(k as u32);
+            drop_given(b);
         } else {
             o.slots[k].1 = Slot::Full(b);
         }
@@ -385,7 +406,7 @@ pub fn call_object_any<F: ?Sized + 'static, S: ?Sized + Send + Sync + 'static, R
                 }
             }
         }
-        drop(to_drop);
+        drop_given(to_drop);
     }
     match r {
         Ok(v) => v,
@@ -455,6 +476,36 @@ mod tests {
             call_object::<F, _>(m, f, |m, _| call_object::<F, _>(m, f, |m, c| c(m, 1)))
         }));
         assert!(r.is_err());
+    }
+
+    /// A panic of an object's `Drop` ends where it is dropped: at once, after
+    /// its last call, or with all the objects.
+    #[test]
+    fn an_object_whose_drop_panics() {
+        struct Loud;
+        impl Drop for Loud {
+            fn drop(&mut self) {
+                panic!("mine")
+            }
+        }
+        let (_mem, mut state_) = Runtime::new(&[]);
+        let m = &mut state_;
+        let p = m.new_object(Box::new(Loud));
+        m.free_object(p);
+        let loud = Loud;
+        let d = m.reserve_object();
+        let frees_itself = move |m: &mut Runtime, x: i32| {
+            let _ = &loud;
+            m.free_object(d);
+            x
+        };
+        m.set_object(d, Box::new(Box::new(frees_itself) as Box<F>));
+        assert_eq!(call_object::<F, _>(m, d, |m, c| c(m, 7)), 7);
+        m.new_object(Box::new(Loud));
+        m.new_shared_object(Arc::new(Loud));
+        let q = m.new_object(Box::new(1u8));
+        m.free_object(q);
+        drop(state_);
     }
 
     #[test]

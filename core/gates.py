@@ -31,8 +31,8 @@ shows), NAME.json (status, seconds, cores, memory); summary.txt.
 
 The cache: each job's key is the hash of what it reads (the run's
 snapshot of the translator and its runtime; oxlift, core/, lang/, toolchain.lock,
-libs/sqlite/options; the toolchain's versions; the files it declares, its tests
-above all; its dependencies' keys). A job whose key passed before is not
+the library's folder, its suites' scripts above all; the toolchain's versions;
+the files it declares, its tests above all; its dependencies' keys). A job whose key passed before is not
 run: its result is taken again ("[cached: RUN]"), and a build's outputs
 (the parts its dependants read) are restored from build/gates/cache.
 --no-cache runs every job and stores the results anew. The cache keeps the
@@ -68,6 +68,10 @@ CACHE = os.path.join(GATES, "cache")
 # what every job reads (besides the run's snapshot of the translator and runtime, and
 # the toolchain): a change here reruns every job
 CACHE_BASE = ("oxlift", "core", "lang", "toolchain.lock")
+# and of the library's folder all (the gates' scripts, suites/, above all) but
+# these: what the jobs that read it declare, and the jobs themselves (their
+# commands are in their keys)
+CACHE_LIB_BUT = ("tests", "templates", "unsafe.txt", "gates.py", "__pycache__")
 KEEP_RUNS = 3        # the last runs keep their builds; older ones their logs and results
 KEEP_ENTRIES = 2     # the cache keeps this many keys per job
 BENCH = os.path.join(ROOT, "build", "benches")
@@ -365,6 +369,10 @@ def cache_keys(jobs, G, env):
             _hash_path(base, os.path.join(G, "snap", part), "snap/" + part)
     for rel in CACHE_BASE:
         _hash_path(base, os.path.join(ROOT, rel), rel)
+    lib = os.path.join("libs", LIB)
+    for name in sorted(os.listdir(os.path.join(ROOT, lib))):
+        if name not in CACHE_LIB_BUT:
+            _hash_path(base, os.path.join(ROOT, lib, name), f"{lib}/{name}")
     tool = subprocess.run(["bash", "-c", 'rustc -V; cargo -V; rustup run "$RUST_MIN_VERSION" rustc -V 2>/dev/null; '
                            'stat -c "%n %s %Y" $LANG_TOOLS 2>/dev/null; '
                            'echo "$OXLIFT_LIB $LIB_VERSION"; cat "$LIB_DIR/lib.sh" "${OXLIFT_TOML:-/dev/null}" 2>/dev/null'],

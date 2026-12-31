@@ -23,7 +23,7 @@ code rusqlite's rejection has too.
 Usage: rusqlite_api.py RUSQLITE_SRC SAFE_CRATE OUT
 Writes OUT/lock.txt (one line per test: NAME STATUS[: reason]) and
 OUT/report.md."""
-import collections, concurrent.futures, json, os, re, shutil, subprocess, sys
+import collections, concurrent.futures, json, os, re, shutil, subprocess, sys, time
 
 # (D41) tests that cannot be written in safe Rust: not applicable
 # by name, with the reason, in the open
@@ -31,7 +31,12 @@ BY_DESIGN = {
     "row::tests::test_pointer": "needs `unsafe` by design: the library writes through a raw pointer the test passes",
     "session::test::changeset_strm": "needs `unsafe` by design: the changeset is read through `& &mut dyn Read`",
 }
-FEATURES = ["cache", "modern-full", "session", "preupdate_hook"]   # rusqlite's test features and its default
+# rusqlite's tests that no run can pass around midnight UTC: `time('now', '-1
+# minute')` and `time('now', '+1 minute')` are times of day without a day, so
+# from 23:59 to 00:01 the first is the larger and nothing is BETWEEN them. One
+# that fails in a run that met those two minutes is run again after them.
+TIME_OF_DAY = ("types::time::test::test_time_param",)
+FEATURES = ["cache", "chrono", "modern-full", "session", "preupdate_hook"]   # rusqlite's test features and its default
 BASE_FEATURES = FEATURES + ["bundled"]
 DEPS = '''fallible-iterator = "0.3"
 fallible-streaming-iterator = "0.1"
@@ -41,9 +46,9 @@ self_cell = "1.1.0"
 unicase = "2.6.0"
 uuid = { version = "1.28", features = ["v4"] }
 chrono = { version = "0.4.42", default-features = false, features = ["clock"] }
-time = { version = "0.3.47", features = ["formatting", "macros", "parsing"] }
-jiff = { version = "0.2", default-features = false, features = ["std"] }
-serde_json = "1.0"
+time = { version = "0.3.52", features = ["formatting", "macros", "parsing"] }
+jiff = { version = "1.0", default-features = false, features = ["std"] }
+serde_json = "1.0.45"
 url = "2.1"
 csv = "1.1"
 smallvec = "1.6.1"
@@ -589,7 +594,7 @@ def feature_table(src):
     feats = {}
     for m in re.finditer(r'^([\w-]+) = \[(.*?)\]', sec, re.S | re.M):
         feats[m.group(1)] = [x for x in re.findall(r'"([^"]+)"', m.group(2))]
-    names = set(feats)
+    names = set(feats) | set(FEATURES)   # (chrono: an optional dependency, which no feature names)
     for v in list(feats.values()):
         for x in v:
             if "/" not in x and not x.startswith("dep:"):
@@ -751,9 +756,16 @@ def prune(d, units, log, gone_names):
 RESULT = re.compile(r"^test (\S+) \.\.\. (ok|FAILED|ignored)")
 
 
+def midnight_met(began, ended):
+    """Whether a time from `began` to `ended` (Unix) is in 23:59 to 00:01 UTC."""
+    since = (began + 60) % 86400     # since the last 23:59
+    return since < 120 or since + (ended - began) >= 86400
+
+
 def run(d, log):
     """Run the tests that built: {name: (status, message)}; a crash reruns the
     rest one at a time."""
+    began = time.time()
     res, msgs = {}, {}
 
     def parse(out):
@@ -799,6 +811,18 @@ def run(d, log):
                 if n not in res:
                     res[n] = "FAILED"
                     msgs[n] = "timed out" if rc == "timeout" else f"crashed (exit {rc})"
+    again = [n for n in TIME_OF_DAY if res.get(n) == "FAILED"]
+    if again and midnight_met(began, time.time()):
+        while midnight_met(time.time(), time.time()):
+            time.sleep(1)
+        for n in again:
+            log.write(f"== {n} again, after midnight\n")
+            del res[n]
+            msgs.pop(n, None)
+            r = cargo(d, ["test", "--lib", "--", "--exact", n, "--color=never"], timeout=120)
+            log.write(r.stdout + r.stderr)
+            parse(r.stdout + r.stderr)
+            res.setdefault(n, "FAILED")
     return {n: (s, msgs.get(n, "")) for n, s in res.items()}
 
 

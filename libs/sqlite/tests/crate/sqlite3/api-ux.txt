@@ -19,14 +19,20 @@ ox-rusqlite	missing	functions::ConnectionRef	n/a: made only by `functions::Conte
 ox-rusqlite	missing	functions::Context::get_connection	n/a: `unsafe` in rusqlite
 ox-rusqlite	missing	functions::Context::get_pointer	n/a: `unsafe` in rusqlite
 ox-rusqlite	missing	impl Deref for ConnectionRef	n/a: what `ConnectionRef` is (above): made only by an `unsafe` function in rusqlite
+ox-rusqlite	missing	impl ToSql for (*mut c_void, &CStr)	n/a: the `pointer` feature's: a raw pointer passed through SQL values, read back only by `unsafe` functions in rusqlite
+ox-rusqlite	missing	impl ToSql for (Box<_>, &CStr)	n/a: the `pointer` feature's: a raw pointer passed through SQL values, read back only by `unsafe` functions in rusqlite
+ox-rusqlite	missing	impl ToSql for (Rc<_>, &CStr)	n/a: the `pointer` feature's: a raw pointer passed through SQL values, read back only by `unsafe` functions in rusqlite
 ox-rusqlite	missing	serialize::OwnedData::from_raw_nonnull	n/a: `unsafe` in rusqlite
 ox-rusqlite	missing	to_sqlite_error	n/a: `unsafe` in rusqlite
 ox-rusqlite	missing	trace::config_log	n/a: `unsafe` in rusqlite
 ox-rusqlite	missing	trace::log	n/a: writes to the log `trace::config_log` sets, `unsafe` in rusqlite and not here: nothing would read it
+ox-rusqlite	missing	types::Assign::assign_blob	n/a: `unsafe` in rusqlite
+ox-rusqlite	missing	types::Assign::assign_ptr	n/a: `unsafe` in rusqlite
+ox-rusqlite	missing	types::Assign::assign_raw_blob	n/a: `unsafe` in rusqlite
+ox-rusqlite	missing	types::Assign::assign_raw_text	n/a: `unsafe` in rusqlite
+ox-rusqlite	missing	types::Assign::assign_text	n/a: `unsafe` in rusqlite
+ox-rusqlite	missing	types::Assign::assign_text_slice	n/a: `unsafe` in rusqlite
 ox-rusqlite	missing	types::RawValue::get_pointer	n/a: `unsafe` in rusqlite
-ox-rusqlite	missing	types::ToSqlOutput::Pointer	n/a: the `pointer` feature's: a raw pointer, read back only by `unsafe` functions in rusqlite
-ox-rusqlite	missing	types::ToSqlOutput::from_rc	n/a: the `pointer` feature's: a raw pointer, read back only by `unsafe` functions in rusqlite
-ox-rusqlite	missing	types::ToSqlOutput::new_boxed	n/a: the `pointer` feature's: a raw pointer, read back only by `unsafe` functions in rusqlite
 ox-rusqlite	missing	types::Values::get_pointer	n/a: `unsafe` in rusqlite
 ox-rusqlite	missing	vtab::ConnectionRef	n/a: made only by `vtab::Context::get_connection`, `unsafe` in rusqlite: a second connection over the handle a callback holds
 ox-rusqlite	missing	vtab::Context::get_connection	n/a: `unsafe` in rusqlite

@@ -34,7 +34,7 @@ impl Drop for Folder {
 
 fn failure(e: &Error) -> (ErrorCode, i32, Option<&str>) {
     match e {
-        Error::SqliteFailure(e, m) => (e.code, e.extended_code, m.as_deref()),
+        Error::SqliteFailure(e, m) => (e.code, e.extended_code.get(), m.as_deref()),
         e => panic!("{e:?}"),
     }
 }
@@ -197,8 +197,60 @@ fn errors_say_what_rusqlites_say() {
     let mut c = memory();
     let e = c.serialize("nope").map(|_| ()).unwrap_err();
     assert_eq!(failure(&e), (ErrorCode::OutOfMemory, 7, Some("out of memory")));
-    let e = c.db_config(::ox_rusqlite::config::DbConfig::SQLITE_DBCONFIG_FP_DIGITS).unwrap_err();
-    assert_eq!(failure(&e), (ErrorCode::Unknown, 1, None));
+    // (a debug build's of SQLite)
+    let traced = ::ox_rusqlite::config::DbConfig::SQLITE_DBCONFIG_VDBE_TRACE;
+    for r in [c.db_config(traced), c.set_db_config(traced, true)] {
+        assert_eq!(failure(&r.unwrap_err()), (ErrorCode::Unknown, 1, None));
+    }
+}
+
+/// An error of `std::io` is one of the library's, with its text; one that
+/// wraps an error of this crate is that error.
+#[test]
+fn an_io_error_becomes_an_error() {
+    use std::io;
+    let converted = |e: io::Error| -> Error { (|| -> Result<(), Error> { Err(e)? })().unwrap_err() };
+    let e = converted(io::Error::other("boom"));
+    assert_eq!(failure(&e), (ErrorCode::SystemIoFailure, 10, Some("boom")));
+    let e = converted(io::ErrorKind::UnexpectedEof.into());
+    assert_eq!(failure(&e), (ErrorCode::SystemIoFailure, 10, Some("unexpected end of file")));
+    assert_eq!(converted(io::Error::other(Error::InvalidQuery)), Error::InvalidQuery);
+}
+
+/// `SQLITE_OK` is no error: a function that makes one panics, and that is the
+/// statement's error.
+#[test]
+fn an_error_has_a_code() {
+    use ::ox_rusqlite::ffi;
+    assert!(std::panic::catch_unwind(|| ffi::Error::new(ffi::SQLITE_OK)).is_err());
+    let c = memory();
+    c.create_scalar_function("ok", 0, Default::default(), |_| -> Result<i64, Error> {
+        Err(Error::SqliteFailure(ffi::Error::new(ffi::SQLITE_OK), None))
+    })
+    .unwrap();
+    assert_eq!(c.query_row("SELECT ok()", [], |_| Ok(())).unwrap_err().to_string(), "unwinding panic");
+    assert_eq!(c.query_row("SELECT 1", [], |r| r.get::<_, i64>(0)), Ok(1));
+}
+
+/// A function keeps data with its own arguments only: below 0 SQLite's
+/// functions keep theirs (its JSON's, at -429938).
+#[test]
+fn auxiliary_data_is_an_arguments() {
+    let c = memory();
+    c.create_scalar_function("put", 2, Default::default(), |x| x.set_aux(x.get(0)?, 5_i64).map(|v| *v)).unwrap();
+    c.create_scalar_function("got", 2, Default::default(), |x| x.get_aux::<i64>(x.get(0)?).map(|v| v.is_some())).unwrap();
+    c.create_scalar_function("made", 2, Default::default(), |x| {
+        x.get_or_create_aux(x.get(0)?, |v| v.as_i64()).map(|v: Arc<i64>| *v)
+    })
+    .unwrap();
+    for at in [-429_938, -1, i32::MIN, 2, i32::MAX] {
+        for f in ["put", "got", "made"] {
+            let sql = format!("SELECT {f}(?1, 1), json_extract('{{\"a\": 1}}', '$.a')");
+            let e = c.query_row(&sql, [at], |_| Ok(())).unwrap_err();
+            assert_eq!(e.to_string(), "unwinding panic", "{f} {at}");
+        }
+    }
+    assert_eq!(c.query_row("SELECT put(1, 1) + made(1, 2)", [], |r| r.get::<_, i64>(0)), Ok(7));
 }
 
 /// Where the journal of a database is now: on Linux, while the database is

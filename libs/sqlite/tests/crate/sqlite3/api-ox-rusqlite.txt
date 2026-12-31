@@ -24,7 +24,6 @@ enum ox_rusqlite::session::ConflictAction
 enum ox_rusqlite::session::ConflictType
 enum ox_rusqlite::trace::TraceEvent
 enum ox_rusqlite::types::FromSqlError
-enum ox_rusqlite::types::ToSqlOutput
 enum ox_rusqlite::types::Type
 enum ox_rusqlite::types::Value
 enum ox_rusqlite::types::ValueRef
@@ -41,7 +40,7 @@ field ox_rusqlite::Error::SqlInputError::sql: String
 field ox_rusqlite::backup::Progress::pagecount: i32
 field ox_rusqlite::backup::Progress::remaining: i32
 field ox_rusqlite::ffi::Error::code: ErrorCode
-field ox_rusqlite::ffi::Error::extended_code: i32
+field ox_rusqlite::ffi::Error::extended_code: NonZeroI32
 field ox_rusqlite::hooks::AuthAction::AlterTable::database_name: &str
 field ox_rusqlite::hooks::AuthAction::AlterTable::table_name: &str
 field ox_rusqlite::hooks::AuthAction::Analyze::table_name: &str
@@ -111,7 +110,7 @@ function ox_rusqlite::vtab::array::load_module(conn: &Connection) -> Result<()>
 function ox_rusqlite::vtab::csvtab::load_module(conn: &Connection) -> Result<()>
 function ox_rusqlite::vtab::dequote(s: &str) -> Cow<str>
 function ox_rusqlite::vtab::escape_double_quote(identifier: &str) -> Cow<str>
-function ox_rusqlite::vtab::parameter(c_slice: &[u8]) -> Result<(&str, Cow<str>)>
+function ox_rusqlite::vtab::parameter(arg: &str) -> Result<(&str, Cow<str>)>
 function ox_rusqlite::vtab::parse_boolean(s: &str) -> Option<bool>
 function ox_rusqlite::vtab::series::load_module(conn: &Connection) -> Result<()>
 impl impl AsRef<Statement> for Row
@@ -120,6 +119,9 @@ impl impl Binary for IndexFlags
 impl impl Binary for OpenFlags
 impl impl Binary for PrepFlags
 impl impl Binary for TraceEventCodes
+impl impl BindIndex for &CStr
+impl impl BindIndex for &str
+impl impl BindIndex for usize
 impl impl BitAnd for FunctionFlags
 impl impl BitAnd for IndexFlags
 impl impl BitAnd for OpenFlags
@@ -172,7 +174,6 @@ impl impl Clone for PrepFlags
 impl impl Clone for Progress
 impl impl Clone for StatementStatus
 impl impl Clone for StepResult
-impl impl Clone for ToSqlOutput
 impl impl Clone for TraceEventCodes
 impl impl Clone for TransactionBehavior
 impl impl Clone for TransactionOperation
@@ -255,7 +256,6 @@ impl impl Debug for SharedData
 impl impl Debug for Statement
 impl impl Debug for StatementStatus
 impl impl Debug for StepResult
-impl impl Debug for ToSqlOutput
 impl impl Debug for TraceEventCodes
 impl impl Debug for Transaction
 impl impl Debug for TransactionBehavior
@@ -335,67 +335,92 @@ impl impl Flags for TraceEventCodes
 impl impl From<&RawValue> for ValueRef
 impl impl From<&Value> for ValueRef
 impl impl From<&[u8]> for ValueRef
-impl impl From<&_> for ToSqlOutput
 impl impl From<&str> for ValueRef
 impl impl From<Error> for Error
 impl impl From<FromSqlError> for Error
-impl impl From<NonZero<i128>> for ToSqlOutput
-impl impl From<NonZero<i16>> for ToSqlOutput
-impl impl From<NonZero<i32>> for ToSqlOutput
-impl impl From<NonZero<i64>> for ToSqlOutput
-impl impl From<NonZero<i8>> for ToSqlOutput
-impl impl From<NonZero<isize>> for ToSqlOutput
-impl impl From<NonZero<u16>> for ToSqlOutput
-impl impl From<NonZero<u32>> for ToSqlOutput
-impl impl From<NonZero<u8>> for ToSqlOutput
 impl impl From<NulError> for Error
-impl impl From<Null> for ToSqlOutput
 impl impl From<Null> for Value
 impl impl From<Option<_>> for Value
 impl impl From<Option<_>> for ValueRef
 impl impl From<PreUpdateCase> for Action
-impl impl From<String> for ToSqlOutput
 impl impl From<String> for Value
 impl impl From<Utf8Error> for Error
 impl impl From<Utf8Error> for FromSqlError
-impl impl From<Uuid> for ToSqlOutput
 impl impl From<Uuid> for Value
-impl impl From<Vec<u8>> for ToSqlOutput
 impl impl From<Vec<u8>> for Value
-impl impl From<bool> for ToSqlOutput
 impl impl From<bool> for Value
-impl impl From<f32> for ToSqlOutput
 impl impl From<f32> for Value
-impl impl From<f64> for ToSqlOutput
 impl impl From<f64> for Value
-impl impl From<i128> for ToSqlOutput
 impl impl From<i128> for Value
-impl impl From<i16> for ToSqlOutput
 impl impl From<i16> for Value
 impl impl From<i32> for Action
 impl impl From<i32> for ConflictMode
 impl impl From<i32> for ConflictType
-impl impl From<i32> for ToSqlOutput
 impl impl From<i32> for Value
-impl impl From<i64> for ToSqlOutput
 impl impl From<i64> for Value
-impl impl From<i8> for ToSqlOutput
 impl impl From<i8> for Value
-impl impl From<isize> for ToSqlOutput
 impl impl From<isize> for Value
-impl impl From<u16> for ToSqlOutput
 impl impl From<u16> for Value
-impl impl From<u32> for ToSqlOutput
 impl impl From<u32> for Value
 impl impl From<u8> for IndexConstraintOp
-impl impl From<u8> for ToSqlOutput
 impl impl From<u8> for Value
 impl impl FromIterator<FunctionFlags> for FunctionFlags
 impl impl FromIterator<IndexFlags> for IndexFlags
 impl impl FromIterator<OpenFlags> for OpenFlags
 impl impl FromIterator<PrepFlags> for PrepFlags
 impl impl FromIterator<TraceEventCodes> for TraceEventCodes
+impl impl FromSql for Arc<[u8]>
+impl impl FromSql for Arc<str>
+impl impl FromSql for Box<[u8]>
+impl impl FromSql for Box<str>
+impl impl FromSql for Cow<_>
+impl impl FromSql for Date
+impl impl FromSql for DateTime
+impl impl FromSql for DateTime<FixedOffset>
+impl impl FromSql for DateTime<Local>
+impl impl FromSql for DateTime<Utc>
+impl impl FromSql for NaiveDate
+impl impl FromSql for NaiveDateTime
+impl impl FromSql for NaiveTime
+impl impl FromSql for NonZeroI128
+impl impl FromSql for NonZeroI16
+impl impl FromSql for NonZeroI32
+impl impl FromSql for NonZeroI64
+impl impl FromSql for NonZeroI8
+impl impl FromSql for NonZeroIsize
+impl impl FromSql for NonZeroU16
+impl impl FromSql for NonZeroU32
+impl impl FromSql for NonZeroU64
+impl impl FromSql for NonZeroU8
+impl impl FromSql for NonZeroUsize
+impl impl FromSql for OffsetDateTime
+impl impl FromSql for Option<_>
+impl impl FromSql for PrimitiveDateTime
+impl impl FromSql for Rc<[u8]>
+impl impl FromSql for Rc<str>
+impl impl FromSql for String
+impl impl FromSql for Time
+impl impl FromSql for Timestamp
+impl impl FromSql for Url
+impl impl FromSql for UtcDateTime
+impl impl FromSql for Uuid
 impl impl FromSql for Value
+impl impl FromSql for Vec<u8>
+impl impl FromSql for [u8; N]
+impl impl FromSql for bool
+impl impl FromSql for f32
+impl impl FromSql for f64
+impl impl FromSql for i128
+impl impl FromSql for i16
+impl impl FromSql for i32
+impl impl FromSql for i64
+impl impl FromSql for i8
+impl impl FromSql for isize
+impl impl FromSql for u16
+impl impl FromSql for u32
+impl impl FromSql for u64
+impl impl FromSql for u8
+impl impl FromSql for usize
 impl impl Hash for FunctionFlags
 impl impl Hash for IndexFlags
 impl impl Hash for OpenFlags
@@ -420,6 +445,9 @@ impl impl LowerHex for IndexFlags
 impl impl LowerHex for OpenFlags
 impl impl LowerHex for PrepFlags
 impl impl LowerHex for TraceEventCodes
+impl impl Name for &CStr
+impl impl Name for &String
+impl impl Name for &str
 impl impl Not for FunctionFlags
 impl impl Not for IndexFlags
 impl impl Not for OpenFlags
@@ -430,7 +458,124 @@ impl impl Octal for IndexFlags
 impl impl Octal for OpenFlags
 impl impl Octal for PrepFlags
 impl impl Octal for TraceEventCodes
+impl impl OptionalExtension<_> for Result<_>
+impl impl Params for &[&_; 10]
+impl impl Params for &[&_; 11]
+impl impl Params for &[&_; 12]
+impl impl Params for &[&_; 13]
+impl impl Params for &[&_; 14]
+impl impl Params for &[&_; 15]
+impl impl Params for &[&_; 16]
+impl impl Params for &[&_; 17]
+impl impl Params for &[&_; 18]
+impl impl Params for &[&_; 19]
+impl impl Params for &[&_; 1]
+impl impl Params for &[&_; 20]
+impl impl Params for &[&_; 21]
+impl impl Params for &[&_; 22]
+impl impl Params for &[&_; 23]
+impl impl Params for &[&_; 24]
+impl impl Params for &[&_; 25]
+impl impl Params for &[&_; 26]
+impl impl Params for &[&_; 27]
+impl impl Params for &[&_; 28]
+impl impl Params for &[&_; 29]
+impl impl Params for &[&_; 2]
+impl impl Params for &[&_; 30]
+impl impl Params for &[&_; 31]
+impl impl Params for &[&_; 32]
+impl impl Params for &[&_; 3]
+impl impl Params for &[&_; 4]
+impl impl Params for &[&_; 5]
+impl impl Params for &[&_; 6]
+impl impl Params for &[&_; 7]
+impl impl Params for &[&_; 8]
+impl impl Params for &[&_; 9]
+impl impl Params for &[&dyn ToSql]
+impl impl Params for &[(_, _); 10]
+impl impl Params for &[(_, _); 11]
+impl impl Params for &[(_, _); 12]
+impl impl Params for &[(_, _); 13]
+impl impl Params for &[(_, _); 14]
+impl impl Params for &[(_, _); 15]
+impl impl Params for &[(_, _); 16]
+impl impl Params for &[(_, _); 17]
+impl impl Params for &[(_, _); 18]
+impl impl Params for &[(_, _); 19]
+impl impl Params for &[(_, _); 1]
+impl impl Params for &[(_, _); 20]
+impl impl Params for &[(_, _); 21]
+impl impl Params for &[(_, _); 22]
+impl impl Params for &[(_, _); 23]
+impl impl Params for &[(_, _); 24]
+impl impl Params for &[(_, _); 25]
+impl impl Params for &[(_, _); 26]
+impl impl Params for &[(_, _); 27]
+impl impl Params for &[(_, _); 28]
+impl impl Params for &[(_, _); 29]
+impl impl Params for &[(_, _); 2]
+impl impl Params for &[(_, _); 30]
+impl impl Params for &[(_, _); 31]
+impl impl Params for &[(_, _); 32]
+impl impl Params for &[(_, _); 3]
+impl impl Params for &[(_, _); 4]
+impl impl Params for &[(_, _); 5]
+impl impl Params for &[(_, _); 6]
+impl impl Params for &[(_, _); 7]
+impl impl Params for &[(_, _); 8]
+impl impl Params for &[(_, _); 9]
+impl impl Params for &[(_, _)]
+impl impl Params for ()
+impl impl Params for (_)
+impl impl Params for (_, _)
+impl impl Params for (_, _, _)
+impl impl Params for (_, _, _, _)
+impl impl Params for (_, _, _, _, _)
+impl impl Params for (_, _, _, _, _, _)
+impl impl Params for (_, _, _, _, _, _, _)
+impl impl Params for (_, _, _, _, _, _, _, _)
+impl impl Params for (_, _, _, _, _, _, _, _, _)
+impl impl Params for (_, _, _, _, _, _, _, _, _, _)
+impl impl Params for (_, _, _, _, _, _, _, _, _, _, _)
+impl impl Params for (_, _, _, _, _, _, _, _, _, _, _, _)
+impl impl Params for (_, _, _, _, _, _, _, _, _, _, _, _, _)
+impl impl Params for (_, _, _, _, _, _, _, _, _, _, _, _, _, _)
+impl impl Params for (_, _, _, _, _, _, _, _, _, _, _, _, _, _, _)
+impl impl Params for (_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _)
 impl impl Params for ParamsFromIter<_>
+impl impl Params for [&dyn ToSql + Send + Sync; 0]
+impl impl Params for [_; 10]
+impl impl Params for [_; 11]
+impl impl Params for [_; 12]
+impl impl Params for [_; 13]
+impl impl Params for [_; 14]
+impl impl Params for [_; 15]
+impl impl Params for [_; 16]
+impl impl Params for [_; 17]
+impl impl Params for [_; 18]
+impl impl Params for [_; 19]
+impl impl Params for [_; 1]
+impl impl Params for [_; 20]
+impl impl Params for [_; 21]
+impl impl Params for [_; 22]
+impl impl Params for [_; 23]
+impl impl Params for [_; 24]
+impl impl Params for [_; 25]
+impl impl Params for [_; 26]
+impl impl Params for [_; 27]
+impl impl Params for [_; 28]
+impl impl Params for [_; 29]
+impl impl Params for [_; 2]
+impl impl Params for [_; 30]
+impl impl Params for [_; 31]
+impl impl Params for [_; 32]
+impl impl Params for [_; 3]
+impl impl Params for [_; 4]
+impl impl Params for [_; 5]
+impl impl Params for [_; 6]
+impl impl Params for [_; 7]
+impl impl Params for [_; 8]
+impl impl Params for [_; 9]
 impl impl PartialEq for Action
 impl impl PartialEq for AuthAction
 impl impl PartialEq for AuthContext
@@ -451,7 +596,6 @@ impl impl PartialEq for OpenFlags
 impl impl PartialEq for PrepFlags
 impl impl PartialEq for StatementStatus
 impl impl PartialEq for StepResult
-impl impl PartialEq for ToSqlOutput
 impl impl PartialEq for TraceEventCodes
 impl impl PartialEq for TransactionBehavior
 impl impl PartialEq for TransactionOperation
@@ -467,6 +611,8 @@ impl impl PublicFlags for OpenFlags
 impl impl PublicFlags for PrepFlags
 impl impl PublicFlags for TraceEventCodes
 impl impl Read for Blob
+impl impl RowIndex for &str
+impl impl RowIndex for usize
 impl impl Seek for Blob
 impl impl Send for Action
 impl impl Send for AuthAction
@@ -530,6 +676,8 @@ impl impl Send for ValueIter
 impl impl Send for ValueRef
 impl impl Send for Wal
 impl impl Send for ZeroBlob
+impl impl SqlFnOutput for (_, SubType)
+impl impl SqlFnOutput for _
 impl impl Sub for FunctionFlags
 impl impl Sub for IndexFlags
 impl impl Sub for OpenFlags
@@ -594,12 +742,65 @@ impl impl Sync for Value
 impl impl Sync for ValueIter
 impl impl Sync for ValueRef
 impl impl Sync for ZeroBlob
+impl impl ToSql for &CStr
+impl impl ToSql for &_
+impl impl ToSql for Arc<_>
+impl impl ToSql for Array
+impl impl ToSql for Box<_>
+impl impl ToSql for CString
+impl impl ToSql for Cow<_>
+impl impl ToSql for Date
+impl impl ToSql for DateTime
+impl impl ToSql for DateTime<FixedOffset>
+impl impl ToSql for DateTime<Local>
+impl impl ToSql for DateTime<Utc>
+impl impl ToSql for NaiveDate
+impl impl ToSql for NaiveDateTime
+impl impl ToSql for NaiveTime
+impl impl ToSql for NonZeroI128
+impl impl ToSql for NonZeroI16
+impl impl ToSql for NonZeroI32
+impl impl ToSql for NonZeroI64
+impl impl ToSql for NonZeroI8
+impl impl ToSql for NonZeroIsize
+impl impl ToSql for NonZeroU16
+impl impl ToSql for NonZeroU32
+impl impl ToSql for NonZeroU64
+impl impl ToSql for NonZeroU8
+impl impl ToSql for NonZeroUsize
 impl impl ToSql for Null
+impl impl ToSql for OffsetDateTime
+impl impl ToSql for Option<_>
+impl impl ToSql for PrimitiveDateTime
+impl impl ToSql for Rc<_>
 impl impl ToSql for SqlFnArg
-impl impl ToSql for ToSqlOutput
+impl impl ToSql for String
+impl impl ToSql for Time
+impl impl ToSql for Timestamp
+impl impl ToSql for Url
+impl impl ToSql for UtcDateTime
+impl impl ToSql for Uuid
 impl impl ToSql for Value
 impl impl ToSql for ValueRef
+impl impl ToSql for Vec<u8>
 impl impl ToSql for ZeroBlob
+impl impl ToSql for [u8; N]
+impl impl ToSql for [u8]
+impl impl ToSql for bool
+impl impl ToSql for f32
+impl impl ToSql for f64
+impl impl ToSql for i128
+impl impl ToSql for i16
+impl impl ToSql for i32
+impl impl ToSql for i64
+impl impl ToSql for i8
+impl impl ToSql for isize
+impl impl ToSql for str
+impl impl ToSql for u16
+impl impl ToSql for u32
+impl impl ToSql for u64
+impl impl ToSql for u8
+impl impl ToSql for usize
 impl impl TryFrom<&Row> for ()
 impl impl TryFrom<&Row> for (_)
 impl impl TryFrom<&Row> for (_, _)
@@ -966,6 +1167,16 @@ method ox_rusqlite::trace::TraceEventCodes::set(self: &mut Self, other: Self, va
 method ox_rusqlite::trace::TraceEventCodes::symmetric_difference(self: Self, other: Self) -> Self
 method ox_rusqlite::trace::TraceEventCodes::toggle(self: &mut Self, other: Self)
 method ox_rusqlite::trace::TraceEventCodes::union(self: Self, other: Self) -> Self
+method ox_rusqlite::types::Assign::assign_arg(self: Self, idx: usize) -> Result<()>
+method ox_rusqlite::types::Assign::assign_empty_text(self: Self) -> Result<()>
+method ox_rusqlite::types::Assign::assign_int(self: Self, i: i64) -> Result<()>
+method ox_rusqlite::types::Assign::assign_null(self: Self) -> Result<()>
+method ox_rusqlite::types::Assign::assign_real(self: Self, r: f64) -> Result<()>
+method ox_rusqlite::types::Assign::assign_transient_blob<T>(self: Self, b: T) -> Result<()>
+method ox_rusqlite::types::Assign::assign_transient_text<T>(self: Self, s: T) -> Result<()>
+method ox_rusqlite::types::Assign::assign_zeroblob(self: Self, len: u64) -> Result<()>
+method ox_rusqlite::types::Assign::decode_result(self: Self, code: c_int) -> Result<()>
+method ox_rusqlite::types::Assign::write_text<F>(self: Self, cb: F) -> Result<()>
 method ox_rusqlite::types::FromSqlError::other<E>(error: E) -> Self
 method ox_rusqlite::types::RawValue::data_type(self: &Self) -> Type
 method ox_rusqlite::types::RawValue::get<T>(self: &Self, idx: usize) -> Result<T>
@@ -989,7 +1200,7 @@ method ox_rusqlite::types::Values::get_subtype(self: &Self, idx: usize) -> c_uin
 method ox_rusqlite::types::Values::is_empty(self: &Self) -> bool
 method ox_rusqlite::types::Values::iter(self: &Self) -> ValueIter
 method ox_rusqlite::types::Values::len(self: &Self) -> usize
-method ox_rusqlite::vtab::Context::no_change(self: &mut Self) -> bool
+method ox_rusqlite::vtab::Context::no_change(self: &Self) -> bool
 method ox_rusqlite::vtab::Context::set_result<T>(self: &mut Self, value: T) -> Result<()>
 method ox_rusqlite::vtab::Filters::in_values(self: &Self, idx: usize) -> Result<InValues>
 method ox_rusqlite::vtab::IndexConstraint::column(self: &Self) -> c_int
@@ -1037,7 +1248,7 @@ method ox_rusqlite::vtab::IndexInfo::set_estimated_rows(self: &mut Self, estimat
 method ox_rusqlite::vtab::IndexInfo::set_idx_cstr(self: &mut Self, idx_str: &CStr)
 method ox_rusqlite::vtab::IndexInfo::set_idx_flags(self: &mut Self, flags: IndexFlags)
 method ox_rusqlite::vtab::IndexInfo::set_idx_num(self: &mut Self, idx_num: c_int)
-method ox_rusqlite::vtab::IndexInfo::set_idx_str(self: &mut Self, idx_str: &str)
+method ox_rusqlite::vtab::IndexInfo::set_idx_str(self: &mut Self, idx_str: &str) -> Result<()>
 method ox_rusqlite::vtab::IndexInfo::set_in_constraint(self: &mut Self, constraint_idx: usize, filter_all: bool) -> Result<bool>
 method ox_rusqlite::vtab::IndexInfo::set_order_by_consumed(self: &mut Self, order_by_consumed: bool)
 method ox_rusqlite::vtab::Inserts::on_conflict(self: &Self) -> ConflictMode
@@ -1118,6 +1329,7 @@ struct ox_rusqlite::session::Session
 struct ox_rusqlite::trace::ConnRef
 struct ox_rusqlite::trace::StmtRef
 struct ox_rusqlite::trace::TraceEventCodes
+struct ox_rusqlite::types::Assign
 struct ox_rusqlite::types::Null
 struct ox_rusqlite::types::RawValue
 struct ox_rusqlite::types::ValueIter
@@ -1143,17 +1355,20 @@ trait item ox_rusqlite::BindIndex::idx(self: &Self, stmt: &Statement) -> Result<
 trait item ox_rusqlite::Name::as_cstr(self: &Self) -> Result<Cow<CStr>>
 trait item ox_rusqlite::OptionalExtension::optional(self: Self) -> Result<Option<T>>
 trait item ox_rusqlite::RowIndex::idx(self: &Self, stmt: &Statement) -> Result<usize>
-trait item ox_rusqlite::ToSql::to_sql(self: &Self) -> Result<ToSqlOutput>
+trait item ox_rusqlite::ToSql::into_sql(self: Self, a: Assign) -> Result<()>
+trait item ox_rusqlite::ToSql::to_sql(self: &Self, a: Assign) -> Result<()>
 trait item ox_rusqlite::functions::Aggregate::finalize(self: &Self, ctx: &mut Context, acc: Option<A>) -> Result<T>
 trait item ox_rusqlite::functions::Aggregate::init(self: &Self, ctx: &mut Context) -> Result<A>
 trait item ox_rusqlite::functions::Aggregate::step(self: &Self, ctx: &mut Context, acc: &mut A) -> Result<()>
-trait item ox_rusqlite::functions::SqlFnOutput::to_sql(self: &Self) -> Result<(ToSqlOutput, SubType)>
+trait item ox_rusqlite::functions::SqlFnOutput::into_sql(self: Self, a: Assign) -> Result<SubType>
+trait item ox_rusqlite::functions::SqlFnOutput::to_sql(self: &Self, a: Assign) -> Result<SubType>
 trait item ox_rusqlite::functions::WindowAggregate::inverse(self: &Self, ctx: &mut Context, acc: &mut A) -> Result<()>
 trait item ox_rusqlite::functions::WindowAggregate::value(self: &Self, acc: Option<&mut A>) -> Result<T>
 trait item ox_rusqlite::types::FromSql::column_result(value: ValueRef) -> FromSqlResult<Self>
-trait item ox_rusqlite::types::ToSql::to_sql(self: &Self) -> Result<ToSqlOutput>
+trait item ox_rusqlite::types::ToSql::into_sql(self: Self, a: Assign) -> Result<()>
+trait item ox_rusqlite::types::ToSql::to_sql(self: &Self, a: Assign) -> Result<()>
 trait item ox_rusqlite::vtab::CreateVTab::KIND: VTabKind
-trait item ox_rusqlite::vtab::CreateVTab::create(db: &mut VTabConnection, aux: Option<&<Self>::Aux>, module_name: &[u8], database_name: &[u8], table_name: &[u8], args: &[&[u8]]) -> Result<(Cow<CStr>, Self)>
+trait item ox_rusqlite::vtab::CreateVTab::create(db: &mut VTabConnection, aux: Option<&<Self>::Aux>, module_name: &str, database_name: &str, table_name: &str, args: &[&str]) -> Result<(Cow<CStr>, Self)>
 trait item ox_rusqlite::vtab::CreateVTab::destroy(self: &Self) -> Result<()>
 trait item ox_rusqlite::vtab::TransactionVTab::begin(self: &mut Self) -> Result<()>
 trait item ox_rusqlite::vtab::TransactionVTab::commit(self: &mut Self) -> Result<()>
@@ -1165,11 +1380,11 @@ trait item ox_rusqlite::vtab::UpdateVTab::update(self: &mut Self, args: &Updates
 trait item ox_rusqlite::vtab::VTab::Aux
 trait item ox_rusqlite::vtab::VTab::Cursor
 trait item ox_rusqlite::vtab::VTab::best_index(self: &Self, info: &mut IndexInfo) -> Result<bool>
-trait item ox_rusqlite::vtab::VTab::connect(db: &mut VTabConnection, aux: Option<&<Self>::Aux>, module_name: &[u8], database_name: &[u8], table_name: &[u8], args: &[&[u8]]) -> Result<(Cow<CStr>, Self)>
-trait item ox_rusqlite::vtab::VTab::open(self: &mut Self) -> Result<<Self>::Cursor>
+trait item ox_rusqlite::vtab::VTab::connect(db: &mut VTabConnection, aux: Option<&<Self>::Aux>, module_name: &str, database_name: &str, table_name: &str, args: &[&str]) -> Result<(Cow<CStr>, Self)>
+trait item ox_rusqlite::vtab::VTab::open(self: &Self) -> Result<<Self>::Cursor>
 trait item ox_rusqlite::vtab::VTabCursor::column(self: &Self, ctx: &mut Context, i: c_int) -> Result<()>
 trait item ox_rusqlite::vtab::VTabCursor::eof(self: &Self) -> bool
-trait item ox_rusqlite::vtab::VTabCursor::filter(self: &mut Self, idx_num: c_int, idx_str: Option<&str>, args: &Filters) -> Result<()>
+trait item ox_rusqlite::vtab::VTabCursor::filter(self: &mut Self, idx_num: c_int, idx_str: Option<&CStr>, args: &Filters) -> Result<()>
 trait item ox_rusqlite::vtab::VTabCursor::next(self: &mut Self) -> Result<()>
 trait item ox_rusqlite::vtab::VTabCursor::rowid(self: &Self) -> Result<i64>
 trait ox_rusqlite::BindIndex
@@ -1215,6 +1430,7 @@ variant ox_rusqlite::Error::InvalidQuery
 variant ox_rusqlite::Error::ModuleError
 variant ox_rusqlite::Error::MultipleStatement
 variant ox_rusqlite::Error::NulError
+variant ox_rusqlite::Error::PointerMustBePassedByValue
 variant ox_rusqlite::Error::QueryReturnedMoreThanOneRow
 variant ox_rusqlite::Error::QueryReturnedNoRows
 variant ox_rusqlite::Error::SqlInputError
@@ -1290,7 +1506,6 @@ variant ox_rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER
 variant ox_rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG
 variant ox_rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER
 variant ox_rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_VIEW
-variant ox_rusqlite::config::DbConfig::SQLITE_DBCONFIG_FP_DIGITS
 variant ox_rusqlite::config::DbConfig::SQLITE_DBCONFIG_LEGACY_ALTER_TABLE
 variant ox_rusqlite::config::DbConfig::SQLITE_DBCONFIG_LEGACY_FILE_FORMAT
 variant ox_rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE
@@ -1299,6 +1514,7 @@ variant ox_rusqlite::config::DbConfig::SQLITE_DBCONFIG_REVERSE_SCANORDER
 variant ox_rusqlite::config::DbConfig::SQLITE_DBCONFIG_STMT_SCANSTATUS
 variant ox_rusqlite::config::DbConfig::SQLITE_DBCONFIG_TRIGGER_EQP
 variant ox_rusqlite::config::DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA
+variant ox_rusqlite::config::DbConfig::SQLITE_DBCONFIG_VDBE_TRACE
 variant ox_rusqlite::config::DbConfig::SQLITE_DBCONFIG_WRITABLE_SCHEMA
 variant ox_rusqlite::ffi::ErrorCode::ApiMisuse
 variant ox_rusqlite::ffi::ErrorCode::AuthorizationForStatementDenied
@@ -1376,6 +1592,7 @@ variant ox_rusqlite::hooks::TransactionOperation::Unknown
 variant ox_rusqlite::limits::Limit::SQLITE_LIMIT_ATTACHED
 variant ox_rusqlite::limits::Limit::SQLITE_LIMIT_COLUMN
 variant ox_rusqlite::limits::Limit::SQLITE_LIMIT_COMPOUND_SELECT
+variant ox_rusqlite::limits::Limit::SQLITE_LIMIT_CTES
 variant ox_rusqlite::limits::Limit::SQLITE_LIMIT_EXPR_DEPTH
 variant ox_rusqlite::limits::Limit::SQLITE_LIMIT_FUNCTION_ARG
 variant ox_rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH
@@ -1408,10 +1625,6 @@ variant ox_rusqlite::types::FromSqlError::InvalidType
 variant ox_rusqlite::types::FromSqlError::Other
 variant ox_rusqlite::types::FromSqlError::OutOfRange
 variant ox_rusqlite::types::FromSqlError::Utf8Error
-variant ox_rusqlite::types::ToSqlOutput::Arg
-variant ox_rusqlite::types::ToSqlOutput::Borrowed
-variant ox_rusqlite::types::ToSqlOutput::Owned
-variant ox_rusqlite::types::ToSqlOutput::ZeroBlob
 variant ox_rusqlite::types::Type::Blob
 variant ox_rusqlite::types::Type::Integer
 variant ox_rusqlite::types::Type::Null

@@ -59,6 +59,10 @@ fn progress(mut db: Connection) -> Result<()> {
     )
 }
 
+fn fails(message: Option<&str>) -> Result<()> {
+    Err(Error::SqliteFailure(::ox_rusqlite::ffi::Error::new(2067), message.map(str::to_owned)))
+}
+
 fn refuse(_: Connection) -> Result<()> {
     Err(Error::ModuleError("not today".into()))
 }
@@ -82,6 +86,32 @@ fn automatic_extensions() -> Result<()> {
     let e = Connection::open_in_memory().unwrap_err();
     assert_eq!(e.to_string(), "automatic extension loading failed: not today");
     assert_eq!(e.sqlite_extended_error_code(), Some(1));
+    reset_auto_extension();
+    Connection::open_in_memory()?;
+    Ok(())
+}
+
+/// The text of an extension's error, as in rusqlite 0.44
+/// (`init_auto_extension` in src/auto_extension.rs with `to_sqlite_error` in
+/// src/error.rs): with a NUL it is lost, as an empty one or none is empty; its
+/// code stays.
+#[test]
+fn the_text_of_an_extensions_error() -> Result<()> {
+    let _one = list();
+    let all: [(AutoExtension, i32, &str); 5] = [
+        (|_| fails(Some("plain")), 2067, "plain"),
+        (|_| fails(Some("")), 2067, ""),
+        (|_| fails(Some("a\0b")), 2067, ""),
+        (|_| fails(None), 2067, ""),
+        (|_| Err(Error::ModuleError("a\0b".into())), 1, ""),
+    ];
+    for (ax, code, text) in all {
+        reset_auto_extension();
+        register_auto_extension(ax)?;
+        let e = Connection::open_in_memory().unwrap_err();
+        assert_eq!(e.to_string(), format!("automatic extension loading failed: {text}"));
+        assert_eq!(e.sqlite_extended_error_code(), Some(code));
+    }
     reset_auto_extension();
     Connection::open_in_memory()?;
     Ok(())

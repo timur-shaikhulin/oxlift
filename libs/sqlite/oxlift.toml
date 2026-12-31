@@ -15,4 +15,4 @@ oxlift = ""
 gates  = ""
 
 [crates]
-version = "0.1.0"      # written into each Cargo.toml by the translator
+version = "0.2.0"      # written into each Cargo.toml by the translator

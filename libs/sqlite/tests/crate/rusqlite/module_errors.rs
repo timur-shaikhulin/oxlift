@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 use std::sync::{Arc, Mutex};
 
 use ::ox_rusqlite::types::ValueRef;
@@ -24,8 +24,8 @@ fn fail<T>(code: i32) -> Result<T> {
 
 impl VTab for Odd {
     type Aux = bool;
-    type Cursor = Rows;
-    fn connect(db: &mut VTabConnection<'_>, aux: Option<&bool>, _: &[u8], _: &[u8], _: &[u8], _: &[&[u8]]) -> Result<(Cow<'static, CStr>, Odd)> {
+    type Cursor<'a> = Rows;
+    fn connect(db: &mut VTabConnection<'_>, aux: Option<&bool>, _: &str, _: &str, _: &str, _: &[&str]) -> Result<(Cow<'static, CStr>, Odd)> {
         if aux == Some(&true) {
             db.config(VTabConfig::ConstraintSupport)?;
         }
@@ -35,7 +35,7 @@ impl VTab for Odd {
     fn best_index(&self, _: &mut IndexInfo) -> Result<bool> {
         Ok(true)
     }
-    fn open(&mut self) -> Result<Rows> {
+    fn open(&self) -> Result<Rows> {
         Ok(Rows(1))
     }
 }
@@ -56,7 +56,7 @@ impl UpdateVTab for Odd {
     }
 }
 impl VTabCursor for Rows {
-    fn filter(&mut self, _: i32, _: Option<&str>, _: &Filters<'_>) -> Result<()> {
+    fn filter(&mut self, _: i32, _: Option<&CStr>, _: &Filters<'_>) -> Result<()> {
         self.0 = 1;
         Ok(())
     }
@@ -95,7 +95,7 @@ fn table(supports: bool) -> Result<Connection> {
 
 fn code(e: &Error) -> (i32, &str) {
     match e {
-        Error::SqliteFailure(e, m) => (e.extended_code, m.as_deref().unwrap_or_default()),
+        Error::SqliteFailure(e, m) => (e.extended_code.get(), m.as_deref().unwrap_or_default()),
         e => panic!("{e:?}"),
     }
 }
@@ -152,20 +152,19 @@ fn cursors_end_each_for_itself() -> Result<()> {
 /// and whose `filter` notes what it gets.
 struct Planned(Plan);
 #[derive(Clone)]
-struct Plan(fn(&mut IndexInfo), Arc<Mutex<Vec<Option<String>>>>);
+struct Plan(fn(&mut IndexInfo) -> Result<()>, Arc<Mutex<Vec<Option<CString>>>>);
 struct Noted(Plan);
 
 impl VTab for Planned {
     type Aux = Plan;
-    type Cursor = Noted;
-    fn connect(_: &mut VTabConnection<'_>, aux: Option<&Plan>, _: &[u8], _: &[u8], _: &[u8], _: &[&[u8]]) -> Result<(Cow<'static, CStr>, Planned)> {
+    type Cursor<'a> = Noted;
+    fn connect(_: &mut VTabConnection<'_>, aux: Option<&Plan>, _: &str, _: &str, _: &str, _: &[&str]) -> Result<(Cow<'static, CStr>, Planned)> {
         Ok((c"CREATE TABLE x(a)".into(), Planned(aux.expect("the plan").clone())))
     }
     fn best_index(&self, info: &mut IndexInfo) -> Result<bool> {
-        (self.0.0)(info);
-        Ok(true)
+        (self.0.0)(info).map(|()| true)
     }
-    fn open(&mut self) -> Result<Noted> {
+    fn open(&self) -> Result<Noted> {
         Ok(Noted(self.0.clone()))
     }
 }
@@ -173,8 +172,8 @@ impl CreateVTab for Planned {
     const KIND: VTabKind = VTabKind::Default;
 }
 impl VTabCursor for Noted {
-    fn filter(&mut self, _: i32, idx_str: Option<&str>, _: &Filters<'_>) -> Result<()> {
-        self.0.1.lock().unwrap().push(idx_str.map(str::to_owned));
+    fn filter(&mut self, _: i32, idx_str: Option<&CStr>, _: &Filters<'_>) -> Result<()> {
+        self.0.1.lock().unwrap().push(idx_str.map(CStr::to_owned));
         Ok(())
     }
     fn next(&mut self) -> Result<()> {
@@ -191,40 +190,76 @@ impl VTabCursor for Noted {
     }
 }
 
-/// The plan's text as `filter` gets it, as in rusqlite 0.43: an empty one is a
-/// text, a NUL becomes a sign. What is not UTF-8 is not lost (rusqlite gives
-/// it as a `str` that is not valid).
+/// The plan's text as `filter` gets it, as in rusqlite 0.44
+/// (`IndexInfo::set_idx_str` in src/vtab/mod.rs, `alloc` in
+/// src/util/sqlite3_str.rs): an empty one is none, one with a NUL is an error
+/// that leaves the text of `set_idx_cstr`, but none of its own. That of
+/// `set_idx_cstr` comes as it is.
 #[test]
 fn the_text_of_a_plan() -> Result<()> {
-    let texts: [(fn(&mut IndexInfo), Option<&str>); 6] = [
-        (|_| {}, None),
-        (|i| i.set_idx_str("plain"), Some("plain")),
-        (|i| i.set_idx_str(""), Some("")),
-        (|i| i.set_idx_str("a\0b"), Some("a␀b")),
-        (|i| i.set_idx_cstr(c""), Some("")),
-        (|i| i.set_idx_cstr(c"x\xffy"), Some("x\u{fffd}y")),
-    ];
-    for (set, expected) in texts {
+    const NUL: &str = "data provided contains an interior nul byte at pos 1";
+    fn refused(i: &mut IndexInfo) -> Result<()> {
+        assert_eq!(code(&i.set_idx_str("a\0b").unwrap_err()), (ffi::SQLITE_MISUSE, NUL));
+        Ok(())
+    }
+    let run = |set: fn(&mut IndexInfo) -> Result<()>| -> Result<_> {
         let noted = Arc::new(Mutex::new(Vec::new()));
         let c = Connection::open_in_memory()?;
         c.create_module(c"planned", const { &Module::<Planned>::read_only_module() }, Some(Plan(set, noted.clone())))?;
-        c.execute_batch("CREATE VIRTUAL TABLE v USING planned; SELECT a FROM v")?;
-        assert_eq!(*noted.lock().unwrap(), [expected.map(str::to_owned)]);
+        let r = c.execute_batch("CREATE VIRTUAL TABLE v USING planned; SELECT a FROM v");
+        assert_eq!(c.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))?, 1);
+        let noted = std::mem::take(&mut *noted.lock().unwrap());
+        r.map(|()| noted)
+    };
+    type Set = fn(&mut IndexInfo) -> Result<()>;
+    let texts: [(Set, Option<&CStr>); 9] = [
+        (|_| Ok(()), None),
+        (|i| i.set_idx_str("plain"), Some(c"plain")),
+        (|i| i.set_idx_str(""), None),
+        (|i| i.set_idx_str("first").and_then(|()| i.set_idx_str("")), None),
+        (|i| i.set_idx_str("first").and_then(|()| refused(i)), None),
+        (|i| Ok(i.set_idx_cstr(c"")), Some(c"")),
+        (|i| Ok(i.set_idx_cstr(c"x\xffy")), Some(c"x\xffy")),
+        (
+            |i| {
+                i.set_idx_cstr(c"first");
+                refused(i)
+            },
+            Some(c"first"),
+        ),
+        (
+            |i| {
+                i.set_idx_cstr(c"first");
+                i.set_idx_str("second")
+            },
+            Some(c"second"),
+        ),
+    ];
+    for (n, (set, expected)) in texts.into_iter().enumerate() {
+        assert_eq!(run(set)?, [expected.map(CStr::to_owned)], "text {n}");
     }
+    // (the error of `best_index`, a plain one with this text)
+    assert_eq!(code(&run(|i| i.set_idx_str("a\0b")).unwrap_err()), (1, NUL));
     Ok(())
 }
 
 /// A table whose method of this name fails with this text.
 struct Fails(&'static str, &'static str);
+/// (or with an error that has no code)
+const NO_CODE: &str = "no code";
 impl Fails {
     fn at(&self, method: &str) -> Result<()> {
-        if self.0 == method { Err(Error::ModuleError(self.1.to_owned())) } else { Ok(()) }
+        match self.1 {
+            _ if self.0 != method => Ok(()),
+            NO_CODE => fail(ffi::SQLITE_OK),
+            text => Err(Error::ModuleError(text.to_owned())),
+        }
     }
 }
 impl VTab for Fails {
     type Aux = (&'static str, &'static str);
-    type Cursor = Fails;
-    fn connect(_: &mut VTabConnection<'_>, aux: Option<&Self::Aux>, _: &[u8], _: &[u8], _: &[u8], _: &[&[u8]]) -> Result<(Cow<'static, CStr>, Fails)> {
+    type Cursor<'a> = Fails;
+    fn connect(_: &mut VTabConnection<'_>, aux: Option<&Self::Aux>, _: &str, _: &str, _: &str, _: &[&str]) -> Result<(Cow<'static, CStr>, Fails)> {
         let &(method, text) = aux.expect("the method and the text");
         let t = Fails(method, text);
         t.at("connect")?;
@@ -233,7 +268,7 @@ impl VTab for Fails {
     fn best_index(&self, _: &mut IndexInfo) -> Result<bool> {
         self.at("best_index").map(|()| true)
     }
-    fn open(&mut self) -> Result<Fails> {
+    fn open(&self) -> Result<Fails> {
         self.at("open").map(|()| Fails(self.0, self.1))
     }
 }
@@ -241,7 +276,7 @@ impl CreateVTab for Fails {
     const KIND: VTabKind = VTabKind::Default;
 }
 impl VTabCursor for Fails {
-    fn filter(&mut self, _: i32, _: Option<&str>, _: &Filters<'_>) -> Result<()> {
+    fn filter(&mut self, _: i32, _: Option<&CStr>, _: &Filters<'_>) -> Result<()> {
         self.at("filter")
     }
     fn next(&mut self) -> Result<()> {
@@ -258,17 +293,53 @@ impl VTabCursor for Fails {
     }
 }
 
-/// The text of a method's error, as in rusqlite 0.43: an empty one stays
-/// empty, a NUL becomes a sign (but a column's text with one is dropped).
+/// The text of a method's error, as in rusqlite 0.44 (`to_sqlite_error` in
+/// src/error.rs, `set_err_msg` in src/vtab/mod.rs): one that is empty or has a
+/// NUL is none, and SQLite gives its own; a column's empty one stays.
 #[test]
 fn the_text_of_an_error() -> Result<()> {
     for method in ["connect", "best_index", "open", "filter", "next", "column"] {
-        for (text, expected) in [("plain", "plain"), ("", ""), ("a\0b", if method == "column" { "SQL logic error" } else { "a␀b" })] {
+        let own = if method == "connect" { "vtable constructor failed: v" } else { "SQL logic error" };
+        for (text, expected) in [("plain", "plain"), ("", if method == "column" { "" } else { own }), ("a\0b", own)] {
             let c = Connection::open_in_memory()?;
             c.create_module(c"fails", const { &Module::<Fails>::read_only_module() }, Some((method, text)))?;
             let e = c.execute_batch("CREATE VIRTUAL TABLE v USING fails; SELECT sum(a) FROM v").unwrap_err();
             assert_eq!(code(&e), (1, expected), "{method} {text:?}");
         }
+    }
+    Ok(())
+}
+
+/// A constructor's text that the connection does not take
+/// (`SQLITE_LIMIT_LENGTH`, which counts its NUL) is none either, as in
+/// rusqlite 0.44 (`alloc` in src/util/sqlite3_str.rs, given the connection).
+#[cfg(feature = "limits")]
+#[test]
+fn the_text_of_an_error_over_the_limit() -> Result<()> {
+    let text: &'static str = "long".repeat(100).leak();
+    for (limit, expected) in [(401, text), (400, "vtable constructor failed: v")] {
+        let c = Connection::open_in_memory()?;
+        c.set_limit(::ox_rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, limit)?;
+        c.create_module(c"fails", const { &Module::<Fails>::read_only_module() }, Some(("connect", text)))?;
+        let e = c.execute_batch("CREATE VIRTUAL TABLE v USING fails").unwrap_err();
+        assert_eq!(code(&e), (1, expected), "limit {limit}");
+    }
+    Ok(())
+}
+
+/// An error whose code says that there is none cannot be made: the method
+/// panics, which is the statement's error, and SQLite goes on with no table or
+/// cursor it was not given.
+#[test]
+fn an_error_without_a_code() -> Result<()> {
+    for method in ["connect", "best_index", "open", "filter", "next", "column"] {
+        let c = Connection::open_in_memory()?;
+        c.create_module(c"fails", const { &Module::<Fails>::read_only_module() }, Some((method, NO_CODE)))?;
+        for _ in 0..2 {
+            let e = c.execute_batch("CREATE VIRTUAL TABLE IF NOT EXISTS v USING fails; SELECT sum(a) FROM v").unwrap_err();
+            assert_eq!(code(&e), (1, "unwinding panic"), "{method}");
+        }
+        assert_eq!(c.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))?, 1);
     }
     Ok(())
 }

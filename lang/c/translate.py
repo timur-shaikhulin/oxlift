@@ -779,8 +779,8 @@ def cargo(e, out, name, src, rs, c_objs, a, l2):
                 '    all(target_arch = "x86_64", target_os = "windows"),\n'
                 '    all(target_arch = "aarch64", target_os = "windows"),\n'
                 ")))]\n"
-                'compile_error!("this crate is a translation of C made for x86_64-unknown-linux-gnu '
-                '(LP64 little-endian guest ABI); it cannot be built for another target");\n\n'
+                'compile_error!("this crate is a translation of C that builds for Linux (x86-64 and ARM64, glibc or musl), '
+                'macOS on ARM64, and Windows (x86-64 and ARM64); it cannot be built for another target");\n\n'
             )
         else:
             guard = (f"// Translated for {target}: that target's type sizes, record layouts and\n"

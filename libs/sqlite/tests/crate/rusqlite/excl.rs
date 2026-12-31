@@ -225,7 +225,7 @@ fn beside(path: &Path, suffix: &str) -> PathBuf {
 
 /// The library's result code of an error (0: none).
 fn code<T>(r: Result<T>) -> i32 {
-    r.err().map_or(0, |e| e.sqlite_error().map_or(-1, |e| e.extended_code))
+    r.err().map_or(0, |e| e.sqlite_error().map_or(-1, |e| e.extended_code.get()))
 }
 
 #[test]
@@ -2068,7 +2068,7 @@ fn a_second_name_does_not_damage_the_file() -> Result<()> {
     c.execute_batch("CREATE TABLE t(v); INSERT INTO t VALUES (1)")?;
     std::fs::hard_link(&one, &two).unwrap();
     let r = c.execute("ATTACH ? AS x", [two.to_str()]);
-    assert_eq!(r.unwrap_err().sqlite_error().map(|e| e.extended_code), Some(14));
+    assert_eq!(r.unwrap_err().sqlite_error().map(|e| e.extended_code.get()), Some(14));
     c.execute("INSERT INTO t VALUES (2)", [])?;
     drop(c);
     let c = Connection::open(&two)?;

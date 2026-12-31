@@ -84,6 +84,21 @@ fn feature_serde_json_roundtrip() {
         assert_eq!(got, sample);
     }
     assert!(conn.query_row::<Json, _, _>("SELECT '{invalid'", [], |r| r.get(0)).is_err());
+    // serde_json's own error, by `?`
+    let parsed = |s: &str| -> ox_rusqlite::Result<Json> { Ok(serde_json::from_str(s)?) };
+    assert!(matches!(parsed("nope"), Err(ox_rusqlite::Error::ToSqlConversionFailure(e)) if e.is::<serde_json::Error>()));
+}
+
+/// rusqlite's error for a pointer bound by reference has its name and text
+/// (nothing returns it: `arrays.rs` binds an array so).
+#[cfg(feature = "array")]
+#[test]
+fn feature_array_has_the_error_of_a_pointer() {
+    use ox_rusqlite::Error;
+    let e = Error::PointerMustBePassedByValue;
+    assert_eq!(e.to_string(), "Pointer must be passed by value");
+    assert_eq!(e, Error::PointerMustBePassedByValue);
+    assert!(std::error::Error::source(&e).is_none());
 }
 
 #[cfg(feature = "chrono")]

@@ -226,3 +226,47 @@ fn child_writes_at_the_limit() -> Result<()> {
     }
     Ok(())
 }
+
+/// Text that is written piece by piece, and an error's text: too long for the
+/// memory there is, each is an error, and the connection goes on.
+#[test]
+fn text_there_is_no_memory_for_is_an_error() {
+    child("child_writes_long_text", Some(300));
+}
+#[test]
+#[ignore = "run by text_there_is_no_memory_for_is_an_error"]
+fn child_writes_long_text() {
+    use ox_rusqlite::functions::FunctionFlags;
+    use ox_rusqlite::types::{Assign, ToSql};
+    #[derive(Debug, Clone, Copy)]
+    struct Long;
+    impl ToSql for Long {
+        fn to_sql(&self, a: Assign<'_>) -> Result<()> {
+            let piece = vec![b'x'; 1 << 20];
+            // (it does not mind that a piece is refused)
+            a.write_text(|w| Ok((0..600).for_each(|_| drop(w.write_all(&piece)))))
+        }
+    }
+    impl std::fmt::Display for Long {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let piece = "x".repeat(1 << 20);
+            (0..600).try_for_each(|_| f.write_str(&piece))
+        }
+    }
+    impl std::error::Error for Long {}
+    let db = open(1).unwrap();
+    let flags = FunctionFlags::SQLITE_UTF8;
+    db.create_scalar_function("long", 0, flags, |_| Ok(Long)).unwrap();
+    db.create_scalar_function("fails", 0, flags, |_| -> Result<i64> { Err(ox_rusqlite::Error::UserFunctionError(Box::new(Long))) }).unwrap();
+    let length = |sql: &str, p: &[&dyn ToSql]| db.query_row(sql, p, |r| r.get::<_, i64>(0));
+    // (a function's error that has a text loses its code, as in rusqlite 0.44)
+    for (sql, p, code) in [
+        ("SELECT length(?1)", &[&Long as &dyn ToSql][..], ErrorCode::OutOfMemory),
+        ("SELECT length(long())", &[], ErrorCode::Unknown),
+        ("SELECT fails()", &[], ErrorCode::OutOfMemory),
+    ] {
+        let e = length(sql, p).unwrap_err();
+        assert_eq!((e.sqlite_error_code(), e.to_string().as_str()), (Some(code), "out of memory"), "{sql}");
+        assert_eq!(length("SELECT length(?1)", &[&"text"]).unwrap(), 4);
+    }
+}

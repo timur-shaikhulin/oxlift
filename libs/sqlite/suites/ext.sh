@@ -7,7 +7,7 @@
 #   3. dbfuzz: fuzzdata1..8.db & dbfuzz2-seed1.db through ox-sqlite public API + the translated dbfuzz/dbfuzz2 vs C
 #   4. oom_ioerr: sqlite3_hard_heap_limit64 OOM sweeps + safe VFS IOERR_WRITE/FULL/SHORT_READ fault sweeps
 #   5. fuzzcheck_deep: 5-mode FUZZCHECK_DEEP=1 (231,955 cases matched vs C)
-#   6. feature_matrix: --no-default-features (with stack.rs: a debug build's stack), each of 8 optional features individually, and --all-features --release
+#   6. feature_matrix: --no-default-features (with stack.rs: a debug build's stack), each of 8 optional features individually, and every test with --all-features --release
 # Sharded (docs/gates-design.md): the groups run at once, each to
 # its own files, reported in this order; what needs no runner (fuzzcheck_deep,
 # the dbfuzz translations, the feature builds, each with its own target
@@ -92,7 +92,7 @@ run_feature_matrix() {
   for feat in "${feats[@]}"; do
     feature_one "$feat" --features "$feat" --test features &
   done
-  feature_one all --release --all-features --test features --test level2 &
+  feature_one all --release --all-features &   # (every test: most of assign.rs, tables.rs and others need a feature)
   wait
   for n in none "${feats[@]}" all; do
     if [ "$(cat "$d/$n.rc" 2>/dev/null)" != 0 ]; then

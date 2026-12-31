@@ -1150,6 +1150,33 @@ fn a_closures_own_panic_goes_through_unchanged() {
     assert_eq!(p.downcast_ref::<&str>(), Some(&"mine"));
 }
 
+/// A panic of the `Drop` of what a closure owns ends there, whoever drops it:
+/// it is neither the engine's nor the call's.
+#[test]
+fn a_closures_drop_that_panics_leaves_the_library_as_it_is() {
+    struct Loud;
+    impl Drop for Loud {
+        fn drop(&mut self) {
+            panic!("mine")
+        }
+    }
+    let mut l = Library::new();
+    let db = open(&mut l);
+    for _ in 0..2 {
+        let loud = Loud;
+        let f = move |l: &mut Library, ctx: Option<Handle<sqlite3_context>>, _args: &[Handle<sqlite3_value>]| {
+            let _ = &loud;
+            l.sqlite3_result_int64(ctx.unwrap(), 1);
+        };
+        // (the second takes the place of the first, which is dropped)
+        assert_eq!(l.sqlite3_create_function(db, "f", 0, FunctionFlags::SQLITE_UTF8, Some(Box::new(f)), None, None), Ok(()));
+    }
+    let s = prepare(&mut l, db, "SELECT f()");
+    assert_eq!(l.sqlite3_step(s), Ok(Step::Row));
+    assert_eq!(l.sqlite3_finalize(s), Ok(()));
+    assert_eq!(l.sqlite3_close(db), Ok(()));
+}
+
 #[test]
 fn a_panic_through_the_engine_stops_the_library() {
     // the panic comes in the middle of an INSERT (ox-sqlite issue 66): none of

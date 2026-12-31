@@ -6,20 +6,21 @@ it is today. The aim is to be as fast as safe Rust allows (D65).
 
 ## Today
 
-`./oxlift bench --size 100 --runs 7`, 2026-12-20: the engine from the
+`./oxlift bench --size 100 --runs 7`, 2026-12-31: the engine from the
 optimized program (D66), in one linear memory (D65); SQLite compiled as
 for GCC 5.4 (`-fgnuc-version`) on both sides.
 
 | Workload | C at `-O2` | the translation | Ratio | Instructions |
 | --- | --- | --- | --- | --- |
-| speedtest1 `--size 100 --memdb` (median of 7) | 2.959 s | 4.416 s | **1.49×** | 60.0 G against 30.8 G: 1.9× |
-| the application (median of 7) | 2.078 s | 2.809 s | **1.35×** | |
+| speedtest1 `--size 100 --memdb` (median of 7) | 4.043 s | 6.353 s | **1.57×** | 60.0 G against 30.8 G: 1.9× (2026-12-20) |
+| the application (median of 7) | 2.945 s | 4.473 s | **1.52×** | |
 
 The application (`./oxlift bench` runs it after speedtest1:
 libs/sqlite/tests/bench/rusqlite on a file in WAL mode, on ox-rusqlite and
 on rusqlite over SQLite 3.55.0's C built with the crates' options) by
-phase: insert 1.57×, index 1.33×, lookup 1.66×, aggregate 1.61×, json
-2.23×, update 1.11×, fts 1.34×, integrity 1.35×.
+phase: insert 1.77×, index 1.40×, lookup 2.06×, aggregate 1.81×, json
+2.00×, update 1.32×, fts 1.50×, integrity 1.49×. On 2026-12-20 the same
+program gave 1.49× and 1.35×; why it is more now is not known yet.
 
 On this machine a run's times move by a tenth and the instructions by
 less than 1% (`perf stat -e instructions:u`), so a change is judged by

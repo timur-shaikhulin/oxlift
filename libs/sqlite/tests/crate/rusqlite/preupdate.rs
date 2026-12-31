@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 /// A column's value, or the code of the error.
 fn told(v: Result<ValueRef<'_>>) -> std::result::Result<Value, i32> {
-    v.map(|v| v.try_into().unwrap()).map_err(|e| e.sqlite_error().unwrap().extended_code)
+    v.map(|v| v.try_into().unwrap()).map_err(|e| e.sqlite_error().unwrap().extended_code.get())
 }
 
 type Told = Vec<std::result::Result<Value, i32>>;

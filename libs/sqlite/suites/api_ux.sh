@@ -31,7 +31,7 @@ doc=${LIB_REPORT_DOCS:+$LIB_REPORT_DOCS/api-ux.md}     # the report's document, 
 [ -f "$src/Cargo.toml" ] || { echo "error: no rusqlite (run core/fetch.sh)"; exit 2; }
 # rusqlite's features that cannot apply to a safe translation: SQLCipher,
 # loading C extensions, WebAssembly and Gecko builds, bindgen and the build's switches
-export UX_RUSQLITE_NA_FEATURES="${UX_RUSQLITE_NA_FEATURES:-buildtime_bindgen bundled-sqlcipher bundled-sqlcipher-vendored-openssl bundled-windows codec sqlcipher ffi-sqlite-wasm-rs in_gecko load_extension loadable_extension wasm32-wasi-vfs with-asan}"
+export UX_RUSQLITE_NA_FEATURES="${UX_RUSQLITE_NA_FEATURES:-buildtime_bindgen bundled-sqlcipher bundled-sqlcipher-vendored-openssl bundled-windows codec sqlcipher ffi-sqlite-wasm-rs in_gecko load_extension loadable_extension wasm-bindgen wasm32-wasi-vfs with-asan}"
 rm -rf "$out/pkgs" "$out/rusqlite"; mkdir -p "$out/pkgs"
 for p in ox-sqlite ox-rusqlite; do
   ( cd "$crate/$p" && find . -path ./target -prune -o -name Cargo.lock -prune -o -type f -print | cpio -pdm --quiet "$out/pkgs/$p" )
@@ -45,9 +45,10 @@ json() {   # package dir, features..., the crate's JSON
   ( cd "$1" && shift && RUSTC_BOOTSTRAP=1 CARGO_TARGET_DIR=$out/target \
       cargo rustdoc --quiet --lib "$@" -- -Z unstable-options --output-format json )
 }
+# (chrono: an optional dependency of rusqlite's, which no feature of it names)
 json "$out/pkgs/ox-sqlite" > "$out/ox-sqlite.log" 2>&1 &&
 json "$out/pkgs/ox-rusqlite" --all-features > "$out/ox-rusqlite.log" 2>&1 &&
-json "$out/rusqlite" --features "$feats" > "$out/rusqlite.log" 2>&1 ||
+json "$out/rusqlite" --features "$feats,chrono" > "$out/rusqlite.log" 2>&1 ||
   { echo "error: rustdoc's JSON failed (see $out/*.log)"; tail -5 "$out"/*.log; exit 1; }
 python3 libs/sqlite/suites/api_ux.py "$out" "$a/sqlite3.h" "$crate/ox-sqlite/api.json" \
   "$out/target/doc/ox_sqlite.json" "$out/target/doc/ox_rusqlite.json" "$out/pkgs/ox-rusqlite/Cargo.toml" \

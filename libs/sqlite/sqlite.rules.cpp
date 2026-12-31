@@ -348,8 +348,8 @@ OXLIFT_LIBRARY(sqlite) {
   // cir-rust's pattern "an SQL database API in rusqlite's shape", and the
   // constants, SQL and names the pattern needs. The names of the error
   // kinds and flags are rusqlite's (the familiar API, D30).
-  const char *rusqlite = "rusqlite 0.43 (src/inner_connection.rs, src/lib.rs, libsqlite3-sys src/error.rs): the C "
-                         "function its method calls";
+  const char *rusqlite = "rusqlite 0.44 (src/inner_connection.rs, src/lib.rs, src/types/assign.rs, libsqlite3-sys "
+                         "src/error.rs): the C function its method calls";
   fact(Rule::ApiLevel2, {"sqlite3_open_v2"},
        "open; OK=SQLITE_OK; NOMEM=SQLITE_NOMEM; MEMORY_DB=c\":memory:\"; "
        "open.SQLITE_OPEN_READ_ONLY=SQLITE_OPEN_READONLY; open.SQLITE_OPEN_READ_WRITE=SQLITE_OPEN_READWRITE; "
@@ -415,7 +415,7 @@ OXLIFT_LIBRARY(sqlite) {
   fact(Rule::ApiLevel2, {"sqlite3_busy_timeout"},
        "busy_timeout; BUSY_TIMEOUT_PRAGMA=\"busy_timeout\"; BUSY_TIMEOUT_GET=\"PRAGMA busy_timeout\"",
        "waits for locks; the pragma that reads and sets the same timeout",
-       "rusqlite 0.43 (src/busy.rs); https://sqlite.org/pragma.html#pragma_busy_timeout");
+       "rusqlite 0.44 (src/busy.rs); https://sqlite.org/pragma.html#pragma_busy_timeout");
   fact(Rule::ApiLevel2, {"sqlite3_next_stmt"}, "next_stmt", "the connection's statements", rusqlite);
   fact(Rule::ApiLevel2, {"sqlite3_data_count"}, "data_count", "a statement at a row", rusqlite);
   fact(Rule::ApiLevel2, {"sqlite3_stmt_busy"}, "stmt_busy", "a statement being stepped", rusqlite);
@@ -446,7 +446,7 @@ OXLIFT_LIBRARY(sqlite) {
   fact(Rule::ApiLevel2, {"sqlite3_libversion_number"},
        "libversion_number; VERSION=SQLITE_VERSION; VERSION_NUMBER=SQLITE_VERSION_NUMBER", "the version", rusqlite);
   // callbacks: rusqlite's functions, collation, hooks, trace, busy
-  const char *rusqliteCb = "rusqlite 0.43 (src/functions.rs, src/context.rs, src/collation.rs, src/hooks/mod.rs, "
+  const char *rusqliteCb = "rusqlite 0.44 (src/functions.rs, src/types/assign.rs, src/collation.rs, src/hooks/mod.rs, "
                            "src/trace.rs, src/busy.rs, src/wal.rs): the C function its method calls";
   fact(Rule::ApiLevel2, {"sqlite3_create_function_v2"},
        "create_function; CONSTRAINT_FUNCTION=SQLITE_CONSTRAINT_FUNCTION; "
@@ -466,12 +466,12 @@ OXLIFT_LIBRARY(sqlite) {
   fact(Rule::ApiLevel2, {"sqlite3_value_text"}, "value_text", "text (UTF-8)", rusqliteCb);
   fact(Rule::ApiLevel2, {"sqlite3_value_blob"}, "value_blob", "an argument's bytes (text's too)", rusqliteCb);
   fact(Rule::ApiLevel2, {"sqlite3_value_subtype"}, "value_subtype", "an argument's subtype", rusqliteCb);
-  fact(Rule::ApiLevel2, {"sqlite3_value_pointer"}, "value_pointer", "an `array` parameter's values (rusqlite's vtab::array)", "rusqlite 0.43 (src/vtab/array.rs, src/types/value_ref.rs)");
-  fact(Rule::ApiLevel2, {"sqlite3_bind_pointer"}, "bind_pointer", "binds an `array` parameter's values", "rusqlite 0.43 (src/statement.rs: ToSqlOutput::Pointer)");
-  fact(Rule::ApiLevel2, {"sqlite3_result_pointer"}, "result_pointer", "returns an `array` value", "rusqlite 0.43 (src/functions.rs: ToSqlOutput::Pointer)");
+  fact(Rule::ApiLevel2, {"sqlite3_value_pointer"}, "value_pointer", "an `array` parameter's values (rusqlite's vtab::array)", "rusqlite 0.44 (src/vtab/array.rs, src/types/raw_value.rs)");
+  fact(Rule::ApiLevel2, {"sqlite3_bind_pointer"}, "bind_pointer", "binds an `array` parameter's values", "rusqlite 0.44 (src/types/assign.rs: assign_ptr)");
+  fact(Rule::ApiLevel2, {"sqlite3_result_pointer"}, "result_pointer", "returns an `array` value", "rusqlite 0.44 (src/types/assign.rs: assign_ptr)");
   fact(Rule::ApiLevel2, {"sqlite3_unlock_notify"},
        "unlock_notify; notify.LOCKED_SHAREDCACHE=SQLITE_LOCKED_SHAREDCACHE",
-       "waits for a shared cache's lock (rusqlite's unlock_notify feature)", "rusqlite 0.43 (src/unlock_notify.rs)");
+       "waits for a shared cache's lock (rusqlite's unlock_notify feature)", "rusqlite 0.44 (src/unlock_notify.rs)");
   fact(Rule::ApiLevel2, {"sqlite3_value_numeric_type"}, "value_numeric_type",
        "an argument's type after numeric affinity (rusqlite's RawValue::numeric_type)", rusqliteCb);
   fact(Rule::ApiLevel2, {"sqlite3_result_null"}, "result_null", "returns NULL", rusqliteCb);
@@ -485,6 +485,7 @@ OXLIFT_LIBRARY(sqlite) {
   fact(Rule::ApiLevel2, {"sqlite3_result_error_code"}, "result_error_code", "returns an error code", rusqliteCb);
   fact(Rule::ApiLevel2, {"sqlite3_result_subtype"}, "result_subtype", "the result's subtype", rusqliteCb);
   fact(Rule::ApiLevel2, {"sqlite3_result_value"}, "result_value", "returns an argument", rusqliteCb);
+  fact(Rule::ApiLevel2, {"sqlite3_context_db_handle"}, "context_db_handle", "the connection of a call", rusqliteCb);
   fact(Rule::ApiLevel2, {"sqlite3_aggregate_context"}, "aggregate_context", "an aggregate's memory", rusqliteCb);
   fact(Rule::ApiLevel2, {"sqlite3_get_auxdata"}, "get_auxdata", "an argument's auxiliary data", rusqliteCb);
   fact(Rule::ApiLevel2, {"sqlite3_set_auxdata"}, "set_auxdata", "sets it", rusqliteCb);
@@ -554,9 +555,9 @@ OXLIFT_LIBRARY(sqlite) {
        "; dbconfig.SQLITE_DBCONFIG_ENABLE_ATTACH_CREATE=SQLITE_DBCONFIG_ENABLE_ATTACH_CREATE"
        "; dbconfig.SQLITE_DBCONFIG_ENABLE_ATTACH_WRITE=SQLITE_DBCONFIG_ENABLE_ATTACH_WRITE"
        "; dbconfig.SQLITE_DBCONFIG_ENABLE_COMMENTS=SQLITE_DBCONFIG_ENABLE_COMMENTS"
-       "; dbconfig.SQLITE_DBCONFIG_FP_DIGITS=SQLITE_DBCONFIG_FP_DIGITS",
+       "; dbconfig.SQLITE_DBCONFIG_VDBE_TRACE=SQLITE_DBCONFIG_VDBE_TRACE",
        "a connection's on/off options (rusqlite's DbConfig: int on/off, int *result)",
-       "rusqlite 0.43 src/config.rs: Connection::db_config, set_db_config");
+       "rusqlite 0.44 src/config.rs: Connection::db_config, set_db_config");
   fact(Rule::ApiLevel2, {"sqlite3_limit"},
        "limit"
        "; limit.SQLITE_LIMIT_LENGTH=SQLITE_LIMIT_LENGTH"
@@ -573,8 +574,9 @@ OXLIFT_LIBRARY(sqlite) {
        "; limit.SQLITE_LIMIT_WORKER_THREADS=SQLITE_LIMIT_WORKER_THREADS"
        "; limit.SQLITE_LIMIT_PARSER_DEPTH=SQLITE_LIMIT_PARSER_DEPTH"
        "; limit.SQLITE_LIMIT_SCHEMA=SQLITE_LIMIT_SCHEMA"
-       "; limit.SQLITE_LIMIT_TRIGGER_STEPS=SQLITE_LIMIT_TRIGGER_STEPS",
-       "a connection's limits (rusqlite's Limit)", "rusqlite 0.43 src/limits.rs: Connection::limit, set_limit");
+       "; limit.SQLITE_LIMIT_TRIGGER_STEPS=SQLITE_LIMIT_TRIGGER_STEPS"
+       "; limit.SQLITE_LIMIT_CTES=SQLITE_LIMIT_CTES",
+       "a connection's limits (rusqlite's Limit)", "rusqlite 0.44 src/limits.rs: Connection::limit, set_limit");
   // control: rusqlite's file_control and its ops
   fact(Rule::ApiLevel2, {"sqlite3_file_control"},
        "file_control; fcntl.SizeHint=SQLITE_FCNTL_SIZE_HINT; fcntl.SizeLimit=SQLITE_FCNTL_SIZE_LIMIT; "
@@ -584,9 +586,9 @@ OXLIFT_LIBRARY(sqlite) {
        "fcntl.BlockOnConnect=SQLITE_FCNTL_BLOCK_ON_CONNECT; fcntl.DataVersion=SQLITE_FCNTL_DATA_VERSION; "
        "fcntl.ReserveBytes=SQLITE_FCNTL_RESERVE_BYTES; fcntl.LockState=SQLITE_FCNTL_LOCKSTATE",
        "a file's control; rusqlite's FileControl; the lock that a connection holds",
-       "rusqlite 0.43 (src/lib.rs): Connection::file_control; https://sqlite.org/c3ref/c_fcntl_begin_atomic_write.html");
+       "rusqlite 0.44 (src/lib.rs): Connection::file_control; https://sqlite.org/c3ref/c_fcntl_begin_atomic_write.html");
   // virtual tables: rusqlite's vtab over Level 1's sqlite3_module
-  const char *rusqliteVtab = "rusqlite 0.43 (src/vtab/mod.rs): the C function its module's code calls";
+  const char *rusqliteVtab = "rusqlite 0.44 (src/vtab/mod.rs): the C function its module's code calls";
   fact(Rule::ApiLevel2, {"sqlite3_create_module_v2"}, "create_module; CONSTRAINT=SQLITE_CONSTRAINT",
        "registers a module; a plan not usable", rusqliteVtab);
   fact(Rule::ApiLevel2, {"sqlite3_declare_vtab"},
@@ -621,7 +623,7 @@ OXLIFT_LIBRARY(sqlite) {
        "a change's conflict resolution (Inserts::on_conflict); rusqlite's ConflictMode", rusqliteVtab);
   fact(Rule::ApiLevel2, {"sqlite3_value_nochange"}, "value_nochange", "a column an UPDATE leaves (Updates::no_change)", rusqliteVtab);
   // objects: rusqlite's blob, serialize, backup, session
-  const char *rusqliteObj = "rusqlite 0.43 (src/blob/mod.rs, src/serialize.rs, src/backup.rs, src/session.rs): the C "
+  const char *rusqliteObj = "rusqlite 0.44 (src/blob/mod.rs, src/serialize.rs, src/backup.rs, src/session.rs): the C "
                             "function its method calls";
   fact(Rule::ApiLevel2, {"sqlite3_blob_open"}, "blob_open", "opens a blob", rusqliteObj);
   fact(Rule::ApiLevel2, {"sqlite3_blob_reopen"}, "blob_reopen", "moves to another row", rusqliteObj);
@@ -632,13 +634,13 @@ OXLIFT_LIBRARY(sqlite) {
   fact(Rule::ApiLevel2, {"sqlite3_serialize"}, "serialize; ser.NOCOPY=SQLITE_SERIALIZE_NOCOPY",
        "a database's bytes; the library's own memory (serialize::Data::Shared)", rusqliteObj);
   fact(Rule::ApiLevel2, {"sqlite3_set_errmsg"}, "set_errmsg", "sets the connection's error (Connection::set_errmsg)",
-       "rusqlite 0.43 (src/lib.rs, src/error.rs): the C function its method calls");
+       "rusqlite 0.44 (src/lib.rs, src/error.rs): the C function its method calls");
   fact(Rule::ApiLevel2, {"sqlite3_free"}, "free", "frees the allocator's block", rusqliteObj);
   fact(Rule::ApiLevel2, {"sqlite3_backup_init"},
        "backup_init; backup.BUSY=SQLITE_BUSY; backup.LOCKED=SQLITE_LOCKED; DATA_VERSION_PRAGMA=\"data_version\"; "
        "LOCK_EXCLUSIVE=\"PRAGMA locking_mode=EXCLUSIVE\"",
        "starts a backup; its results; what tells that its source has changed, and the source's size; how a copy with a "
-       "write-ahead log is read without shared memory", "rusqlite 0.43 (src/backup.rs); "
+       "write-ahead log is read without shared memory", "rusqlite 0.44 (src/backup.rs); "
        "https://sqlite.org/pragma.html#pragma_data_version; https://sqlite.org/wal.html#use_of_wal_without_shared_memory");
   fact(Rule::ApiLevel2, {"sqlite3_vfs_find"},
        "vfs_find; vfs.NOTFOUND=SQLITE_NOTFOUND; vfs.CANTOPEN=SQLITE_CANTOPEN; vfs.READ_ERROR=SQLITE_IOERR_READ; "

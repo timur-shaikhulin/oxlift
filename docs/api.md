@@ -69,7 +69,8 @@ access that fails inside the engine panics with a message that names the
 Level 1 function it stopped in, says that a handle used after it was
 freed is the caller's error and anything else a fault of the translation,
 and asks for a report at the repository; a panic of a closure the caller
-gave goes through unchanged.
+gave goes through unchanged, and one of the `Drop` of what a closure owns, or of
+a value the caller gave, ends where the engine drops it.
 
 **After a panic that went through the engine nothing of it runs again.** It
 came in the middle of what the engine was doing, so its memory and its files
@@ -184,6 +185,13 @@ feature `byte_range_locks`, the two `fallible-*` iterator
 crates, and the optional conversions; gate `crate` checks the manifest
 against that list (`SAFE_DEPS`, core/repo.py) and that no Rust
 file of the package has `unsafe` (the root forbids `unsafe_code`).
+
+Values: a `ToSql` assigns itself to an `Assign`, as in rusqlite 0.44. An
+`Assign` is one of three targets. A statement's parameter takes the library's
+lock only inside the method that binds, so `to_sql` may use the connection; the
+result of a function or of a virtual table's column holds the library lent for
+the call; a pragma's value is written into its SQL. rusqlite's six
+`unsafe` methods of `Assign` are not there.
 
 Virtual tables: rusqlite's `VTab`, `CreateVTab`, `VTabCursor`,
 `UpdateVTab`, `TransactionVTab` over Level 1's `sqlite3_module`, safe: a
@@ -362,8 +370,9 @@ the `&Connection` a callback is given neither waits nor changes the timeout
 of the connection that called it.
 
 Measured by rusqlite's own tests compiled against it (gate `rusqlite_api`:
-312 of 312 applicable pass, the two
-that need `unsafe` by design not applicable, D41).
+304 of rusqlite 0.44's tests pass and none
+fails; the others need `unsafe`, D41, or what is private in rusqlite, as
+its `SINK`).
 
 Instances and files (D31): two instances in one process lock a file as two
 processes would. POSIX record locks belong to the process, so crt takes

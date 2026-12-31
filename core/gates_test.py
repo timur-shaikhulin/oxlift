@@ -168,6 +168,46 @@ class Cache(unittest.TestCase):
         self.assertNotEqual(ka, a2.key)
         self.assertNotEqual(kb, b2.key, "a dependant kept its key when its dependency changed")
 
+    def test_keys_follow_the_librarys_scripts(self):
+        G = os.path.join(self.root, "keys")
+        lib = os.path.join(self.root, "libs", gates.LIB)
+        os.makedirs(os.path.join(G, "snap"))
+        for d in ("suites", "tests"):
+            os.makedirs(os.path.join(lib, d))
+
+        def key(path, text):
+            with open(os.path.join(lib, path), "w") as f:
+                f.write(text)
+            j = gates.Job("a", "true")
+            gates.cache_keys([j], G, dict(os.environ))
+            return j.key
+        root, gates.ROOT = gates.ROOT, self.root
+        try:
+            k = key("suites/ext.sh", "one test")
+            self.assertEqual(k, key("suites/ext.sh", "one test"))
+            self.assertNotEqual(k, key("suites/ext.sh", "every test"), "a job kept its key when a script changed")
+            k = key("options", "-DA")
+            self.assertNotEqual(k, key("options", "-DB"))
+            k = key("tests/a.rs", "1")
+            self.assertEqual(k, key("tests/a.rs", "2"), "a test the job does not declare changed its key")
+        finally:
+            gates.ROOT = root
+
+
+class Scripts(unittest.TestCase):
+    def test_every_script_compiles(self):
+        # (platform_gates.py and others run only on GitHub's machines)
+        # (no list from git: the image has the sources without their history)
+        found = []
+        for top in ("core", "lang", "libs", "docs"):
+            for d, dirs, files in os.walk(os.path.join(gates.ROOT, top)):
+                dirs[:] = [x for x in dirs if x not in ("target", "build", "__pycache__")]
+                found += [os.path.join(d, f) for f in files if f.endswith(".py")]
+        self.assertIn(os.path.join(gates.ROOT, "core", "platform_gates.py"), found)
+        for path in found:
+            with self.subTest(path), open(path, encoding="utf-8") as f:
+                compile(f.read(), path, "exec")
+
 
 class Registry(unittest.TestCase):
     def test_tiers(self):

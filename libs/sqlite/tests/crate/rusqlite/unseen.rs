@@ -460,7 +460,7 @@ fn a_shared_caches_deadlock_is_told() -> Result<()> {
             Ok(_) => panic!("t is read"),
         }
     };
-    assert_eq!(e.sqlite_error().map(|e| e.extended_code), Some(6), "{e}");
+    assert_eq!(e.sqlite_error().map(|e| e.extended_code.get()), Some(6), "{e}");
     assert_eq!(e.to_string(), "database table is locked");
     b.execute_batch("ROLLBACK")?;
     let (a, r) = waits.join().unwrap();

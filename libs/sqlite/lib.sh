@@ -21,8 +21,8 @@ SQLITE_URL=${OXLIFT_SOURCE_URL%/*}                              # the release's 
 # it does not list)
 SQLITE_SRC_SHA3=$(awk -v v="$OXLIFT_SOURCE_VERSION" '$1 == v { print $2 }' "$LIB_DIR/sources.txt")
 # rusqlite, whose tests the gate `rusqlite_api` runs on ox-rusqlite (suites/rusqlite_api.sh)
-RUSQLITE_VERSION=0.43.0
-RUSQLITE_SHA256=f172c4812a19b26d1c23cdb0070e69db335503dfa378b910eb857386e5b8beba   # rusqlite-0.43.0.crate, as the crates.io index lists
+RUSQLITE_VERSION=0.44.0
+RUSQLITE_SHA256=18c59678a9392184cbb205d0b162dd5a96950101ed44679c7afbe676dd6e2cb9   # rusqlite-0.44.0.crate, as the crates.io index lists
 SLT_ARCHIVE_SHA256=bf6a3f90d2890aff942884a9126036a74d8f24a7b3e74d7d62bcaf95f938ffb6   # that check-in as the release asset the platform checks fetch
 SLT_CHECKIN=ab599cbdd0976a63c5cfc7755588f716a7621f27         # sqllogictest (fossil https://sqlite.org/sqllogictest), 2026-10-07: the gate `slt`
 LIB_VERSION=$SQLITE_VERSION
@@ -50,11 +50,11 @@ LIB_HOMEPAGE=https://oxlift.dev
 # (what a search on crates.io finds them by; crates.io takes at most five
 # keywords of 20 characters: core/publish_check.py)
 LIB_META=("description = \"SQLite $LIB_UPSTREAM_VERSION in pure Rust, with SQLite's own API: SQLite's code, translated from C by a program. No C compiler, no unsafe code in the crate\""
-  "homepage = \"$LIB_HOMEPAGE\"" "repository = \"$LIB_REPO_URL\""
+  "homepage = \"$LIB_HOMEPAGE\"" "repository = \"$LIB_REPO_URL\"" 'documentation = "https://docs.rs/ox-sqlite"'
   'keywords = ["sqlite", "database", "sql", "pure-rust", "no-unsafe"]'
   'categories = ["database-implementations", "database"]')
 LIB_META2=("description = \"rusqlite ${RUSQLITE_VERSION%.*}'s API over SQLite $LIB_UPSTREAM_VERSION in pure Rust: SQLite's code, translated from C by a program. No C compiler, no unsafe code in the crate\""
-  "homepage = \"$LIB_HOMEPAGE\"" "repository = \"$LIB_REPO_URL\""
+  "homepage = \"$LIB_HOMEPAGE\"" "repository = \"$LIB_REPO_URL\"" 'documentation = "https://docs.rs/ox-rusqlite"'
   'keywords = ["sqlite", "rusqlite", "database", "pure-rust", "no-unsafe"]'
   'categories = ["database"]')
 LIB_TESTS=$LIB_DIR/tests/crate/sqlite3           # the crates' tests and examples

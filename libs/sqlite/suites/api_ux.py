@@ -185,6 +185,10 @@ class Api:
                 t = self.get(ti)
                 if t:
                     self.add(p + [t["name"]], t, "trait item")
+            # (the implementations for types that are not the crate's: an
+            # integer, a tuple)
+            for imp in v["implementations"]:
+                self.impl(self.get(imp), p)
         else:
             self.add(p, it, k)
 
