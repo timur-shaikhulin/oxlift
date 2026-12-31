@@ -659,6 +659,8 @@ pub struct Runtime {
     pub objects: objects::Objects,
     /// what Level 2 keeps of the statement being stepped (`Library::begun`)
     pub begun: bool,
+    /// a call of the program's has failed the statement (`Library::fail_call`)
+    pub failed: bool,
 }
 
 impl std::ops::Deref for Runtime {
@@ -2166,20 +2168,20 @@ impl Runtime {
             let own = Image::new(globals);
             Core::made(&own, own.ptrs.clone().into(), small, |least, core| idle_or_new(least, small, core))?
         };
-        Some((mem, Runtime { core, hooks: Hooks::default(), objects: Default::default(), begun: false }))
+        Some((mem, Runtime { core, hooks: Hooks::default(), objects: Default::default(), begun: false, failed: false }))
     }
 
     /// A memory of `size` bytes at least, and its state.
     pub fn with_memory(globals: &[Global], size: usize) -> (Vec<u8>, Self) {
         let (mem, core) = Core::new(globals, size);
-        (mem, Runtime { core, hooks: Hooks::default(), objects: Default::default(), begun: false })
+        (mem, Runtime { core, hooks: Hooks::default(), objects: Default::default(), begun: false, failed: false })
     }
 
     /// The state of no memory (nothing can be allocated): what a state
     /// leaves behind while it is lent by value (`std::mem::replace`), as
     /// while a closure the library calls has it.
     pub fn empty() -> Self {
-        Runtime { core: Core::empty(), hooks: Hooks::default(), objects: Default::default(), begun: false }
+        Runtime { core: Core::empty(), hooks: Hooks::default(), objects: Default::default(), begun: false, failed: false }
     }
 
     /// Runs `open`, which opens files and asks what they are (`fstat`):

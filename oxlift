@@ -99,7 +99,8 @@ def run(script, args):
                 break
             print(l[2:])
         return 0
-    return subprocess.call(cmd + args, cwd=ROOT)
+    # (OXLIFT_FROM: the folder a relative path of the caller's is from)
+    return subprocess.call(cmd + args, cwd=ROOT, env=dict(os.environ, OXLIFT_FROM=os.getcwd()))
 
 
 def main(argv):

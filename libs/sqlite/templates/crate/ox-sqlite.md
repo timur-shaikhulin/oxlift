@@ -14,8 +14,8 @@ rusqlite @RUSQLITE_API@ over the same engine take [ox-rusqlite](https://docs.rs/
 A translation of SQLite, not made or endorsed by the SQLite developers.
 
 **Use it when** you want SQLite in a program that builds without a C compiler
-(also for Alpine/musl and when cross-compiling; the linker Rust needs is
-enough), or where an error in the database engine must not corrupt your
+(also for musl, as on Alpine, for static builds and when cross-compiling; the
+linker Rust needs is enough), or where an error in the database engine must not corrupt your
 program's memory: at worst it ends the program, with a panic as a rule, or
 spoils the engine's own data, the database included. This crate, not
 ox-rusqlite, is for code written against SQLite's C functions, by their names,
@@ -32,6 +32,12 @@ or that needs one rusqlite's API does not have.
   calls of functions written in your program, cross between the engine and your
   code, or where connections are opened and closed all the time.
 - you need extensions written in C, encryption, or raw pointers.
+
+**To check it yourself.** `#![forbid(unsafe_code)]` stands in both crates, neither
+has a build script, and no C source is among the default dependencies. They do not
+contain `libsqlite3-sys`, so an advisory of `cargo audit` for that crate is not
+about them; a CVE of SQLite itself can be, and they hold SQLite @SQLITE_VERSION@. They are not
+related to `oxisqlite`, a crate over another engine.
 
 **Install.** `cargo add ox-sqlite`.
 
@@ -50,8 +56,8 @@ next ones do not: Cargo keeps the engine built.
 statements and queries of sqllogictest, each run with the optimizer on and off,
 and on 46,391 cases of SQLite's fuzz corpus, and with ox-rusqlite over it passes
 the @RUSQLITE_PASS@ of rusqlite's own tests that can be run against it. The own tests of 68
-open-source projects ran over ox-rusqlite on 29 December 2026:
-39,405 tests, 38,798 with the same result as on C; most of the others open one
+open-source projects ran over ox-rusqlite on 31 December 2026:
+39,408 tests, 38,800 with the same result as on C; most of the others open one
 file from two processes or read the files beside an open database. AI agents
 write the translator; a change is accepted only when the tests against C pass.
 

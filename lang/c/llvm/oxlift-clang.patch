@@ -7519,10 +7519,10 @@ index 0000000000..11e18b0bdb
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/EmitCapi.cpp b/clang/lib/CIR/Rust/EmitCapi.cpp
 new file mode 100644
-index 0000000000..8616735601
+index 0000000000..be082cae7b
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/EmitCapi.cpp
-@@ -0,0 +1,2750 @@
+@@ -0,0 +1,2769 @@
 +//===- EmitCapi.cpp - Level 1: the C API in safe Rust -------------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -9948,6 +9948,25 @@ index 0000000000..8616735601
 +                 "            });\n"
 +                 "            if let Err(e) = std::panic::catch_unwind(undo) { engine_fault(m, \"undo_write\", e) }\n"
 +                 "        }\n"
++                 "\n"
++                 "        /// Fails the statement that is prepared or run, from a call of the\n"
++                 "        /// program's that has no way to say so (a collation): as the library\n"
++                 "        /// does when it has no memory in the middle of a comparison. What the\n"
++                 "        /// statement has written is undone; its code is that of no memory.\n"
++                 "        #[doc(hidden)]\n"
++                 "        pub fn fail_call(&mut self, db: Handle<sqlite3>) {\n"
++                 "            let (mem, m) = self.parts();\n"
++                 "            let fail = std::panic::AssertUnwindSafe(|| {\n"
++                 "                m.live_handle(mem, db.ptr);\n"
++                 "                engine::ir::sqlite3OomFault(mem, m, db.ptr);\n"
++                 "            });\n"
++                 "            if let Err(e) = std::panic::catch_unwind(fail) { engine_fault(m, \"fail_call\", e) }\n"
++                 "            m.failed = true;\n"
++                 "        }\n"
++                 "\n"
++                 "        /// Whether `fail_call` was called since this was last asked.\n"
++                 "        #[doc(hidden)]\n"
++                 "        pub fn failed_call(&mut self) -> bool { std::mem::take(&mut self.m.failed) }\n"
 +                 "\n"
 +                 "        /// Whether the open transaction has changed no page of any database.\n"
 +                 "        #[doc(hidden)]\n"
@@ -13081,10 +13100,10 @@ index 0000000000..9905cd351a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..58c6169836
+index 0000000000..a9d427c504
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,12606 @@
+@@ -0,0 +1,12617 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -17675,6 +17694,7 @@ index 0000000000..58c6169836
 +                }
 +                self.interrupt.give(l, self.db);
 +                let had = l.memory();
++                l.failed_call();
 +                let r = prepare(l, &mut stmt, &mut tail);
 +                if r & 0xff == l1::NOMEM {
 +                    self.refused_memory(l, had, true);
@@ -17717,6 +17737,9 @@ index 0000000000..58c6169836
 +        });
 +        let mut l = self.lib.borrow_mut();
 +        if r != l1::OK {
++            if r & 0xff == l1::NOMEM && l.failed_call() {
++                return Err(Error::UnwindingPanic);
++            }
 +            let error = library_error(r);
 +            let msg = error_message(&mut l, self.db, r);
 +            if error.code == ErrorCode::Unknown {
@@ -18046,6 +18069,10 @@ index 0000000000..58c6169836
 +}
 +
 +fn error_of(l: &mut capi::Library, db: l1::Db, code: i32) -> Error {
++    // (a collation of the program's has panicked)
++    if code & 0xff == l1::NOMEM && l.failed_call() {
++        return Error::UnwindingPanic;
++    }
 +    error_from_code(code, error_message(l, db, code))
 +}
 +
@@ -18777,6 +18804,7 @@ index 0000000000..58c6169836
 +        let state = |l: &mut Lib| (l1::get_autocommit(l, self.conn.db), l1::total_changes(l, self.conn.db));
 +        let (before, had) = (if query { Some(state(l)) } else { None }, l.memory());
 +        l.set_begun(self.given.get());
++        l.failed_call();
 +        let r = l1::step(l, self.stmt);
 +        self.given.set(r == l1::ROW);
 +        // (a COMMIT of our own that follows can be waited for)
@@ -20189,7 +20217,9 @@ index 0000000000..58c6169836
 +                cmp(&String::from_utf8_lossy(a), &String::from_utf8_lossy(b))
 +            });
 +            interrupt.give(l, db);
-+            r.map_or(-1, |o| o as i32)
++            // (no order is right: the statement fails, or it would write by a
++            // wrong one)
++            r.map_or_else(|| { l.fail_call(db); 0 }, |o| o as i32)
 +        };
 +        let r = {
 +            let mut l = self.lib.borrow_mut();

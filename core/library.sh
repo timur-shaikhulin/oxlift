@@ -15,6 +15,7 @@
 # Nothing else of DIR is touched: its README, docs/ and examples/ are
 # written by hand there, reports/ by the pipeline.
 set -euo pipefail
+from=${OXLIFT_FROM:-$PWD}       # (a relative path is from the caller's folder)
 cd "$(dirname "$0")/.."
 toml= out= check=
 while [ $# -gt 0 ]; do
@@ -28,12 +29,12 @@ while [ $# -gt 0 ]; do
 done
 dir=${out:-$check}
 [ -n "$dir" ] || { echo "library.sh: -o DIR or --check DIR (--help)" >&2; exit 2; }
-dir=$(realpath -m "$dir")
+dir=$(cd "$from" && realpath -m "$dir")
 if [ -z "$toml" ]; then
   if [ -f "$dir/oxlift.toml" ]; then toml=$dir/oxlift.toml; else toml=; fi
 fi
 if [ -n "$toml" ]; then
-  toml=$(realpath "$toml")
+  toml=$(cd "$from" && realpath "$toml")
   python3 core/libtoml.py check "$toml"
   OXLIFT_LIB=$(python3 core/libtoml.py get "$toml" source.name)
   export OXLIFT_TOML=$toml OXLIFT_LIB

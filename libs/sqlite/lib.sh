@@ -49,13 +49,13 @@ LIB_REPO_URL=https://github.com/timur-shaikhulin/ox-sqlite
 LIB_HOMEPAGE=https://oxlift.dev
 # (what a search on crates.io finds them by; crates.io takes at most five
 # keywords of 20 characters: core/publish_check.py)
-LIB_META=("description = \"SQLite $LIB_UPSTREAM_VERSION in pure Rust, with SQLite's own API: SQLite's code, translated from C by a program. No C compiler, no unsafe code in the crate\""
+LIB_META=("description = \"SQLite $LIB_UPSTREAM_VERSION in pure Rust, with SQLite's own API: an embedded SQL database, SQLite's code translated from C by a program. No C compiler, also for musl and static builds; no unsafe code in the crate. FTS5 and JSON included; its files are compatible with SQLite's\""
   "homepage = \"$LIB_HOMEPAGE\"" "repository = \"$LIB_REPO_URL\"" 'documentation = "https://docs.rs/ox-sqlite"'
-  'keywords = ["sqlite", "database", "sql", "pure-rust", "no-unsafe"]'
+  'keywords = ["sqlite", "embedded-database", "sql", "pure-rust", "no-unsafe"]'
   'categories = ["database-implementations", "database"]')
-LIB_META2=("description = \"rusqlite ${RUSQLITE_VERSION%.*}'s API over SQLite $LIB_UPSTREAM_VERSION in pure Rust: SQLite's code, translated from C by a program. No C compiler, no unsafe code in the crate\""
+LIB_META2=("description = \"rusqlite ${RUSQLITE_VERSION%.*}'s API over SQLite $LIB_UPSTREAM_VERSION in pure Rust: an embedded SQL database, SQLite's code translated from C by a program. No C compiler, also for musl and static builds; no unsafe code in the crate. FTS5 and JSON included; its files are compatible with SQLite's\""
   "homepage = \"$LIB_HOMEPAGE\"" "repository = \"$LIB_REPO_URL\"" 'documentation = "https://docs.rs/ox-rusqlite"'
-  'keywords = ["sqlite", "rusqlite", "database", "pure-rust", "no-unsafe"]'
+  'keywords = ["sqlite", "rusqlite", "embedded-database", "pure-rust", "no-unsafe"]'
   'categories = ["database"]')
 LIB_TESTS=$LIB_DIR/tests/crate/sqlite3           # the crates' tests and examples
 LIB_TESTS2=$LIB_DIR/tests/crate/rusqlite
