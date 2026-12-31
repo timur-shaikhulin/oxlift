@@ -50,11 +50,11 @@ LIB_HOMEPAGE=https://oxlift.dev
 # (what a search on crates.io finds them by; crates.io takes at most five
 # keywords of 20 characters: core/publish_check.py)
 LIB_META=("description = \"SQLite $LIB_UPSTREAM_VERSION in pure Rust, with SQLite's own API: SQLite's code, translated from C by a program. No C compiler, no unsafe code in the crate\""
-  "homepage = \"$LIB_HOMEPAGE\"" "repository = \"$LIB_REPO_URL\""
+  "homepage = \"$LIB_HOMEPAGE\"" "repository = \"$LIB_REPO_URL\"" 'documentation = "https://docs.rs/ox-sqlite"'
   'keywords = ["sqlite", "database", "sql", "pure-rust", "no-unsafe"]'
   'categories = ["database-implementations", "database"]')
 LIB_META2=("description = \"rusqlite ${RUSQLITE_VERSION%.*}'s API over SQLite $LIB_UPSTREAM_VERSION in pure Rust: SQLite's code, translated from C by a program. No C compiler, no unsafe code in the crate\""
-  "homepage = \"$LIB_HOMEPAGE\"" "repository = \"$LIB_REPO_URL\""
+  "homepage = \"$LIB_HOMEPAGE\"" "repository = \"$LIB_REPO_URL\"" 'documentation = "https://docs.rs/ox-rusqlite"'
   'keywords = ["sqlite", "rusqlite", "database", "pure-rust", "no-unsafe"]'
   'categories = ["database"]')
 LIB_TESTS=$LIB_DIR/tests/crate/sqlite3           # the crates' tests and examples

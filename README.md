@@ -169,9 +169,9 @@ of it is translated and checked against the C build compiled by clang:
 | sqllogictest (5.9 million statements and queries, each run with the optimizer on and off), on the library and through ox-rusqlite | same results as C |
 | fuzzcheck (46,391 SQL test cases) | same output as C |
 | SQLite's shell on its own test scripts | same output as C |
-| rusqlite's own test suite against ox-rusqlite | 312 of the 312 that apply pass |
+| rusqlite's own test suite against ox-rusqlite | all 304 that can be run against it pass |
 | processes and threads on one database, crashes, fuzzing (gate `safe_ext`) | pass |
-| speedtest1 against C at `-O2` | about 1.5× the time (an application: about 1.35×) |
+| speedtest1 against C at `-O2` | about 1.6× the time (an application: about 1.5×) |
 | many rows, or calls of the program's functions, that cross between the engine and the program; connections opened and closed all the time | about 3 to 8× the time |
 | a handle used after its object was freed; a pointer before an object | caught, as a panic; compared as in C |
 
@@ -192,11 +192,12 @@ optional feature, `byte_range_locks`, brings SQLite's own file locks and
 with them crates that have `unsafe`.
 
 **ox-rusqlite** has the API of [rusqlite](https://github.com/rusqlite/rusqlite)
-0.43 over ox-sqlite. A project that uses rusqlite 0.43 itself, not through
-another crate, moves by one line of its `Cargo.toml`, if the limits below do
-not stand in the way. It is generated from one pattern bound to
+0.44 over ox-sqlite from its version 0.2 on (0.1 has the API of rusqlite 0.43).
+A project that uses that rusqlite itself, not through another crate, moves by one
+line of its `Cargo.toml`, if the limits below do not stand in the way. It is generated from one pattern bound to
 SQLite's API. It is measured by compiling rusqlite's own tests against it:
-all 312 that apply pass; two more need `unsafe` by design and do not apply.
+all 304 that can be run against it pass; the others use `unsafe` or what is
+private in rusqlite.
 
 The crates are kept in a repository of their own,
 [ox-sqlite](https://github.com/timur-shaikhulin/ox-sqlite). One file
@@ -213,8 +214,7 @@ Do not use them when
   SQLite's own benchmark (speedtest1), and about 3 to 8 times where many rows,
   or calls of functions written in your program, cross between the engine and
   your code, or where connections are opened and closed all the time;
-- you need what rusqlite 0.44 changed, extensions written in C, encryption, or
-  raw pointers.
+- you need extensions written in C, encryption, or raw pointers.
 
 All limits, and what to do about each:
 [docs/limitations.md](https://github.com/timur-shaikhulin/ox-sqlite/blob/main/docs/limitations.md).
@@ -329,7 +329,7 @@ The SQLite crates and every test:
   Windows x86-64 (`x86_64-pc-windows-msvc`), with Windows ARM64
   (`aarch64-pc-windows-msvc`) also admitted by the target guard; 32-bit and
   big-endian targets are rejected at compile time.
-- About 1.6 times C's time (an application about 1.35 times), and 3 to 8 times where many
+- About 1.6 times C's time (an application about 1.5 times), and 3 to 8 times where many
   rows or calls cross between SQLite and the program; where the rest goes:
   [docs/safe.md](docs/safe.md), "Speed".
 - Only SQLite, tinyhash, the programs in `examples/` and the test programs

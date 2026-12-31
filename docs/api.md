@@ -186,6 +186,13 @@ crates, and the optional conversions; gate `crate` checks the manifest
 against that list (`SAFE_DEPS`, core/repo.py) and that no Rust
 file of the package has `unsafe` (the root forbids `unsafe_code`).
 
+Values: a `ToSql` assigns itself to an `Assign`, as in rusqlite 0.44. An
+`Assign` is one of three targets. A statement's parameter takes the library's
+lock only inside the method that binds, so `to_sql` may use the connection; the
+result of a function or of a virtual table's column holds the library lent for
+the call; a pragma's value is written into its SQL. rusqlite's six
+`unsafe` methods of `Assign` are not there.
+
 Virtual tables: rusqlite's `VTab`, `CreateVTab`, `VTabCursor`,
 `UpdateVTab`, `TransactionVTab` over Level 1's `sqlite3_module`, safe: a
 cursor owns what it reads (it does not borrow its table), tables and
@@ -363,8 +370,9 @@ the `&Connection` a callback is given neither waits nor changes the timeout
 of the connection that called it.
 
 Measured by rusqlite's own tests compiled against it (gate `rusqlite_api`:
-312 of 312 applicable pass, the two
-that need `unsafe` by design not applicable, D41).
+304 of rusqlite 0.44's tests pass and none
+fails; the others need `unsafe`, D41, or what is private in rusqlite, as
+its `SINK`).
 
 Instances and files (D31): two instances in one process lock a file as two
 processes would. POSIX record locks belong to the process, so crt takes

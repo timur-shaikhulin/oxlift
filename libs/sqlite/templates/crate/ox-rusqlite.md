@@ -26,12 +26,11 @@ spoils the engine's own data, the database included.
   does. One process uses a file at a time by default, and a database in WAL mode
   cannot be shared between processes at all
   ([how to share a file](@REPO_URL@/blob/main/docs/limitations.md#other-processes-and-other-sqlite-programs)).
-- you need C's speed. It takes about 1.5 times as long as SQLite in C on
+- you need C's speed. It takes about 1.6 times as long as SQLite in C on
   SQLite's own benchmark (speedtest1), and about 3 to 8 times where many rows, or
   calls of functions written in your program, cross between the engine and your
   code, or where connections are opened and closed all the time.
-- you need what rusqlite 0.44 changed, extensions written in C, encryption, or
-  raw pointers.
+- you need extensions written in C, encryption, or raw pointers.
 
 **Install.** `cargo add ox-rusqlite`. A project that uses rusqlite @RUSQLITE_API@ itself,
 not through another crate such as r2d2_sqlite, moves by one line of its
@@ -40,6 +39,9 @@ not through another crate such as r2d2_sqlite, moves by one line of its
 ```toml
 rusqlite = { package = "ox-rusqlite", version = "@CRATES_REQ@" }
 ```
+
+A project on rusqlite 0.43 takes version 0.1 of this crate, or moves to rusqlite's
+newer API with 0.2: [From 0.1 to 0.2](@REPO_URL@/blob/main/docs/ox-rusqlite.md#from-01-to-02).
 
 Keep the features the line has. What to do about an error after that, of the
 compiler or when the program runs:
@@ -53,10 +55,13 @@ A debug build of the engine is about ten times slower. These lines in your
 opt-level = 3
 ```
 
+The first build takes longer with them (115 s where it was 32 s, measured once), the
+next ones do not: Cargo keeps the engine built.
+
 **What proves it.** The engine gives the same results as SQLite in C on the 5.9
 million statements and queries of sqllogictest, each run with the optimizer on
 and off, and on 46,391 cases of SQLite's fuzz corpus. This crate passes the @RUSQLITE_PASS@
-of rusqlite's own tests that apply. The own tests of 68 open-source projects ran
+of rusqlite's own tests that can be run against it. The own tests of 68 open-source projects ran
 on 29 December 2026: 39,405 tests, 38,798 with the same result as
 on C; most of the others open one file from two processes or read the files
 beside an open database. AI agents write the translator; a change is accepted

@@ -425,9 +425,9 @@ What it does not say:
 
 ## Speed
 
-speedtest1 runs at about 1.5 times C at `-O2` (2026-12-20: 1.49x at
+speedtest1 runs at about 1.6 times C at `-O2` (2026-12-31: 1.57x at
 `--size 100 --memdb`, with twice C's instructions; an application
-1.35x; how it is measured: [bench.md](bench.md)).
+1.52x; how it is measured: [bench.md](bench.md)).
 
 Where the time goes (measured 2026-12-20): about 5.4 G checks run on
 speedtest1, four instructions each (C makes 7.5 G loads and stores

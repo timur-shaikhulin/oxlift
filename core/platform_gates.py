@@ -293,7 +293,7 @@ def cmd_crate(_args):
         for feat in RUSQLITE_FEATURES:
             run(["cargo", "test", "--features", feat, "--test", "features", "--quiet"], cwd=rusq, env=env)
         run(
-            ["cargo", "test", "--release", "--all-features", "--test", "features", "--test", "level2", "--test", "excl", "--quiet"],
+            ["cargo", "test", "--release", "--all-features", "--quiet"]   # (every test: most of assign.rs, tables.rs and others need a feature),
             cwd=rusq,
             env=env,
         )
