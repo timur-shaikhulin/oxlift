@@ -14,7 +14,7 @@ python3 build.py && python3 -m http.server -d dist
   - "3 to 8 times" (ox-sqlite, `docs/limitations.md`, "Speed"). It stands wherever the speed on speedtest1 does;
   - the real projects, with their date (ox-sqlite-qa, `checks/8-real-projects/README.md`);
   - the planted bugs (ox-sqlite-qa, `reports/oracle-strength.md`);
-  - the version of rusqlite whose API ox-rusqlite has: `RUSQLITE` in `build.py`, and the next one in `page.html`.
+  - the version of rusqlite whose API ox-rusqlite has: `RUSQLITE` in `build.py`; the one before it, with ox-rusqlite's version for it, in `page.html`.
 - The first screen of `page.html` says what it is, when to use it, when not, how to install it and what
   proves it. `build.py` also writes it as text, with links, to `dist/llms.txt`.
 - `data/samples.json` holds the side-by-side samples, copied from oxlift's examples and ox-sqlite by
