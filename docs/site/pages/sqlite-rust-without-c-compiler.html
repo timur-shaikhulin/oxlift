@@ -1,0 +1,28 @@
+<!--title: SQLite for Rust without a C compiler (musl, static, cross-compiling)-->
+<!--description: Four ways to have SQLite in a Rust program when there is no C compiler for the target, with what each needs. A static musl build with ox-rusqlite, step by step.-->
+<h1>SQLite for Rust without a C compiler</h1>
+<p>With its feature <code>bundled</code>, <code>rusqlite</code> compiles SQLite’s C code while your program is built. That takes a C compiler for the target: for a static Linux program a musl one, for another processor a cross-compiler. These are the ways without it.</p>
+<h2>The options</h2>
+<ul>
+<li><b>Link a SQLite that is there.</b> <code>rusqlite</code> without <code>bundled</code> links the system’s library. It is SQLite in C at full speed, updated by the system. The library must exist for the target when you build, and for a static program as a static library.</li>
+<li><b>Get a C compiler for the target after all.</b> <code>musl-gcc</code>, or <code>cargo-zigbuild</code>, which uses Zig’s. The right choice if you need C’s speed, or several processes on one file, and can install it.</li>
+<li><b><code>ox-rusqlite</code>.</b> SQLite {{sqlite}}’s own code, translated to Rust by a program, with the API of rusqlite {{rusqlite}}. Cargo builds it like any other crate. It is slower than C, about {{speed}} times the time on SQLite’s own benchmark, and by default one process uses a file at a time.</li>
+<li><b>Another database engine in Rust.</b> Several projects write one that reads SQLite’s files. Compare their own lists of what they support with what your program uses.</li>
+</ul>
+<h2>A static program with ox-rusqlite</h2>
+<p>In <code>Cargo.toml</code>:</p>
+<pre>[dependencies]
+{{dep}}</pre>
+<p>Then, for x86-64:</p>
+<pre>rustup target add x86_64-unknown-linux-musl
+export RUSTFLAGS="-Clinker=rust-lld"
+cargo build --release --target x86_64-unknown-linux-musl</pre>
+<p>For ARM64 the target is <code>aarch64-unknown-linux-musl</code>, from the same machine. <code>rust-lld</code> is the linker that comes with Rust. If the machine has another one that suits the target, you do not need <code>RUSTFLAGS</code>.</p>
+<p>We ran this on 31 December 2026 on x86-64 Linux with no C compiler and no linker on the path. Both programs came out statically linked, and the x86-64 one created a database, wrote to it and read it back. Another crate of your program may still need more: one with a build script or a procedural macro needs a linker for the building machine, and <code>cargo tree -i cc --target all</code> shows which compile C.</p>
+<h2>When not to take it</h2>
+<ul>
+<li>Other processes or containers use the database file at the same time.</li>
+<li>You need C’s speed, extensions written in C, or encryption.</li>
+<li>The target is not one of {{platforms}}.</li>
+</ul>
+<p><a href="https://github.com/timur-shaikhulin/ox-sqlite/blob/main/docs/limitations.md">All limits</a>, and what to do about each. <a href="https://github.com/timur-shaikhulin/ox-sqlite/blob/main/docs/ox-rusqlite.md#moving-from-rusqlite-errors-and-what-to-do">Moving from rusqlite</a>: errors you may meet, and their repairs.</p>

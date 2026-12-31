@@ -1,0 +1,26 @@
+<!--title: cargo audit reports RUSTSEC-2026-0459 (libsqlite3-sys): the options-->
+<!--description: What RUSTSEC-2026-0459 / CVE-2026-119375 in SQLite is, who is exposed, which versions of rusqlite and libsqlite3-sys have the repair, and what to do when you cannot upgrade.-->
+<h1>RUSTSEC-2026-0459 in <code>libsqlite3-sys</code>: the options</h1>
+<p><b>The short answer: upgrade to <code>rusqlite</code> 0.41 or newer</b>, which brings <code>libsqlite3-sys</code> 0.39.0 or newer with SQLite 3.54.0, where the fault is repaired.</p>
+<h2>What it is</h2>
+<p>SQLite before 3.54.0 can return memory it never filled, when it opens a database together with a <code>-wal</code> file whose page size is another one (CVE-2026-119375). A crafted pair of files can make ordinary queries show old bytes of the process’s memory. <a href="https://github.com/rustsec/advisory-db/blob/main/crates/libsqlite3-sys/RUSTSEC-2026-0459.md">The advisory</a> names <code>libsqlite3-sys</code> 0.6.0 to 0.38.2, because they contain SQLite’s source.</p>
+<h2>Are you exposed?</h2>
+<ul>
+<li>Only if your program opens a database file, with its <code>-wal</code>, that someone you do not trust could have written.</li>
+<li>Only if the copy in the crate is used (the feature <code>bundled</code>). If you link the system’s SQLite, its version decides: <code>SELECT sqlite_version()</code> tells it.</li>
+</ul>
+<h2>What to do</h2>
+<ul>
+<li><b>Upgrade.</b> <code>cargo tree -i libsqlite3-sys</code> shows who asks for the old version. rusqlite 0.41 needs Rust 1.89.</li>
+<li><b>Another crate holds the old version back?</b> Look for a newer release of that crate. A program can hold only one version of <code>libsqlite3-sys</code>, so all crates that use it move together.</li>
+<li><b>Feature <code>bundled-sqlcipher</code>:</b> the advisory says that 0.39.0 and 0.39.1 still build an affected SQLite with it.</li>
+<li><b>Not exposed, and cannot upgrade yet?</b> Name the advisory in <code>.cargo/audit.toml</code> under <code>[advisories]</code>, <code>ignore</code>, with the reason in a comment, and take it out after the upgrade.</li>
+</ul>
+<h2>And ox-rusqlite?</h2>
+<p>We make <code>ox-rusqlite</code>, SQLite’s own code translated to safe Rust, with the API of rusqlite {{rusqlite}}. It holds SQLite {{sqlite}}, which has this repair, and does not contain <code>libsqlite3-sys</code>. For this advisory alone an upgrade of rusqlite is the smaller step. What a move changes, and what it does not:</p>
+<ul>
+<li>An error in the engine cannot read or write your program’s memory outside the engine’s own. At worst it ends the program, as a rule with a panic, or spoils the engine’s own data, the database included.</li>
+<li><b>Inside its own memory the engine can still go wrong as in C</b>, and faults in SQLite’s logic are translated with the rest. A fault of this kind, old bytes in a query’s result, could still show the engine’s own data. A new version of SQLite matters here too.</li>
+<li><code>cargo audit</code> knows advisories by the crate’s name. One for <code>libsqlite3-sys</code> is not reported for <code>ox-sqlite</code>, even if it concerns SQLite’s own code. Compare the version of SQLite: it is part of ours, as in <code>{{full}}</code>.</li>
+<li>It is slower than C and by default one process uses a file at a time: <a href="https://github.com/timur-shaikhulin/ox-sqlite/blob/main/docs/limitations.md">all limits</a>.</li>
+</ul>
