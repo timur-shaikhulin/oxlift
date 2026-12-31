@@ -18,7 +18,9 @@
 #             owner: the tag vX.Y.Z, a GitHub release with that part of
 #             the changelog, and, where the repository's variable
 #             CRATES_IO is `true`, both crates on crates.io by trusted
-#             publishing (no stored token).
+#             publishing (no stored token). A publication that stopped half
+#             way is finished by the next push to main, or by hand: from the
+#             tag, and only what crates.io does not have yet.
 #
 # Called by the repository's own workflow:
 #   jobs:
@@ -49,6 +51,7 @@ jobs:
       version: ${{ steps.p.outputs.version }}
       tagged: ${{ steps.p.outputs.tagged }}
       unreleased: ${{ steps.p.outputs.unreleased }}
+      missing: ${{ steps.m.outputs.missing }}
       current: ${{ steps.c.outputs.current }}
     steps:
       - uses: actions/checkout@v5
@@ -71,6 +74,30 @@ jobs:
           print("raise=" + str(tagged or closed).lower())
           m = re.search(r"^## Unreleased\s*\n(.*?)(?=^## |\Z)", log, re.M | re.S)
           print("unreleased=" + str(bool(m and m.group(1).strip())).lower())
+          PY
+
+      # (a tagged version that crates.io does not have in full: a
+      # publication that stopped half way)
+      - id: m
+        if: steps.p.outputs.tagged == 'true' && vars.CRATES_IO == 'true'
+        run: |
+          python3 - "${{ steps.p.outputs.version }}" <<'PY' >> "$GITHUB_OUTPUT"
+          import glob, json, sys, tomllib, urllib.error, urllib.request
+          missing = []
+          for path in sorted(glob.glob("crates/*/Cargo.toml")):
+              name = tomllib.load(open(path, "rb"))["package"]["name"]
+              url = f"https://index.crates.io/{name[:2]}/{name[2:4]}/{name}"
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "release-workflow"}), timeout=30) as f:
+                      have = {json.loads(line)["vers"].split("+")[0] for line in f if line.strip()}
+              except urllib.error.HTTPError as e:
+                  if e.code != 404:
+                      raise
+                  have = set()
+              if sys.argv[1] not in have:
+                  missing.append(name)
+          print("missing=" + " ".join(missing))
+          print("not on crates.io yet:", " ".join(missing) or "none", file=sys.stderr)
           PY
 
       # (at night: nothing to do when release/next is made from this commit)
@@ -147,13 +174,21 @@ jobs:
   publish:
     name: Publish ${{ needs.plan.outputs.version }}
     needs: plan
-    # (main holds a crates' version that has no tag: the release's pull request was merged)
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.tagged == 'false' && needs.plan.outputs.unreleased == 'false'
+    # (main holds a crates' version that has no tag: the release's pull
+    # request was merged; or a tagged one that crates.io lacks a crate of)
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'push' && needs.plan.outputs.tagged == 'false' && needs.plan.outputs.unreleased == 'false') ||
+       (github.event_name != 'schedule' && needs.plan.outputs.missing != ''))
     runs-on: ubuntu-24.04
     environment: release
     steps:
+      # (what is tagged is what is published, whatever main holds since)
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.plan.outputs.tagged == 'true' && format('refs/tags/v{0}', needs.plan.outputs.version) || github.sha }}
       - name: The tag and the GitHub release
+        if: needs.plan.outputs.tagged == 'false'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -178,5 +213,11 @@ jobs:
           set -euo pipefail
           # (the engine first: the other depends on it by exact version)
           first=$(grep -L 'path = "\.\./' crates/*/Cargo.toml | head -1 | xargs dirname)
-          (cd "$first" && cargo publish)
-          for d in crates/*; do [ "$d" = "$first" ] || (cd "$d" && cargo publish); done
+          # (all of them for a new tag, else those crates.io lacks)
+          missing=" ${{ needs.plan.outputs.missing }} "
+          for d in "$first" $(ls -d crates/* | grep -vx "$first"); do
+            if [ "${{ needs.plan.outputs.tagged }}" = true ] && [[ "$missing" != *" ${d#crates/} "* ]]; then
+              echo "${d#crates/} is on crates.io already"; continue
+            fi
+            (cd "$d" && cargo publish)
+          done

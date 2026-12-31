@@ -150,6 +150,12 @@ publication, which waits for the owner's approval in the environment
 `release`: the tag, the GitHub release and, where the repository's
 variable `CRATES_IO` is `true`, the crates on crates.io.
 
+If a publication stops half way (the tag is there, a crate is not on
+crates.io), remove the cause, then start `release.yml` by hand or merge
+anything into `main`: it asks for the approval again and publishes, from the
+tag, only the crates that are missing. Rerunning the failed job does not
+work, for the tag exists.
+
 A text that is true only until the release stands in `README.md` or `docs/`
 as a block, with the text that takes its place:
 
@@ -181,7 +187,7 @@ crates.io yet.
 
 **The first version** of a crate is published by hand, with a token:
 crates.io's trusted publishing, which `release.yml` uses, is set up for a
-crate that exists. From a clean checkout of the release's commit: `cargo
+crate that exists, and for each crate separately. From a clean checkout of the release's commit: `cargo
 publish` in `crates/ox-sqlite`, then in `crates/ox-rusqlite`, which depends on
 it by exact version. After that trusted publishing is set up for both and
 `CRATES_IO` set to `true`.
