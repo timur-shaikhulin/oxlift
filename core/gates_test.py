@@ -197,14 +197,16 @@ class Cache(unittest.TestCase):
 class Scripts(unittest.TestCase):
     def test_every_script_compiles(self):
         # (platform_gates.py and others run only on GitHub's machines)
-        found = subprocess.run(["git", "ls-files", "-co", "--exclude-standard", "*.py"], cwd=gates.ROOT,
-                               capture_output=True, text=True, check=True).stdout.split()
-        self.assertIn("core/platform_gates.py", found)
-        for name in found:
-            path = os.path.join(gates.ROOT, name)
-            if os.path.exists(path):
-                with self.subTest(name), open(path, encoding="utf-8") as f:
-                    compile(f.read(), name, "exec")
+        # (no list from git: the image has the sources without their history)
+        found = []
+        for top in ("core", "lang", "libs", "docs"):
+            for d, dirs, files in os.walk(os.path.join(gates.ROOT, top)):
+                dirs[:] = [x for x in dirs if x not in ("target", "build", "__pycache__")]
+                found += [os.path.join(d, f) for f in files if f.endswith(".py")]
+        self.assertIn(os.path.join(gates.ROOT, "core", "platform_gates.py"), found)
+        for path in found:
+            with self.subTest(path), open(path, encoding="utf-8") as f:
+                compile(f.read(), path, "exec")
 
 
 class Registry(unittest.TestCase):
