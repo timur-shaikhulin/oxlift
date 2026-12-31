@@ -498,6 +498,31 @@ fn a_c_string_is_text() {
     }
 }
 
+/// The owned, shared and dynamic values rusqlite's own tests give to an
+/// `Assign` they make from inside (its src/types/to_sql.rs: `test_u8_array`,
+/// `test_cow_str`, `test_box_*`, `test_cells`; src/blob/mod.rs: `zero_blob`),
+/// here as parameters read back.
+#[test]
+fn boxes_and_shared_values() {
+    use std::rc::Rc;
+    let c = conn();
+    let reads = |x: &dyn ToSql, want: Value| assert_eq!(c.query_row("SELECT ?1", params![x], |r| r.get::<_, Value>(0)).unwrap(), want);
+    let text = || Value::Text("Hello world!".to_owned());
+    let s: Box<str> = "Hello world!".into();
+    reads(&Cow::Borrowed("str"), Value::Text("str".to_owned()));
+    reads(&Cow::Owned::<str>("str".to_owned()), Value::Text("str".to_owned()));
+    reads(&(Box::new("Hello world!") as Box<dyn ToSql>), text());
+    reads(&s, text());
+    reads(&Rc::new(s.clone()), text());
+    reads(&Arc::new(s.clone()), text());
+    reads(&(Rc::from(&*s) as Rc<str>), text());
+    reads(&(Arc::from(&*s) as Arc<str>), text());
+    reads(&(Rc::new(s.clone()) as Rc<dyn ToSql>), text());
+    reads(&(Arc::new(s) as Arc<dyn ToSql>), text());
+    reads(&[7u8; 99], Value::Blob(vec![7; 99]));
+    reads(&ZeroBlob(1), Value::Blob(vec![0]));
+}
+
 /// Names with values, not only with references to them.
 #[test]
 fn named_values_in_an_array() {
