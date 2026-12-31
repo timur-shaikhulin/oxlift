@@ -15,6 +15,9 @@ python3 build.py && python3 -m http.server -d dist
   - the real projects, with their date (ox-sqlite-qa, `checks/8-real-projects/README.md`);
   - the planted bugs (ox-sqlite-qa, `reports/oracle-strength.md`);
   - the version of rusqlite whose API ox-rusqlite has: `RUSQLITE` in `build.py`; the one before it, with ox-rusqlite's version for it, in `page.html`.
+- `pages/` has a page for each question people ask before they know the crates; its first lines are the title and the
+  description. Each says what else there is, and what it tells to run was run. The facts about other projects and
+  advisories are read again before a release.
 - The first screen of `page.html` says what it is, when to use it, when not, how to install it and what
   proves it. `build.py` also writes it as text, with links, to `dist/llms.txt`.
 - `data/samples.json` holds the side-by-side samples, copied from oxlift's examples and ox-sqlite by
