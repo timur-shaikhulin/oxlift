@@ -7,7 +7,7 @@ blob::pos_io::test::test_pos_io pass
 blob::test::test_blob pass
 blob::test::test_blob_in_bufreader pass
 blob::test::test_blob_in_bufwriter pass
-blob::test::zero_blob pass
+blob::test::zero_blob n/a: rusqlite does not build it from outside: E0432 unresolved import `rusqlite::types::SINK`
 busy::test::test_busy_handler n/a: uses unsafe
 busy::test::test_default_busy pass
 cache::test::test_cache n/a: rusqlite does not build it from outside: E0616 field `cache` of struct `rusqlite::Connection` is private
@@ -36,72 +36,72 @@ doc::blob_mod_rs_102::doctest pass
 doc::blob_mod_rs_152::doctest pass
 doc::cache_rs_16::doctest pass
 doc::collation_rs_37::doctest pass
-doc::column_rs_102::doctest pass
+doc::column_rs_103::doctest pass
 doc::functions_rs_11::doctest pass
-doc::functions_rs_451::doctest pass
-doc::functions_rs_556::doctest pass
-doc::hooks_mod_rs_485::doctest pass
-doc::hooks_mod_rs_534::doctest pass
-doc::hooks_mod_rs_582::doctest pass
-doc::hooks_mod_rs_634::doctest pass
-doc::hooks_mod_rs_683::doctest pass
-doc::hooks_preupdate_hook_rs_142::doctest pass
-doc::lib_rs_1203::doctest pass
-doc::lib_rs_180::doctest pass
-doc::lib_rs_212::doctest pass
-doc::lib_rs_254::doctest n/a: rusqlite does not build it from outside: E0432 unresolved import `rusqlite::prepare_and_bind`
-doc::lib_rs_387::doctest pass
-doc::lib_rs_404::doctest n/a: ignored by rusqlite (```ignore)
-doc::lib_rs_543::doctest pass
-doc::lib_rs_591::doctest pass
-doc::lib_rs_603::doctest pass
-doc::lib_rs_618::doctest pass
-doc::lib_rs_672::doctest pass
-doc::lib_rs_743::doctest pass
-doc::lib_rs_778::doctest pass
-doc::lib_rs_851::doctest n/a: uses unsafe
+doc::functions_rs_466::doctest pass
+doc::functions_rs_571::doctest pass
+doc::hooks_mod_rs_486::doctest pass
+doc::hooks_mod_rs_535::doctest pass
+doc::hooks_mod_rs_583::doctest pass
+doc::hooks_mod_rs_635::doctest pass
+doc::hooks_mod_rs_684::doctest pass
+doc::hooks_preupdate_hook_rs_141::doctest pass
+doc::lib_rs_1167::doctest pass
+doc::lib_rs_168::doctest pass
+doc::lib_rs_200::doctest pass
+doc::lib_rs_242::doctest n/a: rusqlite does not build it from outside: E0432 unresolved import `rusqlite::prepare_and_bind`
+doc::lib_rs_351::doctest pass
+doc::lib_rs_368::doctest n/a: ignored by rusqlite (```ignore)
+doc::lib_rs_507::doctest pass
+doc::lib_rs_555::doctest pass
+doc::lib_rs_567::doctest pass
+doc::lib_rs_582::doctest pass
+doc::lib_rs_636::doctest pass
+doc::lib_rs_707::doctest pass
+doc::lib_rs_742::doctest pass
+doc::lib_rs_815::doctest n/a: uses unsafe
+doc::lib_rs_888::doctest n/a: uses unsafe
 doc::lib_rs_8::doctest pass
-doc::lib_rs_924::doctest n/a: uses unsafe
 doc::load_extension_guard_rs_7::doctest n/a: uses unsafe
 doc::params_rs_122::doctest pass
 doc::params_rs_145::doctest pass
 doc::params_rs_156::doctest pass
-doc::params_rs_348::doctest pass
-doc::params_rs_368::doctest pass
+doc::params_rs_347::doctest pass
+doc::params_rs_367::doctest pass
 doc::params_rs_68::doctest pass
 doc::readme_md_35::doctest pass
 doc::row_rs_200::doctest pass
 doc::row_rs_46::doctest pass
-doc::serialize_rs_89::doctest pass
-doc::session_rs_590::doctest pass
-doc::statement_rs_147::doctest pass
-doc::statement_rs_164::doctest pass
-doc::statement_rs_178::doctest pass
-doc::statement_rs_192::doctest pass
-doc::statement_rs_207::doctest pass
-doc::statement_rs_240::doctest pass
-doc::statement_rs_257::doctest pass
-doc::statement_rs_292::doctest pass
-doc::statement_rs_29::doctest pass
-doc::statement_rs_318::doctest pass
-doc::statement_rs_425::doctest pass
-doc::statement_rs_447::doctest pass
-doc::statement_rs_52::doctest pass
-doc::statement_rs_553::doctest pass
-doc::statement_rs_75::doctest pass
-doc::statement_rs_93::doctest pass
+doc::serialize_rs_87::doctest pass
+doc::session_rs_588::doctest pass
+doc::statement_rs_146::doctest pass
+doc::statement_rs_163::doctest pass
+doc::statement_rs_177::doctest pass
+doc::statement_rs_191::doctest pass
+doc::statement_rs_206::doctest pass
+doc::statement_rs_239::doctest pass
+doc::statement_rs_256::doctest pass
+doc::statement_rs_28::doctest pass
+doc::statement_rs_291::doctest pass
+doc::statement_rs_317::doctest pass
+doc::statement_rs_424::doctest pass
+doc::statement_rs_446::doctest pass
+doc::statement_rs_51::doctest pass
+doc::statement_rs_551::doctest pass
+doc::statement_rs_74::doctest pass
+doc::statement_rs_92::doctest pass
 doc::transaction_rs_142::doctest pass
-doc::transaction_rs_410::doctest pass
-doc::transaction_rs_459::doctest pass
-doc::transaction_rs_490::doctest pass
+doc::transaction_rs_408::doctest pass
+doc::transaction_rs_457::doctest pass
+doc::transaction_rs_488::doctest pass
 doc::transaction_rs_49::doctest pass
-doc::transaction_rs_541::doctest pass
+doc::transaction_rs_539::doctest pass
 doc::transaction_rs_78::doctest pass
-doc::types_mod_rs_103::doctest pass
+doc::types_mod_rs_108::doctest pass
 doc::vtab_array_rs_11::doctest pass
 doc::vtab_csvtab_rs_8::doctest pass
-doc::vtab_mod_rs_265::doctest n/a: ignored by rusqlite (```ignore)
-doc::vtab_mod_rs_765::doctest n/a: ignored by rusqlite (```ignore)
+doc::vtab_mod_rs_266::doctest n/a: ignored by rusqlite (```ignore)
+doc::vtab_mod_rs_781::doctest n/a: ignored by rusqlite (```ignore)
 functions::test::invalid_name pass
 functions::test::test_blob pass
 functions::test::test_box_pointer n/a: uses unsafe
@@ -267,6 +267,9 @@ transaction::test::test_savepoint_names pass
 transaction::test::test_savepoint_release_error pass
 transaction::test::test_unchecked_nesting pass
 transaction::test::txn_state pass
+types::assign::test::assign_empty_blob n/a: uses unsafe
+types::assign::test::assign_empty_text n/a: uses unsafe
+types::assign::test::destroy n/a: rusqlite does not build it from outside: E0425 cannot find function `destroy` in module `rusqlite::types`
 types::chrono::test::test_date_time_fixed pass
 types::chrono::test::test_date_time_local pass
 types::chrono::test::test_date_time_param pass
@@ -316,20 +319,22 @@ types::time::test::test_time_parsing pass
 types::time::test::test_utc_date_time pass
 types::time::test::test_utc_date_time_param pass
 types::time::test::test_utc_date_time_parsing pass
-types::to_sql::test::from_rc n/a: uses unsafe
-types::to_sql::test::new_boxed n/a: uses unsafe
-types::to_sql::test::test_box_deref pass
-types::to_sql::test::test_box_direct pass
-types::to_sql::test::test_box_dyn pass
-types::to_sql::test::test_cells pass
-types::to_sql::test::test_cow_str pass
+types::to_sql::test::box_ptr n/a: rusqlite does not build it from outside: needs `SINK`: E0432 unresolved import `rusqlite::types::assign::SINK`
+types::to_sql::test::cstring n/a: rusqlite does not build it from outside: needs `SINK`: E0432 unresolved import `rusqlite::types::assign::SINK`
+types::to_sql::test::empty_cstring n/a: rusqlite does not build it from outside: needs `SINK`: E0432 unresolved import `rusqlite::types::assign::SINK`
+types::to_sql::test::rc_ptr n/a: rusqlite does not build it from outside: needs `SINK`: E0432 unresolved import `rusqlite::types::assign::SINK`
+types::to_sql::test::static_cstr n/a: rusqlite does not build it from outside: needs `SINK`: E0432 unresolved import `rusqlite::types::assign::SINK`
+types::to_sql::test::test_box_deref n/a: rusqlite does not build it from outside: needs `SINK`: E0432 unresolved import `rusqlite::types::assign::SINK`
+types::to_sql::test::test_box_direct n/a: rusqlite does not build it from outside: needs `SINK`: E0432 unresolved import `rusqlite::types::assign::SINK`
+types::to_sql::test::test_box_dyn n/a: rusqlite does not build it from outside: needs `SINK`: E0432 unresolved import `rusqlite::types::assign::SINK`
+types::to_sql::test::test_cells n/a: rusqlite does not build it from outside: needs `SINK`: E0432 unresolved import `rusqlite::types::assign::SINK`
+types::to_sql::test::test_cow_str n/a: rusqlite does not build it from outside: needs `SINK`: E0432 unresolved import `rusqlite::types::assign::SINK`
 types::to_sql::test::test_i128 pass
 types::to_sql::test::test_integral_types pass
 types::to_sql::test::test_non_zero_i128 pass
 types::to_sql::test::test_nonzero_types pass
-types::to_sql::test::test_u8_array pass
+types::to_sql::test::test_u8_array n/a: rusqlite does not build it from outside: needs `SINK`: E0432 unresolved import `rusqlite::types::assign::SINK`
 types::to_sql::test::test_uuid pass
-types::to_sql::test::to_sql pass
 types::url::test::test_sql_url pass
 types::value::test::data_type pass
 types::value::test::from pass
@@ -349,10 +354,8 @@ types::value_ref::test::from_value pass
 unlock_notify::test::test_unlock_notify pass
 util::param_cache::test::test_cache n/a: rusqlite does not build it from outside: E0433 cannot find type `ParamIndexCache` in this scope
 util::small_cstr::test::test_small_cstring n/a: rusqlite does not build it from outside: E0433 cannot find type `SmallCString` in this scope
-util::sqlite_string::test::test_alloc n/a: uses unsafe
-util::sqlite_string::test::test_from_str n/a: rusqlite does not build it from outside: E0433 cannot find type `SqliteMallocString` in this scope
-util::sqlite_string::test::test_into_raw n/a: uses unsafe
-util::sqlite_string::test::test_lossy n/a: uses unsafe
+util::sqlite3_str::test::alloc n/a: uses unsafe
+util::sqlite3_str::test::null_error n/a: uses unsafe (needs `alloc`)
 util::test::from_raw_parts n/a: uses unsafe
 util::test::str_as_cstr pass
 vtab::array::test::test_array_module pass
