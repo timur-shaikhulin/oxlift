@@ -13061,10 +13061,10 @@ index 0000000000..9905cd351a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..f9e3c76d18
+index 0000000000..1a0155af6e
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,12520 @@
+@@ -0,0 +1,12613 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -13352,6 +13352,59 @@ index 0000000000..f9e3c76d18
 +            (PointerMustBePassedByValue, PointerMustBePassedByValue) => true,
 +            (..) => false,
 +        }
++    }
++}
++
++/// What `f` returns, which runs code of the program's in the middle of a call
++/// of the engine's; none if it panicked. A panic must not go through the
++/// engine, nor one of the `Drop` of what the first panic threw.
++fn guarded<R>(f: impl FnOnce() -> R) -> Option<R> {
++    use std::panic::{AssertUnwindSafe, catch_unwind};
++    let thrown = match catch_unwind(AssertUnwindSafe(f)) {
++        Ok(r) => return Some(r),
++        Err(thrown) => thrown,
++    };
++    if let Err(another) = catch_unwind(AssertUnwindSafe(|| drop(thrown))) {
++        std::mem::forget(another);
++    }
++    None
++}
++
++/// Drops a value of the program's in a call of the engine's (`guarded`).
++fn drop_guarded<T>(v: T) {
++    guarded(|| drop(v));
++}
++
++/// The code and the text of an error of the program's for the library, in a
++/// call of the engine's; `other` is the code of one that has none. (An error may
++/// hold one of a type of the program's, whose `Display` and `Drop` are its code)
++fn code_and_text(err: Error, other: i32) -> (i32, Option<String>) {
++    /// The text, as far as there is memory for it.
++    struct Text {
++        text: String,
++        short: bool,
++    }
++    impl fmt::Write for Text {
++        fn write_str(&mut self, piece: &str) -> fmt::Result {
++            // (and a NUL, for who makes a C string of it)
++            self.short |= self.text.try_reserve(piece.len() + 1).is_err();
++            if self.short {
++                return Err(fmt::Error);
++            }
++            self.text.push_str(piece);
++            Ok(())
++        }
++    }
++    if let Error::SqliteFailure(e, text) = err {
++        return (e.extended_code.get(), text);
++    }
++    let mut t = Text { text: String::new(), short: false };
++    let written = guarded(|| fmt::write(&mut t, format_args!("{err}")));
++    drop_guarded(err);
++    match written {
++        _ if t.short => (l1::NOMEM, None),
++        Some(Ok(())) => (other, Some(t.text)),
++        _ => (other, Some(Error::UnwindingPanic.to_string())),
 +    }
 +}
 +
@@ -14205,9 +14258,14 @@ index 0000000000..f9e3c76d18
 +            }
 +        }
 +
-+        /// The text `cb` writes. A NUL in it is an error, and so is more than
-+        /// the connection takes (`SQLITE_LIMIT_LENGTH`); it is not checked to
-+        /// be UTF-8, but for a pragma.
++        /// The text `cb` writes. It is not checked to be UTF-8, but for a
++        /// pragma.
++        ///
++        /// More than the connection takes (`SQLITE_LIMIT_LENGTH`), or than there
++        /// is memory for, is an error. A piece with a NUL in it is refused:
++        /// the writer returns an error and has written nothing of the piece.
++        /// If `cb` returns that error (`?`), it is this method's; if `cb` goes
++        /// on, the text is what it writes else, without the piece.
 +        pub fn write_text<F: FnOnce(&mut dyn std::io::Write) -> Result<()>>(mut self, cb: F) -> Result<()> {
 +            let db = match &mut self.0 {
 +                Target::Parameter(stmt, _) => Some(stmt.conn.db),
@@ -14222,22 +14280,26 @@ index 0000000000..f9e3c76d18
 +            };
 +            // (no text of the library is longer than C's `int` counts)
 +            let most = most.filter(|n| *n > 0).unwrap_or(i32::MAX) as usize;
-+            let mut w = TextWriter { text: Vec::new(), most, too_big: false };
++            let mut w = TextWriter { text: Vec::new(), most, no_room: None };
 +            cb(&mut w)?;
 +            // (`cb` may have gone on after a piece was refused)
-+            if w.too_big { Err(too_big()) } else { self.assign_bytes_of_text(&w.text) }
++            if let Some(code) = w.no_room { Err(no_room(code)) } else { self.assign_bytes_of_text(&w.text) }
 +        }
 +    }
 +
-+    fn too_big() -> Error {
-+        error_from_code(l1::TOOBIG, Some("string or blob too big".to_owned()))
++    /// The error of a text there is no room for, by its `code`.
++    fn no_room(code: i32) -> Error {
++        let text = if code == l1::TOOBIG { "string or blob too big" } else { "out of memory" };
++        error_from_code(code, Some(text.to_owned()))
 +    }
 +
 +    /// What `Assign::write_text` writes to.
 +    struct TextWriter {
 +        text: Vec<u8>,
 +        most: usize,
-+        too_big: bool,
++        /// why a piece was refused that was not wrong in itself: too much
++        /// text, or no memory
++        no_room: Option<i32>,
 +    }
 +
 +    impl std::io::Write for TextWriter {
@@ -14246,9 +14308,15 @@ index 0000000000..f9e3c76d18
 +                let e = error_from_code(l1::MISUSE, Some(format!("data provided contains an interior nul byte at pos {pos}")));
 +                return Err(std::io::Error::other(e));
 +            }
-+            self.too_big |= piece.len() > self.most - self.text.len();
-+            if self.too_big {
-+                return Err(std::io::Error::other(too_big()));
++            if self.no_room.is_none() {
++                if piece.len() > self.most - self.text.len() {
++                    self.no_room = Some(l1::TOOBIG);
++                } else if self.text.try_reserve(piece.len()).is_err() {
++                    self.no_room = Some(l1::NOMEM);
++                }
++            }
++            if let Some(code) = self.no_room {
++                return Err(std::io::Error::other(no_room(code)));
 +            }
 +            self.text.extend_from_slice(piece);
 +            Ok(piece.len())
@@ -15183,12 +15251,12 @@ index 0000000000..f9e3c76d18
 +        while let Some((db, kept)) = next() {
 +            // (a panic, of what a closure owned, stops the engine and is no
 +            // matter of the call that ends here)
-+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++            guarded(|| {
 +                for stmt in kept {
 +                    l1::finalize(l, stmt);
 +                }
 +                l1::close(l, db);
-+            }));
++            });
 +            of.dbs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|(d, _)| *d != db);
 +        }
 +        of.any_put_off.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -15686,7 +15754,7 @@ index 0000000000..f9e3c76d18
 +                std::thread::sleep(d.min(*limit - spent));
 +                true
 +            }
-+            Busy::Handler(f) => matches!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(count))), Ok(true)),
++            Busy::Handler(f) => guarded(|| f(count)).unwrap_or_default(),
 +        }
 +    }
 +}
@@ -17432,14 +17500,22 @@ index 0000000000..f9e3c76d18
 +        if code == l1::OK { Ok(()) } else { Err(self.error(code)) }
 +    }
 +
-+    /// Runs every statement of `sql` (a query to its first row, as rusqlite).
++    /// Runs every statement of `sql` (a query to its first row, as rusqlite;
++    /// what else gives rows, as an INSERT with RETURNING, has done its work
++    /// by then, and ends here).
 +    pub fn execute_batch(&self, sql: &str) -> Result<()> {
 +        CString::new(sql)?;
 +        let mut rest = sql.as_bytes();
 +        while !rest.is_empty() {
 +            let (stmt, tail) = self.prepare_part(rest, 0)?;
 +            if let Some(stmt) = stmt {
-+                stmt.step()?;
++                if stmt.step()? {
++                    // (`PRAGMA incremental_vacuum` frees a page for each of
++                    // its rows, which have no columns)
++                    while stmt.column_count() == 0 && stmt.step()? {}
++                    // (a write commits as it ends, which can fail)
++                    stmt.reset()?;
++                }
 +            }
 +            if tail.len() >= rest.len() {
 +                break;
@@ -17495,8 +17571,7 @@ index 0000000000..f9e3c76d18
 +        E: From<Error>,
 +    {
 +        let mut stmt = self.prepare(sql)?;
-+        let mut rows = stmt.query(params)?;
-+        rows.get_expected_row().map_err(E::from).and_then(f)
++        stmt.first_row(params, f)
 +    }
 +
 +    /// Prepares one statement.
@@ -17538,7 +17613,7 @@ index 0000000000..f9e3c76d18
 +            let Some(needed) = needed else { break r };
 +            let name = self.preparing().as_mut().and_then(|p| std::mem::take(&mut p.wanted).then(|| p.asked.last().cloned())?);
 +            let Some(name) = name else { break r };
-+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| needed(self, &name)));
++            guarded(|| drop(needed(self, &name)));
 +        };
 +        *self.preparing() = before;
 +        r
@@ -17789,7 +17864,7 @@ index 0000000000..f9e3c76d18
 +                        return 0;
 +                    }
 +                    let mut g = f.lock().unwrap_or_else(|e| e.into_inner());
-+                    i32::from(std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut **g)).unwrap_or_default())
++                    i32::from(guarded(&mut **g).unwrap_or_default())
 +                })),
 +            ),
 +            (Some(interrupt), user) => {
@@ -17832,7 +17907,7 @@ index 0000000000..f9e3c76d18
 +                            steps.store(if done >= n { done - n } else { done }, std::sync::atomic::Ordering::Relaxed);
 +                            if done >= n {
 +                                let mut g = f.lock().unwrap_or_else(|e| e.into_inner());
-+                                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut **g));
++                                let r = guarded(&mut **g);
 +                                // (it may have raised it itself)
 +                                interrupt.give(l, db);
 +                                return i32::from(r.unwrap_or_default());
@@ -18051,7 +18126,8 @@ index 0000000000..f9e3c76d18
 +        self.conn.execute_batch(l1::ROLLBACK)
 +    }
 +
-+    /// Ends it as dropping it would, with the error.
++    /// Ends it as dropping it would, with the error. (A commit that fails is
++    /// rolled back, and its error is the one returned.)
 +    pub fn finish(mut self) -> Result<()> {
 +        self.finish_()
 +    }
@@ -18061,7 +18137,7 @@ index 0000000000..f9e3c76d18
 +            return Ok(());
 +        }
 +        match self.drop_behavior {
-+            DropBehavior::Commit => self.commit_().or_else(|_| self.rollback_()),
++            DropBehavior::Commit => self.commit_().inspect_err(|_| _ = self.rollback_()),
 +            DropBehavior::Rollback => self.rollback_(),
 +            DropBehavior::Ignore => Ok(()),
 +            DropBehavior::Panic => panic!("Transaction dropped unexpectedly."),
@@ -18164,7 +18240,8 @@ index 0000000000..f9e3c76d18
 +        self.conn.execute_batch(&Savepoint::sql(l1::ROLLBACK_TO, &self.name))
 +    }
 +
-+    /// Ends it as dropping it would, with the error.
++    /// Ends it as dropping it would, with the error. (A commit that fails is
++    /// rolled back, and its error is the one returned.)
 +    pub fn finish(mut self) -> Result<()> {
 +        self.finish_()
 +    }
@@ -18174,7 +18251,7 @@ index 0000000000..f9e3c76d18
 +            return Ok(());
 +        }
 +        match self.drop_behavior {
-+            DropBehavior::Commit => self.commit_().or_else(|_| self.rollback().and_then(|()| self.commit_())),
++            DropBehavior::Commit => self.commit_().inspect_err(|_| _ = self.rollback().and_then(|()| self.commit_())),
 +            DropBehavior::Rollback => self.rollback().and_then(|()| self.commit_()),
 +            DropBehavior::Ignore => Ok(()),
 +            DropBehavior::Panic => panic!("Savepoint dropped unexpectedly."),
@@ -18473,6 +18550,7 @@ index 0000000000..f9e3c76d18
 +    pub fn exists<P: Params>(&mut self, params: P) -> Result<bool> {
 +        let mut rows = self.query(params)?;
 +        let exists = rows.next()?.is_some();
++        rows.reset()?;
 +        Ok(exists)
 +    }
 +
@@ -18482,8 +18560,21 @@ index 0000000000..f9e3c76d18
 +        P: Params,
 +        F: FnOnce(&Row<'_>) -> Result<T>,
 +    {
++        self.first_row(params, f)
++    }
++
++    /// `query_row` with `f`'s own error type. The statement ends here, not
++    /// when its rows are dropped: a write commits then, which can fail.
++    fn first_row<T, E, P, F>(&mut self, params: P, f: F) -> Result<T, E>
++    where
++        P: Params,
++        F: FnOnce(&Row<'_>) -> Result<T, E>,
++        E: From<Error>,
++    {
 +        let mut rows = self.query(params)?;
-+        rows.get_expected_row().and_then(f)
++        let t = f(rows.get_expected_row()?)?;
++        rows.reset()?;
++        Ok(t)
 +    }
 +
 +    /// `f` of its only row (an error without one or with more).
@@ -19636,7 +19727,7 @@ index 0000000000..f9e3c76d18
 +    use super::*;
 +    use std::any::Any;
 +    use std::ffi::{c_int, c_uint};
-+    use std::panic::{catch_unwind, AssertUnwindSafe, RefUnwindSafe, UnwindSafe};
++    use std::panic::{RefUnwindSafe, UnwindSafe};
 +    use std::sync::Mutex;
 +
 +    flag_set! {
@@ -19823,33 +19914,26 @@ index 0000000000..f9e3c76d18
 +        }
 +    }
 +
++    /// What a method of the program's returns: a panic in it is an error.
++    fn call<R>(f: impl FnOnce() -> Result<R>) -> Result<R> {
++        guarded(f).unwrap_or(Err(Error::UnwindingPanic))
++    }
++
 +    fn sql_result<T: SqlFnOutput>(l: &mut Lib, ctx: l1::Ctx, args: &[l1::Val], r: Result<T>) {
-+        // (the program's code: a panic in it must not go through the engine)
-+        let r = r.and_then(|r| {
-+            catch_unwind(AssertUnwindSafe(|| r.into_sql(Assign::result(l, ctx, args)))).unwrap_or(Err(Error::UnwindingPanic))
-+        });
-+        match r {
++        match r.and_then(|r| call(|| r.into_sql(Assign::result(l, ctx, args)))) {
 +            Ok(None) => {}
 +            Ok(Some(sub)) => l1::result_subtype(l, ctx, sub),
-+            Err(e) => report_error(l, ctx, &e),
++            Err(e) => report_error(l, ctx, e),
 +        }
 +    }
 +
 +    /// An error as the function's result (rusqlite's: the library's code
 +    /// and message, else a function constraint with the error's text).
-+    fn report_error(l: &mut Lib, ctx: l1::Ctx, err: &Error) {
-+        if let Error::SqliteFailure(e, s) = err {
-+            l1::result_error_code(l, ctx, e.extended_code.get());
-+            if let Some(s) = s.as_ref().filter(|s| !s.contains('\0')) {
-+                l1::result_error(l, ctx, s.as_bytes());
-+            }
-+        } else {
-+            l1::result_error_code(l, ctx, l1::CONSTRAINT_FUNCTION);
-+            // (it may hold an error of the program's, whose text is its code)
-+            let s = catch_unwind(AssertUnwindSafe(|| err.to_string())).unwrap_or_else(|_| Error::UnwindingPanic.to_string());
-+            if !s.contains('\0') {
-+                l1::result_error(l, ctx, s.as_bytes());
-+            }
++    fn report_error(l: &mut Lib, ctx: l1::Ctx, err: Error) {
++        let (code, text) = code_and_text(err, l1::CONSTRAINT_FUNCTION);
++        l1::result_error_code(l, ctx, code);
++        if let Some(s) = text.filter(|s| !s.contains('\0')) {
++            l1::result_error(l, ctx, s.as_bytes());
 +        }
 +    }
 +
@@ -19927,21 +20011,20 @@ index 0000000000..f9e3c76d18
 +            let r = {
 +                let mut c = Context::new(l, ctx, args);
 +                let c = &mut c;
-+                catch_unwind(AssertUnwindSafe(move || -> Result<()> {
++                call(move || {
 +                    if !accs.contains_key(&k) {
 +                        let a = aggr.init(c)?;
 +                        accs.insert(k, a);
 +                    }
 +                    aggr.step(c, accs.get_mut(&k).expect("an accumulator"))
-+                }))
++                })
 +            };
 +            if interrupt.stops(l, db) {
++                drop_guarded(r);
 +                return l1::result_error_code(l, ctx, l1::INTERRUPT);
 +            }
-+            match r {
-+                Err(_) => report_error(l, ctx, &Error::UnwindingPanic),
-+                Ok(Err(e)) => report_error(l, ctx, &e),
-+                Ok(Ok(())) => {}
++            if let Err(e) = r {
++                report_error(l, ctx, e);
 +            }
 +        })
 +    }
@@ -19962,12 +20045,9 @@ index 0000000000..f9e3c76d18
 +            let r = {
 +                let mut c = Context::new(l, ctx, &[]);
 +                let c = &mut c;
-+                catch_unwind(AssertUnwindSafe(move || aggr.finalize(c, acc)))
++                call(move || aggr.finalize(c, acc))
 +            };
-+            match r {
-+                Err(_) => report_error(l, ctx, &Error::UnwindingPanic),
-+                Ok(r) => sql_result(l, ctx, &[], r),
-+            }
++            sql_result(l, ctx, &[], r);
 +        })
 +    }
 +
@@ -19987,19 +20067,17 @@ index 0000000000..f9e3c76d18
 +                l.set_begun(true);
 +                let r = {
 +                    let mut c = Context::new(l, ctx, args);
-+                    catch_unwind(AssertUnwindSafe(|| {
++                    call(|| {
 +                        let f = x_func.lock().unwrap_or_else(|e| e.into_inner());
 +                        f(&mut c)
-+                    }))
++                    })
 +                };
 +                // (a slow function: the progress handler may be far)
 +                if interrupt.stops(l, db) {
++                    drop_guarded(r);
 +                    return l1::result_error_code(l, ctx, l1::INTERRUPT);
 +                }
-+                match r {
-+                    Err(_) => report_error(l, ctx, &Error::UnwindingPanic),
-+                    Ok(r) => sql_result(l, ctx, args, r),
-+                }
++                sql_result(l, ctx, args, r);
 +            };
 +            let r = {
 +                let mut l = self.lib.borrow_mut();
@@ -20040,11 +20118,8 @@ index 0000000000..f9e3c76d18
 +                let mut g = s1.lock().unwrap_or_else(|e| e.into_inner());
 +                let Accs { aggr, accs, next } = &mut *g;
 +                let k = acc_key(l, ctx, false, next);
-+                let r = catch_unwind(AssertUnwindSafe(|| aggr.value(accs.get_mut(&k))));
-+                match r {
-+                    Err(_) => report_error(l, ctx, &Error::UnwindingPanic),
-+                    Ok(r) => sql_result(l, ctx, &[], r),
-+                }
++                let r = call(|| aggr.value(accs.get_mut(&k)));
++                sql_result(l, ctx, &[], r);
 +            };
 +            let inverse = move |l: &mut Lib, ctx: Option<l1::Ctx>, args: &[l1::Val]| {
 +                let Some(ctx) = ctx else { return };
@@ -20054,15 +20129,13 @@ index 0000000000..f9e3c76d18
 +                let r = {
 +                    let mut c = Context::new(l, ctx, args);
 +                    let c = &mut c;
-+                    catch_unwind(AssertUnwindSafe(move || match accs.get_mut(&k) {
++                    call(move || match accs.get_mut(&k) {
 +                        Some(a) => aggr.inverse(c, a),
 +                        None => Ok(()),
-+                    }))
++                    })
 +                };
-+                match r {
-+                    Err(_) => report_error(l, ctx, &Error::UnwindingPanic),
-+                    Ok(Err(e)) => report_error(l, ctx, &e),
-+                    Ok(Ok(())) => {}
++                if let Err(e) = r {
++                    report_error(l, ctx, e);
 +                }
 +            };
 +            let r = {
@@ -20098,15 +20171,12 @@ index 0000000000..f9e3c76d18
 +        let (interrupt, db) = (self.interrupt.clone(), self.db);
 +        let f = move |l: &mut Lib, a: &[u8], b: &[u8]| -> i32 {
 +            l.set_begun(true);
-+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++            let r = guarded(|| {
 +                let cmp = x_compare.lock().unwrap_or_else(|e| e.into_inner());
 +                cmp(&String::from_utf8_lossy(a), &String::from_utf8_lossy(b))
-+            }));
++            });
 +            interrupt.give(l, db);
-+            match r {
-+                Ok(o) => o as i32,
-+                Err(_) => -1,
-+            }
++            r.map_or(-1, |o| o as i32)
 +        };
 +        let r = {
 +            let mut l = self.lib.borrow_mut();
@@ -20126,9 +20196,7 @@ index 0000000000..f9e3c76d18
 +                return p.need(name);
 +            }
 +            // (a statement prepared by the library in one that runs)
-+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-+                with_lent_connection(l, db, |c| x_coll_needed(c, &name))
-+            }));
++            guarded(|| drop(with_lent_connection(l, db, |c| x_coll_needed(c, &name))));
 +        };
 +        let r = {
 +            let mut l = self.lib.borrow_mut();
@@ -20209,7 +20277,6 @@ index 0000000000..f9e3c76d18
 +pub mod hooks {
 +    use super::*;
 +    use std::ffi::c_int;
-+    use std::panic::{catch_unwind, AssertUnwindSafe};
 +    use super::wal::CheckpointMode;
 +
 +    /// What a change did.
@@ -20401,6 +20468,11 @@ index 0000000000..f9e3c76d18
 +            column_name: &'c str,
 +        },
 +        /// `attach`: what the statement does (SQLite's authorizer action).
++        ///
++        /// Only a file name that is written as a literal is known. One that is an
++        /// expression (`ATTACH ?1 AS a`) arrives as [`AuthAction::Unknown`]
++        /// with the code 24 and no name, and a `DETACH` by an expression
++        /// with the code 25: who denies `Attach` or `Detach` denies those too.
 +        Attach {
 +            /// The file's name.
 +            filename: &'c str,
@@ -20710,7 +20782,7 @@ index 0000000000..f9e3c76d18
 +                let f = std::sync::Mutex::new(f);
 +                Box::new(move |_l: &mut Lib| -> i32 {
 +                    let mut g = f.lock().unwrap_or_else(|e| e.into_inner());
-+                    i32::from(catch_unwind(AssertUnwindSafe(&mut *g)).unwrap_or_default())
++                    i32::from(guarded(&mut *g).unwrap_or_default())
 +                }) as Box<dyn Fn(&mut Lib) -> i32 + Send + Sync>
 +            });
 +            let mut l = self.lib.borrow_mut();
@@ -20727,7 +20799,7 @@ index 0000000000..f9e3c76d18
 +                let f = std::sync::Mutex::new(f);
 +                Box::new(move |_l: &mut Lib| {
 +                    let mut g = f.lock().unwrap_or_else(|e| e.into_inner());
-+                    let _ = catch_unwind(AssertUnwindSafe(&mut *g));
++                    guarded(&mut *g);
 +                }) as Box<dyn Fn(&mut Lib) + Send + Sync>
 +            });
 +            let mut l = self.lib.borrow_mut();
@@ -20748,7 +20820,7 @@ index 0000000000..f9e3c76d18
 +                    let tbl = tbl.map(|s| s.to_string_lossy()).unwrap_or_default();
 +                    let mut g = f.lock().unwrap_or_else(|e| e.into_inner());
 +                    l.set_begun(true);
-+                    let _ = catch_unwind(AssertUnwindSafe(|| g(Action::from(op), &db, &tbl, row_id)));
++                    guarded(|| g(Action::from(op), &db, &tbl, row_id));
 +                    interrupt.stops(l, conn);
 +                }) as Box<dyn Fn(&mut Lib, i32, Option<&CStr>, Option<&CStr>, i64) + Send + Sync>
 +            });
@@ -20786,7 +20858,7 @@ index 0000000000..f9e3c76d18
 +                                Action::SQLITE_UPDATE => PreUpdateCase::Update { old_value_accessor: old_acc(), new_value_accessor: new_acc() },
 +                                Action::UNKNOWN => PreUpdateCase::Unknown,
 +                            };
-+                            let _ = catch_unwind(AssertUnwindSafe(|| g(action, &dbn, &tbl, &case)));
++                            guarded(|| g(action, &dbn, &tbl, &case));
 +                        }
 +                        interrupt.stops(l, db);
 +                    },
@@ -20839,13 +20911,13 @@ index 0000000000..f9e3c76d18
 +                        }
 +                        drop(preparing);
 +                        let mut g = f.lock().unwrap_or_else(|e| e.into_inner());
-+                        let r = catch_unwind(AssertUnwindSafe(|| {
++                        let r = guarded(|| {
 +                            g(AuthContext {
 +                                action: AuthAction::from_raw(code, a1.as_deref(), a2.as_deref()),
 +                                database_name: db.as_deref(),
 +                                accessor: acc.as_deref(),
 +                            })
-+                        }));
++                        });
 +                        interrupt.stops(l, conn);
 +                        let answer = r.map_or(l1::ERROR, Authorization::into_raw);
 +                        if let (Some(p), Some(access)) = (&mut *asked.lock().unwrap_or_else(|e| e.into_inner()), access) {
@@ -20875,12 +20947,12 @@ index 0000000000..f9e3c76d18
 +                    let mut wal = Wal { lib: l.relend(), db, db_name: name.to_owned() };
 +                    let mut g = f.lock().unwrap_or_else(|e| e.into_inner());
 +                    wal.lib.set_begun(true);
-+                    match catch_unwind(AssertUnwindSafe(|| g(&mut wal, pages))) {
-+                        Ok(Ok(())) => l1::OK,
-+                        Ok(Err(Error::SqliteFailure(e, _))) => e.extended_code.get(),
-+                        Ok(Err(_)) => l1::ERROR,
-+                        Err(_) => l1::OK,
-+                    }
++                    let code = || match g(&mut wal, pages) {
++                        Ok(()) => l1::OK,
++                        Err(Error::SqliteFailure(e, _)) => e.extended_code.get(),
++                        Err(_) => l1::ERROR,
++                    };
++                    guarded(code).unwrap_or(l1::OK)
 +                }) as Box<dyn Fn(&mut Lib, Option<l1::Db>, Option<&CStr>, i32) -> i32 + Send + Sync>
 +            });
 +            let mut l = self.lib.borrow_mut();
@@ -21073,7 +21145,7 @@ index 0000000000..f9e3c76d18
 +            let tracer = trace_fn.map(|f| {
 +                let f = std::sync::Mutex::new(f);
 +                Arc::new(move |l: &mut Lib, ev: capi::TraceEvent| {
-+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++                    guarded(|| {
 +                        let mut f = f.lock().unwrap_or_else(|e| e.into_inner());
 +                        let waits = &*waits;
 +                        match ev {
@@ -21095,7 +21167,7 @@ index 0000000000..f9e3c76d18
 +                            }
 +                            capi::TraceEvent::Other(_) => {}
 +                        }
-+                    }));
++                    });
 +                }) as Tracer
 +            });
 +            self.waits.traced.store(tracer.is_some(), std::sync::atomic::Ordering::Relaxed);
@@ -23091,7 +23163,6 @@ index 0000000000..f9e3c76d18
 +    use super::*;
 +    use crate::hooks::Action;
 +    use std::io::{Read, Write};
-+    use std::panic::{catch_unwind, AssertUnwindSafe};
 +    use std::sync::OnceLock;
 +
 +    /// What a conflict is.
@@ -23182,7 +23253,7 @@ index 0000000000..f9e3c76d18
 +                Box::new(move |_l: &mut Lib, t: Option<&CStr>| -> i32 {
 +                    let t = t.map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
 +                    let g = f.lock().unwrap_or_else(|e| e.into_inner());
-+                    i32::from(catch_unwind(AssertUnwindSafe(|| g(&t))).unwrap_or_default())
++                    i32::from(guarded(|| g(&t)).unwrap_or_default())
 +                }) as Box<dyn Fn(&mut Lib, Option<&CStr>) -> i32 + Send + Sync>
 +            });
 +            let mut l = self.conn.lib.borrow_mut();
@@ -23478,6 +23549,23 @@ index 0000000000..f9e3c76d18
 +    }
 +
 +    impl ChangesetItem {
++        /// What a conflict handler is given of a foreign key conflict, which is
++        /// of no change: the number of violations. (The library does not
++        /// refuse to be asked for the operation, but has none)
++        fn of_foreign_keys(l: &mut Lib, it: l1::Iter) -> ChangesetItem {
++            let none = || Cols::from(Box::from([OnceLock::from(Err(l1::MISUSE))]));
++            ChangesetItem {
++                it,
++                lib: None,
++                op: Err(l1::MISUSE),
++                old: none(),
++                new: none(),
++                conflict: none(),
++                fk: fk_conflicts(l, it).into(),
++                pk: Err(l1::MISUSE).into(),
++            }
++        }
++
 +        fn of(l: &mut Lib, it: l1::Iter, lib: Option<Shared>) -> ChangesetItem {
 +            let (mut tab, mut n, mut code, mut ind) = (None, 0, 0, 0);
 +            let r = l1::changeset_op(l, it, &mut tab, &mut n, &mut code, Some(&mut ind));
@@ -23645,7 +23733,7 @@ index 0000000000..f9e3c76d18
 +                            let (f, said) = &mut *g;
 +                            if said.len() <= n {
 +                                let t = t.map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-+                                let yes = catch_unwind(AssertUnwindSafe(|| f(&t))).unwrap_or_default();
++                                let yes = guarded(|| f(&t)).unwrap_or_default();
 +                                said.push(yes);
 +                            }
 +                            i32::from(said[n])
@@ -23654,12 +23742,13 @@ index 0000000000..f9e3c76d18
 +                    let conflict = conflict.clone();
 +                    let ccb = Box::new(move |l: &mut Lib, e: i32, it: Option<l1::Iter>| -> i32 {
 +                        let Some(it) = it else { return l1::cs::SQLITE_CHANGESET_ABORT };
-+                        let item = ChangesetItem::of(l, it, None);
++                        let kind = ConflictType::from(e);
++                        let item = match kind {
++                            ConflictType::SQLITE_CHANGESET_FOREIGN_KEY => ChangesetItem::of_foreign_keys(l, it),
++                            _ => ChangesetItem::of(l, it, None),
++                        };
 +                        let g = conflict.lock().unwrap_or_else(|e| e.into_inner());
-+                        match catch_unwind(AssertUnwindSafe(|| g(ConflictType::from(e), &item))) {
-+                            Ok(a) => a as i32,
-+                            Err(_) => l1::cs::SQLITE_CHANGESET_ABORT,
-+                        }
++                        guarded(|| g(kind, &item)).map_or(l1::cs::SQLITE_CHANGESET_ABORT, |a| a as i32)
 +                    }) as Box<dyn Fn(&mut Lib, i32, Option<l1::Iter>) -> i32 + Send + Sync>;
 +                    let r = self.after_wait(l, waited, |l| l1::changeset_apply(l, self.db, &mut cs.cs.to_vec(), fcb, Some(ccb)));
 +                    if r != l1::OK {
@@ -23741,14 +23830,10 @@ index 0000000000..f9e3c76d18
 +    pub(crate) fn run(conn: &Connection) -> Result<()> {
 +        let all = list().clone();
 +        for ax in all {
-+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ax(conn.lent()))).unwrap_or(Err(Error::UnwindingPanic));
-+            if let Err(e) = r {
-+                let (code, msg) = match e {
-+                    Error::SqliteFailure(f, m) => (f.extended_code.get(), m.unwrap_or_default()),
-+                    e => (l1::ERROR, e.to_string()),
-+                };
++            if let Err(e) = guarded(|| ax(conn.lent())).unwrap_or(Err(Error::UnwindingPanic)) {
++                let (code, msg) = code_and_text(e, l1::ERROR);
 +                // (as in rusqlite, where one with a NUL is lost)
-+                let msg = if msg.contains('\0') { "" } else { &msg };
++                let msg = msg.filter(|m| !m.contains('\0')).unwrap_or_default();
 +                return Err(error_from_code(code, Some(format!("automatic extension loading failed: {msg}"))));
 +            }
 +        }
@@ -23767,7 +23852,7 @@ index 0000000000..f9e3c76d18
 +    use crate::capi::Handle;
 +    use std::ffi::c_int;
 +    use std::marker::PhantomData;
-+    use std::panic::{catch_unwind, AssertUnwindSafe, RefUnwindSafe};
++    use std::panic::RefUnwindSafe;
 +    use std::sync::Mutex;
 +
 +    /// What kind of virtual table.
@@ -24709,12 +24794,12 @@ index 0000000000..f9e3c76d18
 +
 +    /// Whether a cursor is at its end: a panic in `eof` says so too.
 +    fn at_end<C: VTabCursor>(c: &C) -> i32 {
-+        catch_unwind(AssertUnwindSafe(|| c.eof())).map_or(1, i32::from)
++        guarded(|| c.eof()).map_or(1, i32::from)
 +    }
 +
 +    /// What a table's or cursor's method returns: a panic in it is an error.
 +    fn call<R>(f: impl FnOnce() -> Result<R>) -> Result<R> {
-+        catch_unwind(AssertUnwindSafe(f)).unwrap_or(Err(Error::UnwindingPanic))
++        guarded(f).unwrap_or(Err(Error::UnwindingPanic))
 +    }
 +
 +    /// An error's text for the library, which has its own for one that is
@@ -24725,10 +24810,7 @@ index 0000000000..f9e3c76d18
 +
 +    /// An error as the table's message, and its code.
 +    fn vtab_error(l: &mut Lib, vt: Option<Handle<capi::sqlite3_vtab>>, err: Error) -> i32 {
-+        let (code, msg) = match err {
-+            Error::SqliteFailure(e, s) => (e.extended_code.get(), s),
-+            e => (l1::ERROR, Some(e.to_string())),
-+        };
++        let (code, msg) = code_and_text(err, l1::ERROR);
 +        if let (Some(vt), Some(msg)) = (vt, msg) {
 +            if let Some(prev) = l.view(vt).zErrMsg() {
 +                l1::free(l, Some(prev.cast()));
@@ -24747,11 +24829,8 @@ index 0000000000..f9e3c76d18
 +
 +    /// An error of a cursor's `column`, as the value's (rusqlite's: a message
 +    /// makes it a plain error, but for the two the library has a text for).
-+    fn column_error(l: &mut Lib, ctx: l1::Ctx, err: &Error) -> i32 {
-+        let (code, msg) = match err {
-+            Error::SqliteFailure(e, s) => (e.extended_code.get(), s.clone()),
-+            e => (l1::ERROR, Some(e.to_string())),
-+        };
++    fn column_error(l: &mut Lib, ctx: l1::Ctx, err: Error) -> i32 {
++        let (code, msg) = code_and_text(err, l1::ERROR);
 +        // (the code alone leaves a value the method has set in the place of
 +        // the text)
 +        let own = match code {
@@ -24785,18 +24864,19 @@ index 0000000000..f9e3c76d18
 +                Ok((sql, table)) => {
 +                    let rc = l1::declare_vtab(l, db, &sql);
 +                    if rc != l1::OK {
++                        drop_guarded(table);
 +                        return rc;
 +                    }
-+                    let Some(h) = l.alloc_record::<capi::sqlite3_vtab>() else { return l1::NOMEM };
++                    let Some(h) = l.alloc_record::<capi::sqlite3_vtab>() else {
++                        drop_guarded(table);
++                        return l1::NOMEM;
++                    };
 +                    g.tables.insert(h, table);
 +                    *vt = Some(h);
 +                    l1::OK
 +                }
 +                Err(e) => {
-+                    let (code, msg) = match e {
-+                        Error::SqliteFailure(e, s) => (e.extended_code.get(), s),
-+                        e => (l1::ERROR, Some(e.to_string())),
-+                    };
++                    let (code, msg) = code_and_text(e, l1::ERROR);
 +                    // (the library cannot use one longer than the connection
 +                    // takes; it counts the NUL too)
 +                    let most = l1::limit(l, db, l1::limit::SQLITE_LIMIT_LENGTH, -1);
@@ -24892,7 +24972,7 @@ index 0000000000..f9e3c76d18
 +                            return rc;
 +                        }
 +                    }
-+                    let _ = catch_unwind(AssertUnwindSafe(|| drop(t)));
++                    drop_guarded(t);
 +                    l.free_record(vt);
 +                    l1::OK
 +                }
@@ -24936,7 +25016,10 @@ index 0000000000..f9e3c76d18
 +                    let Some(t) = tables.get(&vt) else { return l1::MISUSE };
 +                    match call(|| Ok(kept::<T>(t.open()?).expect("a cursor of one type"))) {
 +                        Ok(c) => {
-+                            let Some(h) = l.alloc_record::<capi::sqlite3_vtab_cursor>() else { return l1::NOMEM };
++                            let Some(h) = l.alloc_record::<capi::sqlite3_vtab_cursor>() else {
++                                drop_guarded(c);
++                                return l1::NOMEM;
++                            };
 +                            cursors.insert(h, c);
 +                            *cur = Some(h);
 +                            l1::OK
@@ -24947,7 +25030,7 @@ index 0000000000..f9e3c76d18
 +                xClose: Some(Arc::new(move |l: &mut Lib, cur: Option<Handle<capi::sqlite3_vtab_cursor>>| {
 +                    let Some(cur) = cur else { return l1::OK };
 +                    let c = st_close.lock().unwrap_or_else(|e| e.into_inner()).cursors.remove(&cur);
-+                    let _ = catch_unwind(AssertUnwindSafe(|| drop(c)));
++                    drop_guarded(c);
 +                    l.free_record(cur);
 +                    l1::OK
 +                })),
@@ -25012,7 +25095,7 @@ index 0000000000..f9e3c76d18
 +                    };
 +                    match r {
 +                        Ok(()) => l1::OK,
-+                        Err(e) => column_error(l, ctx, &e),
++                        Err(e) => column_error(l, ctx, e),
 +                    }
 +                })),
 +                xRowid: module.rowid.then(|| -> RowidFn { Arc::new(move |l: &mut Lib, cur: Option<Handle<capi::sqlite3_vtab_cursor>>, rowid: &mut i64| {
@@ -25283,79 +25366,84 @@ index 0000000000..f9e3c76d18
 +
 +        #[derive(Default)]
 +        struct SeriesTabCursor {
-+            is_desc: bool,
++            // the parameters
++            start: i64,
++            stop: i64,
++            step: i64,
 +            row_id: i64,
 +            value: i64,
-+            min_value: i64,
-+            max_value: i64,
-+            step: i64,
++            /// the last value there is
++            last: i64,
++            /// whether the values go down
++            down: bool,
++            done: bool,
 +        }
 +
 +        impl VTabCursor for SeriesTabCursor {
 +            fn filter(&mut self, idx_num: c_int, _idx_str: Option<&CStr>, args: &Filters<'_>) -> Result<()> {
-+                let mut idx_num = QueryPlanFlags::from_bits_truncate(idx_num);
++                let idx_num = QueryPlanFlags::from_bits_truncate(idx_num);
 +                let mut i = 0;
-+                if idx_num.contains(QueryPlanFlags::START) {
-+                    self.min_value = args.get::<Option<_>>(i)?.unwrap_or_default();
-+                    i += 1;
-+                } else {
-+                    self.min_value = 0;
-+                }
-+                if idx_num.contains(QueryPlanFlags::STOP) {
-+                    self.max_value = args.get::<Option<_>>(i)?.unwrap_or_default();
-+                    i += 1;
-+                } else {
-+                    self.max_value = 0xffff_ffff;
-+                }
-+                if idx_num.contains(QueryPlanFlags::STEP) {
-+                    self.step = args.get::<Option<_>>(i)?.unwrap_or_default();
-+                    if self.step == 0 {
-+                        self.step = 1;
-+                    } else if self.step < 0 {
-+                        self.step = -self.step;
-+                        if !idx_num.contains(QueryPlanFlags::ASC) {
-+                            idx_num |= QueryPlanFlags::DESC;
-+                        }
++                let mut parameter = |flag, missing| -> Result<i64> {
++                    if !idx_num.contains(flag) {
++                        return Ok(missing);
 +                    }
-+                } else {
++                    i += 1;
++                    Ok(args.get::<Option<_>>(i - 1)?.unwrap_or_default())
++                };
++                self.start = parameter(QueryPlanFlags::START, 0)?;
++                self.stop = parameter(QueryPlanFlags::STOP, 0xffff_ffff)?;
++                self.step = parameter(QueryPlanFlags::STEP, 1)?;
++                if self.step == 0 {
 +                    self.step = 1;
 +                }
-+                if args.iter().any(|arg| arg.data_type() == types::Type::Null) {
-+                    // a NULL constraint: no rows
-+                    self.min_value = 1;
-+                    self.max_value = 0;
-+                }
-+                self.is_desc = idx_num.contains(QueryPlanFlags::DESC);
-+                if self.is_desc {
-+                    self.value = self.max_value;
-+                    if self.step > 0 {
-+                        self.value -= (self.max_value - self.min_value) % self.step;
-+                    }
-+                } else {
-+                    self.value = self.min_value;
-+                }
 +                self.row_id = 1;
++
++                // (without a start or a stop the values are those of the step
++                // upwards, and a step below 0 only turns them round: so it is
++                // in rusqlite 0.44)
++                let both = idx_num.contains(QueryPlanFlags::BOTH);
++                self.down = both && self.step < 0;
++                let null = args.iter().any(|arg| arg.data_type() == types::Type::Null);
++                self.done = null || if self.down { self.start < self.stop } else { self.start > self.stop };
++                if self.done {
++                    return Ok(());
++                }
++                // (the distance of two i64 is a u64, and a value moved by it
++                // is an i64 again: nothing is lost where it wraps)
++                let distance = self.start.abs_diff(self.stop);
++                let steps = distance - distance % self.step.unsigned_abs();
++                self.value = self.start;
++                self.last = moved(self.start, steps, self.down);
++
++                let wanted_down = if both {
++                    if self.down { !idx_num.contains(QueryPlanFlags::ASC) } else { idx_num.contains(QueryPlanFlags::DESC) }
++                } else {
++                    self.step < 0
++                };
++                if self.down != wanted_down {
++                    std::mem::swap(&mut self.value, &mut self.last);
++                    self.down = wanted_down;
++                }
 +                Ok(())
 +            }
 +
 +            fn next(&mut self) -> Result<()> {
-+                if self.is_desc {
-+                    self.value -= self.step;
-+                } else {
-+                    self.value += self.step;
++                self.done = self.value == self.last;
++                if !self.done {
++                    self.value = moved(self.value, self.step.unsigned_abs(), self.down);
++                    self.row_id += 1;
 +                }
-+                self.row_id += 1;
 +                Ok(())
 +            }
 +
 +            fn eof(&self) -> bool {
-+                if self.is_desc { self.value < self.min_value } else { self.value > self.max_value }
++                self.done
 +            }
 +
 +            fn column(&self, ctx: &mut Context<'_>, i: c_int) -> Result<()> {
 +                let x = match i {
-+                    SERIES_COLUMN_START => self.min_value,
-+                    SERIES_COLUMN_STOP => self.max_value,
++                    SERIES_COLUMN_START => self.start,
++                    SERIES_COLUMN_STOP => self.stop,
 +                    SERIES_COLUMN_STEP => self.step,
 +                    _ => self.value,
 +                };
@@ -25365,6 +25453,11 @@ index 0000000000..f9e3c76d18
 +            fn rowid(&self) -> Result<i64> {
 +                Ok(self.row_id)
 +            }
++        }
++
++        /// `value` and `by`, up or down.
++        fn moved(value: i64, by: u64, down: bool) -> i64 {
++            if down { value.wrapping_sub_unsigned(by) } else { value.wrapping_add_unsigned(by) }
 +        }
 +    }
 +

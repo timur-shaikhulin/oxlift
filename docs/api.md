@@ -69,7 +69,8 @@ access that fails inside the engine panics with a message that names the
 Level 1 function it stopped in, says that a handle used after it was
 freed is the caller's error and anything else a fault of the translation,
 and asks for a report at the repository; a panic of a closure the caller
-gave goes through unchanged.
+gave goes through unchanged, and one of the `Drop` of what a closure owns, or of
+a value the caller gave, ends where the engine drops it.
 
 **After a panic that went through the engine nothing of it runs again.** It
 came in the middle of what the engine was doing, so its memory and its files
