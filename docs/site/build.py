@@ -8,7 +8,7 @@ import html, json, re, shutil, sys
 from datetime import date
 from pathlib import Path
 
-RUSQLITE = "0.43"  # the version whose API ox-rusqlite has: RUSQLITE_VERSION in libs/sqlite/lib.sh
+RUSQLITE = "0.44"  # the version whose API ox-rusqlite has: RUSQLITE_VERSION in libs/sqlite/lib.sh
 ROOT = Path(__file__).resolve().parent
 GIT = "https://github.com/timur-shaikhulin/ox-sqlite"
 
