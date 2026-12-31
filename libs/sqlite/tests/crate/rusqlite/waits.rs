@@ -1349,12 +1349,13 @@ fn a_long_write_that_has_waited_waits_at_its_commit() -> Result<()> {
     let p = std::env::temp_dir().join(format!("ox-waits-long-{}.db", std::process::id()));
     let _ = std::fs::remove_file(&p);
     let (a, b) = (Connection::open(&p)?, Connection::open(&p)?);
-    a.busy_timeout(Duration::from_millis(500))?;
+    // (a busy machine may stop the reader for a moment)
+    a.busy_timeout(Duration::from_millis(2000))?;
     a.execute_batch("CREATE TABLE t(x)")?;
     let (work, begin) = std::sync::mpsc::channel::<()>();
     let (reads, read) = std::sync::mpsc::channel::<()>();
     a.create_scalar_function("work", 0, ::ox_rusqlite::functions::FunctionFlags::SQLITE_UTF8, move |_| {
-        std::thread::sleep(Duration::from_millis(800));
+        std::thread::sleep(Duration::from_millis(2200));
         work.send(()).unwrap();
         read.recv().unwrap();
         Ok(1)

@@ -79,3 +79,76 @@ fn asking_for_a_collation_does_not_take_longer_with_more_in_memory() -> Result<(
     assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
     Ok(())
 }
+
+/// A collation that panics has given no order: its statement fails and writes
+/// nothing. With any order in its place a duplicate came into a primary key, an
+/// index missed rows, and a DELETE did not find its row.
+#[test]
+fn a_collation_that_panics_fails_its_statement() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let d = std::env::temp_dir().join(format!("ox-sqlite-collation-panics-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let writes = [
+        "INSERT INTO t VALUES ('a', 9)",
+        "INSERT OR REPLACE INTO t VALUES ('b', 9)",
+        "INSERT INTO t VALUES ('a', 9) RETURNING v",
+        "INSERT INTO t SELECT k || 'x', 1 FROM u ORDER BY k",
+        "UPDATE t SET k = 'a' WHERE v = 2",
+        "DELETE FROM t WHERE k = 'b'",
+        "CREATE INDEX i ON u(k)",
+        "SELECT k FROM u ORDER BY k",
+        "SELECT 'a' < 'b' COLLATE c",
+    ];
+    for (n, mode) in ["memory", "delete", "wal"].into_iter().enumerate() {
+        let c = if n == 0 { Connection::open_in_memory()? } else { Connection::open(d.join(mode))? };
+        c.query_row(&format!("PRAGMA journal_mode = {mode}"), [], |_| Ok(()))?;
+        let bad = Arc::new(AtomicBool::new(false));
+        let b = bad.clone();
+        c.create_collation("c", move |x: &str, y: &str| if b.load(SeqCst) { panic!("no order") } else { x.cmp(y) })?;
+        c.execute_batch(
+            "CREATE TABLE t(k TEXT PRIMARY KEY COLLATE c, v); INSERT INTO t VALUES ('a', 1), ('b', 2), ('c', 3);
+             CREATE TABLE u(k TEXT COLLATE c); INSERT INTO u VALUES ('c'), ('a'), ('b')",
+        )?;
+        let state = || -> Result<(String, i64, String)> {
+            let of = |sql: &str| c.query_row(sql, [], |r| r.get::<_, String>(0));
+            Ok((of("SELECT group_concat(k || v) FROM t NOT INDEXED")?, c.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))?, of("PRAGMA integrity_check")?))
+        };
+        let had = state()?;
+        assert_eq!((had.0.as_str(), had.2.as_str()), ("a1,b2,c3", "ok"));
+        for sql in writes {
+            for tx in [false, true] {
+                if tx {
+                    c.execute_batch("BEGIN")?;
+                }
+                // (a query that is open goes on)
+                let mut open = c.prepare("SELECT v FROM t NOT INDEXED")?;
+                let mut rows = open.query([])?;
+                assert!(rows.next()?.is_some());
+                bad.store(true, SeqCst);
+                let r = c.execute_batch(sql);
+                bad.store(false, SeqCst);
+                assert_eq!(r, Err(::ox_rusqlite::Error::UnwindingPanic), "{mode}, {tx}: {sql}");
+                if !tx {
+                    assert!(rows.next()?.is_some(), "{mode}: {sql}");
+                }
+                drop(rows);
+                drop(open);
+                // (as when there is no memory, the transaction may have ended)
+                if !c.is_autocommit() {
+                    c.execute_batch("COMMIT")?;
+                }
+                assert_eq!(state()?, had, "{mode}, {tx}: {sql}");
+            }
+        }
+        // the same statement, once there is an order
+        let mut s = c.prepare("INSERT INTO t VALUES (?1, 4)")?;
+        bad.store(true, SeqCst);
+        assert_eq!(s.execute(["d"]), Err(::ox_rusqlite::Error::UnwindingPanic));
+        bad.store(false, SeqCst);
+        assert_eq!(s.execute(["d"])?, 1);
+        assert!(s.execute(["a"]).unwrap_err().to_string().contains("UNIQUE constraint failed"));
+    }
+    std::fs::remove_dir_all(&d).unwrap();
+    Ok(())
+}

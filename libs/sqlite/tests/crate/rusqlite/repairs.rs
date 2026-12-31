@@ -407,7 +407,7 @@ fn a_hooks_panic_whose_value_panics_is_none_of_the_engines() {
     c.progress_handler(1, Some(|| std::panic::panic_any(Bomb))).unwrap();
     c.create_collation("bomb", |_, _| std::panic::panic_any(Bomb)).unwrap();
     c.execute_batch("INSERT INTO t VALUES (1), (2); BEGIN; DELETE FROM t; ROLLBACK").unwrap();
-    c.execute_batch("SELECT x FROM t ORDER BY x || '' COLLATE bomb").unwrap();
+    assert_eq!(c.execute_batch("SELECT x FROM t ORDER BY x || '' COLLATE bomb").unwrap_err(), Error::UnwindingPanic);
     c.authorizer(Some(|_: ::ox_rusqlite::hooks::AuthContext<'_>| std::panic::panic_any(Bomb))).unwrap();
     assert!(c.prepare("SELECT 1").is_err());
     c.authorizer(None::<fn(::ox_rusqlite::hooks::AuthContext<'_>) -> ::ox_rusqlite::hooks::Authorization>).unwrap();
