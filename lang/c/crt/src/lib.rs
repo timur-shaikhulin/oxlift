@@ -3824,6 +3824,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A statement that reads locks its slot of the index and gives it back,
+    /// without asking the system anything.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_reader_of_the_index_asks_the_system_nothing() {
+        use libc::{F_RDLCK, F_SETLK, F_UNLCK};
+        let db = std::env::temp_dir().join(format!("crt-asks-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("crt-asks-{}-shm", std::process::id()));
+        std::fs::write(&path, [0u8; 8]).unwrap();
+        let mut i = indexed(&db, &path);
+        lock(&mut i, F_SETLK, F_RDLCK, 128, 1).unwrap();
+        let mut read = || {
+            let before = posix::shared::ASKED.get();
+            lock(&mut i, F_SETLK, F_RDLCK, 124, 1).unwrap();
+            lock(&mut i, F_SETLK, F_UNLCK, 124, 1).unwrap();
+            posix::shared::ASKED.get() - before
+        };
+        read();
+        assert_eq!([read(), read()], [0, 0]);
+        drop(i);
+        for p in [&db, &path] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
     #[test]
     fn instances_share_an_index() {
         use libc::{F_RDLCK, F_SETLK, F_UNLCK, F_WRLCK};

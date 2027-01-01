@@ -3049,7 +3049,7 @@ pub(super) mod shared {
         /// system for nothing by it: the open file is the parent's too, and so
         /// each lock it got or gave back (ox-sqlite issue 213).
         fn is_copy(&self) -> bool {
-            self.process != std::process::id()
+            self.process != this_process()
         }
 
         /// Gives other processes what no instance needs of a range and this
@@ -3605,6 +3605,20 @@ pub(super) mod shared {
 
     static FIRST: OnceLock<Tables> = OnceLock::new();
 
+    #[cfg(test)]
+    thread_local! {
+        /// how often this thread has asked the system which process it is
+        pub static ASKED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    /// This process's number: a call of the system each time.
+    #[inline]
+    fn this_process() -> u32 {
+        #[cfg(test)]
+        ASKED.set(ASKED.get() + 1);
+        std::process::id()
+    }
+
     /// This process's tables. A child never touches its copy of the parent's:
     /// another thread may have had one locked at the fork, for ever then.
     fn tables() -> &'static Tables {
@@ -4038,7 +4052,7 @@ pub(super) mod shared {
         /// Whether this is a child's copy of its parent's: the locks are the
         /// parent's, who may be there no more (a daemon's).
         pub fn is_copy(&self) -> bool {
-            self.file.process.load(Ordering::Relaxed) != std::process::id()
+            self.file.process.load(Ordering::Relaxed) != this_process()
         }
 
         /// Whether this is a copy, and the process that opened the file has
@@ -4713,7 +4727,8 @@ fn record_lock(m: &mut M, fd: i32, cmd: i32, p: Ptr) -> Result<i32, i32> {
             #[cfg(not(target_os = "linux"))]
             false
         };
-        if used.is_copy() && (ty == abi::F_WRLCK || ty == abi::F_RDLCK && (used.is_let_go() || refused || orphan())) {
+        // (`is_copy` last: it asks the system)
+        if (ty == abi::F_WRLCK || ty == abi::F_RDLCK && (used.is_let_go() || refused || orphan())) && used.is_copy() {
             let db = used.database();
             if let Err(e) = take_over(m.core, db) {
                 break Err(e);
