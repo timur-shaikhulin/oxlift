@@ -592,6 +592,16 @@ pub(super) mod foreign {
         Ok(())
     }
 
+    /// Gives back what is locked by the file when this goes. Closing the file is
+    /// not enough: a process that is made meanwhile, by another thread, has a
+    /// copy of it, and the lock with it.
+    struct Unlocks<'a>(&'a File);
+    impl Drop for Unlocks<'_> {
+        fn drop(&mut self) {
+            let _ = self.0.unlock();
+        }
+    }
+
     /// Does `f` with the file `p`, the library's journal: where that is refused,
     /// again, after `enter`. (Of any other file only once.)
     pub fn entered<T>(p: &Path, mut f: impl FnMut() -> Result<T>) -> Result<T> {
@@ -601,7 +611,10 @@ pub(super) mod foreign {
             // (a journal of a process that was killed as it took it over: who
             // does that has the database locked)
             if denied && p.as_os_str().as_bytes().ends_with(JOURNAL.as_bytes())
-                && File::open(database(p)).is_ok_and(|db| db.try_lock().is_ok() && unbar(p, &db))
+                && File::open(database(p)).is_ok_and(|db| {
+                    let _ends = Unlocks(&db);
+                    db.try_lock().is_ok() && unbar(p, &db)
+                })
             {
                 r = f();
                 continue;
@@ -1048,6 +1061,7 @@ pub(super) mod foreign {
             Err(e) => return Err(abi::errno_from_io(&e)),
         };
         // (of this library's processes one at a time)
+        let _ends = Unlocks(&journal);
         if journal.try_lock().is_err() || !journal.metadata().is_ok_and(|md| md.is_file() && is_same(at, &md)) {
             return Ok(true);
         }
@@ -1276,6 +1290,7 @@ pub(super) mod foreign {
         let (Ok(f), Ok(md), Ok(all)) = (File::open(p), journal.metadata(), std::fs::read_dir(p)) else { return false };
         let all: Vec<_> = all.filter_map(|e| Some(e.ok()?.path())).collect();
         let is_ours = |p: &PathBuf| p.file_name().and_then(|n| Name::parse(n.to_str()?)).is_some_and(|n| Some(&n.db) == ours);
+        let _ends = Unlocks(&f);
         if !f.metadata().is_ok_and(|md| md.is_dir()) || f.try_lock().is_err() || !all.iter().all(|e| is_same(e, &md) || is_ours(e)) {
             return false;
         }
@@ -1291,12 +1306,14 @@ pub(super) mod foreign {
     #[cold]
     pub fn make_way(at: &Path) -> Option<PathBuf> {
         let db = File::open(database(at)).ok()?;
+        let _ends = Unlocks(&db);
         if is_old(at) {
             db.try_lock().ok()?;
             old_goes(at);
             return Some(at.into());
         }
         let folder = File::open(at).ok()?;
+        let _ends = Unlocks(&folder);
         folder.try_lock().ok()?;
         if !is_same(at, &folder.metadata().ok()?) {
             return None;
@@ -1563,6 +1580,10 @@ pub(super) mod foreign {
             assert!(proc_locks().unwrap().len() > 2 * 4096 && locks(&open(&a), true) == Ok(false));
             let c = c_locks(&a, nix::libc::F_RDLCK);
             assert_eq!((locks(&open(&a), true), locks(&open(&a), false)), (Ok(true), Ok(false)));
+            // (given back, not only closed: a process that another test starts
+            // just then has a copy for a moment)
+            let none = nix::libc::flock { l_type: nix::libc::F_UNLCK as i16, l_whence: 0, l_start: 0, l_len: 0, l_pid: 0 };
+            nix::fcntl::fcntl(&c, nix::fcntl::FcntlArg::F_OFD_SETLK(&none)).unwrap();
             drop((c, held));
             assert_eq!(locks(&open(&a), true), Ok(false));
         }
@@ -1769,10 +1790,17 @@ pub(super) mod foreign {
                     g.journal.iter().for_each(|p| std::fs::remove_file(p).unwrap());
                     g.give_back(&open(&a));
                 }
-                let seconds = now.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+                let seconds = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
                 let at = |s| std::time::UNIX_EPOCH + std::time::Duration::from_secs(s);
-                set(at(seconds));
-                assert_eq!(stamp(&open(&a)), None);
+                // (asked within the two seconds, which a busy machine may miss)
+                let fresh = || {
+                    let t = at(seconds());
+                    set(t);
+                    let is = stamp(&open(&a));
+                    (t.elapsed().unwrap().as_secs() < 2).then_some(is)
+                };
+                assert_eq!((0..50).find_map(|_| fresh()), Some(None));
+                let seconds = seconds();
                 set(at(seconds - 3));
                 assert_eq!(stamp(&open(&a)), Some(at(seconds - 3)));
             }
@@ -2358,6 +2386,9 @@ pub(super) mod foreign {
                 let (a, at) = (d.0.join("a"), d.0.join("a-journal"));
                 let parent = some(&a, true);
                 let mut child = some(&a, true);
+                // (its own is given back, not only closed: a process that another
+                // test starts just then has a copy for a moment)
+                child.let_go();
                 child.folder = Some(parent.folder.as_ref().unwrap().try_clone().unwrap());
                 assert!(child.reopen());
                 // (the lock of the open file they had both is gone)
