@@ -27991,10 +27991,10 @@ index 0000000000..f3e54041dd
 +  )
 diff --git a/clang/tools/ir-rust/ir-rust.cpp b/clang/tools/ir-rust/ir-rust.cpp
 new file mode 100644
-index 0000000000..f6d08ece88
+index 0000000000..790a4a68e2
 --- /dev/null
 +++ b/clang/tools/ir-rust/ir-rust.cpp
-@@ -0,0 +1,3192 @@
+@@ -0,0 +1,3191 @@
 +//===- ir-rust.cpp - the optimized program to safe Rust over crt ----------===//
 +//
 +// oxlift (its docs/safe.md): the C program as
@@ -28079,7 +28079,6 @@ index 0000000000..f6d08ece88
 +#include "llvm/Transforms/Scalar/DCE.h"
 +#include "llvm/Transforms/Scalar/Scalarizer.h"
 +#include "llvm/Transforms/Utils/FixIrreducible.h"
-+#include "llvm/Transforms/Utils/LowerSwitch.h"
 +#include <map>
 +#include <set>
 +
@@ -30098,8 +30097,8 @@ index 0000000000..f6d08ece88
 +    DominatorTree Tree(F);
 +    DT = &Tree;
 +    if (!shape(F)) {
++      // (a loop with two ways in is made one with one; a switch stays one)
 +      FunctionPassManager FPM;
-+      FPM.addPass(LowerSwitchPass());
 +      FPM.addPass(FixIrreduciblePass());
 +      FPM.run(F, FAM);
 +      Tree.recalculate(F);
