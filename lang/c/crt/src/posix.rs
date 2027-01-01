@@ -607,10 +607,12 @@ pub(super) mod foreign {
     pub fn entered<T>(p: &Path, mut f: impl FnMut() -> Result<T>) -> Result<T> {
         let mut r = f();
         for _ in 0..5 {
-            let denied = r.as_ref().is_err_and(|e| e.kind() == ErrorKind::PermissionDenied);
+            if !r.as_ref().is_err_and(|e| e.kind() == ErrorKind::PermissionDenied) {
+                break;
+            }
             // (a journal of a process that was killed as it took it over: who
             // does that has the database locked)
-            if denied && p.as_os_str().as_bytes().ends_with(JOURNAL.as_bytes())
+            if p.as_os_str().as_bytes().ends_with(JOURNAL.as_bytes())
                 && File::open(database(p)).is_ok_and(|db| {
                     let _ends = Unlocks(&db);
                     db.try_lock().is_ok() && unbar(p, &db)
@@ -619,7 +621,7 @@ pub(super) mod foreign {
                 r = f();
                 continue;
             }
-            let guard = p.parent().filter(|d| denied && d.as_os_str().as_bytes().ends_with(JOURNAL.as_bytes()));
+            let guard = p.parent().filter(|d| d.as_os_str().as_bytes().ends_with(JOURNAL.as_bytes()));
             if guard.is_none_or(|d| File::open(d).and_then(|d| enter(&d)).is_err()) {
                 break;
             }
@@ -921,7 +923,8 @@ pub(super) mod foreign {
                     None => return new,
                 }
             }
-            self.journal.clone().unwrap_or_else(|| self.at.join("-"))
+            // (`join` would take the whole path apart, at each read transaction)
+            self.journal.clone().unwrap_or_else(|| with(&self.at, "/-"))
         }
 
         /// The process's shared lock on it again, whatever it had. false: it
