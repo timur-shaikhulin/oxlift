@@ -13100,10 +13100,10 @@ index 0000000000..9905cd351a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..a9d427c504
+index 0000000000..77f2260681
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,12617 @@
+@@ -0,0 +1,12627 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -18486,14 +18486,17 @@ index 0000000000..a9d427c504
 +        }
 +    }
 +
++    #[inline]
 +    fn current_meta(&self) -> &StmtMeta {
 +        let mut cur: &StmtMeta = &self.meta;
 +        while let Some(next) = cur.next.get() {
 +            cur = next;
 +        }
-+        if self.at_row.get() {
-+            return cur;
-+        }
++        if self.at_row.get() { cur } else { self.checked_meta(cur) }
++    }
++
++    /// `cur`, or what follows it if the statement was prepared again.
++    fn checked_meta<'a>(&'a self, cur: &'a StmtMeta) -> &'a StmtMeta {
 +        let mut l = self.conn.lib.borrow_mut();
 +        if l1::stmt_status(&mut l, self.stmt, StatementStatus::RePrepare as i32, 0) == cur.reprepares.get() {
 +            cur
@@ -18796,6 +18799,8 @@ index 0000000000..a9d427c504
 +    }
 +
 +    /// Steps it once in the library.
++    #[cfg_attr(debug_assertions, inline)]
++    #[cfg_attr(not(debug_assertions), inline(always))]
 +    fn step_in(&self, l: &mut Lib) -> i32 {
 +        self.conn.interrupt.give(l, self.conn.db);
 +        // (what a query leaves as it was, if it did nothing: the transaction, and
@@ -19424,6 +19429,16 @@ index 0000000000..a9d427c504
 +    }
 +}
 +
++/// The row a step leaves, which is none if the step ends without one or
++/// panics.
++struct NoRow<'a, 'stmt>(&'a mut Option<Row<'stmt>>);
++
++impl Drop for NoRow<'_, '_> {
++    fn drop(&mut self) {
++        *self.0 = None;
++    }
++}
++
 +impl<'stmt> FallibleStreamingIterator for Rows<'stmt> {
 +    type Error = Error;
 +    type Item = Row<'stmt>;
@@ -19434,34 +19449,28 @@ index 0000000000..a9d427c504
 +            return Ok(());
 +        };
 +        // (it may have been reset since)
-+        let on = stmt.at_row.replace(false);
-+        let mut last = self.row.take().filter(|_| on).map(|r| r.values);
-+        let stepped = match &mut last {
-+            Some(values) => stmt.step_row(values),
++        if !stmt.at_row.replace(false) {
++            self.row = None;
++        }
++        let row = NoRow(&mut self.row);
++        let stepped = match row.0 {
++            Some(last) => stmt.step_row(&mut last.values),
 +            None => stmt.step(),
 +        };
-+        match stepped {
-+            Ok(true) => {
-+                // (only its first row can be of a statement that was prepared
-+                // again: the library is not asked at the others)
-+                let values = last.unwrap_or_else(|| {
-+                    let columns = stmt.current_meta().columns;
-+                    std::iter::repeat_with(RowValue::default).take(columns).collect()
-+                });
-+                stmt.at_row.set(true);
-+                self.row = Some(Row { stmt, values });
-+                Ok(())
-+            }
-+            Ok(false) => {
-+                self.row = None;
-+                self.reset()
-+            }
-+            Err(e) => {
-+                self.row = None;
-+                let _ = self.reset();
-+                Err(e)
-+            }
++        if let Ok(true) = stepped {
++            // (only its first row can be of a statement that was prepared
++            // again: the library is not asked at the others)
++            row.0.get_or_insert_with(|| {
++                let columns = stmt.current_meta().columns;
++                Row { stmt, values: std::iter::repeat_with(RowValue::default).take(columns).collect() }
++            });
++            std::mem::forget(row);
++            stmt.at_row.set(true);
++            return Ok(());
 +        }
++        drop(row);
++        let reset = self.reset();
++        stepped.and(reset)
 +    }
 +
 +    fn get(&self) -> Option<&Row<'stmt>> {
@@ -19607,6 +19616,7 @@ index 0000000000..a9d427c504
 +    fn idx(&self, stmt: &Statement<'_>) -> Result<usize>;
 +}
 +impl RowIndex for usize {
++    #[inline]
 +    fn idx(&self, stmt: &Statement<'_>) -> Result<usize> {
 +        if *self >= stmt.column_count() { Err(Error::InvalidColumnIndex(*self)) } else { Ok(*self) }
 +    }
