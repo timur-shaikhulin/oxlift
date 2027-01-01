@@ -7519,10 +7519,10 @@ index 0000000000..11e18b0bdb
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/EmitCapi.cpp b/clang/lib/CIR/Rust/EmitCapi.cpp
 new file mode 100644
-index 0000000000..be082cae7b
+index 0000000000..c1339704f6
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/EmitCapi.cpp
-@@ -0,0 +1,2769 @@
+@@ -0,0 +1,2787 @@
 +//===- EmitCapi.cpp - Level 1: the C API in safe Rust -------------===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -10047,6 +10047,24 @@ index 0000000000..be082cae7b
 +                 "        #[doc(hidden)]\n"
 +                 "        pub fn more_memory(&mut self, had: usize) -> bool {\n"
 +                 "            if let Buf::Own(v) = &mut self.buf { self.m.more_memory(v, had) } else { false }\n"
++                 "        }\n"
++                 "\n"
++                 "        /// `sqlite3_column_text`'s bytes: the text in UTF-8, converted if it was\n"
++                 "        /// not, as long as `sqlite3_column_bytes` says then. It may have a NUL\n"
++                 "        /// inside. None where `sqlite3_column_text` gives none.\n"
++                 "        #[doc(hidden)]\n"
++                 "        pub fn column_text_bytes(&mut self, stmt: Handle<sqlite3_stmt>, i: i32) -> Option<&[u8]> {\n"
++                 "            let (mem, m) = self.parts();\n"
++                 "            let text = std::panic::AssertUnwindSafe(|| {\n"
++                 "                m.live_handle(mem, stmt.ptr);\n"
++                 "                let p = engine::sqlite3_column_text(mem, m, stmt.ptr, i);\n"
++                 "                // (the text before its length: that alone converts too, but not a\n"
++                 "                // UTF-16 text that was read as a blob before)\n"
++                 "                (p, if p.is_null() { 0 } else { engine::sqlite3_column_bytes(mem, m, stmt.ptr, i) })\n"
++                 "            });\n"
++                 "            let (p, n) = match std::panic::catch_unwind(text) { Ok(r) => r, Err(e) => engine_fault(m, \"sqlite3_column_text\", e) };\n"
++                 "            let mem: &[u8] = mem;\n"
++                 "            if p.is_null() { None } else { Some(mem.bytes(p, n as usize)) }\n"
 +                 "        }\n"
 +                 "\n"
 +                 "        /// The text of a row, which there was no memory to convert, is converted\n"
@@ -13100,10 +13118,10 @@ index 0000000000..9905cd351a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..77f2260681
+index 0000000000..82f4ada9d7
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,12627 @@
+@@ -0,0 +1,12631 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -19103,35 +19121,39 @@ index 0000000000..77f2260681
 +            Value::Integer(l1::column_int64(l, self.stmt, i))
 +        } else if t == l1::FLOAT {
 +            Value::Real(l1::column_double(l, self.stmt, i))
-+        } else if t == l1::TEXT || t == l1::BLOB {
-+            if t == l1::TEXT {
-+                // the text (converted to UTF-8 by the library), then its
-+                // bytes: NULs inside kept. If the memory had no room for that
-+                // the value is as it was, and there may be more now
-+                let mut refused = false;
-+                loop {
-+                    let had = l.memory();
-+                    if l1::column_text(l, self.stmt, i).is_some() {
-+                        break;
++        } else if t == l1::TEXT {
++            // the text (converted to UTF-8 by the library), NULs inside kept.
++            // If the memory had no room for that the value is as it was, and
++            // there may be more now
++            let mut refused = false;
++            let fits = loop {
++                let had = l.memory();
++                if let Some(text) = l.column_text_bytes(self.stmt, i) {
++                    let fits = text.len() <= most;
++                    if fits {
++                        buffer.clear();
++                        buffer.extend_from_slice(text);
 +                    }
-+                    refused = true;
-+                    assert!(l.more_memory(had), "unexpected SQLITE_TEXT column type with NULL data");
++                    break fits;
 +                }
-+                if refused {
-+                    l.row_converted(self.stmt);
-+                }
++                refused = true;
++                assert!(l.more_memory(had), "unexpected SQLITE_TEXT column type with NULL data");
++            };
++            if refused {
++                l.row_converted(self.stmt);
 +            }
++            if !fits {
++                return None;
++            }
++            Value::Blob(buffer)
++        } else if t == l1::BLOB {
 +            // (asked before the bytes: the library makes a `zeroblob` then, and
 +            // if it has no room for one there is no value left)
-+            if t == l1::BLOB || most < usize::MAX {
-+                let n = l1::column_bytes(l, self.stmt, i) as usize;
-+                if n > most {
-+                    return None;
-+                }
-+                if t == l1::BLOB {
-+                    l.make_room(n);
-+                }
++            let n = l1::column_bytes(l, self.stmt, i) as usize;
++            if n > most {
++                return None;
 +            }
++            l.make_room(n);
 +            buffer.clear();
 +            buffer.extend_from_slice(l1::column_blob(l, self.stmt, i).unwrap_or_default());
 +            // (a `zeroblob` there was no room for is NULL then)

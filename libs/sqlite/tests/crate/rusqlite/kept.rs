@@ -269,6 +269,42 @@ fn rows_of_long_and_short_values_have_their_own() -> Result<()> {
     Ok(())
 }
 
+/// A text is given as it is: not UTF-8, with a NUL inside, of a number, empty,
+/// and one that a function read as a blob and gave back. What is no text is not
+/// read as one, and a column that is not there is an error.
+#[test]
+fn a_rows_texts_are_given_as_they_are() -> Result<()> {
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        let c = Connection::open_in_memory()?;
+        c.pragma_update(None, "encoding", encoding)?;
+        c.create_scalar_function("same", 1, ::ox_rusqlite::functions::FunctionFlags::default(), |f| {
+            f.get_raw(0).as_bytes().map(<[u8]>::len)?;
+            f.get::<Value>(0)
+        })?;
+        c.execute_batch("CREATE TABLE t(a TEXT, n INTEGER); INSERT INTO t VALUES (12, 34)")?;
+        let long = "a\u{e4}\u{20ac}\0".repeat(3000);
+        let mut s = c.prepare("SELECT a, n, CAST(n AS TEXT), same(?1), ?1, '', char(0), CAST(x'ff610062' AS TEXT) FROM t")?;
+        for _ in 0..2 {
+            let mut rows = s.query([&long])?;
+            let r = rows.next()?.unwrap();
+            let bad: &[u8] = match encoding {
+                "UTF-8" => b"\xffa\0b",
+                "UTF-16le" => "\u{61ff}\u{6200}".as_bytes(),
+                _ => "\u{ff61}b".as_bytes(),
+            };
+            for (i, expected) in [(0, &b"12"[..]), (2, b"34"), (3, long.as_bytes()), (4, long.as_bytes()), (5, b""), (6, b"\0"), (7, bad)] {
+                assert_eq!(r.get_ref(i)?, ValueRef::Text(expected), "{encoding} {i}");
+                assert_eq!(r.get_ref(i)?, ValueRef::Text(expected), "{encoding} {i}");
+            }
+            assert_eq!(r.get::<_, i64>(1)?, 34);
+            assert!(matches!(r.get::<_, String>(1), Err(Error::InvalidColumnType(1, _, Type::Integer))));
+            assert_eq!(r.get::<_, String>(7).is_ok(), encoding != "UTF-8");
+            assert!(matches!(r.get_ref(8), Err(Error::InvalidColumnIndex(8))));
+        }
+    }
+    Ok(())
+}
+
 /// The first row after another connection has added a column has it too, and
 /// so has the one after a reset between two rows.
 #[test]
