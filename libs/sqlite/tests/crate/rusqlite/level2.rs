@@ -1664,3 +1664,41 @@ fn a_panic_in_a_virtual_table_is_an_error() -> Result<()> {
     }
     db.execute_batch("DROP TABLE v")
 }
+
+/// `Rows` shows a row only while it is at one: not before the first, after
+/// an error in the middle, or after the last.
+/// The values of the row before are never those of the next.
+#[test]
+fn rows_at_no_row_show_none() {
+    use ::ox_rusqlite::fallible_streaming_iterator::FallibleStreamingIterator;
+    let db = conn();
+    db.execute_batch("CREATE TABLE t(a, b); INSERT INTO t VALUES (1, 'one'), (2, NULL), (-9223372036854775808, 'low'), (4, x'0405');").unwrap();
+    let mut s = db.prepare("SELECT abs(a), b FROM t ORDER BY rowid").unwrap();
+    let mut rows = s.query([]).unwrap();
+    assert!(rows.get().is_none());
+    rows.advance().unwrap();
+    let r = rows.get().unwrap();
+    assert_eq!((r.get::<_, i64>(0).unwrap(), r.get::<_, Option<String>>(1).unwrap()), (1, Some("one".into())));
+    // (a panic of the program's own between two rows changes nothing)
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rows.get().unwrap();
+        panic!("between two rows");
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(rows.get().unwrap().get::<_, i64>(0).unwrap(), 1);
+    rows.advance().unwrap();
+    let r = rows.get().unwrap();
+    assert_eq!((r.get::<_, i64>(0).unwrap(), r.get::<_, Option<String>>(1).unwrap()), (2, None));
+    // (the third row's `abs` overflows)
+    assert!(rows.advance().is_err());
+    assert!(rows.get().is_none());
+    drop(rows);
+    let mut s = db.prepare("SELECT b FROM t WHERE a > 1 ORDER BY rowid").unwrap();
+    let mut rows = s.query([]).unwrap();
+    rows.advance().unwrap();
+    assert_eq!(rows.get().unwrap().get::<_, Option<Vec<u8>>>(0).unwrap(), None);
+    rows.advance().unwrap();
+    assert_eq!(rows.get().unwrap().get::<_, Vec<u8>>(0).unwrap(), [4, 5]);
+    rows.advance().unwrap();
+    assert!(rows.get().is_none());
+}
