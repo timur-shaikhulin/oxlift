@@ -133,7 +133,9 @@ things under one name are kept apart or are an error too. The gate
   which it derefs to, and the program's callbacks (`hooks`: qsort's
   comparison, atexit, threads). A local in memory is the stack's top
   moved up, zeroed, and given back when its function returns
-  (`rt.framed`); function pointers are `Ptr::func(f::NAME)`, called
+  (`rt.framed`). All of a function's are zeroed when it starts; one whose
+  address is taken gets that address (`rt.local`) where its scope begins,
+  if that is at one place that all its uses come after; function pointers are `Ptr::func(f::NAME)`, called
   through a dispatch for each signature; varargs use x86-64's `va_list`
   layout.
 * **The C library** (`crt::c`, `crt::posix`): stdio with glibc's buffering,
