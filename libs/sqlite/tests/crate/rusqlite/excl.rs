@@ -2927,11 +2927,13 @@ fn a_pool_whose_folder_is_removed() -> Result<()> {
         let (stop, told) = (AtomicBool::new(false), AtomicI64::new(0));
         std::thread::scope(|s| {
             let tidies = s.spawn(|| {
-                let mut removed = 0;
+                let (mut removed, mut n) = (0, 0);
                 while !stop.load(Relaxed) {
                     removed += std::fs::remove_dir(&folder).is_ok() as u32;
-                    // (who finds it gone tries again after a few ms)
-                    std::thread::sleep(Duration::from_millis(20));
+                    // (who finds it gone makes it again, is refused once, and
+                    // tries again after up to 100 ms: twice in the long pause)
+                    n += 1;
+                    std::thread::sleep(Duration::from_millis(if n % 4 == 0 { 250 } else { 20 }));
                 }
                 removed
             });
