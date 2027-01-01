@@ -273,6 +273,62 @@ fn stale_statement_column() {
     let _ = l.sqlite3_column_int(s, 0);
 }
 
+/// A finalized statement's text.
+#[test]
+#[should_panic(expected = "through a dangling pointer")]
+fn stale_statement_text_bytes() {
+    let mut l = Library::new();
+    let db = open(&mut l);
+    let s = prepare(&mut l, db, "SELECT 'text'");
+    assert_eq!(l.sqlite3_step(s), Ok(Step::Row));
+    assert_eq!(l.column_text_bytes(s, 0), Some(&b"text"[..]));
+    assert_eq!(l.sqlite3_finalize(s), Ok(()));
+    let _ = l.column_text_bytes(s, 0);
+}
+
+/// A text's bytes are those of `sqlite3_column_text`, and there are none where
+/// it gives none: for a NULL, a column out of range, no row, and no memory for
+/// the conversion. Also for a UTF-16 text that a function read as a blob and
+/// gave back, whose length alone is that of the UTF-16.
+#[test]
+fn text_bytes_are_the_converted_text() {
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        let mut l = Library::new();
+        let db = open(&mut l);
+        exec(&mut l, db, &format!("PRAGMA encoding = '{encoding}'"));
+        let same = |l: &mut Library, ctx: Option<Handle<sqlite3_context>>, args: &[Handle<sqlite3_value>]| {
+            assert!(l.sqlite3_value_blob(args[0]).is_some());
+            l.sqlite3_result_value(ctx.unwrap(), args[0])
+        };
+        assert_eq!(l.sqlite3_create_function(db, "same", 1, FunctionFlags::SQLITE_UTF8, Some(Box::new(same)), None, None), Ok(()));
+        let s = prepare(&mut l, db, "SELECT 'a\u{e4}\u{20ac}\u{1f600}', same('a\u{e4}\u{20ac}\u{1f600}'), 'a' || char(0) || 'b', '', 12, 1.5, NULL");
+        assert_eq!(l.column_text_bytes(s, 0), None, "{encoding}: no row yet");
+        assert_eq!(l.sqlite3_step(s), Ok(Step::Row));
+        let text = "a\u{e4}\u{20ac}\u{1f600}".as_bytes();
+        for (i, expected) in [Some(text), Some(text), Some(b"a\0b"), Some(b""), Some(b"12"), Some(b"1.5"), None, None].into_iter().enumerate() {
+            // (and again, converted by then)
+            for _ in 0..2 {
+                assert_eq!(l.column_text_bytes(s, i as i32), expected, "{encoding} {i}");
+            }
+        }
+        assert_eq!(l.sqlite3_errcode(db), ResultCode(SQLITE_RANGE), "{encoding}");
+        assert_eq!(l.column_text_bytes(s, -1), None);
+        assert_eq!(l.sqlite3_finalize(s), Ok(()));
+        // no memory for the conversion: none, and the type is still a text
+        let s = prepare(&mut l, db, "SELECT replace(hex(zeroblob(500000)), '0', 'x')");
+        assert_eq!(l.sqlite3_step(s), Ok(Step::Row));
+        let used = l.sqlite3_memory_used();
+        l.sqlite3_hard_heap_limit64(used + 1000);
+        let refused = encoding != "UTF-8";
+        assert_eq!(l.column_text_bytes(s, 0).is_none(), refused, "{encoding}");
+        assert_eq!(l.sqlite3_column_type(s, 0), Datatype::SQLITE_TEXT, "{encoding}");
+        l.sqlite3_hard_heap_limit64(0);
+        assert_eq!(l.column_text_bytes(s, 0).map(|t| (t.len(), t.iter().all(|b| *b == b'x'))), Some((1_000_000, true)), "{encoding}");
+        let _ = l.sqlite3_finalize(s);
+        assert_eq!(l.sqlite3_close(db), Ok(()));
+    }
+}
+
 #[test]
 #[should_panic(expected = "through a dangling pointer")]
 fn stale_blob() {
