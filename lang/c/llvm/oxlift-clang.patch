@@ -27991,10 +27991,10 @@ index 0000000000..f3e54041dd
 +  )
 diff --git a/clang/tools/ir-rust/ir-rust.cpp b/clang/tools/ir-rust/ir-rust.cpp
 new file mode 100644
-index 0000000000..790a4a68e2
+index 0000000000..7356743169
 --- /dev/null
 +++ b/clang/tools/ir-rust/ir-rust.cpp
-@@ -0,0 +1,3191 @@
+@@ -0,0 +1,3256 @@
 +//===- ir-rust.cpp - the optimized program to safe Rust over crt ----------===//
 +//
 +// oxlift (its docs/safe.md): the C program as
@@ -29448,6 +29448,60 @@ index 0000000000..790a4a68e2
 +    }
 +  }
 +
++  // ---- the locals' scopes ----
++  // A local in memory whose address is taken gets that address where its
++  // scope begins, as C declares it there, when its scope begins at one place
++  // (after the function's first block) that every use comes after. All the
++  // others have it from the function's start.
++  DenseMap<const AllocaInst *, const Instruction *> ScopeOf;
++  DenseMap<const Instruction *, const AllocaInst *> ScopeAt;
++  void findScopes(const Function &F) {
++    ScopeOf.clear();
++    ScopeAt.clear();
++    // (crt's `local` counts from the stack's top: the frame's end, unless
++    // the function takes more of the stack later)
++    for (const BasicBlock &B : F)
++      for (const Instruction &I : B)
++        if (auto *AI = dyn_cast<AllocaInst>(&I); AI && !FrameOff.count(AI))
++          return;
++    for (const Instruction &I : F.getEntryBlock()) {
++      auto *AI = dyn_cast<AllocaInst>(&I);
++      if (!AI || !needed(*AI))
++        continue;
++      const Instruction *Start = nullptr;
++      bool One = true;
++      SmallVector<const Instruction *, 8> Work{AI}, Early;
++      SmallVector<const Use *, 16> Uses;
++      while (!Work.empty())
++        for (const Use &U : Work.pop_back_val()->uses()) {
++          auto *User = cast<Instruction>(U.getUser());
++          if (auto *II = dyn_cast<IntrinsicInst>(User); II && II->isLifetimeStartOrEnd()) {
++            if (II->getIntrinsicID() == Intrinsic::lifetime_start) {
++              One &= !Start;
++              Start = II;
++            }
++            continue;
++          }
++          // (an address in the local that LLVM computes before the scope:
++          // what counts is where that address is used)
++          auto *G = dyn_cast<GetElementPtrInst>(User);
++          if (G && G->hasAllConstantIndices() && !VarOf.count(G)) {
++            Work.push_back(G);
++            Early.push_back(G);
++          } else
++            Uses.push_back(&U);
++        }
++      if (!Start || !One || !Rpo.count(Start->getParent()) || Start->getParent() == &F.getEntryBlock() ||
++          !all_of(Uses, [&](const Use *U) { return DT->dominates(Start, *U); }))
++        continue;
++      ScopeOf[AI] = Start;
++      ScopeAt[Start] = AI;
++      for (const Instruction *G : Early)
++        if (!DT->dominates(Start, G))
++          Inl.insert(G);                                // (written where it is used)
++    }
++  }
++
 +  // A variable takes a value: its first time at the function's own level is
 +  // its declaration.
 +  void assign(unsigned Id, const std::string &E) {
@@ -29477,6 +29531,10 @@ index 0000000000..790a4a68e2
 +  }
 +
 +  void inst(const Instruction &I) {
++    if (auto It = ScopeAt.find(&I); It != ScopeAt.end()) {
++      line("let " + val(It->second) + ": Ptr = rt.local(frame::END - frame::" + FrameName.lookup(It->second) + ");");
++      return;
++    }
 +    if (Inl.count(&I) || (!VarOf.count(&I) && !needed(I)))
 +      return;
 +    Type *T = I.getType();
@@ -30189,6 +30247,7 @@ index 0000000000..790a4a68e2
 +      VName[&A] = localName(A.hasName() ? A.getName().str() : "a" + S(A.getArgNo()));
 +    makeVars(Order);
 +    chooseInlined(F);
++    findScopes(F);
 +    for (const BasicBlock *B : Order) {
 +      for (const Instruction &I : *B)
 +        if (!I.getType()->isVoidTy() && !Inl.count(&I) && !VarOf.count(&I) && needed(I)) {
@@ -30214,6 +30273,8 @@ index 0000000000..790a4a68e2
 +      // the locals that live in memory are one frame of crt's stack, at fp
 +      line("mod frame {");
 +      StringSet<> Taken;
++      if (!ScopeOf.empty())
++        Taken.insert("END");
 +      for (const Instruction &I : F.getEntryBlock())
 +        if (auto *AI = dyn_cast<AllocaInst>(&I))
 +          if (FrameOff.count(AI)) {
@@ -30227,11 +30288,13 @@ index 0000000000..790a4a68e2
 +            FrameName[AI] = N;
 +            line("pub const " + N + ": usize = " + S(FrameOff[AI]) + ";");
 +          }
++      if (!ScopeOf.empty())
++        line("pub const END: usize = " + S(alignTo(Frame, 16)) + ";");
 +      line("}");
 +      line("let fp = rt.alloca(mem, " + S(Frame) + ");");
 +      for (const Instruction &I : F.getEntryBlock())
 +        if (auto *AI = dyn_cast<AllocaInst>(&I))
-+          if (FrameOff.count(AI) && needed(*AI))
++          if (FrameOff.count(AI) && needed(*AI) && !ScopeOf.count(AI))
 +            line("let " + val(AI) + ": Ptr = " + (FrameOff[AI] ? "fp + " + S(FrameOff[AI]) : std::string("fp")) + ";");
 +    }
 +    size_t DeclAt = Body.size();
@@ -30521,6 +30584,8 @@ index 0000000000..790a4a68e2
 +    const std::string Inline = "#[cfg_attr(debug_assertions, inline)] "
 +                               "#[cfg_attr(not(debug_assertions), inline(always))]";
 +    line("/// A call with variadic arguments: they are an area of crt's stack, which");
++    // (freed: the addresses of locals are counted from the stack's top, crt's
++    // `local`, so after a call the top must be the frame's end again)
 +    line("/// the callee reads as C's va_list and which is freed after the call.");
 +    line(Inline);
 +    line("fn va_call<R>(mem: &mut [u8], rt: &mut Runtime, args: &[Va], f: impl FnOnce(&mut [u8], &mut Runtime, Ptr) -> R) -> R {");

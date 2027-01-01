@@ -1838,6 +1838,17 @@ impl Core {
     pub fn alloca(&mut self, mem: &mut [u8], n: u64) -> Ptr {
         M { mem, core: self }.alloca(n)
     }
+    /// The address of a local of the frame on the stack's top, `below` bytes
+    /// under that top: what `alloca` gave, plus the local's place. The
+    /// translation counts from the frame's end, so wherever it writes this
+    /// the top must be that end: what a call took of the stack is given back
+    /// when it returns or panics (`framed`, the translation's `va_call`), and
+    /// a function that takes more itself (an array of variable length) does
+    /// not use this.
+    #[cfg_attr(debug_assertions, inline)] #[cfg_attr(not(debug_assertions), inline(always))]
+    pub fn local(&self, below: usize) -> Ptr {
+        Ptr(self.sp as u64 - below as u64)
+    }
     /// The variadic arguments of a call (`M::va`).
     pub fn va(&mut self, mem: &mut [u8], args: &[Va]) -> Ptr {
         M { mem, core: self }.va(args)
@@ -2283,6 +2294,51 @@ mod tests {
     fn panics(f: impl FnOnce()) -> String {
         let e = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).expect_err("a panic");
         e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default()
+    }
+
+    /// A local's address counted from the stack's top is its place in the
+    /// frame: at the frame's start, after calls that took of the stack and
+    /// returned or panicked, and for a frame in the stack's second part.
+    #[test]
+    fn locals_from_the_stacks_top() {
+        let (mut mem, mut state) = Runtime::new(&[]);
+        // (a frame of n bytes: its end is rounded as `alloca` rounds)
+        fn frame(mem: &mut [u8], rt: &mut Runtime, n: usize, deeper: u32) -> Ptr {
+            rt.framed(|rt| {
+                let fp = rt.alloca(mem, n as u64);
+                let end = n.next_multiple_of(16);
+                let same = |rt: &mut Runtime| [0, 1, 8, n - 1].into_iter().all(|x| rt.local(end - x) == fp + x as i64);
+                assert!(same(rt));
+                // (as `va_call` does)
+                let mark = rt.stack_mark();
+                rt.va(mem, &[Va::I(1), Va::I(2), Va::I(3)]);
+                assert!(!same(rt));
+                rt.stack_release(mark);
+                assert!(same(rt));
+                if deeper > 0 {
+                    frame(mem, rt, 40, deeper - 1);
+                    assert!(same(rt));
+                    // one that does not fit what is left of the first part
+                    frame(mem, rt, STACK_FIRST as usize, deeper - 1);
+                    assert!(same(rt));
+                }
+                panics(|| {
+                    rt.framed(|rt| {
+                        rt.alloca(mem, 100);
+                        rt.va(mem, &[Va::I(1)]);
+                        panic!("in a call");
+                    })
+                });
+                assert!(same(rt));
+                fp
+            })
+        }
+        let first = frame(&mut mem, &mut state, 24, 2);
+        let second = frame(&mut mem, &mut state, STACK_FIRST as usize + 8, 2);
+        let parts = state.stack_parts;
+        assert!(parts[0].0 <= first.off() && first.off() < parts[0].1);
+        assert!(parts[1].0 <= second.off() && second.off() < parts[1].1);
+        assert_eq!(frame(&mut mem, &mut state, 24, 0), first);
     }
 
     /// The short way to a block's start gives what the long one does, for
