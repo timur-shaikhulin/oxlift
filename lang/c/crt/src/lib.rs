@@ -388,21 +388,60 @@ fn wipes() -> bool {
         limits().is_none_or(|left| left > (FRESH + SPARE) as u64)
             && slow(|| {
                 let mut v: Vec<u8> = Vec::new();
-                let given = v.try_reserve_exact(FRESH).is_ok();
-                std::hint::black_box(&v);
-                given
+                v.try_reserve_exact(FRESH).ok()?;
+                Some(std::hint::black_box(v))
             })
     })
 }
 
-/// Whether `f`, which frees `FRESH` bytes, takes some milliseconds each time, as
-/// where they are written, and not some microseconds. (Only what holds each time is
-/// believed: the machine may be busy.)
-fn slow(f: impl Fn() -> bool) -> bool {
-    (0..PROBES).all(|_| {
-        let start = std::time::Instant::now();
-        f() && start.elapsed() > std::time::Duration::from_micros(500)
-    })
+/// Whether a block of `FRESH` bytes that `make` gives is written when it is freed: that
+/// takes some milliseconds each time, not some microseconds, and this thread touches
+/// new memory in it, of which twice is enough. The time alone does not say so, as other
+/// threads that ask for memory or give it back hold this one up, perhaps many times in
+/// a row. (A block the program has used before, or that was written here, is no new
+/// memory: a few are held, for the next to be another.)
+/// Only where the system does not tell what was touched the time has to do, over
+/// many more tries.
+fn slow<T>(make: impl Fn() -> Option<T>) -> bool {
+    let (mut written, mut held) = (0, Vec::new());
+    for _ in 0..16 * PROBES {
+        let Some(block) = make() else { return false };
+        let (before, start) = (faults(), std::time::Instant::now());
+        drop(block);
+        if start.elapsed() < std::time::Duration::from_micros(500) {
+            return false;
+        }
+        match touches(before, faults()) {
+            Some(true) if written > 0 => return true,
+            Some(true) => written += 1,
+            Some(false) if held.len() == PROBES || !unlimited() => return false,
+            Some(false) => held.extend(make()),
+            None => {}
+        }
+    }
+    true
+}
+
+/// How often this thread has touched memory that was not there yet: on Linux.
+/// (A system that only looks like it may always say 0, which is true of a new thread,
+/// but never of a whole process.)
+fn faults() -> Option<u64> {
+    if !cfg!(any(target_os = "linux", target_os = "android")) {
+        return None;
+    }
+    let of = |who: &str| -> Option<u64> {
+        let stat = std::fs::read_to_string(format!("/proc/{who}/stat")).ok()?;
+        // (after the program's name, which may hold anything)
+        stat.rsplit(')').next()?.split_whitespace().nth(7)?.parse().ok()
+    };
+    of("thread-self").filter(|&n| n > 0 || of("self").is_some_and(|all| all > 0))
+}
+
+/// Whether most of a new `FRESH` was touched between two of `faults`: 8,448 pages,
+/// or 15 and some where the system gives 2 MiB at a time. (A block that nobody
+/// writes takes one or two, for what the allocator notes of it.)
+fn touches(before: Option<u64>, now: Option<u64>) -> Option<bool> {
+    Some(now?.saturating_sub(before?) >= (FRESH >> 22) as u64)
 }
 
 const ONES: u64 = 0x0101_0101_0101_0101;
@@ -2099,18 +2138,18 @@ fn filled() -> bool {
 /// while the next is made, `blocks` at most, until it is clear:
 /// - one took some microseconds: it was not written;
 /// - they are twice the real memory there is: not all were written;
-/// - some in a row made the process larger than it ever was, each by most of a
-///   block: they were new and are written. Or 1 GiB is, which is enough for an
-///   answer. (Where the system does not say how large it is, that each took long
-///   has to do.)
+/// - with some this thread has touched new memory, most of a block each: they are
+///   written. (Not how large the process has become: its other threads use memory
+///   too. Only where the system does not tell what a thread touches it is asked
+///   whether some in a row made the process larger than it ever was, or 1 GiB is
+///   written; and where it does not say that either, that each took long has to do.)
 fn fills(blocks: usize, make: impl Fn() -> Vec<u8>) -> bool {
     let (first, mut most) = resident().unwrap_or_default();
-    let (mut held, mut written) = (Vec::new(), 0);
+    let (mut held, mut written, mut before) = (Vec::new(), 0, faults());
     while held.len() < blocks && written < PROBES {
         let start = std::time::Instant::now();
         held.push(std::hint::black_box(make()));
-        let quick = start.elapsed() < std::time::Duration::from_micros(500);
-        if quick {
+        if start.elapsed() < std::time::Duration::from_micros(500) {
             return false;
         }
         let Some((now, peak)) = resident() else {
@@ -2120,13 +2159,15 @@ fn fills(blocks: usize, make: impl Fn() -> Vec<u8>) -> bool {
         if held.len() * FRESH / 2 > now {
             return false;
         }
-        written = if peak >= most + FRESH / 2 { written + 1 } else { 0 };
-        most = peak;
-        if now >= first + (1 << 30) {
-            break;
+        let after = faults();
+        match touches(before, after) {
+            Some(touched) => written += usize::from(touched),
+            None if now >= first + (1 << 30) => break,
+            None => written = if peak >= most + FRESH / 2 { written + 1 } else { 0 },
         }
+        (most, before) = (peak, after);
     }
-    true
+    written > 0 || before.is_none()
 }
 const PROBES: usize = 4;
 
@@ -3698,8 +3739,8 @@ mod tests {
             v
         }));
         // (the tests' own is the system's, which does not on Linux: elsewhere it is not
-        // asked. More than once: the tests beside this one use memory too)
-        assert!(!cfg!(target_os = "linux") || (0..50).any(|_| !fills(64, || vec![0; FRESH])));
+        // asked)
+        assert!(!cfg!(target_os = "linux") || !fills(64, || vec![0; FRESH]));
         // nor one that takes its time, or that has to write what the program has
         // freed before it comes to new memory
         let used = || std::cell::RefCell::new((0..2 * PROBES).map(|_| vec![1; FRESH]).collect::<Vec<_>>());
@@ -3707,23 +3748,76 @@ mod tests {
             Some(mut v) => { v.fill(0); v }
             None => { std::thread::sleep(std::time::Duration::from_millis(1)); vec![0; FRESH] }
         };
-        assert!(!cfg!(target_os = "linux") || (0..20).any(|_| { let freed = used(); !fills(64, || makes(&freed)) }));
+        assert!(!cfg!(target_os = "linux") || { let freed = used(); !fills(64, || makes(&freed)) });
     }
 
     /// An allocator that writes what is freed is known by it, and the tests' own is
-    /// none. (The machine may be busy: more than once.)
+    /// none.
     #[test]
     fn an_allocator_that_wipes_is_seen() {
-        let frees = |written: bool| {
-            let mut v = Vec::with_capacity(FRESH);
-            if written {
-                longer(&mut v, FRESH);
+        struct Written(Vec<u8>);
+        impl Drop for Written {
+            fn drop(&mut self) {
+                longer(&mut self.0, FRESH);
+                std::hint::black_box(&self.0);
             }
-            std::hint::black_box(v).capacity() >= FRESH
-        };
-        assert!(slow(|| frees(true)));
-        assert!((0..50).any(|_| !slow(|| frees(false))));
+        }
+        assert!(slow(|| Some(Written(Vec::with_capacity(FRESH)))));
+        // also where it gives the blocks again that the program has used
+        struct Again<'a>(Vec<u8>, &'a std::cell::RefCell<Vec<Vec<u8>>>);
+        impl Drop for Again<'_> {
+            fn drop(&mut self) {
+                let mut block = std::mem::take(&mut self.0);
+                block.clear();
+                longer(&mut block, FRESH);
+                self.1.borrow_mut().push(block);
+            }
+        }
+        let used = std::cell::RefCell::new(vec![vec![1; FRESH]; 2]);
+        assert!(slow(|| {
+            let block = used.borrow_mut().pop();
+            Some(Again(block.unwrap_or_else(|| Vec::with_capacity(FRESH)), &used))
+        }));
+        assert!(!slow(|| Some(std::hint::black_box(Vec::<u8>::with_capacity(FRESH)))));
         assert!(!wipes());
+    }
+
+    /// The program's other threads may use as much memory as they like meanwhile:
+    /// what they write is not taken for what the allocator writes, however long
+    /// they hold this thread up.
+    #[test]
+    fn other_threads_are_not_the_allocator() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let ends = std::sync::atomic::AtomicBool::new(false);
+        // (as slow as on a machine with many processors)
+        let wait = || std::thread::sleep(std::time::Duration::from_millis(1));
+        struct Slowed<F: Fn()>(Vec<u8>, F);
+        impl<F: Fn()> Drop for Slowed<F> {
+            fn drop(&mut self) {
+                std::hint::black_box(&self.0);
+                self.1();
+            }
+        }
+        let (wiped, filled) = std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    let mut kept = std::collections::VecDeque::new();
+                    while !ends.load(std::sync::atomic::Ordering::Relaxed) {
+                        kept.push_back(vec![1_u8; FRESH]);
+                        if kept.len() > 4 {
+                            kept.pop_front();
+                        }
+                    }
+                });
+            }
+            let wiped = slow(|| Some(Slowed(Vec::with_capacity(FRESH), wait)));
+            let filled = fills(64, || { wait(); vec![0; FRESH] });
+            ends.store(true, std::sync::atomic::Ordering::Relaxed);
+            (wiped, filled)
+        });
+        assert_eq!((wiped, filled), (false, false));
     }
 
     #[test]
