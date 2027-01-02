@@ -273,59 +273,171 @@ fn stale_statement_column() {
     let _ = l.sqlite3_column_int(s, 0);
 }
 
-/// A finalized statement's text.
+/// A finalized statement's value.
 #[test]
 #[should_panic(expected = "through a dangling pointer")]
-fn stale_statement_text_bytes() {
+fn stale_statement_value() {
     let mut l = Library::new();
     let db = open(&mut l);
     let s = prepare(&mut l, db, "SELECT 'text'");
     assert_eq!(l.sqlite3_step(s), Ok(Step::Row));
-    assert_eq!(l.column_text_bytes(s, 0), Some(&b"text"[..]));
+    assert_eq!(l.column_value(s, 0), ColumnValue::Text(Some(b"text")));
     assert_eq!(l.sqlite3_finalize(s), Ok(()));
-    let _ = l.column_text_bytes(s, 0);
+    let _ = l.column_value(s, 0);
 }
 
-/// A text's bytes are those of `sqlite3_column_text`, and there are none where
-/// it gives none: for a NULL, a column out of range, no row, and no memory for
-/// the conversion. Also for a UTF-16 text that a function read as a blob and
-/// gave back, whose length alone is that of the UTF-16.
+/// A column's value is what `sqlite3_column_type` and the function for that
+/// type give: also out of range and at no row. A UTF-16 text that a function read as a blob and
+/// gave back is as long as its UTF-8, not as `sqlite3_column_bytes` says alone.
 #[test]
-fn text_bytes_are_the_converted_text() {
+fn a_columns_value_is_what_the_functions_give() {
+    let text = "a\u{e4}\u{20ac}\u{1f600}".as_bytes();
     for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
         let mut l = Library::new();
         let db = open(&mut l);
-        exec(&mut l, db, &format!("PRAGMA encoding = '{encoding}'"));
+        exec(&mut l, db, &format!("PRAGMA encoding = '{encoding}'; CREATE TABLE t(a, b); INSERT INTO t VALUES (7, 'seven'), (8.5, x'00ff')"));
         let same = |l: &mut Library, ctx: Option<Handle<sqlite3_context>>, args: &[Handle<sqlite3_value>]| {
             assert!(l.sqlite3_value_blob(args[0]).is_some());
             l.sqlite3_result_value(ctx.unwrap(), args[0])
         };
         assert_eq!(l.sqlite3_create_function(db, "same", 1, FunctionFlags::SQLITE_UTF8, Some(Box::new(same)), None, None), Ok(()));
-        let s = prepare(&mut l, db, "SELECT 'a\u{e4}\u{20ac}\u{1f600}', same('a\u{e4}\u{20ac}\u{1f600}'), 'a' || char(0) || 'b', '', 12, 1.5, NULL");
-        assert_eq!(l.column_text_bytes(s, 0), None, "{encoding}: no row yet");
-        assert_eq!(l.sqlite3_step(s), Ok(Step::Row));
-        let text = "a\u{e4}\u{20ac}\u{1f600}".as_bytes();
-        for (i, expected) in [Some(text), Some(text), Some(b"a\0b"), Some(b""), Some(b"12"), Some(b"1.5"), None, None].into_iter().enumerate() {
+        let sql = "SELECT 'a\u{e4}\u{20ac}\u{1f600}', same('a\u{e4}\u{20ac}\u{1f600}'), 'a' || char(0) || 'b', '', -9223372036854775807 - 1, 1e300, NULL, zeroblob(3), a, b, CAST(5 AS TEXT) FROM t";
+        let s = prepare(&mut l, db, sql);
+        assert_eq!(l.column_value(s, 0), ColumnValue::Null, "{encoding}: no row yet");
+        for (a, b) in [(ColumnValue::Integer(7), ColumnValue::Text(Some(b"seven"))), (ColumnValue::Float(8.5), ColumnValue::Blob)] {
+            assert_eq!(l.sqlite3_step(s), Ok(Step::Row));
+            let expected = [
+                ColumnValue::Text(Some(text)),
+                ColumnValue::Text(Some(text)),
+                ColumnValue::Text(Some(b"a\0b")),
+                ColumnValue::Text(Some(b"")),
+                ColumnValue::Integer(i64::MIN),
+                ColumnValue::Float(1e300),
+                ColumnValue::Null,
+                ColumnValue::Blob,
+                a,
+                b,
+                ColumnValue::Text(Some(b"5")),
+            ];
             // (and again, converted by then)
             for _ in 0..2 {
-                assert_eq!(l.column_text_bytes(s, i as i32), expected, "{encoding} {i}");
+                for (i, expected) in expected.iter().enumerate() {
+                    assert_eq!(l.column_value(s, i as i32), *expected, "{encoding} {i}");
+                }
+            }
+            for (i, expected) in expected.iter().enumerate() {
+                let i = i as i32;
+                match (l.sqlite3_column_type(s, i), *expected) {
+                    (Datatype::SQLITE_INTEGER, ColumnValue::Integer(v)) => assert_eq!(l.sqlite3_column_int64(s, i), v),
+                    (Datatype::SQLITE_FLOAT, ColumnValue::Float(v)) => assert_eq!(l.sqlite3_column_double(s, i), v),
+                    (Datatype::SQLITE_TEXT, ColumnValue::Text(Some(v))) => assert_eq!(l.sqlite3_column_bytes(s, i) as usize, v.len()),
+                    (Datatype::SQLITE_BLOB, ColumnValue::Blob) | (Datatype::SQLITE_NULL, ColumnValue::Null) => {}
+                    other => panic!("{encoding} {i}: {other:?}"),
+                }
+            }
+            for i in [11, -1] {
+                assert_eq!(l.column_value(s, i), ColumnValue::Null);
+                assert_eq!(l.sqlite3_errcode(db), ResultCode(SQLITE_RANGE), "{encoding}");
             }
         }
-        assert_eq!(l.sqlite3_errcode(db), ResultCode(SQLITE_RANGE), "{encoding}");
-        assert_eq!(l.column_text_bytes(s, -1), None);
         assert_eq!(l.sqlite3_finalize(s), Ok(()));
-        // no memory for the conversion: none, and the type is still a text
-        let s = prepare(&mut l, db, "SELECT replace(hex(zeroblob(500000)), '0', 'x')");
-        assert_eq!(l.sqlite3_step(s), Ok(Step::Row));
-        let used = l.sqlite3_memory_used();
-        l.sqlite3_hard_heap_limit64(used + 1000);
-        let refused = encoding != "UTF-8";
-        assert_eq!(l.column_text_bytes(s, 0).is_none(), refused, "{encoding}");
-        assert_eq!(l.sqlite3_column_type(s, 0), Datatype::SQLITE_TEXT, "{encoding}");
-        l.sqlite3_hard_heap_limit64(0);
-        assert_eq!(l.column_text_bytes(s, 0).map(|t| (t.len(), t.iter().all(|b| *b == b'x'))), Some((1_000_000, true)), "{encoding}");
-        let _ = l.sqlite3_finalize(s);
         assert_eq!(l.sqlite3_close(db), Ok(()));
+    }
+}
+
+/// What a statement gives and keeps after its values are read is the same by
+/// `column_value` as by the functions, `read` being one of the two: its next
+/// steps, the connection's error after each, and the values read again, as
+/// another type too. `column_value` marks a static text (a literal, one bound
+/// so) as one that may go.
+#[test]
+fn a_columns_value_leaves_what_the_functions_leave() {
+    type Read = fn(&mut Library, Handle<sqlite3_stmt>, i32) -> Option<Vec<u8>>;
+    let by_functions: Read = |l, s, i| match l.sqlite3_column_type(s, i) {
+        Datatype::SQLITE_INTEGER => Some(l.sqlite3_column_int64(s, i).to_string().into_bytes()),
+        Datatype::SQLITE_FLOAT => Some(l.sqlite3_column_double(s, i).to_string().into_bytes()),
+        Datatype::SQLITE_TEXT => {
+            let text = l.sqlite3_column_text(s, i).map(|t| t.to_bytes().to_vec());
+            assert!(text.is_none() || l.sqlite3_column_bytes(s, i) as usize == text.as_ref().unwrap().len());
+            text
+        }
+        _ => None,
+    };
+    let by_value: Read = |l, s, i| match l.column_value(s, i) {
+        ColumnValue::Integer(v) => Some(v.to_string().into_bytes()),
+        ColumnValue::Float(v) => Some(v.to_string().into_bytes()),
+        ColumnValue::Text(t) => t.map(<[u8]>::to_vec),
+        ColumnValue::Blob | ColumnValue::Null => None,
+    };
+    for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+        let run = |read: Read| {
+            let mut log = Vec::new();
+            let mut l = Library::new();
+            let db = open(&mut l);
+            exec(&mut l, db, &format!("PRAGMA encoding = '{encoding}'; CREATE TABLE t(a, b); INSERT INTO t VALUES (1, 'x'), (2, 'y'), (3, x'7a')"));
+            // a literal and a parameter are one value for all rows, and what is
+            // made of them here must not show in what the statement makes of them
+            let sql = "SELECT 'liter\u{e4}l', ?1, 'liter\u{e4}l' || a, b, a, a / 2.0, max('liter\u{e4}l', b), group_concat('liter\u{e4}l', ?1) OVER (ORDER BY a) FROM t";
+            let s = prepare(&mut l, db, sql);
+            assert_eq!(l.sqlite3_bind_text(s, 1, Some("b\u{f6}und".as_bytes())), Ok(()));
+            for _ in 0..2 {
+                for i in [0, 8, -1] {
+                    log.push(format!("no row, {i}: {:?} {:?}", read(&mut l, s, i), l.sqlite3_errcode(db)));
+                }
+                loop {
+                    let step = l.sqlite3_step(s);
+                    log.push(format!("{step:?} {:?}", l.sqlite3_errcode(db)));
+                    if step != Ok(Step::Row) {
+                        break;
+                    }
+                    for i in [0, 1, 2, 3, 4, 5, 6, 7, 8, -1] {
+                        let first = read(&mut l, s, i);
+                        let code = l.sqlite3_errcode(db);
+                        let blob = l.sqlite3_column_blob(s, i).map(<[u8]>::to_vec);
+                        let wide = l.sqlite3_column_bytes16(s, i);
+                        let again = read(&mut l, s, i);
+                        log.push(format!("{i}: {first:?} {code:?} {blob:?} {wide} {again:?} {:?} {:?}", l.sqlite3_column_type(s, i), l.sqlite3_errcode(db)));
+                    }
+                }
+                log.push(format!("{:?} {:?}", l.sqlite3_reset(s), l.sqlite3_errcode(db)));
+            }
+            log.push(format!("{:?}", l.sqlite3_finalize(s)));
+            // no memory for the conversion: none; the error is the connection's
+            // and the statement's at once, for its next step
+            let long = "replace(hex(zeroblob(500000)), '0', 'x')";
+            for next in ["step", "read again", "another statement"] {
+                let s = prepare(&mut l, db, &format!("SELECT {long} FROM t"));
+                assert_eq!(l.sqlite3_step(s), Ok(Step::Row));
+                let used = l.sqlite3_memory_used();
+                l.sqlite3_hard_heap_limit64(used + 1000);
+                let refused = read(&mut l, s, 0);
+                assert_eq!(refused.is_none(), encoding != "UTF-8", "{encoding}");
+                l.sqlite3_hard_heap_limit64(0);
+                // (no function of a column between: each cleans up at its end)
+                if next == "read again" {
+                    assert!(read(&mut l, s, 0) == Some(vec![b'x'; 1_000_000]), "{encoding}");
+                } else if next == "another statement" {
+                    let other = l.sqlite3_prepare_v2(db, Some(b"SELECT 1")).map(|(s, _)| s.unwrap());
+                    log.push(format!("other {:?}", other.as_ref().map(|_| ())));
+                    if let Ok(other) = other {
+                        log.push(format!("{:?} {:?}", l.sqlite3_step(other), l.sqlite3_finalize(other)));
+                    }
+                }
+                log.push(format!("{next}: {:?}", l.sqlite3_errcode(db)));
+                for _ in 0..2 {
+                    log.push(format!("then {:?} {:?}", l.sqlite3_step(s), l.sqlite3_errcode(db)));
+                }
+                log.push(format!("{:?} {:?}", l.sqlite3_finalize(s), l.sqlite3_errcode(db)));
+            }
+            assert_eq!(l.sqlite3_close(db), Ok(()));
+            log
+        };
+        let (functions, value) = (run(by_functions), run(by_value));
+        assert_eq!(functions.len(), value.len(), "{encoding}");
+        for (f, v) in functions.iter().zip(&value) {
+            assert_eq!(f, v, "{encoding}");
+        }
+        assert_eq!(functions.iter().any(|l| l.contains("NOMEM") || l.contains("ResultCode(7)")), encoding != "UTF-8", "{functions:?}");
     }
 }
 
