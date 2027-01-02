@@ -28045,10 +28045,10 @@ index 0000000000..f3e54041dd
 +  )
 diff --git a/clang/tools/ir-rust/ir-rust.cpp b/clang/tools/ir-rust/ir-rust.cpp
 new file mode 100644
-index 0000000000..7356743169
+index 0000000000..51fc3fa1fa
 --- /dev/null
 +++ b/clang/tools/ir-rust/ir-rust.cpp
-@@ -0,0 +1,3256 @@
+@@ -0,0 +1,3289 @@
 +//===- ir-rust.cpp - the optimized program to safe Rust over crt ----------===//
 +//
 +// oxlift (its docs/safe.md): the C program as
@@ -28263,6 +28263,8 @@ index 0000000000..7356743169
 +  };
 +  std::vector<Var> Vars;
 +  DenseMap<const Value *, unsigned> VarOf;
++  // a variable's values that a block defines (chooseInlined)
++  DenseMap<std::pair<unsigned, const BasicBlock *>, SmallVector<const Instruction *, 2>> SetIn;
 +  std::vector<unsigned> TopDecls;
 +  SmallPtrSet<const Argument *, 8> MutParams;
 +  struct Live {
@@ -29456,15 +29458,41 @@ index 0000000000..7356743169
 +
 +  // Whether V's variable still holds V where each of At is written: with V
 +  // alive until there, none of the variable's other values is set meanwhile.
++  // (No two values of a variable are alive at once as the IR uses them,
++  // makeVars: what is looked at is where At alone makes V alive. That is in
++  // the blocks back from At's to V's own, up to those V is alive into
++  // already; and only the variable's values set there matter, SetIn.)
 +  bool holds(const Value *V, ArrayRef<const Instruction *> At) {
-+    SmallVector<const Instruction *, 4> Own = BaseUses.lookup(V), All = Own;
-+    All.append(At.begin(), At.end());
-+    BaseUses[V] = std::move(All);
-+    LiveOf.erase(V);
-+    bool Ok = none_of(Vars[VarOf.lookup(V)].Members, [&](const Value *M) { return interfere(V, M); });
-+    BaseUses[V] = std::move(Own);
-+    LiveOf.erase(V);
-+    return Ok;
++    unsigned Id = VarOf.lookup(V);
++    auto SetAfterV = [&](const BasicBlock *B, const Instruction *Until) {
++      auto It = SetIn.find({Id, B});
++      return It != SetIn.end() && any_of(It->second, [&](const Instruction *M) {
++               return M != V && before(V, M) && (!Until || readsAfter(Until, M));
++             });
++    };
++    SmallVector<const BasicBlock *, 16> Work;
++    for (const Instruction *I : At) {
++      if (SetAfterV(I->getParent(), I))
++        return false;
++      if (I->getParent() != defBlock(V))
++        Work.push_back(I->getParent());
++    }
++    if (Work.empty())
++      return true;
++    const Live &Known = live(V);
++    SmallPtrSet<const BasicBlock *, 16> Seen;
++    while (!Work.empty()) {
++      const BasicBlock *X = Work.pop_back_val();
++      if (X == defBlock(V) || !Rpo.count(X) || Known.In.count(X) || !Seen.insert(X).second)
++        continue;
++      for (const BasicBlock *P : predecessors(X))
++        if (Rpo.count(P)) {
++          if (SetAfterV(P, nullptr))
++            return false;
++          Work.push_back(P);
++        }
++    }
++    return true;
 +  }
 +
 +  // The values written inside their one use, now that the variables are
@@ -29473,6 +29501,11 @@ index 0000000000..7356743169
 +  // nor, a base, to the loads and stores written from it.
 +  void chooseInlined(const Function &F) {
 +    Inl.clear();
++    SetIn.clear();
++    for (unsigned Id = 0; Id < Vars.size(); ++Id)
++      for (const Value *M : Vars[Id].Members)
++        if (auto *I = dyn_cast<Instruction>(M))
++          SetIn[{Id, I->getParent()}].push_back(I);
 +    for (const BasicBlock &B : F) {
 +      if (!Rpo.count(&B))
 +        continue;
