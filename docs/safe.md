@@ -91,7 +91,10 @@ things under one name are kept apart or are an error too. The gate
   would make all of it real memory: 128 MiB, and 32 MiB at least for one of
   many. There the addresses of all 4 GiB are set aside, unwritten (`set_aside`), so
   it grows where it is, to two and a half times what is in use, and is made
-  smaller when little of it is. Where there is no room for many, for a limit on the process or
+  smaller when little of it is. An allocator that writes a block when it is
+  freed (`wipes`: zeroizing-alloc does) would write all those addresses: there
+  it starts as small, grows by doubling, and what the system has to give is not
+  found out by reserving it. Where there is no room for many, for a limit on the process or
   because the system promises no more than it has (`Core::room_for_more`), Level 2
   gives the connections of one file one instance. The owner of a memory
   doubles it between calls when more than half is in use or a block was
