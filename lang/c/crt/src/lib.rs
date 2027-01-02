@@ -3677,14 +3677,19 @@ mod tests {
         assert!(all.iter().all(|(mem, _)| mem.len() == LEN_MAX));
         // (Linux refuses a `fork` for one mapping larger than the machine's
         // memory, and makes one of those side by side; as a new one of another
-        // test is until it has its hole)
-        let maps = {
-            let _one = one_at_a_time();
-            std::fs::read_to_string("/proc/self/maps").unwrap()
-        };
+        // test is until it has its hole, and what `gives` tries: those are gone
+        // when it looks again)
         let at = |s: &str| usize::from_str_radix(s, 16).unwrap();
-        let sizes = maps.lines().filter_map(|l| l.split_whitespace().next()?.split_once('-')).map(|(from, to)| at(to) - at(from));
-        assert!(sizes.max().unwrap() < 2 * LEN_MAX);
+        let largest = || {
+            let _one = one_at_a_time();
+            let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+            let sizes = maps.lines().filter_map(|l| l.split_whitespace().next()?.split_once('-')).map(|(from, to)| at(to) - at(from));
+            sizes.max().unwrap()
+        };
+        assert!((0..100).any(|i| {
+            std::thread::sleep(std::time::Duration::from_millis(i));
+            largest() < 2 * LEN_MAX
+        }));
         assert!(limits().is_some_and(|left| left < u64::MAX) || all.iter().all(|(mem, a)| a.room_for_more(mem)));
     }
 
