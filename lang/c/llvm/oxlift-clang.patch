@@ -13145,10 +13145,10 @@ index 0000000000..9905cd351a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..1f928a9169
+index 0000000000..3ecc0f1306
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,12667 @@
+@@ -0,0 +1,12742 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -15257,7 +15257,8 @@ index 0000000000..1f928a9169
 +/// wait for each other as those of two processes; the runtime keeps a file to
 +/// one process (D40).
 +struct Instance {
-+    lib: std::sync::Mutex<capi::Library<'static>>,
++    /// (`None`: it is its one connection's own, `LibCell::settle`)
++    lib: std::sync::Mutex<Option<capi::Library<'static>>>,
 +    /// other connections may use it: a wait for a lock is made with it free
 +    /// (`Connection::retrying`), else in the library's call, as in SQLite
 +    shared: bool,
@@ -15292,28 +15293,51 @@ index 0000000000..1f928a9169
 +    overdue: std::sync::atomic::AtomicBool,
 +}
 +
-+/// The instance a connection uses, and whether the connection was called
-+/// (`Instance::dbs`).
-+struct LibCell(Arc<Instance>, Arc<std::sync::atomic::AtomicBool>);
++/// The instance a connection uses, whether the connection was called
++/// (`Instance::dbs`), and the library itself, if no other connection can have
++/// it (`LibCell::settle`).
++struct LibCell(
++    Arc<Instance>,
++    Arc<std::sync::atomic::AtomicBool>,
++    RefCell<Option<capi::Library<'static>>>,
++);
++
++/// The library, held for a call: the connection's own, or the instance's.
++/// (`AssertUnwindSafe`: what a panic leaves is known, `is_dead`, as with the
++/// mutex.)
++enum Held<'a> {
++    Own(std::panic::AssertUnwindSafe<std::cell::RefMut<'a, capi::Library<'static>>>),
++    Shared(std::sync::MutexGuard<'a, Option<capi::Library<'static>>>),
++}
++
++const MOVED: &str = "the library is its connection's own";
 +
 +/// The library of a connection's instance, held for a call
 +/// (`Connection::capi`).
 +pub struct LibraryGuard<'a> {
-+    g: std::sync::MutexGuard<'a, capi::Library<'static>>,
++    g: Held<'a>,
 +    /// (dropped after `g`)
 +    of: WakeFirst<'a>,
 +}
 +
 +impl std::ops::Deref for LibraryGuard<'_> {
 +    type Target = capi::Library<'static>;
++    #[inline]
 +    fn deref(&self) -> &capi::Library<'static> {
-+        &self.g
++        match &self.g {
++            Held::Own(g) => g,
++            Held::Shared(g) => g.as_ref().expect(MOVED),
++        }
 +    }
 +}
 +
 +impl std::ops::DerefMut for LibraryGuard<'_> {
++    #[inline]
 +    fn deref_mut(&mut self) -> &mut capi::Library<'static> {
-+        &mut self.g
++        match &mut self.g {
++            Held::Own(g) => g,
++            Held::Shared(g) => g.as_mut().expect(MOVED),
++        }
 +    }
 +}
 +
@@ -15343,11 +15367,19 @@ index 0000000000..1f928a9169
 +impl Drop for LibraryGuard<'_> {
 +    #[inline]
 +    fn drop(&mut self) {
++        if let Held::Own(g) = &self.g {
++            if g.is_dead() {
++                self.of.0.dead.store(true, std::sync::atomic::Ordering::Release);
++            }
++            return;
++        }
++        let Held::Shared(g) = &mut self.g else { return };
++        let g = g.as_mut().expect(MOVED);
 +        // (only this thread sets it while it holds the library)
 +        if self.of.0.any_put_off.load(std::sync::atomic::Ordering::Relaxed) {
-+            self.of.0.close_put_off(&mut self.g);
++            self.of.0.close_put_off(g);
 +        }
-+        if self.g.is_dead() {
++        if g.is_dead() {
 +            self.of.0.dead.store(true, std::sync::atomic::Ordering::Release);
 +        }
 +        self.of.0.holder.store(0, std::sync::atomic::Ordering::Release);
@@ -15388,7 +15420,7 @@ index 0000000000..1f928a9169
 +
 +    /// The library, if it is free.
 +    #[inline]
-+    fn try_lib(&self) -> Option<std::sync::MutexGuard<'_, capi::Library<'static>>> {
++    fn try_lib(&self) -> Option<std::sync::MutexGuard<'_, Option<capi::Library<'static>>>> {
 +        match self.lib.try_lock() {
 +            Ok(g) => Some(g),
 +            Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
@@ -15398,7 +15430,7 @@ index 0000000000..1f928a9169
 +
 +    /// Waits in line for the library.
 +    #[cold]
-+    fn wait_in_line(&self) -> std::sync::MutexGuard<'_, capi::Library<'static>> {
++    fn wait_in_line(&self) -> std::sync::MutexGuard<'_, Option<capi::Library<'static>>> {
 +        use std::sync::PoisonError;
 +        use std::sync::atomic::Ordering::Relaxed;
 +        let me = Arc::new(std::sync::Condvar::new());
@@ -15460,7 +15492,7 @@ index 0000000000..1f928a9169
 +impl LibCell {
 +    fn new(lib: capi::Library<'static>, shared: bool) -> LibCell {
 +        LibCell::of(Arc::new(Instance {
-+            lib: std::sync::Mutex::new(lib),
++            lib: std::sync::Mutex::new(Some(lib)),
 +            shared,
 +            several: std::sync::atomic::AtomicBool::new(shared),
 +            dbs: Default::default(),
@@ -15477,7 +15509,7 @@ index 0000000000..1f928a9169
 +
 +    /// Of a new connection.
 +    fn of(instance: Arc<Instance>) -> LibCell {
-+        LibCell(instance, Default::default())
++        LibCell(instance, Default::default(), Default::default())
 +    }
 +
 +    /// The instance, by its address.
@@ -15499,14 +15531,43 @@ index 0000000000..1f928a9169
 +    /// has let its files go.
 +    #[inline]
 +    fn borrow_mut(&self) -> LibraryGuard<'_> {
++        if self.0.shared {
++            return self.borrow_shared();
++        }
++        let own = self.2.try_borrow_mut();
++        match own.map(|own| std::cell::RefMut::filter_map(own, Option::as_mut)) {
++            Ok(Ok(g)) => {
++                return LibraryGuard {
++                    g: Held::Own(std::panic::AssertUnwindSafe(g)),
++                    of: WakeFirst(&self.0),
++                };
++            }
++            Ok(Err(_)) => {}
++            Err(_) => in_its_call(),
++        }
++        self.borrow_shared()
++    }
++
++    /// Once it is open, and only then: the library of an instance that no other
++    /// connection can have is this connection's own, without a mutex.
++    /// (`self.1`: a connection lent to an automatic extension has it too, and
++    /// may have been kept.)
++    fn settle(&self) {
++        let listed = self.dbs().iter().filter(|(_, called)| Arc::ptr_eq(called, &self.1)).count();
++        if !self.0.shared && Arc::strong_count(&self.1) == 1 + listed {
++            let lib = self.0.lib.lock();
++            self.2.replace(lib.unwrap_or_else(std::sync::PoisonError::into_inner).take());
++        }
++    }
++
++    /// By the mutex: of a shared instance, or while it is opened.
++    #[inline]
++    fn borrow_shared(&self) -> LibraryGuard<'_> {
 +        use std::sync::atomic::Ordering;
 +        let free = if self.0.overdue.load(Ordering::Relaxed) { None } else { self.0.try_lib() };
 +        let g = free.unwrap_or_else(|| {
 +            if self.in_call() {
-+                panic!(
-+                    "a connection was called while this thread was in a call of its library: of another connection \
-+                     to the same shared memory database or cache, or file where memory is limited (a callback; these take turns), or by `capi`"
-+                );
++                in_its_call();
 +            }
 +            self.0.wait_in_line()
 +        });
@@ -15515,11 +15576,16 @@ index 0000000000..1f928a9169
 +        }
 +        // (read and reset only by who holds the library)
 +        self.1.store(true, Ordering::Relaxed);
-+        LibraryGuard { g, of: WakeFirst(&self.0) }
++        LibraryGuard { g: Held::Shared(g), of: WakeFirst(&self.0) }
 +    }
 +
 +    /// Whether this thread is in a call of the instance.
 +    fn in_call(&self) -> bool {
++        match self.2.try_borrow() {
++            Err(_) => return true,
++            Ok(own) if own.is_some() => return false,
++            Ok(_) => {}
++        }
 +        if self.0.several.load(std::sync::atomic::Ordering::Relaxed) {
 +            return self.0.holder.load(std::sync::atomic::Ordering::Acquire) == thread_token();
 +        }
@@ -15530,6 +15596,14 @@ index 0000000000..1f928a9169
 +    fn replace(&self, lib: capi::Library<'static>) -> capi::Library<'static> {
 +        std::mem::replace(&mut *self.borrow_mut(), lib)
 +    }
++}
++
++#[cold]
++fn in_its_call() -> ! {
++    panic!(
++        "a connection was called while this thread was in a call of its library: of another connection \
++         to the same shared memory database or cache, or file where memory is limited (a callback; these take turns), or by `capi`"
++    )
 +}
 +
 +/// The instances that connections of this process share, by `shared_name`.
@@ -16705,6 +16779,7 @@ index 0000000000..1f928a9169
 +    fn open_c(path: &CStr, given: Option<&Path>, flags: OpenFlags, vfs: Option<&CStr>) -> Result<Connection> {
 +        let conn = Connection::open_c_only(path, given, flags, vfs)?;
 +        auto_extension::run(&conn)?;
++        conn.lib.settle();
 +        // (rusqlite's default, set once the extensions have run: it takes
 +        // the place of what they set, ox-sqlite issue 119)
 +        conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -16716,7 +16791,7 @@ index 0000000000..1f928a9169
 +    fn lent(&self) -> Connection {
 +        self.lib.0.several.store(true, std::sync::atomic::Ordering::Relaxed);
 +        Connection {
-+            lib: LibCell(self.lib.0.clone(), self.lib.1.clone()),
++            lib: LibCell(self.lib.0.clone(), self.lib.1.clone(), Default::default()),
 +            busy: self.busy.clone(),
 +            busy_wanted: self.busy_wanted.clone(),
 +            busy_set: Cell::new(false),
@@ -16889,14 +16964,14 @@ index 0000000000..1f928a9169
 +    /// instance free, so the connection of it that holds the
 +    /// lock can go on. An answer the library gives without
 +    /// asking to wait (a deadlock it sees) is returned as it is.
-+    fn retrying(&self, call: impl FnMut(&mut LibraryGuard<'_>) -> i32) -> i32 {
++    fn retrying(&self, call: impl FnMut(&mut Lib<'static>) -> i32) -> i32 {
 +        self.retrying_from(Turn::default(), false, call)
 +    }
 +
 +    /// `retrying` after the waits of `turn`. `unlock`: the call is one (a
 +    /// prepare, a step) that rusqlite's `unlock_notify` waits in.
 +    #[cfg_attr(not(feature = "unlock_notify"), expect(unused_variables))]
-+    fn retrying_from(&self, turn: Turn, unlock: bool, mut call: impl FnMut(&mut LibraryGuard<'_>) -> i32) -> i32 {
++    fn retrying_from(&self, turn: Turn, unlock: bool, mut call: impl FnMut(&mut Lib<'static>) -> i32) -> i32 {
 +        let Turn { waits: (mut count, mut start), refused } = turn;
 +        let mut again = false;
 +        let mut waiting: Option<Waiting> = None;
@@ -16991,7 +17066,7 @@ index 0000000000..1f928a9169
 +    /// wait, but stops the statement once it has its lock (a COMMIT of our
 +    /// own, for which it is held, is not stopped). `done` is set when the
 +    /// statement is done, and it is such a COMMIT that waits.
-+    fn retrying_start(&self, stmt: l1::Stmt, done: &Cell<bool>, mut call: impl FnMut(&mut LibraryGuard<'_>) -> i32) -> i32 {
++    fn retrying_start(&self, stmt: l1::Stmt, done: &Cell<bool>, mut call: impl FnMut(&mut Lib<'static>) -> i32) -> i32 {
 +        let (mut again, mut stopping) = (false, false);
 +        // (what `waits` is told: from the start for a trace, else from the
 +        // first wait)
@@ -17060,26 +17135,28 @@ index 0000000000..1f928a9169
 +
 +    /// Makes `call` in the instance once (`again`: after a wait); whether
 +    /// it would wait for a lock is recorded.
-+    fn attempt(&self, again: bool, call: impl FnOnce(&mut LibraryGuard<'_>) -> i32) -> i32 {
++    fn attempt(&self, again: bool, call: impl FnOnce(&mut Lib<'static>) -> i32) -> i32 {
 +        self.busy_wanted.store(false, std::sync::atomic::Ordering::Relaxed);
 +        self.more_memory.set(false);
-+        let mut l = self.lib.borrow_mut();
++        let mut held = self.lib.borrow_mut();
++        // (each use of the guard asks whose the library is: once here)
++        let l: &mut Lib = &mut held;
 +        // (the library asks a handler that has said no again only in a step or
 +        // a prepare, or if it is set anew: ox-sqlite issue 165)
 +        if (self.busy_set.take() || again) && !self.lent_to_callback {
-+            self.record_busy(&mut l);
++            self.record_busy(l);
 +        }
 +        if again && !self.lent_to_callback {
 +            // (the library, which would have waited in the middle of reading
 +            // the schema, takes what it had read for a change of it)
-+            if l1::txn_state(&mut l, self.db, None) < 2 {
++            if l1::txn_state(l, self.db, None) < 2 {
 +                l.schema_unchanged(self.db);
 +            }
 +        }
 +        self.waits.again.store(again, std::sync::atomic::Ordering::Relaxed);
 +        // (the statement whose function makes this call may have begun)
 +        let outer = l.set_begun(false);
-+        let r = call(&mut l);
++        let r = call(l);
 +        l.set_begun(outer);
 +        self.waits.again.store(false, std::sync::atomic::Ordering::Relaxed);
 +        r
@@ -17358,7 +17435,6 @@ index 0000000000..1f928a9169
 +        let mut again = false;
 +        let mut result = l1::OK;
 +        let r = self.waiting_outside(|| self.retrying(|l| {
-+            let l = &mut **l;
 +            if !again {
 +                // (one raised before the call is not for it, ox-sqlite
 +                // issue 173)
@@ -17436,7 +17512,7 @@ index 0000000000..1f928a9169
 +    }
 +
 +    /// `retrying` for a call that gives a `Result`.
-+    fn retrying_result<T>(&self, mut call: impl FnMut(&mut LibraryGuard<'_>) -> Result<T>) -> Result<T> {
++    fn retrying_result<T>(&self, mut call: impl FnMut(&mut Lib<'static>) -> Result<T>) -> Result<T> {
 +        let mut out = None;
 +        self.retrying(|l| {
 +            let r = call(l);
@@ -23848,7 +23924,6 @@ index 0000000000..1f928a9169
 +            let (mut own, mut applied, mut undone) = (None, false, false);
 +            let mut again = false;
 +            let r = self.waiting_outside(|| self.retrying(|l| {
-+                let l = &mut **l;
 +                let waited = std::mem::replace(&mut again, true);
 +                if !waited {
 +                    // (as in `reading`)
