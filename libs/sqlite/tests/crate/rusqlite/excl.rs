@@ -2850,6 +2850,151 @@ fn an_empty_folder_that_was_removed_comes_back() -> Result<()> {
     Ok(())
 }
 
+/// A database in WAL mode that is deleted while connections have it open goes
+/// on for them, as in C: nobody else can open it. In whatever order its files
+/// go, and also if somebody is in the middle of a transaction.
+#[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+#[test]
+fn a_deleted_wal_database_is_written() -> Result<()> {
+    let d = dir("wal-deleted");
+    for order in [&["-journal", "-wal", "-shm", ""][..], &["", "-wal", "-shm", "-journal"], &["-shm", "-wal", "-journal", ""], &[""], &["*"]] {
+        for write_between in [false, true] {
+            let sub = d.join("sub");
+            std::fs::create_dir(&sub).unwrap();
+            let path = sub.join("a.db");
+            let (mut one, two) = (Connection::open(&path)?, Connection::open(&path)?);
+            for c in [&one, &two] {
+                c.busy_timeout(Duration::ZERO)?;
+                c.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))?;
+            }
+            one.execute_batch("CREATE TABLE t(x, b); INSERT INTO t VALUES (1, NULL)")?;
+            assert_eq!(count(&two)?, 1);
+            let t = one.transaction_with_behavior(::ox_rusqlite::TransactionBehavior::Immediate)?;
+            t.execute("INSERT INTO t VALUES (2, NULL)", [])?;
+            for name in order {
+                match *name {
+                    "*" => std::fs::remove_dir_all(&sub).unwrap(),
+                    "-journal" => std::fs::remove_dir(beside(&path, name)).unwrap(),
+                    _ => std::fs::remove_file(beside(&path, name)).unwrap(),
+                }
+                if write_between {
+                    // (while the file has its name this may be refused)
+                    let _ = two.execute("DELETE FROM t WHERE x = 0", []);
+                }
+            }
+            t.commit()?;
+            for i in 0..3 {
+                two.execute("INSERT INTO t VALUES (3, NULL)", [])?;
+                assert_eq!((count(&one)?, count(&two)?), (3 + 2 * i, 3 + 2 * i), "{order:?}");
+                // (more than the log takes before it is copied into the file)
+                one.execute("INSERT INTO t SELECT 4, zeroblob(9000000)", [])?;
+                let busy: i64 = two.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+                assert_eq!(busy, 0, "{order:?}");
+            }
+            for c in [&one, &two] {
+                assert_eq!(c.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))?, "ok");
+                assert_eq!(c.query_row("SELECT sum(length(b)) FROM t", [], |r| r.get::<_, i64>(0))?, 27_000_000);
+            }
+            drop((one, two));
+            // (nothing was made in its place)
+            let _ = std::fs::remove_dir(beside(&path, "-journal"));
+            assert!(!sub.exists() || names(&sub).iter().all(|n| n != "a.db"), "{order:?}");
+            let _ = std::fs::remove_dir_all(&sub);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+/// But one that has another name can be opened by that: it is not written
+/// without the folder that keeps other programs out. And what is new under the
+/// names of a deleted one is somebody else's, which nobody touches.
+#[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+#[test]
+fn a_deleted_wal_database_with_another_name_or_an_heir() -> Result<()> {
+    let d = dir("wal-heir");
+    let path = d.join("a.db");
+    let open = || -> Result<Connection> {
+        let c = Connection::open(&path)?;
+        c.busy_timeout(Duration::ZERO)?;
+        c.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))?;
+        c.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1)")?;
+        Ok(c)
+    };
+    let clear = || names(&d).iter().filter(|n| !n.starts_with("other")).for_each(|n| {
+        let p = d.join(n);
+        if p.is_dir() { std::fs::remove_dir(p) } else { std::fs::remove_file(p) }.unwrap()
+    });
+    let c = open()?;
+    std::fs::hard_link(&path, d.join("other.db")).unwrap();
+    clear();
+    for _ in 0..2 {
+        assert_eq!(code(c.execute("INSERT INTO t VALUES (2)", [])), 5);
+    }
+    // (until that name goes too)
+    std::fs::remove_file(d.join("other.db")).unwrap();
+    c.execute("INSERT INTO t VALUES (2)", [])?;
+    assert_eq!(count(&c)?, 2);
+    drop(c);
+    clear();
+
+    // (one who had it open may have begun the log anew before the names went)
+    let c = open()?;
+    std::fs::hard_link(beside(&path, "-wal"), d.join("other-wal")).unwrap();
+    clear();
+    let log = std::fs::read(d.join("other-wal")).unwrap();
+    let mut anew = log.clone();
+    anew[16..24].fill(7);
+    std::fs::write(d.join("other-wal"), &anew).unwrap();
+    assert_eq!(code(c.execute("INSERT INTO t VALUES (2)", [])), 5);
+    std::fs::write(d.join("other-wal"), &log).unwrap();
+    std::fs::remove_file(d.join("other-wal")).unwrap();
+    c.execute("INSERT INTO t VALUES (2)", [])?;
+    assert_eq!(count(&c)?, 2);
+    drop(c);
+
+    let c = open()?;
+    clear();
+    let new = ["", "-wal", "-shm", "-journal"].map(|n| beside(&path, n));
+    new.iter().for_each(|p| std::fs::write(p, "somebody else's").unwrap());
+    c.execute("INSERT INTO t VALUES (2)", [])?;
+    let _ = c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+    assert_eq!(count(&c)?, 2);
+    drop(c);
+    new.iter().for_each(|p| assert_eq!(std::fs::read(p).unwrap(), b"somebody else's", "{p:?}"));
+    clear();
+
+    // (also a new database in WAL mode: each has its own log and locks)
+    for old_goes_first in [true, false] {
+        let old = open()?;
+        clear();
+        let new = open()?;
+        for i in 1..4 {
+            old.execute_batch("BEGIN IMMEDIATE")?;
+            new.execute("INSERT INTO t VALUES (3)", [])?;
+            old.execute_batch("INSERT INTO t VALUES (2), (2); COMMIT")?;
+            assert_eq!((count(&old)?, count(&new)?), (1 + 2 * i, 1 + i));
+        }
+        if old_goes_first {
+            drop(old);
+            new.execute("INSERT INTO t VALUES (3)", [])?;
+            drop(new);
+        } else {
+            drop(new);
+            old.execute("INSERT INTO t VALUES (2)", [])?;
+            drop(old);
+        }
+        assert_eq!(names(&d), ["a.db"]);
+        let new = Connection::open(&path)?;
+        assert_eq!(new.query_row("SELECT count(*) FROM t WHERE x = 2", [], |r| r.get::<_, i64>(0))?, 0);
+        assert_eq!(count(&new)?, 4 + old_goes_first as i64);
+        drop(new);
+        clear();
+    }
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
 /// The folder that keeps other programs out is there as long as one of the
 /// process's connections needs it, in whatever order they go, one of them in a
 /// panic in the middle of a transaction; and gone with the last.

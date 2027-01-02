@@ -4338,6 +4338,16 @@ pub(super) mod shared {
             true
         }
 
+        /// Whether the file was deleted, by each of its names, and no other program
+        /// has a lock on it: nobody can open it any more. (Not known: false.)
+        #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+        #[cold]
+        pub fn is_nameless(&self) -> bool {
+            let st = locked(&self.file.state);
+            st.os.metadata().is_ok_and(|md| std::os::unix::fs::MetadataExt::nlink(&md) == 0)
+                && super::foreign::locks_of(st.id, true) == Ok(false)
+        }
+
         /// How often the guard of the database was gone, and another program may
         /// have written.
         #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
@@ -4803,23 +4813,26 @@ fn record_lock(m: &mut M, fd: i32, cmd: i32, p: Ptr) -> Result<i32, i32> {
 /// (`foreign`), asked by who just got the lock `[start, end)` on its index: to
 /// add to the log, or to copy it into the database. A guard that is gone is made
 /// anew. If a program came meanwhile, and the log is not as the index says, or
-/// is another file, nobody writes by that index any more.
+/// is another file, nobody writes by that index any more. But a database that
+/// was deleted nobody opens: who has it goes on, as in C (`Use::is_nameless`),
+/// if the log it has open is the index's.
 #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
 fn is_writer_kept_out(m: &Core, index: &shared::Use, start: i64, end: i64) -> bool {
     let (adds, copies) = (start <= shared::WRITER && shared::WRITER < end, start <= shared::COPIER && shared::COPIER < end);
     let db = index.database();
     let Some(u) = plat::uses(&m.posix).find(|u| !u.is_index() && u.is_of(db)).filter(|_| adds || copies) else { return true };
-    let same = || {
+    let same = |named: bool| {
         let (fd, _) = m.posix.logs.iter().find(|(_, l)| l.is_of(db))?;
         let (log, name) = (m.posix.files.get(fd)?, &m.posix.names.iter().find(|(f, _)| f == fd)?.1);
-        let same = (plat::NAMES.id)(name) == file_id(m, *fd);
+        let same = !named || (plat::NAMES.id)(name) == file_id(m, *fd);
         let read = |at: u64| {
             let mut b = [0; 8];
             std::os::unix::fs::FileExt::read_exact_at(&**log, &mut b, at).ok().map(|()| b)
         };
         (same && index.is_of_log(read)).then_some(())
     };
-    u.is_guarded(|| index.is_written(), same) && index.is_as_of(u.lapses())
+    u.is_guarded(|| index.is_written(), || same(true)) && index.is_as_of(u.lapses())
+        || u.is_nameless() && same(false).is_some()
 }
 
 /// Whether the index the instance has of its database `db`, if it has one, is
