@@ -306,6 +306,36 @@ fn apart(n: usize) -> Vec<u8> {
     v
 }
 
+/// n zero bytes that can become as many as a memory has at most where they are
+/// (`longer`), for an allocator that writes the zeros (`filled`): what is only set
+/// aside is not written. The one more tells it from a memory that is whole.
+fn set_aside(n: usize) -> Option<Vec<u8>> {
+    let mut v = Vec::new();
+    if gives_back() {
+        // (a hole after it, as `apart` leaves)
+        v.try_reserve_exact(LEN_MAX + 1 + (1 << 16)).ok()?;
+        v.shrink_to(LEN_MAX + 1);
+    } else {
+        v.try_reserve_exact(LEN_MAX + 1).ok()?;
+    }
+    longer(&mut v, n);
+    Some(v)
+}
+
+/// Zeros added up to a length of n. (`resize` takes them one by one in a debug
+/// build.)
+fn longer(v: &mut Vec<u8>, n: usize) {
+    static ZEROS: [u8; 1 << 16] = [0; 1 << 16];
+    while v.len() < n {
+        v.extend_from_slice(&ZEROS[..(n - v.len()).min(ZEROS.len())]);
+    }
+}
+
+/// Whether a memory is one of `set_aside`.
+fn is_set_aside(mem: &Vec<u8>) -> bool {
+    mem.capacity() > LEN_MAX
+}
+
 /// Whether a block that gets smaller stays where it is and gives the rest back,
 /// as with the C library's allocator. (A program may have another one, which
 /// copies.) Tried once.
@@ -581,6 +611,9 @@ pub struct Core {
     few: usize,
     /// it waits: so many calls until the clock is read (again)
     giving_up: Option<u32>,
+    /// the length the memory got when a call was refused a block: the call, or
+    /// its like, is made again (`give_up` leaves as much)
+    needed: usize,
     /// until then the program makes up for what that cost (`give_up`); not
     /// again while this is more than a second away
     owed: Option<std::time::Instant>,
@@ -1486,6 +1519,7 @@ impl Core {
             touched: 0,
             few: 0,
             giving_up: None,
+            needed: 0,
             owed: None,
             posix: posix::State::default(),
             dead: false,
@@ -1699,6 +1733,10 @@ impl Core {
     pub fn make_room(&mut self, mem: &mut Vec<u8>, n: usize) {
         let least = self.in_use().saturating_add(n.saturating_mul(5) / 2);
         if least > mem.len() - SLACK && !self.dead {
+            // (or it would be given up again before the call; later then)
+            if is_set_aside(mem) && self.giving_up.take().is_some() {
+                self.few = self.too_few();
+            }
             self.grow(mem, least.saturating_add(SLACK));
         }
     }
@@ -1719,7 +1757,8 @@ impl Core {
 
     /// The pages of freed blocks go back to the system (ox-sqlite issue 109):
     /// what the heap has in use moves to a new memory of the same size, at
-    /// the same addresses, and the old one is freed. Between calls, as `grow`.
+    /// the same addresses, and the old one is freed. (A smaller one where all
+    /// of it is real memory.) Between calls, as `grow`.
     /// Not where the process has a limit that two memories do not fit.
     fn give_up(&mut self, mem: &mut Vec<u8>) {
         let start = std::time::Instant::now();
@@ -1730,21 +1769,32 @@ impl Core {
         let fits = || limits().is_none_or(|left| left >= (mem.len() + 2 * KEEP) as u64);
         if !self.dead && (used as usize * CHUNK as usize) < self.too_few() && fits() {
             let one = one_at_a_time();
-            if let Some(mut new) = zeroed(mem.len(), &one) {
+            let (end, aside) = (self.in_use(), is_set_aside(mem));
+            let new = if aside {
+                // (up to the heap's end, however little is in use before it; not
+                // smaller where a block was refused: `grow_at` is 0)
+                let first = if self._live.as_ref().is_some_and(|l| l.0) { small_memory(live(true)) } else { FILLED_MEMORY };
+                let used = used as usize * CHUNK as usize;
+                let n = if self.grow_at > 0 { (end - used + room_around(used)).max(first).max(self.needed) } else { usize::MAX };
+                set_aside(n.min(mem.len()))
+            } else {
+                zeroed(mem.len(), &one)
+            };
+            if let Some(mut new) = new {
                 let at = |c: u32| (self.heap_base - BASE + c * CHUNK) as usize;
                 let mut from = 0;
                 for (&c, &k) in &self.runs {
                     new[from..at(c)].copy_from_slice(&mem[from..at(c)]);
                     from = at(c + k);
                 }
-                let end = self.in_use();
                 new[from..end].copy_from_slice(&mem[from..end]);
                 *mem = new;
                 (self.clean, self.cleared, self.top) = (self.brk, u32::MAX, self.brk);
                 self.touched = used;
                 // (0: a block was refused, and the memory is to grow)
                 if self.grow_at > 0 {
-                    self.grow_at = mem.len() / 2;
+                    let half = mem.len() / 2;
+                    self.grow_at = if aside { half.max(end + (mem.len() - end) / 2) } else { half };
                 }
             }
         }
@@ -1755,11 +1805,22 @@ impl Core {
         self.owed = Some(self.owed.map_or(now, |t| t.max(now)) + 100 * (now - start));
     }
 
-    /// Twice as large, or `least` if that is more.
+    /// Twice as large, or `least` if that is more. One that was set aside grows
+    /// where it is: nothing is copied, so it can be by less at a time, as all of
+    /// it is real memory.
     #[cold]
     #[inline(never)]
     fn grow(&mut self, mem: &mut Vec<u8>, least: usize) {
         let (used, len) = (self.in_use(), mem.len());
+        if is_set_aside(mem) && len < LEN_MAX {
+            // (0: a block was refused, whatever is in use)
+            let refused = self.grow_at == 0;
+            longer(mem, room_around(used).max(least).max(if refused { 2 * len } else { 0 }).clamp(len, LEN_MAX));
+            if refused {
+                self.needed = mem.len();
+            }
+            return self.set_grow_at(if mem.len() < LEN_MAX { mem.len() / 2 } else { usize::MAX });
+        }
         let want = (2 * len).max(least).min(2 * LEN_MAX);
         // (the old memory is there until the new one has its bytes)
         let one = one_at_a_time();
@@ -1968,30 +2029,54 @@ fn counted() -> bool {
 /// Whether the program's allocator writes the zeros of a large block itself,
 /// instead of leaving the system's zero pages untouched: then all of a memory
 /// is real memory, 4 GiB for each connection, and takes seconds to make. The
-/// crate mimalloc did to 0.1.48 at least (0.1.52 does not), and so does an
-/// allocator that has no `alloc_zeroed` of its own. Tried once, on Linux only:
-/// macOS's own takes as long for a block like that, and on Windows memories start
-/// small anyway. (Under a limit on the process no memory is a whole one.)
+/// crate mimalloc does in some versions (0.1.48 with `v3`; 0.1.52 does not), and so
+/// does an allocator that has no `alloc_zeroed` of its own. Tried once, on Linux
+/// only: it tells what is real memory, and on Windows memories start small
+/// anyway. (Under a limit on the process no memory is a whole one.)
 fn filled() -> bool {
     static FILLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     cfg!(target_os = "linux")
         && *FILLED.get_or_init(|| {
-            // (the large block first: what is given back may be written the next time)
-            limits().is_none_or(|left| left == u64::MAX) && (gives(2 * LEN_MAX) || gives(PROBES * FRESH + SPARE)) && fills(|| vec![0; FRESH])
+            let blocks = if gives(2 * LEN_MAX) { 2 * LEN_MAX / FRESH - 1 } else if gives(PROBES * FRESH + SPARE) { PROBES } else { 0 };
+            blocks > 0 && limits().is_none_or(|left| left == u64::MAX) && fills(blocks, || vec![0; FRESH])
         })
 }
 
-/// Whether what makes `FRESH` zero bytes writes them, by the time it takes:
-/// some microseconds where nothing is written, some milliseconds where it is.
-/// Each block is held while the next is made, or that one would be the same
-/// again, used. (Only what holds each time is believed: the machine may be busy.)
-fn fills(make: impl Fn() -> Vec<u8>) -> bool {
-    let mut held = Vec::new();
-    (0..PROBES).all(|_| {
+/// Whether what makes `FRESH` zero bytes writes them even where the memory is new.
+/// That it takes long does not say so: an allocator that writes nothing of new
+/// memory writes what the program has used before and freed, hundreds of MiB
+/// perhaps, and mimalloc takes as long with its `secure`. So each block is held
+/// while the next is made, `blocks` at most, until it is clear:
+/// - one took some microseconds: it was not written;
+/// - they are twice the real memory there is: not all were written;
+/// - some in a row made the process larger than it ever was, each by most of a
+///   block: they were new and are written. Or 1 GiB is, which is enough for an
+///   answer. (Where the system does not say how large it is, that each took long
+///   has to do.)
+fn fills(blocks: usize, make: impl Fn() -> Vec<u8>) -> bool {
+    let (first, mut most) = resident().unwrap_or_default();
+    let (mut held, mut written) = (Vec::new(), 0);
+    while held.len() < blocks && written < PROBES {
         let start = std::time::Instant::now();
         held.push(std::hint::black_box(make()));
-        start.elapsed() > std::time::Duration::from_micros(500)
-    })
+        let quick = start.elapsed() < std::time::Duration::from_micros(500);
+        if quick {
+            return false;
+        }
+        let Some((now, peak)) = resident() else {
+            written += 1;
+            continue;
+        };
+        if held.len() * FRESH / 2 > now {
+            return false;
+        }
+        written = if peak >= most + FRESH / 2 { written + 1 } else { 0 };
+        most = peak;
+        if now >= first + (1 << 30) {
+            break;
+        }
+    }
+    true
 }
 const PROBES: usize = 4;
 
@@ -2019,6 +2104,13 @@ const MANY: usize = 32;
 fn small_memory(live: usize) -> usize {
     let most = if filled() { FILLED_MEMORY } else { SMALL_MEMORY };
     (most / (live + 1)).max(SMALLEST_MEMORY)
+}
+
+/// What a memory has where all of it is real memory (`set_aside`) when `used`
+/// bytes of it are in use: a call can use as much again, and some more, so that
+/// it does not grow at each call.
+fn room_around(used: usize) -> usize {
+    used / 2 * 5 + SLACK
 }
 
 /// What an instance starts with at most where all of it is real memory from the
@@ -2067,6 +2159,19 @@ fn room(most: usize, least: usize) -> usize {
     if n < least { 0 } else { n }
 }
 
+/// The number after a name at the start of a line, as in the files of /proc.
+fn number(text: &str, name: &str) -> Option<u64> {
+    text.lines().find_map(|l| l.strip_prefix(name))?.split_whitespace().next()?.parse().ok()
+}
+
+/// How many bytes of real memory the process has (or had, before the system put
+/// them on its disk), and the most it ever had: on Linux.
+fn resident() -> Option<(usize, usize)> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let bytes = |name| number(&status, name).map(|kib| (kib << 10) as usize);
+    Some((bytes("VmRSS:")? + bytes("VmSwap:").unwrap_or(0), bytes("VmHWM:")?))
+}
+
 /// How many bytes of address space the limits of the process (`ulimit -v`,
 /// `ulimit -d`) and of a system that promises no more than it has
 /// (`vm.overcommit_memory` 2) leave now: on Linux, where they say so.
@@ -2075,8 +2180,6 @@ fn limits() -> Option<u64> {
         return None;
     }
     let read = |p: &str| std::fs::read_to_string(p).ok();
-    // the number after a name at the start of a line
-    let number = |text: &str, name: &str| -> Option<u64> { text.lines().find_map(|l| l.strip_prefix(name))?.split_whitespace().next()?.parse().ok() };
     let (limits, mut used) = (read("/proc/self/limits")?, None);
     let mut left = u64::MAX;
     for (limit, use_of) in [("Max address space", "VmSize:"), ("Max data size", "VmData:")] {
@@ -2128,7 +2231,9 @@ fn library_memory(least: usize, small: bool) -> Option<Vec<u8>> {
             more / 8 * 3
         }
     };
-    zeroed(n.clamp(least, LEN_MAX), &one).or_else(|| zeroed(least, &one))
+    let n = n.clamp(least, LEN_MAX);
+    let aside = if filled() { set_aside(n) } else { None };
+    aside.or_else(|| zeroed(n, &one)).or_else(|| zeroed(least, &one))
 }
 
 /// The memory of an instance that ended, kept for the next one. A new memory
@@ -3362,7 +3467,66 @@ mod tests {
     /// (ox-sqlite issue 177).
     #[test]
     fn a_refused_block_makes_the_memory_grow() {
-        let (mut mem, mut a) = Core::new(&[], 64 << 20);
+        refused_until_it_grows(Core::new(&[], 64 << 20));
+        refused_until_it_grows(aside(64 << 20));
+    }
+
+    /// A memory set aside, as where the program's allocator writes the zeros.
+    fn aside(n: usize) -> (Vec<u8>, Core) {
+        let (mem, a) = Core::new(&[], n);
+        let mut m = set_aside(mem.len()).unwrap();
+        m.copy_from_slice(&mem);
+        (m, a)
+    }
+
+    /// One that was set aside grows where it is, by what is needed, and is
+    /// smaller again when little of it is in use (oxlift issue 70).
+    #[test]
+    fn a_memory_set_aside_grows_in_place() {
+        let (mut mem, mut a) = aside(64 << 20);
+        let (at, kept) = (mem.as_ptr(), a.new_bytes(&mut mem, b"kept"));
+        let held: Vec<Ptr> = (0..40)
+            .map(|i| {
+                a.grown(&mut mem);
+                let p = a.malloc(&mut mem, 10 << 20);
+                assert!(mem.bytes(p, 10 << 20).iter().all(|&b| b == 0));
+                mem.memset(p, i + 1, 10 << 20);
+                p
+            })
+            .collect();
+        a.grown(&mut mem);
+        let (used, most) = (a.in_use(), mem.len());
+        assert!(mem.as_ptr() == at && most >= 2 * used && most <= used / 2 * 5 + SLACK, "{used} {most}");
+        assert!(held.iter().enumerate().all(|(i, &p)| mem.bytes(p, 10 << 20).iter().all(|&b| b as usize == i + 1)));
+        // (a large block, asked for before)
+        a.make_room(&mut mem, 300 << 20);
+        let p = a.malloc(&mut mem, 300 << 20);
+        assert!(mem.as_ptr() == at && !p.is_null());
+        a.free(&mut mem, p);
+        held.iter().for_each(|&p| a.free(&mut mem, p));
+        (a.owed, a.giving_up) = (None, a.giving_up.or(Some(0)));
+        a.look_again();
+        (0..200).for_each(|_| a.grown(&mut mem));
+        assert!(mem.len() == FILLED_MEMORY && is_set_aside(&mem), "{}", mem.len());
+        assert_eq!(mem.bytes(kept, 4), b"kept");
+        let p = a.malloc(&mut mem, 50 << 20);
+        assert!(mem.bytes(p, 50 << 20).iter().all(|&b| b == 0));
+        a.free(&mut mem, p);
+        // with one that lives behind them it is as long as that needs, not more
+        a.make_room(&mut mem, 400 << 20);
+        let p = a.malloc(&mut mem, 400 << 20);
+        let last = a.new_bytes(&mut mem, &[7; 100_000]);
+        a.grown(&mut mem);
+        let most = mem.len();
+        a.free(&mut mem, p);
+        (a.owed, a.giving_up) = (None, a.giving_up.or(Some(0)));
+        a.look_again();
+        (0..200).for_each(|_| a.grown(&mut mem));
+        assert!(mem.len() < most / 2 && mem.len() < a.in_use() + (4 << 20), "{most} {} {}", mem.len(), a.in_use());
+        assert!(mem.bytes(last, 100_000).iter().all(|&b| b == 7));
+    }
+
+    fn refused_until_it_grows((mut mem, mut a): (Vec<u8>, Core)) {
         let mut calls = 0;
         loop {
             let held: Vec<Ptr> = (0..10).map(|_| a.malloc(&mut mem, 20 << 20)).take_while(|p| !p.is_null()).collect();
@@ -3375,6 +3539,14 @@ mod tests {
                 break;
             }
             a.grown(&mut mem);
+            // (others before it is made again)
+            for _ in 0..3 {
+                let p = a.malloc(&mut mem, 20 << 20);
+                a.free(&mut mem, p);
+                (a.owed, a.giving_up) = (None, a.giving_up.and(Some(0)));
+                a.look_again();
+                a.grown(&mut mem);
+            }
             calls += 1;
             assert!(calls < 4, "{} bytes", mem.len());
         }
@@ -3468,15 +3640,23 @@ mod tests {
     /// An allocator that writes a block's zeros is known by it.
     #[test]
     fn an_allocator_that_fills_is_seen() {
-        assert!(fills(|| {
+        assert!(fills(64, || {
             let mut v = Vec::with_capacity(FRESH);
             // (or the compiler asks for zero pages after all)
             v.resize(FRESH, std::hint::black_box(0));
             v
         }));
         // (the tests' own is the system's, which does not on Linux: elsewhere it is not
-        // asked. More than once: the tests beside this one keep the machine busy)
-        assert!(!cfg!(target_os = "linux") || (0..50).any(|_| !fills(|| vec![0; FRESH])));
+        // asked. More than once: the tests beside this one use memory too)
+        assert!(!cfg!(target_os = "linux") || (0..50).any(|_| !fills(64, || vec![0; FRESH])));
+        // nor one that takes its time, or that has to write what the program has
+        // freed before it comes to new memory
+        let used = || std::cell::RefCell::new((0..2 * PROBES).map(|_| vec![1; FRESH]).collect::<Vec<_>>());
+        let makes = |freed: &std::cell::RefCell<Vec<Vec<u8>>>| match freed.borrow_mut().pop() {
+            Some(mut v) => { v.fill(0); v }
+            None => { std::thread::sleep(std::time::Duration::from_millis(1)); vec![0; FRESH] }
+        };
+        assert!(!cfg!(target_os = "linux") || (0..20).any(|_| { let freed = used(); !fills(64, || makes(&freed)) }));
     }
 
     #[test]
