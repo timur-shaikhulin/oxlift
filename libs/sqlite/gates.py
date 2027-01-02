@@ -79,7 +79,7 @@ def jobs(J, SMOKE, S, END):
         # the crate translated first: what reads it starts while its checks run
         J("crate_translate", "LIB_CRATE_OUT=$G/crate CRATE_TRANSLATE_ONLY=1 ./oxlift crate", 1, 4, 150,
           verdict=END, inputs=CRATE_IN, out="crate"),
-        J("crate", "LIB_CRATE_OUT=$G/crate CRATE_REUSE=1 ./oxlift crate", 1, 4, 500, jobs=2,
+        J("crate", "LOCKS_COUNTED=1 LIB_CRATE_OUT=$G/crate CRATE_REUSE=1 ./oxlift crate", 1, 4, 500, jobs=2,
           deps=("crate_translate",), inputs=CRATE_IN),
         # no `unsafe` in the crates or under them but what libs/sqlite/unsafe.txt
         # names, on every target

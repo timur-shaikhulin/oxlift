@@ -102,5 +102,6 @@ LIB_FEATURES2=bundled-full,session,preupdate_hook,cache
 LIB_HEADER_DOCS=$LIB_DIR/header_docs.py          # its header's documentation
 # the system packages its suites need (core/bootstrap.sh): TCL for its TCL
 # tests over the safe API (suites/tcl_eval.sh), fossil for sqllogictest's
-# repository (fetch.sh)
-LIB_PACKAGES="tcl8.6-dev fossil clang-18 libclang-rt-18-dev"   # (clang 18: C's PGO build, suites/pgo.sh)
+# repository (fetch.sh), clang 18 for C's PGO build (suites/pgo.sh), valgrind
+# for the count of locked instructions (tests/crate/rusqlite/own_connection.rs)
+LIB_PACKAGES="tcl8.6-dev fossil clang-18 libclang-rt-18-dev valgrind"
