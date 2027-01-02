@@ -435,3 +435,26 @@ fn no_change_locks_nothing() -> Result<()> {
     }
     Ok(())
 }
+
+/// A session whose table is gone gives no changeset any more, as in SQLite,
+/// and in a transaction that has read nothing locks nothing.
+#[test]
+fn a_session_that_ended_locks_nothing() -> Result<()> {
+    let (d, a, b) = two("ended")?;
+    a.execute_batch("CREATE TABLE gone(x PRIMARY KEY)")?;
+    let mut s = Session::new(&a)?;
+    s.attach(None::<&str>)?;
+    a.execute_batch("INSERT INTO gone VALUES (1); DROP TABLE gone")?;
+    assert!(s.changeset().is_err());
+    a.execute_batch("BEGIN")?;
+    assert!(s.changeset().is_err());
+    assert!(s.patchset().is_err());
+    assert!(s.diff(MAIN_DB, "t").is_err());
+    assert_eq!(a.transaction_state(Some(MAIN_DB))?, TransactionState::None);
+    b.execute_batch("INSERT INTO t VALUES (1, 'b')")?;
+    a.execute_batch("COMMIT")?;
+    drop(s);
+    drop((a, b));
+    let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}

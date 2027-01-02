@@ -868,3 +868,173 @@ fn a_write_of_nothing_is_no_change() -> Result<()> {
     assert_eq!(all(&to)?, all(&from)?);
     Ok(())
 }
+
+/// A backup of a file goes on after its own connection's writes, also in a
+/// transaction that has read nothing, and begins again there after another's.
+#[test]
+fn own_writes_do_not_begin_it_again() -> Result<()> {
+    for journal in ["DELETE", "WAL"] {
+        let p = std::env::temp_dir().join(format!("ox-backup-own-{journal}-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        let from = Connection::open(&p)?;
+        from.execute_batch(&format!("PRAGMA journal_mode={journal}; CREATE TABLE t(a, b); WITH RECURSIVE i(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM i WHERE i < 400) INSERT INTO t SELECT i, zeroblob(3000) FROM i"))?;
+        let other = Connection::open(&p)?;
+        let mut to = Connection::open_in_memory()?;
+        let b = Backup::new(&from, &mut to)?;
+        let step = |by: &Connection, sql: &str| -> Result<i32> {
+            by.execute_batch(sql)?;
+            from.execute_batch("BEGIN")?;
+            let r = b.step(50)?;
+            assert_eq!(from.transaction_state(Some(MAIN_DB))?, TransactionState::None);
+            from.execute_batch("COMMIT")?;
+            assert_eq!(r, More, "{journal}: {sql}");
+            Ok(b.progress().pagecount - b.progress().remaining)
+        };
+        assert_eq!(step(&from, "")?, 50);
+        assert_eq!(step(&from, "UPDATE t SET b = 'one' WHERE a = 1")?, 100);
+        assert_eq!(step(&from, "UPDATE t SET b = 1 WHERE a = -1")?, 150);
+        assert_eq!(step(&other, "UPDATE t SET b = 'two' WHERE a = 2")?, 50);
+        assert_eq!(step(&from, "UPDATE t SET b = 'three' WHERE a = 400")?, 100);
+        assert_eq!(step(&other, "UPDATE t SET b = 'four' WHERE a = 4")?, 50);
+        let mut steps = 0;
+        loop {
+            from.execute_batch("UPDATE t SET b = b || '.' WHERE a = 1; BEGIN")?;
+            let r = b.step(50)?;
+            from.execute_batch("COMMIT")?;
+            steps += 1;
+            assert!(steps < 20, "{journal}: it never ends");
+            if r != More {
+                break;
+            }
+        }
+        drop(b);
+        let all = |c: &Connection| c.query_row("SELECT count(*), sum(a), sum(length(b)), (SELECT b FROM t WHERE a = 1) FROM t", [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?)));
+        assert_eq!(all(&to)?, all(&from)?);
+        drop((from, other));
+        let _ = std::fs::remove_file(p);
+    }
+    Ok(())
+}
+
+/// Whatever is written, by whom and when around steps in a transaction that
+/// has read nothing, the copy that is finished is the source as it is then.
+#[test]
+fn a_step_that_goes_on_misses_no_change() -> Result<()> {
+    fn all(c: &Connection) -> Result<Vec<(i64, String, i64)>> {
+        c.prepare("SELECT a, b, length(c) FROM t ORDER BY a")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect()
+    }
+    let d = dir("misses");
+    // (nothing, or a write by one of the two before the BEGIN, in it before the
+    // step or in it after the step, or one rolled back)
+    let events: Vec<(u8, u8)> = std::iter::once((0, 9)).chain((1..4).flat_map(|who| (0..3).map(move |at| (who, at)))).chain([(4, 0)]).collect();
+    for journal in ["DELETE", "WAL"] {
+        for (i, first) in events.iter().enumerate() {
+            for (j, second) in events.iter().enumerate() {
+                let what = format!("{journal} {first:?} {second:?}");
+                let p = d.join(format!("{journal}-{i}-{j}.db"));
+                let from = Connection::open(&p)?;
+                from.execute_batch(&format!(
+                    "PRAGMA page_size=512; PRAGMA journal_mode={journal}; PRAGMA synchronous=OFF; CREATE TABLE t(a INTEGER PRIMARY KEY, b, c);
+                     WITH RECURSIVE i(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM i WHERE i < 24) INSERT INTO t SELECT i, '', zeroblob(400) FROM i"
+                ))?;
+                let other = Connection::open(&p)?;
+                other.execute_batch("PRAGMA synchronous=OFF")?;
+                from.busy_timeout(Duration::ZERO)?;
+                other.busy_timeout(Duration::ZERO)?;
+                let mut to = Connection::open_in_memory()?;
+                let b = Backup::new(&from, &mut to)?;
+                let mut source = None;
+                for step in 0..40 {
+                    let (who, when) = *[first, second].get(step).copied().unwrap_or(&events[0]);
+                    let row = [1, 24][step % 2];
+                    // (it may be refused: the other one is writing)
+                    let event = |at: u8| {
+                        if at == when {
+                            let _ = match who {
+                                1 => from.execute_batch(&format!("UPDATE t SET b = 'own {step}' WHERE a = {row}")),
+                                2 => other.execute_batch(&format!("UPDATE t SET b = 'other {step}' WHERE a = {row}")),
+                                3 => other.execute_batch(&format!("INSERT INTO t(b, c) VALUES ('more', zeroblob(900)); DELETE FROM t WHERE a = {row}")),
+                                _ => from.execute_batch("BEGIN; UPDATE t SET b = 'never'; ROLLBACK"),
+                            };
+                        }
+                    };
+                    event(0);
+                    from.execute_batch("BEGIN")?;
+                    event(1);
+                    if b.step(6)? == Done {
+                        source = Some(all(&other)?);
+                    }
+                    event(2);
+                    if from.execute_batch("COMMIT").is_err() {
+                        from.execute_batch("ROLLBACK")?;
+                    }
+                    if source.is_some() {
+                        break;
+                    }
+                }
+                drop(b);
+                assert_eq!(Some(all(&to)?), source, "{what}");
+                assert_eq!(to.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))?, "ok", "{what}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(d);
+    Ok(())
+}
+
+/// As `own_writes_do_not_begin_it_again`, when the pages changed, or changed and
+/// rolled back, are of a piece that the destination has taken.
+#[test]
+fn a_change_of_pages_already_taken_does_not_end_it() -> Result<()> {
+    let d = dir("taken");
+    for journal in ["DELETE", "WAL"] {
+        for begin in [false, true] {
+            for (sql, goes_on) in [
+                ("UPDATE t SET b = 'some' WHERE a < 9", true),
+                ("UPDATE t SET b = 'all'", true),
+                // (in WAL mode the library may begin again after a rollback)
+                ("BEGIN; UPDATE t SET b = 'never'; ROLLBACK", journal == "DELETE"),
+                ("BEGIN; UPDATE t SET b = 'never'; ROLLBACK; UPDATE t SET b = 'one' WHERE a = 1", journal == "DELETE"),
+            ] {
+                let what = format!("{journal}, {begin}: {sql}");
+                let p = d.join("a.db");
+                let from = Connection::open(&p)?;
+                // (a cache smaller than what is changed: it is written before the end)
+                from.execute_batch(&format!(
+                    "PRAGMA journal_mode={journal}; PRAGMA synchronous=OFF; PRAGMA cache_size=20; CREATE TABLE t(a INTEGER PRIMARY KEY, b, c);
+                     WITH RECURSIVE i(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM i WHERE i < 1500) INSERT INTO t SELECT i, '', zeroblob(3000) FROM i"
+                ))?;
+                let mut to = Connection::open_in_memory()?;
+                let b = Backup::new(&from, &mut to)?;
+                let mut steps = 0;
+                loop {
+                    if steps == 2 || steps == 3 {
+                        from.execute_batch(sql)?;
+                    }
+                    if begin {
+                        from.execute_batch("BEGIN")?;
+                    }
+                    let r = b.step(400).unwrap_or_else(|e| panic!("{what}: {e}"));
+                    if begin {
+                        from.execute_batch("COMMIT")?;
+                    }
+                    steps += 1;
+                    if r == Done {
+                        break;
+                    }
+                    assert_eq!(r, More, "{what}");
+                    assert!(steps < 12, "{what}: it does not end");
+                }
+                assert!(steps == 4 || !goes_on, "{what}: {steps} steps");
+                drop(b);
+                let all = |c: &Connection| c.query_row("SELECT count(*), group_concat(DISTINCT b), sum(length(c)), (SELECT b FROM t WHERE a = 1) FROM t", [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?)));
+                assert_eq!(all(&to)?, all(&from)?, "{what}");
+                assert_eq!(to.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))?, "ok", "{what}");
+                drop(from);
+                std::fs::remove_file(&p).unwrap();
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(d);
+    Ok(())
+}
