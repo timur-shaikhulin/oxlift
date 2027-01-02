@@ -13145,10 +13145,10 @@ index 0000000000..9905cd351a
 +} // namespace cir
 diff --git a/clang/lib/CIR/Rust/Level2.rs.inc b/clang/lib/CIR/Rust/Level2.rs.inc
 new file mode 100644
-index 0000000000..ac9ada84cf
+index 0000000000..3ecc0f1306
 --- /dev/null
 +++ b/clang/lib/CIR/Rust/Level2.rs.inc
-@@ -0,0 +1,12737 @@
+@@ -0,0 +1,12742 @@
 +R"__L2__(
 +// ---- Level 2 (oxlift D30): a crate of its own, rusqlite's shape ----------
 +//
@@ -15531,6 +15531,9 @@ index 0000000000..ac9ada84cf
 +    /// has let its files go.
 +    #[inline]
 +    fn borrow_mut(&self) -> LibraryGuard<'_> {
++        if self.0.shared {
++            return self.borrow_shared();
++        }
 +        let own = self.2.try_borrow_mut();
 +        match own.map(|own| std::cell::RefMut::filter_map(own, Option::as_mut)) {
 +            Ok(Ok(g)) => {
@@ -15557,6 +15560,8 @@ index 0000000000..ac9ada84cf
 +        }
 +    }
 +
++    /// By the mutex: of a shared instance, or while it is opened.
++    #[inline]
 +    fn borrow_shared(&self) -> LibraryGuard<'_> {
 +        use std::sync::atomic::Ordering;
 +        let free = if self.0.overdue.load(Ordering::Relaxed) { None } else { self.0.try_lib() };
@@ -16959,14 +16964,14 @@ index 0000000000..ac9ada84cf
 +    /// instance free, so the connection of it that holds the
 +    /// lock can go on. An answer the library gives without
 +    /// asking to wait (a deadlock it sees) is returned as it is.
-+    fn retrying(&self, call: impl FnMut(&mut LibraryGuard<'_>) -> i32) -> i32 {
++    fn retrying(&self, call: impl FnMut(&mut Lib<'static>) -> i32) -> i32 {
 +        self.retrying_from(Turn::default(), false, call)
 +    }
 +
 +    /// `retrying` after the waits of `turn`. `unlock`: the call is one (a
 +    /// prepare, a step) that rusqlite's `unlock_notify` waits in.
 +    #[cfg_attr(not(feature = "unlock_notify"), expect(unused_variables))]
-+    fn retrying_from(&self, turn: Turn, unlock: bool, mut call: impl FnMut(&mut LibraryGuard<'_>) -> i32) -> i32 {
++    fn retrying_from(&self, turn: Turn, unlock: bool, mut call: impl FnMut(&mut Lib<'static>) -> i32) -> i32 {
 +        let Turn { waits: (mut count, mut start), refused } = turn;
 +        let mut again = false;
 +        let mut waiting: Option<Waiting> = None;
@@ -17061,7 +17066,7 @@ index 0000000000..ac9ada84cf
 +    /// wait, but stops the statement once it has its lock (a COMMIT of our
 +    /// own, for which it is held, is not stopped). `done` is set when the
 +    /// statement is done, and it is such a COMMIT that waits.
-+    fn retrying_start(&self, stmt: l1::Stmt, done: &Cell<bool>, mut call: impl FnMut(&mut LibraryGuard<'_>) -> i32) -> i32 {
++    fn retrying_start(&self, stmt: l1::Stmt, done: &Cell<bool>, mut call: impl FnMut(&mut Lib<'static>) -> i32) -> i32 {
 +        let (mut again, mut stopping) = (false, false);
 +        // (what `waits` is told: from the start for a trace, else from the
 +        // first wait)
@@ -17130,26 +17135,28 @@ index 0000000000..ac9ada84cf
 +
 +    /// Makes `call` in the instance once (`again`: after a wait); whether
 +    /// it would wait for a lock is recorded.
-+    fn attempt(&self, again: bool, call: impl FnOnce(&mut LibraryGuard<'_>) -> i32) -> i32 {
++    fn attempt(&self, again: bool, call: impl FnOnce(&mut Lib<'static>) -> i32) -> i32 {
 +        self.busy_wanted.store(false, std::sync::atomic::Ordering::Relaxed);
 +        self.more_memory.set(false);
-+        let mut l = self.lib.borrow_mut();
++        let mut held = self.lib.borrow_mut();
++        // (each use of the guard asks whose the library is: once here)
++        let l: &mut Lib = &mut held;
 +        // (the library asks a handler that has said no again only in a step or
 +        // a prepare, or if it is set anew: ox-sqlite issue 165)
 +        if (self.busy_set.take() || again) && !self.lent_to_callback {
-+            self.record_busy(&mut l);
++            self.record_busy(l);
 +        }
 +        if again && !self.lent_to_callback {
 +            // (the library, which would have waited in the middle of reading
 +            // the schema, takes what it had read for a change of it)
-+            if l1::txn_state(&mut l, self.db, None) < 2 {
++            if l1::txn_state(l, self.db, None) < 2 {
 +                l.schema_unchanged(self.db);
 +            }
 +        }
 +        self.waits.again.store(again, std::sync::atomic::Ordering::Relaxed);
 +        // (the statement whose function makes this call may have begun)
 +        let outer = l.set_begun(false);
-+        let r = call(&mut l);
++        let r = call(l);
 +        l.set_begun(outer);
 +        self.waits.again.store(false, std::sync::atomic::Ordering::Relaxed);
 +        r
@@ -17428,7 +17435,6 @@ index 0000000000..ac9ada84cf
 +        let mut again = false;
 +        let mut result = l1::OK;
 +        let r = self.waiting_outside(|| self.retrying(|l| {
-+            let l = &mut **l;
 +            if !again {
 +                // (one raised before the call is not for it, ox-sqlite
 +                // issue 173)
@@ -17506,7 +17512,7 @@ index 0000000000..ac9ada84cf
 +    }
 +
 +    /// `retrying` for a call that gives a `Result`.
-+    fn retrying_result<T>(&self, mut call: impl FnMut(&mut LibraryGuard<'_>) -> Result<T>) -> Result<T> {
++    fn retrying_result<T>(&self, mut call: impl FnMut(&mut Lib<'static>) -> Result<T>) -> Result<T> {
 +        let mut out = None;
 +        self.retrying(|l| {
 +            let r = call(l);
@@ -23918,7 +23924,6 @@ index 0000000000..ac9ada84cf
 +            let (mut own, mut applied, mut undone) = (None, false, false);
 +            let mut again = false;
 +            let r = self.waiting_outside(|| self.retrying(|l| {
-+                let l = &mut **l;
 +                let waited = std::mem::replace(&mut again, true);
 +                if !waited {
 +                    // (as in `reading`)
