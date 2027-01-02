@@ -4338,6 +4338,13 @@ pub(super) mod shared {
             true
         }
 
+        /// Whether no other program has a lock on the file. (Not known: false.)
+        #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+        #[cold]
+        pub fn is_ours(&self) -> bool {
+            super::foreign::locks_of(locked(&self.file.state).id, true) == Ok(false)
+        }
+
         /// How often the guard of the database was gone, and another program may
         /// have written.
         #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
@@ -4803,23 +4810,67 @@ fn record_lock(m: &mut M, fd: i32, cmd: i32, p: Ptr) -> Result<i32, i32> {
 /// (`foreign`), asked by who just got the lock `[start, end)` on its index: to
 /// add to the log, or to copy it into the database. A guard that is gone is made
 /// anew. If a program came meanwhile, and the log is not as the index says, or
-/// is another file, nobody writes by that index any more.
+/// is another file, nobody writes by that index any more. But a database that
+/// was deleted nobody opens, nor its log: who has them goes on, as in C, if the
+/// log is the index's and nobody has a lock on the database.
 #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
 fn is_writer_kept_out(m: &Core, index: &shared::Use, start: i64, end: i64) -> bool {
     let (adds, copies) = (start <= shared::WRITER && shared::WRITER < end, start <= shared::COPIER && shared::COPIER < end);
     let db = index.database();
     let Some(u) = plat::uses(&m.posix).find(|u| !u.is_index() && u.is_of(db)).filter(|_| adds || copies) else { return true };
-    let same = || {
+    let same = |named: bool| {
         let (fd, _) = m.posix.logs.iter().find(|(_, l)| l.is_of(db))?;
         let (log, name) = (m.posix.files.get(fd)?, &m.posix.names.iter().find(|(f, _)| f == fd)?.1);
-        let same = (plat::NAMES.id)(name) == file_id(m, *fd);
+        let same = !named || (plat::NAMES.id)(name) == file_id(m, *fd);
         let read = |at: u64| {
             let mut b = [0; 8];
             std::os::unix::fs::FileExt::read_exact_at(&**log, &mut b, at).ok().map(|()| b)
         };
         (same && index.is_of_log(read)).then_some(())
     };
-    u.is_guarded(|| index.is_written(), same) && index.is_as_of(u.lapses())
+    u.is_guarded(|| index.is_written(), || same(true)) && index.is_as_of(u.lapses())
+        || is_deleted(m, db) && u.is_ours() && same(false).is_some()
+}
+
+/// Whether the database `db` and its log were deleted, as the instance has them.
+#[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+#[cold]
+fn is_deleted(m: &Core, db: shared::Id) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let is = |fd: i32| {
+        let md = m.posix.files.get(&fd).and_then(|f| f.metadata().ok());
+        let name = m.posix.names.iter().find(|(f, _)| *f == fd);
+        md.zip(name).is_some_and(|(md, (_, n))| {
+            let named = std::fs::metadata(os_path_buf(n)).map(|now| (now.dev(), now.ino()));
+            is_nameless(md.nlink(), (md.dev(), md.ino()), named)
+        })
+    };
+    let log = m.posix.logs.iter().find(|(_, l)| l.is_of(db));
+    let used = |fd: i32| plat::in_use(&m.posix, fd).is_some_and(|(u, _)| !u.is_index() && u.is_of(db));
+    let mut dbs = m.posix.names.iter().map(|(fd, _)| *fd).filter(|fd| used(*fd)).peekable();
+    dbs.peek().is_some() && dbs.all(is) && log.is_some_and(|(fd, _)| is(*fd))
+}
+
+/// Whether the file `id` has no name any more: it has no `links`, and what the
+/// name it was opened by is now (`named`) is nothing, or another file. (A file
+/// system in a program, FUSE, may say 0 links of each file. If it can't be told,
+/// the file has a name.)
+#[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
+fn is_nameless(links: u64, id: (u64, u64), named: std::io::Result<(u64, u64)>) -> bool {
+    links == 0 && named.map_or_else(|e| e.kind() == std::io::ErrorKind::NotFound, |n| n != id)
+}
+
+#[cfg(all(test, target_os = "linux", not(feature = "byte_range_locks")))]
+#[test]
+fn a_file_without_a_name() {
+    use std::io::{Error, ErrorKind::*};
+    let no = |k| Err(Error::from(k));
+    assert!(is_nameless(0, (1, 2), no(NotFound)));
+    assert!(is_nameless(0, (1, 2), Ok((1, 3))) && is_nameless(0, (1, 2), Ok((3, 2))));
+    // (a file system that counts no links)
+    assert!(!is_nameless(0, (1, 2), Ok((1, 2))));
+    assert!(!is_nameless(0, (1, 2), no(PermissionDenied)) && !is_nameless(0, (1, 2), no(NotADirectory)));
+    assert!(!is_nameless(1, (1, 2), no(NotFound)) && !is_nameless(1, (1, 2), Ok((1, 3))));
 }
 
 /// Whether the index the instance has of its database `db`, if it has one, is
