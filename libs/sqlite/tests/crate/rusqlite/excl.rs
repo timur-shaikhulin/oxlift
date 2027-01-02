@@ -2912,6 +2912,7 @@ fn a_deleted_wal_database_is_written() -> Result<()> {
 #[cfg(all(target_os = "linux", not(feature = "byte_range_locks")))]
 #[test]
 fn a_deleted_wal_database_with_another_name_or_an_heir() -> Result<()> {
+    use std::os::unix::fs::FileExt;
     let d = dir("wal-heir");
     let path = d.join("a.db");
     let open = || -> Result<Connection> {
@@ -2938,20 +2939,21 @@ fn a_deleted_wal_database_with_another_name_or_an_heir() -> Result<()> {
     drop(c);
     clear();
 
-    // (one who had it open may have begun the log anew before the names went)
+    // (so with the log; and one who had it open may have begun it anew)
     let c = open()?;
     std::fs::hard_link(beside(&path, "-wal"), d.join("other-wal")).unwrap();
     clear();
-    let log = std::fs::read(d.join("other-wal")).unwrap();
-    let mut anew = log.clone();
-    anew[16..24].fill(7);
-    std::fs::write(d.join("other-wal"), &anew).unwrap();
     assert_eq!(code(c.execute("INSERT INTO t VALUES (2)", [])), 5);
-    std::fs::write(d.join("other-wal"), &log).unwrap();
+    let log = std::fs::File::options().read(true).write(true).open(d.join("other-wal")).unwrap();
     std::fs::remove_file(d.join("other-wal")).unwrap();
+    let mut salts = [0; 8];
+    log.read_exact_at(&mut salts, 16).unwrap();
+    log.write_all_at(&[7; 8], 16).unwrap();
+    assert_eq!(code(c.execute("INSERT INTO t VALUES (2)", [])), 5);
+    log.write_all_at(&salts, 16).unwrap();
     c.execute("INSERT INTO t VALUES (2)", [])?;
     assert_eq!(count(&c)?, 2);
-    drop(c);
+    drop((c, log));
 
     let c = open()?;
     clear();
