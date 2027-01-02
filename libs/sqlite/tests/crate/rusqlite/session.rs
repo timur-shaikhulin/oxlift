@@ -5,7 +5,7 @@
 
 use ::ox_rusqlite::fallible_streaming_iterator::FallibleStreamingIterator;
 use ::ox_rusqlite::session::{Changeset, ConflictAction, ConflictType, Session};
-use ::ox_rusqlite::{Connection, ErrorCode, InterruptHandle, Result};
+use ::ox_rusqlite::{Connection, ErrorCode, InterruptHandle, Result, TransactionState, MAIN_DB};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::sync::Arc;
@@ -405,5 +405,33 @@ fn a_large_changeset_needs_no_second_try() -> Result<()> {
     drop(s);
     drop((a, c));
     let _ = std::fs::remove_dir_all(&d);
+    Ok(())
+}
+
+/// The changeset of a session without changes reads nothing: in a transaction
+/// that has read nothing either, others can write after it, and then this one.
+#[test]
+fn no_change_locks_nothing() -> Result<()> {
+    for journal in ["DELETE", "WAL"] {
+        let (d, a, b) = two("none")?;
+        a.execute_batch(&format!("PRAGMA journal_mode={journal}; BEGIN"))?;
+        let mut s = Session::new(&a)?;
+        s.attach(Some("t"))?;
+        let mut streamed = vec![];
+        s.changeset_strm(&mut streamed)?;
+        s.patchset_strm(&mut streamed)?;
+        assert!(streamed.is_empty());
+        assert!(s.changeset()?.iter()?.next()?.is_none());
+        s.patchset()?;
+        assert_eq!(a.transaction_state(Some(MAIN_DB))?, TransactionState::None, "{journal}");
+        b.execute_batch("INSERT INTO t VALUES (1, 'b')")?;
+        a.execute_batch("INSERT INTO t VALUES (2, 'a')")?;
+        s.changeset_strm(&mut streamed)?;
+        assert!(!streamed.is_empty());
+        a.execute_batch("COMMIT")?;
+        drop(s);
+        drop((a, b));
+        let _ = std::fs::remove_dir_all(&d);
+    }
     Ok(())
 }

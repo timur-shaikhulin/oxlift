@@ -840,3 +840,31 @@ fn every_step_has_the_whole_busy_timeout() -> Result<()> {
     let _ = std::fs::remove_file(p);
     Ok(())
 }
+
+/// A backup from memory goes on after a write that changed nothing, and begins
+/// again after one that did, also when another step has come between.
+#[test]
+fn a_write_of_nothing_is_no_change() -> Result<()> {
+    let from = Connection::open_in_memory()?;
+    from.execute_batch("CREATE TABLE t(a, b); WITH RECURSIVE i(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM i WHERE i < 400) INSERT INTO t SELECT i, zeroblob(3000) FROM i")?;
+    let mut to = Connection::open_in_memory()?;
+    let b = Backup::new(&from, &mut to)?;
+    let left = |sql: &str| -> Result<i32> {
+        from.execute_batch(sql)?;
+        assert_eq!(b.step(50)?, More, "{sql}");
+        Ok(b.progress().pagecount - b.progress().remaining)
+    };
+    assert_eq!(left("")?, 50);
+    assert_eq!(left("UPDATE t SET b = 1 WHERE a = -1")?, 100);
+    assert_eq!(left("BEGIN IMMEDIATE; COMMIT")?, 150);
+    assert_eq!(left("UPDATE t SET b = 'new' WHERE a = 1")?, 50);
+    assert_eq!(left("DELETE FROM t WHERE a = -1")?, 100);
+    assert_eq!(left("DELETE FROM t WHERE a = 400")?, 50);
+    while b.step(50)? == More {
+        from.execute_batch("UPDATE t SET b = 1 WHERE a = -1")?;
+    }
+    drop(b);
+    let all = |c: &Connection| c.query_row("SELECT count(*), sum(a), sum(length(b)), min(b) FROM t", [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?)));
+    assert_eq!(all(&to)?, all(&from)?);
+    Ok(())
+}
